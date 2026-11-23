@@ -8,11 +8,63 @@
 #include <cstdlib>
 #include <iostream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 #include <utility>
 #include <zlib.h>
 
 namespace nwii::runtime {
 namespace {
+// scripted pad. NWIIU_PAD_SCRIPT=file, lines "<swap> <buttons> <frames>",
+// buttons = hex/decimal mask or names joined by '+' (A B X Y L R ZL ZR PLUS
+// MINUS UP DOWN LEFT RIGHT). Held from swap <swap> for <frames> swaps.
+uint32_t scripted_pad_buttons(uint32_t swap) {
+    struct Entry { uint32_t swap, buttons, frames; };
+    static const std::vector<Entry> entries = [] {
+        std::vector<Entry> out;
+        const char* path = std::getenv("NWIIU_PAD_SCRIPT");
+        if (path == nullptr) return out;
+        std::FILE* f = std::fopen(path, "r");
+        if (f == nullptr) return out;
+        char line[256];
+        while (std::fgets(line, sizeof line, f)) {
+            if (line[0] == '#') continue;
+            char names[128];
+            unsigned s = 0, frames = 0;
+            if (std::sscanf(line, "%u %127s %u", &s, names, &frames) != 3) continue;
+            uint32_t mask = 0;
+            if (names[0] >= '0' && names[0] <= '9') {
+                mask = static_cast<uint32_t>(std::strtoul(names, nullptr, 0));
+            } else {
+                static const std::pair<const char*, uint32_t> table[] = {
+                    {"A", 0x8000}, {"B", 0x4000}, {"X", 0x2000}, {"Y", 0x1000},
+                    {"L", 0x20}, {"R", 0x10}, {"ZL", 0x80}, {"ZR", 0x40},
+                    {"PLUS", 0x8}, {"START", 0x8}, {"MINUS", 0x4},
+                    {"HOME", 0x2}, {"UP", 0x200}, {"DOWN", 0x100},
+                    {"LEFT", 0x800}, {"RIGHT", 0x400}};
+                std::string rest = names;
+                size_t at = 0;
+                while (at <= rest.size()) {
+                    size_t plus = rest.find('+', at);
+                    if (plus == std::string::npos) plus = rest.size();
+                    const std::string tok = rest.substr(at, plus - at);
+                    for (const auto& e : table)
+                        if (tok == e.first) mask |= e.second;
+                    at = plus + 1;
+                }
+            }
+            out.push_back({s, mask, frames});
+        }
+        std::fclose(f);
+        return out;
+    }();
+    uint32_t held = 0;
+    for (const auto& e : entries) {
+        if (swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
+    }
+    return held;
+}
+
 constexpr std::array<uint32_t, 2> kAxFinalMixData{0x0101D000, 0x0101E000};
 constexpr std::array<uint16_t, 2> kAxChannels{6, 4};
 constexpr std::array<uint16_t, 2> kAxDevices{1, 2};
@@ -644,26 +696,44 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                          ++offset) {
                         memory.write8(cpu.gpr[4] + offset, 0, cpu.pc);
                     }
-                    if (cpu.gpr[3] == 0 && vpad_connected_) {
-                        memory.write32(cpu.gpr[4], vpad_buttons_, cpu.pc);
+                    if (cpu.gpr[3] == 0) {
+                        // pad 0 is always connected (Cemu VPADRead);
+                        // NWIIU_PAD_SCRIPT adds scripted presses by swap.
+                        const uint32_t held =
+                            vpad_buttons_ | scripted_pad_buttons(
+                                gx2_.state().swap_count);
+                        memory.write32(cpu.gpr[4], held, cpu.pc);
                         memory.write32(cpu.gpr[4] + 4,
-                                       vpad_buttons_ & ~vpad_last_buttons_,
-                                       cpu.pc);
+                                       held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
-                                       vpad_last_buttons_ & ~vpad_buttons_,
-                                       cpu.pc);
-                        memory.write32(cpu.gpr[4] + 0x10, vpad_buttons_, cpu.pc);
-                        memory.write32(cpu.gpr[4] + 0x14,
-                                       vpad_buttons_ & ~vpad_last_buttons_,
-                                       cpu.pc);
-                        memory.write32(cpu.gpr[4] + 0x18,
-                                       vpad_last_buttons_ & ~vpad_buttons_,
-                                       cpu.pc);
+                                       vpad_last_buttons_ & ~held, cpu.pc);
+                        // touch validity 3 (INVALID_XY), identity dir matrix
                         memory.write16(cpu.gpr[4] + 0x58, 3, cpu.pc);
                         memory.write16(cpu.gpr[4] + 0x60, 3, cpu.pc);
                         memory.write16(cpu.gpr[4] + 0x68, 3, cpu.pc);
-                        memory.write8(cpu.gpr[4] + 0xA1, 4, cpu.pc);
-                        vpad_last_buttons_ = vpad_buttons_;
+                        memory.write32(cpu.gpr[4] + 0x6C, 0x3F800000, cpu.pc);
+                        memory.write32(cpu.gpr[4] + 0x7C, 0x3F800000, cpu.pc);
+                        memory.write32(cpu.gpr[4] + 0x8C, 0x3F800000, cpu.pc);
+                        memory.write8(cpu.gpr[4] + 0xA1, 0xC0, cpu.pc);
+                        if (std::getenv("NWIIU_PAD_TRACE") != nullptr) {
+                            static uint32_t last_swap = ~0u, calls = 0;
+                            const uint32_t sw = gx2_.state().swap_count;
+                            if (sw != last_swap) {
+                                if (last_swap != ~0u && (last_swap % 20) == 0)
+                                    std::fprintf(stderr, "PADCALLS swap=%u calls=%u count=%u\n",
+                                                 last_swap, calls, cpu.gpr[5]);
+                                last_swap = sw; calls = 0;
+                            }
+                            ++calls;
+                        }
+                        if (held != 0 && std::getenv("NWIIU_PAD_TRACE") != nullptr) {
+                            static uint32_t pad_trace = 0;
+                            if (pad_trace++ < 40) {
+                                std::fprintf(stderr, "PAD hold=%08X swap=%u lr=%08X\n",
+                                             held, gx2_.state().swap_count, cpu.lr);
+                            }
+                        }
+                        vpad_last_buttons_ = held;
                         samples = 1;
                         error = 0;
                     } else {
