@@ -37,7 +37,7 @@ public:
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
-        window_ = SDL_CreateWindow("The Wind Waker HD", 1280, 720,
+        window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
                                    SDL_WINDOW_RESIZABLE);
         if (window_ == nullptr) {
             SDL_Quit();
@@ -2413,6 +2413,7 @@ private:
                 break;
             case Gx2Event::swap_scan_buffers:
                 self.swap(state);
+                self.fps_tick(state.swap_count);
                 self.evict_invalidated_textures();
                 self.queue_audio();
                 self.cafe_.service_audio_frame();
@@ -2429,6 +2430,39 @@ private:
     ExecutionImage& image_;
     CafeRuntime& cafe_;
     Gx2Runtime& gx2_;
+    // Generic FPS counter: window title once a second (NWIIU_TITLE_FPS=0 off),
+    // same line on stderr every 5 s.
+    void fps_tick(uint32_t swap) {
+        static const char* off = NWII_CACHED_GETENV("NWIIU_TITLE_FPS");
+        static const char* base_env = NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE");
+        const uint64_t now = SDL_GetTicks();
+        if (fps_last_ == 0) {
+            fps_last_ = now;
+            fps_log_ = now;
+            return;
+        }
+        ++fps_frames_;
+        if (now - fps_last_ < 1000) {
+            return;
+        }
+        const double seconds = (now - fps_last_) / 1000.0;
+        const double fps = fps_frames_ / seconds;
+        char line[160];
+        std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
+                      base_env != nullptr ? base_env : "nWiiURecomp", fps,
+                      fps > 0 ? 1000.0 / fps : 0.0, swap);
+        if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
+            SDL_SetWindowTitle(window_, line);
+        }
+        if (now - fps_log_ >= 5000) {
+            std::fprintf(stderr, "FPS %s\n", line);
+            fps_log_ = now;
+        }
+        fps_frames_ = 0;
+        fps_last_ = now;
+    }
+    uint64_t fps_last_{}, fps_log_{};
+    uint32_t fps_frames_{};
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
