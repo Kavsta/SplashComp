@@ -2,6 +2,7 @@
 #include <array>
 #include "runtime/executor.h"
 #include <cstddef>
+#include <functional>
 #include <map>
 
 #include <span>
@@ -215,6 +216,35 @@ public:
         event_context_ = context;
         event_callback_ = callback;
     }
+    // Host-thread mode: renderer events must run on the host main thread
+    // (SDL/window). When set, notify() hands each event to this dispatcher,
+    // which runs it there synchronously.
+    void set_event_dispatch(
+        std::function<void(const std::function<void()>&)> dispatch) {
+        event_dispatch_ = std::move(dispatch);
+    }
+    // (NWIIU_ASYNC_RENDER=1): the renderer records events into its
+    // own command ring on the calling guest thread instead of running them
+    // through event_dispatch_. The machine's main-thread wait loops call
+    // main_service() (render thread = SDL main thread consumes the ring) and
+    // main_wake() whenever a main-thread wait predicate may have changed.
+    void set_async_render(std::function<void(int)> service,
+                          std::function<void()> wake) {
+        main_service_ = std::move(service);
+        main_wake_ = std::move(wake);
+        async_render_ = static_cast<bool>(main_service_);
+    }
+    bool async_render() const { return async_render_; }
+    void main_service(int timeout_us) const {
+        if (main_service_) {
+            main_service_(timeout_us);
+        }
+    }
+    void main_wake() const {
+        if (main_wake_) {
+            main_wake_();
+        }
+    }
     uint32_t register_display_list_handler(std::string name,
                                            HleHandler handler);
     bool record_display_list_command(uint32_t command,
@@ -247,9 +277,19 @@ private:
     void replay_display_list(uint32_t address, uint32_t size, uint32_t pc);
     void notify(Gx2Event event) const {
         if (event_callback_ != nullptr) {
+            if (event_dispatch_ && !async_render_) {
+                event_dispatch_([this, event] {
+                    event_callback_(event_context_, event, state_);
+                });
+                return;
+            }
             event_callback_(event_context_, event, state_);
         }
     }
+    std::function<void(const std::function<void()>&)> event_dispatch_;
+    bool async_render_{};
+    std::function<void(int)> main_service_;
+    std::function<void()> main_wake_;
     Machine* machine_{};
     void* event_context_{};
     Gx2EventCallback event_callback_{};

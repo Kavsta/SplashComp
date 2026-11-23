@@ -2935,6 +2935,12 @@ runtime.register_handler(
                       cpu.pc);
             }
             cpu.pc = cpu.lr;
+            // Host-thread mode: when no other thread could take this core,
+            // a yield is a no-op; skip the slice exit and scheduler round.
+            if (machine_->host_thread_count() != 0 &&
+                !machine_->yield_would_switch()) {
+                return HleAction::return_to_lr;
+            }
             return HleAction::reschedule;
         });
     runtime.register_handler(

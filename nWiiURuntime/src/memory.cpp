@@ -357,6 +357,31 @@ GuestMemory& GuestMemory::operator=(GuestMemory&& other) noexcept {
     return *this;
 }
 
+bool GuestMemory::compare_exchange32(uint32_t address, uint32_t expected,
+                                     uint32_t desired, uint32_t pc) {
+    if (external()) {
+        if (callbacks_.read32(callbacks_.context, address) != expected) {
+            return false;
+        }
+        callbacks_.write32(callbacks_.context, address, desired);
+        return true;
+    }
+    uint8_t* bytes;
+    if (flat_base_ != nullptr) {
+        bytes = mutable_flat() + address;
+    } else {
+        check(address, 4, pc, MemoryAccess::write);
+        bytes = page(address);
+    }
+    // Aligned by the caller (stwcx. faults on misalignment), so the word
+    // never straddles a page and the host atomic is naturally aligned.
+    auto* word = reinterpret_cast<uint32_t*>(bytes);
+    uint32_t want = NWII_BSWAP32(expected);
+    return __atomic_compare_exchange_n(word, &want, NWII_BSWAP32(desired),
+                                       false, __ATOMIC_SEQ_CST,
+                                       __ATOMIC_SEQ_CST);
+}
+
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
     if (external()) {
         return callbacks_.read8(callbacks_.context, address);

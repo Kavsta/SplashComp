@@ -151,6 +151,11 @@ public:
     uint32_t fetch32(uint32_t address) const;
     void patch16(uint32_t address, uint16_t value);
     void patch32(uint32_t address, uint32_t value);
+    // Atomic stwcx.: stores `desired` only if the aligned word still holds
+    // `expected` (both guest/big-endian values). Lock-free on the host page,
+    // so it is correct when guest threads run on several host threads.
+    bool compare_exchange32(uint32_t address, uint32_t expected,
+                            uint32_t desired, uint32_t pc);
 
 private:
     static constexpr uint32_t kPageSize = 0x1000;
