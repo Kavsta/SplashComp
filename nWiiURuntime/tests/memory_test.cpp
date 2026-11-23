@@ -5,6 +5,7 @@
 #include <array>
 #include <cstdint>
 #include <exception>
+#include <utility>
 
 namespace {
 using nwii::runtime::GuestFault;
@@ -99,6 +100,20 @@ int main() {
                   "cross-page big-endian access");
     test::require(sparse.resident_bytes() == 0x2000,
                   "two resident pages");
+
+    GuestMemory move_source;
+    move_source.map(0x6000, 0x1000, {true, true, false});
+    move_source.write32(0x6100, 0xA1B2C3D4, 0);
+    GuestMemory move_target;
+    move_target.map(0x8000, 0x1000, {true, true, false});
+    move_target.write32(0x8100, 0x10203040, 0);
+    move_target = std::move(move_source);
+    test::require(move_target.read32(0x6100, 0) == 0xA1B2C3D4 &&
+                      move_target.resident_bytes() == 0x1000,
+                  "move assignment transfers guest pages and mapping state");
+    require_fault([&] { (void)move_target.read32(0x8100, 0); }, 0x8100, 4, 0,
+                  MemoryAccess::read,
+                  "move assignment releases the target's prior mapping");
 
     GuestMemory memory;
     memory.map(0x1000, 0x20, {true, true, false});

@@ -1,4 +1,5 @@
 #include "runtime/cafe_filesystem.h"
+#include "runtime/env_cache.h"
 
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_runtime.h"
@@ -423,7 +424,7 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
                              localized_detail);
         if (path) {
             detail = kErrorOk;
-            if (std::getenv("NWIIU_FS_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "FSLOCALIZED_FALLBACK source=%.*s target=%s\n",
                              static_cast<int>(relative.size()),
@@ -816,7 +817,7 @@ int32_t CafeFilesystem::open_file(
         file.path.filename().string().ends_with(".bfres.lz")) {
         if (auto decoded = decode_pmcs_bfres_lz(file.path)) {
             file.decoded_contents = std::move(*decoded);
-            if (std::getenv("NWIIU_FS_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "FSDECODE_ALIAS guest=%.*s physical=%s size=%zu\n",
                              static_cast<int>(guest_path.size()),
@@ -1062,7 +1063,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         const auto result =
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
-        if (std::getenv("NWIIU_FS_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FSOPEN result=%d path=%s caller=%08X\n", result,
                          path->c_str(), cpu.lr);
@@ -1134,7 +1135,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorPermission, mask);
         }
         static uint32_t trace_count = 0;
-        const bool trace_read = std::getenv("NWIIU_FS_TRACE") != nullptr &&
+        const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
                                 trace_count++ < 128;
         const uint64_t trace_position = file.position;
         const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
@@ -1233,7 +1234,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorPermission, mask);
         }
         static uint32_t trace_count = 0;
-        const bool trace_read = std::getenv("NWIIU_FS_TRACE") != nullptr &&
+        const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
                                 trace_count++ < 128;
         const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {

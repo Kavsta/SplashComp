@@ -1,3 +1,4 @@
+#include "runtime/env_cache.h"
 #include "runtime/gx2_runtime.h"
 
 #include "runtime/cafe_abi.h"
@@ -824,7 +825,7 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
         break;
     }
 
-    if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "GX2_COPY_TRACE src=%08X dst=%08X args=%u/%u/%u/%u/%u\n"
                      " src=%ux%u fmt=%08X aa=%u image=%08X/%u mode=%u swz=%08X pitch=%u\n"
@@ -881,6 +882,12 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
     memory.validate_range(destination_image, destination_image_size, pc,
                           MemoryAccess::write);
 
+    // stage both images in host buffers; the per-byte guest
+    // read8/write8 (each with a permission check) dominated the title frame.
+    std::vector<uint8_t> src_bytes(source_image_size);
+    std::vector<uint8_t> dst_bytes(destination_image_size);
+    memory.read_bytes(source_image, src_bytes, pc);
+    memory.read_bytes(destination_image, dst_bytes, pc);
     for (uint32_t y = 0; y < destination_height; ++y) {
         const uint32_t source_y = static_cast<uint32_t>(
             static_cast<uint64_t>(source_height) * y / destination_height);
@@ -893,14 +900,18 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
             const uint32_t destination_offset = surface_pixel_offset(
                 x, y, destination_pitch, destination_mode,
                 destination_swizzle, bytes_per_element);
-            for (uint32_t byte = 0; byte < bytes_per_element; ++byte) {
-                memory.write8(destination_image + destination_offset + byte,
-                              memory.read8(source_image + source_offset + byte,
-                                           pc),
-                              pc);
+            if (source_offset + bytes_per_element > source_image_size ||
+                destination_offset + bytes_per_element >
+                    destination_image_size) {
+                throw GuestFault("GX2CopySurface pixel exceeds surface",
+                                 source_image + source_offset,
+                                 bytes_per_element, pc, MemoryAccess::read);
             }
+            std::memcpy(dst_bytes.data() + destination_offset,
+                        src_bytes.data() + source_offset, bytes_per_element);
         }
     }
+    memory.write_bytes(destination_image, dst_bytes, pc);
 }
 
 // Cemu's GX2ConvertDepthBufferToTextureSurface copies the depth surface into a
@@ -982,6 +993,8 @@ void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
     std::vector<uint8_t> source_bytes(source_image_size);
     memory.read_bytes(source_image, source_bytes, pc);
     const uint32_t bytes_per_element = *source_bits / 8;
+    std::vector<uint8_t> dst_bytes(destination_image_size);
+    memory.read_bytes(destination_image, dst_bytes, pc);
     for (uint32_t y = 0; y < destination_height; ++y) {
         for (uint32_t x = 0; x < destination_width; ++x) {
             const uint32_t source_offset = surface_pixel_offset(
@@ -997,12 +1010,11 @@ void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
                                  source_image + source_offset,
                                  bytes_per_element, pc, MemoryAccess::read);
             }
-            for (uint32_t byte = 0; byte < bytes_per_element; ++byte) {
-                memory.write8(destination_image + destination_offset + byte,
-                              source_bytes[source_offset + byte], pc);
-            }
+            std::memcpy(dst_bytes.data() + destination_offset,
+                        source_bytes.data() + source_offset, bytes_per_element);
         }
     }
+    memory.write_bytes(destination_image, dst_bytes, pc);
 }
 
 
@@ -1016,7 +1028,7 @@ void init_texture_regs(GuestMemory& memory, CPUContext& cpu) {
     const uint32_t address = cpu.gpr[3];
     const uint32_t pc = cpu.pc;
     if (address == 0 &&
-        std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+        NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "COLOR_NULL_GX2_TEXTURE_REGS pc=%08X lr=%08X "
                      "r3=%08X r4=%08X r5=%08X r6=%08X\n",
@@ -1028,7 +1040,7 @@ void init_texture_regs(GuestMemory& memory, CPUContext& cpu) {
     // that derived value as a null texture instead of scribbling GX2 register
     // words into guest address 0x94, which later becomes a table offset.
     if (address == 4u) {
-        if (std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "COLOR_SKIP_LOW_GX2_TEXTURE_REGS pc=%08X lr=%08X "
                          "address=%08X\n",
@@ -1555,7 +1567,7 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         data_source = cpu.gpr[5];
         data_size = cpu.gpr[4] * 4;
         if (name == "GX2SetVertexUniformReg" &&
-            std::getenv("NWIIU_UNIFORM_TRACE") != nullptr &&
+            NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
             cpu.gpr[3] < 20 && cpu.gpr[3] + cpu.gpr[4] > 12) {
             std::fprintf(stderr,
                          "VS-RECORD pc=%08X lr=%08X data=%08X "
@@ -2288,7 +2300,7 @@ runtime.register_handler(
     const auto call_display_list = [this, apply_patched_shader_list](CPUContext& cpu, GuestMemory&) {
         memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                MemoryAccess::read);
-        if (std::getenv("NWIIU_DL_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
             std::fprintf(stderr, "DLCALL address=%08X size=%u\n", cpu.gpr[3],
                          cpu.gpr[4]);
         }
@@ -2361,7 +2373,7 @@ runtime.register_handler(
                              "core=%u pc=%08X lr=%08X\n",
                              cpu.gpr[3], cpu.gpr[4], core, cpu.pc, cpu.lr);
             }
-            if (std::getenv("NWIIU_DL_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLBEGIN address=%08X capacity=%u\n",
                              cpu.gpr[3], cpu.gpr[4]);
             }
@@ -2416,7 +2428,7 @@ runtime.register_handler(
                              cpu.pc, cpu.lr);
             }
             if (size > 0x100000u &&
-                std::getenv("NWIIU_POOL_TRACE") != nullptr) {
+                NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "LARGEDL address=%08X capacity=%08X size=%08X\n",
                              display_list.address, display_list.capacity,
@@ -2464,7 +2476,7 @@ runtime.register_handler(
             recorded_display_lists_[display_list.address] = {
                 size, display_list.capacity, replay_address, replay_capacity,
                 std::move(commands)};
-            if (std::getenv("NWIIU_DL_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLEND size=%u\n", size);
             }
             if (display_list.depth != 0) {
@@ -2980,7 +2992,7 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             set_uniform_registers(memory_, cpu, state_.vertex_uniform_registers,
                                   state_.vertex_uniforms_valid);
-            if (std::getenv("NWIIU_UNIFORM_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
                 cpu.gpr[3] < 20 && cpu.gpr[3] + cpu.gpr[4] > 12) {
                 std::fprintf(
                     stderr,
@@ -3010,7 +3022,7 @@ runtime.register_handler(
         "gx2", "GX2SetVertexUniformBlock",
         [this](CPUContext& cpu, GuestMemory&) {
             bind_uniform_block(memory_, cpu, state_.vertex_uniform_blocks);
-            if (std::getenv("NWIIU_UNIFORM_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "VS-BLOCK draw#%llu index=%u size=%u address=%08X",
                              static_cast<unsigned long long>(state_.draw_count),
@@ -3046,7 +3058,7 @@ runtime.register_handler(
         "gx2", "GX2SetAttribBuffer",
         [this](CPUContext& cpu, GuestMemory&) {
             static uint32_t trace_count = 0;
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 trace_count++ < 32) {
                 std::fprintf(stderr,
                              "GX2_ATTR lr=%08X index=%u size=%08X stride=%u address=%08X\n",
@@ -3060,7 +3072,7 @@ runtime.register_handler(
         "gx2", "GX2DrawEx",
         [this](CPUContext& cpu, GuestMemory&) {
             static uint32_t trace_count = 0;
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 trace_count++ < 16) {
                 std::fprintf(stderr,
                              "GX2_DRAW lr=%08X indexed=0 mode=%u count=%u attr0=%u/%08X/%u color0=%u/%08X\n",
@@ -3081,7 +3093,7 @@ runtime.register_handler(
         "gx2", "GX2DrawIndexedEx",
         [this](CPUContext& cpu, GuestMemory&) {
             static uint32_t trace_count = 0;
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 trace_count++ < 16) {
                 std::fprintf(stderr,
                              "GX2_DRAW lr=%08X indexed=1 mode=%u count=%u attr0=%u/%08X/%u color0=%u/%08X\n",

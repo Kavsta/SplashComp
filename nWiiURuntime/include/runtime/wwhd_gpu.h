@@ -139,7 +139,10 @@ public:
         SDL_UploadToGPUTexture(copy, &source, &destination, false);
         SDL_EndGPUCopyPass(copy);
         submit(command);
-        wait_idle();
+        // no wait_idle(): SDL_GPU defers the release of an in-flight
+        // transfer buffer until the copy has finished, and the queue orders
+        // the copy before later draws. (A device-wide wait per upload was
+        // ~10% of the title frame.)
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
     }
 
