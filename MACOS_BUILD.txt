@@ -1,0 +1,137 @@
+nWiiURecomp: macOS collaborator build guide
+===========================================
+
+This guide builds the command-line tools and, optionally, generates and builds
+the experimental Paper Mario: Color Splash native runner. The project is still
+under development: a successful compile does not mean the game currently boots
+or renders correctly.
+
+1. Requirements
+---------------
+
+- A Mac with Xcode Command Line Tools and Homebrew.
+- GitHub access to the private Paper-Mario-Color-Splash-Recomp repository.
+- A legally obtained Wii U game dump for the optional game build. Game files,
+  keys, shader caches, and generated game output are not part of this repository
+  and must not be committed or shared through it.
+- For the graphical runner, a Metal-capable Mac and Vulkan through MoltenVK.
+  The current renderer explicitly asks SDL3 for its Vulkan GPU backend.
+
+Install the development tools and libraries:
+
+    xcode-select --install
+    brew install cmake pkgconf openssl@3 zlib shaderc sdl3 molten-vk
+
+If Command Line Tools are already installed, macOS may report that they are up
+to date. Homebrew's `molten-vk` provides the Vulkan-to-Metal implementation. If
+SDL cannot create a Vulkan GPU device at runtime, install the official macOS
+Vulkan SDK, which includes MoltenVK, and follow its runtime setup instructions.
+
+2. Get the source
+-----------------
+
+Clone the private repository (the collaborator's GitHub account must have
+access):
+
+    git clone https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp.git
+    cd Paper-Mario-Color-Splash-Recomp
+
+Do not clone the upstream nWiiURecomp repository for this game-specific work;
+it does not contain this project's current Color Splash changes.
+
+3. Build the project tools
+--------------------------
+
+These commands build the analyzer, runtime, recompiler, and test executables.
+They do not need game files or the graphical Vulkan runtime:
+
+    export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+    cmake -S . -B build \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+      -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+    cmake --build build -j4
+
+Optional: run the project's CTest suite:
+
+    ctest --test-dir build --output-on-failure
+
+If CMake cannot find shaderc, check that this prints a version and that
+`PKG_CONFIG_PATH` includes Homebrew's shaderc pkg-config directory:
+
+    pkg-config --modversion shaderc
+
+4. Generate and build the Color Splash runner (experimental)
+------------------------------------------------------------
+
+Put the game dump somewhere outside the repository. Find the main game RPX in
+its `code` directory; do not select an RPL library. Set `GAME_RPX` to its full
+path. For example:
+
+    find /path/to/your/game/code -maxdepth 1 -name '*.rpx' -print
+    export GAME_RPX="/absolute/path/to/the/main/game.rpx"
+
+Generate the native project using the checked-in game profile:
+
+    ./build/nWiiURecomp/nwiiu-recompile \
+      --config configs/color-splash.toml \
+      "$GAME_RPX" export/color-splash
+
+Configure and compile its native executable:
+
+    cmake -S . -B build/color-splash \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+      -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+      -DNWIIU_GENERATED_PROGRAM="$PWD/export/color-splash" \
+      -DNWIIU_GENERATED_PREFIX="paper-mario-color-splash"
+    cmake --build build/color-splash \
+      --target paper-mario-color-splash-native -j4
+
+The generated executable is normally at:
+
+    build/color-splash/paper-mario-color-splash-native
+
+Run it from Terminal so startup errors are visible:
+
+    ./build/color-splash/paper-mario-color-splash-native
+
+The target needs substantial disk space and compile time because it generates
+and compiles many C++ source shards. Use fewer parallel jobs (`-j2`) if the Mac
+runs low on memory. Generated code and builds live under ignored `export/` and
+`build*/` paths; do not add them to Git.
+
+5. Troubleshooting
+------------------
+
+- `Could NOT find PkgConfig` or `shaderc`: install `pkgconf` and export the
+  `PKG_CONFIG_PATH` shown above before configuring.
+- `Could NOT find OpenSSL`: pass `-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"`
+  to every CMake configure command.
+- `Could NOT find SDL3`: confirm `brew install sdl3` completed, then configure
+  with `-DCMAKE_PREFIX_PATH="$(brew --prefix)"`.
+- SDL reports no Vulkan GPU device: confirm the Mac supports Metal and
+  MoltenVK/Vulkan SDK is installed and visible to the process. The renderer
+  currently requests Vulkan directly; this is not a CMake compile failure.
+- A guest fault, missing HLE import, black screen, or corrupted image after
+  launch is a runtime limitation in the current project, not a collaborator
+  setup step. Keep the Terminal output and share the error text with the team.
+- Never commit a game dump, title keys, private shader/cache files, logs, or
+  generated game shards. Share only source changes and diagnostics that do not
+  contain game data or personal information.
+
+Current repository dependencies and supported commands are also described in
+README.md and AGENTS.md. This guide is specific to macOS and the Color Splash
+profile.
+
+References
+----------
+
+Homebrew formulae: https://formulae.brew.sh/formula/cmake
+https://formulae.brew.sh/formula/pkgconf
+https://formulae.brew.sh/formula/openssl@3
+https://formulae.brew.sh/formula/zlib
+https://formulae.brew.sh/formula/shaderc
+https://formulae.brew.sh/formula/sdl3
+https://formulae.brew.sh/formula/molten-vk
+Vulkan macOS and MoltenVK setup: https://docs.vulkan.org/tutorial/latest/02_Development_environment.html
