@@ -138,8 +138,32 @@ void clear_color_surface(GuestMemory& memory, uint32_t descriptor,
     const uint32_t image = read_be32(memory, descriptor + 0x24, pc);
     if ((format != 0x16 && format != 0x19 && format != 0x1A) || image == 0 ||
         image_size == 0) {
-        throw GuestFault("unsupported GX2 color clear surface", descriptor,
-                         kColorBufferSize, pc, MemoryAccess::read);
+        // GX2ClearColor on other formats (Cemu clears through the
+        // GPU for every colour format). Clearing is tile-mode independent as
+        // the whole image is filled with one element value. Zero colour is a
+        // zero fill for every format; R8/RG8 are packed explicitly.
+        const bool zero = color[0] == 0 && color[1] == 0 && color[2] == 0 &&
+                          color[3] == 0;
+        if (image != 0 && image_size != 0 && (zero || format == 0x01 || format == 0x07)) {
+            if (zero) {
+                memory.fill(image, image_size, std::array<uint8_t, 1>{0}, pc);
+            } else if (format == 0x01) {
+                memory.fill(image, image_size,
+                            std::array<uint8_t, 1>{unorm8(color[0])}, pc);
+            } else {
+                memory.fill(image, image_size,
+                            std::array<uint8_t, 2>{unorm8(color[0]), unorm8(color[1])}, pc);
+            }
+            return;
+        }
+        static int logged = 0;
+        if (logged++ < 8) {
+            std::fprintf(stderr,
+                         "GX2ClearColor skipped: desc=%08X format=%02X "
+                         "image=%08X size=%08X\n",
+                         descriptor, format, image, image_size);
+        }
+        return;
     }
     std::array<uint8_t, 4> rgba{
         unorm8(color[0]), unorm8(color[1]), unorm8(color[2]),
