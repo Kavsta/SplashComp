@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -616,6 +617,63 @@ private:
         }
     }
 
+    static float decode_unsigned_float(uint32_t value,
+                                       uint32_t mantissa_bits) {
+        const uint32_t mantissa_mask = (1u << mantissa_bits) - 1u;
+        const uint32_t mantissa = value & mantissa_mask;
+        const uint32_t exponent = (value >> mantissa_bits) & 0x1Fu;
+        if (exponent == 0) {
+            return std::ldexp(static_cast<float>(mantissa),
+                              -14 - static_cast<int>(mantissa_bits));
+        }
+        if (exponent == 0x1Fu) {
+            return mantissa == 0 ? std::numeric_limits<float>::infinity()
+                                 : std::numeric_limits<float>::quiet_NaN();
+        }
+        const float significand =
+            1.0f + static_cast<float>(mantissa) /
+                       static_cast<float>(1u << mantissa_bits);
+        return std::ldexp(significand, static_cast<int>(exponent) - 15);
+    }
+
+    static uint8_t float_to_unorm8(float value) {
+        if (std::isnan(value)) {
+            return 0;
+        }
+        return static_cast<uint8_t>(
+            std::clamp(value, 0.0f, 1.0f) * 255.0f);
+    }
+
+    void decode_r11g11b10_float(const Surface& surface,
+                                std::vector<uint8_t>& pixels) const {
+        // GX2_SURFACE_FORMAT_FLOAT_R11_G11_B10 (0x816) packs unsigned R11,
+        // G11, and B10 floating-point channels into one 32-bit word.
+        for (uint32_t y = 0; y < surface.height; ++y) {
+            for (uint32_t x = 0; x < surface.width; ++x) {
+                const uint32_t source = tiled_offset(
+                    x, y, surface.pitch, surface.mode, surface.swizzle, 4);
+                if (source + 4 > surface.image_size) {
+                    throw std::runtime_error(
+                        "R11G11B10 pixel exceeds GX2 surface");
+                }
+                const uint32_t packed =
+                    image_.memory.read32(surface.image + source, 0);
+                const float red =
+                    decode_unsigned_float(packed & 0x7FFu, 6);
+                const float green =
+                    decode_unsigned_float((packed >> 11) & 0x7FFu, 6);
+                const float blue =
+                    decode_unsigned_float((packed >> 22) & 0x3FFu, 5);
+                const size_t destination =
+                    (static_cast<size_t>(y) * surface.width + x) * 4;
+                pixels[destination + 0] = float_to_unorm8(red);
+                pixels[destination + 1] = float_to_unorm8(green);
+                pixels[destination + 2] = float_to_unorm8(blue);
+                pixels[destination + 3] = 255;
+            }
+        }
+    }
+
     static void apply_component_map(uint32_t component_map,
                                     std::vector<uint8_t>& pixels) {
         const std::array<uint32_t, 4> selectors{
@@ -666,6 +724,9 @@ private:
             break;
         case 0x0E:
             decode_r32_float(value, pixels);
+            break;
+        case 0x16:
+            decode_r11g11b10_float(value, pixels);
             break;
         case 0x31:
             decode_bc1(value, pixels);
@@ -1059,6 +1120,7 @@ private:
         case 0x19:
         case 0x1A: decode_rgba8(value, pixels); break;
         case 0x0E: decode_r32_float(value, pixels); break;
+        case 0x16: decode_r11g11b10_float(value, pixels); break;
         case 0x31: decode_bc1(value, pixels); break;
         case 0x33: decode_bc3(value, pixels); break;
         case 0x34: decode_bc4(value, pixels); break;
@@ -1202,7 +1264,7 @@ private:
                     const uint32_t words = std::min<uint32_t>(
                         blocks[block].size / 4, kLatteFetchBlockVectors * 4);
                     for (uint32_t i = 0; i < words; ++i) {
-                        values[first + i] = SDL_Swap32(mem_.read32(
+                        values[first + i] = SDL_Swap32(image_.memory.read32(
                             blocks[block].address + i * 4, 0));
                     }
                 }
@@ -1270,15 +1332,15 @@ private:
         const auto program = [&](uint32_t descriptor, uint32_t size_offset,
                                  uint32_t data_offset, uint32_t regs_bytes) {
             for (uint32_t i = 0; i < regs_bytes / 4; ++i) {
-                mix(mem_.read32(descriptor + i * 4, 0));
+                mix(image_.memory.read32(descriptor + i * 4, 0));
             }
             const uint32_t size =
-                mem_.read32(descriptor + size_offset, 0);
+                image_.memory.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                mem_.read32(descriptor + data_offset, 0);
+                image_.memory.read32(descriptor + data_offset, 0);
             mix(size);
             for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
-                mix(mem_.read32(data + i, 0));
+                mix(image_.memory.read32(data + i, 0));
             }
         };
         program(state.vertex_shader_address, 0xD0, 0xD4, 0xD0);
@@ -1438,10 +1500,10 @@ private:
                         } else if (input.data_format == 32 ||
                                    input.data_format == 16) {
                             value = half_to_float(
-                                mem_.read16(base + component * 2, 0));
+                                image_.memory.read16(base + component * 2, 0));
                         } else {
                             const uint8_t b =
-                                mem_.read8(base + component, 0);
+                                image_.memory.read8(base + component, 0);
                             value = input.num_format == 0
                                         ? (input.is_signed
                                                ? std::max(-1.0f,
@@ -1761,44 +1823,6 @@ private:
                              state.last_draw.mode, blend_word,
                              state.cb_blend0_control, state.cb_color_control,
                              state.cb_target_mask);
-            }
-        }
-        if (const char* fd = std::getenv("NWIIU_FRAG_DUMP");
-            fd != nullptr && state.last_draw.mode == std::strtoul(fd, nullptr, 0)) {
-            // NWIIU_FRAG_DUMP=<primitive mode> prints the translated GLSL once.
-            for (uint32_t blk = 0; blk < state.pixel_uniform_blocks.size(); ++blk)
-                if (state.pixel_uniform_blocks[blk].valid && blk == 9) dbg_ub_addr_ = state.pixel_uniform_blocks[blk].address;
-            {
-                static int ub_dumps = 0;
-                if (ub_dumps++ < 3)
-                    for (uint32_t blk = 0; blk < state.pixel_uniform_blocks.size(); ++blk)
-                        if (state.pixel_uniform_blocks[blk].valid)
-                            std::fprintf(stderr, "PS-UBLK draw#%llu blk=%u addr=%08X size=%u\n",
-                                         static_cast<unsigned long long>(state.draw_count), blk,
-                                         state.pixel_uniform_blocks[blk].address, state.pixel_uniform_blocks[blk].size);
-                    if (ub_dumps == 1 && state.pixel_uniform_blocks[9].valid) {
-                        std::fprintf(stderr, "PS-UB9 rows:");
-                        for (uint32_t i = 0; i < 24; ++i)
-                            std::fprintf(stderr, "%s%g", (i % 4) ? " " : " |", std::bit_cast<float>(mem_.read32(state.pixel_uniform_blocks[9].address + i * 4, 0)));
-                        std::fputc('\n', stderr);
-                    }
-            }
-            static int pu_dumps = 0;
-            if (pu_dumps++ < 12) {
-                std::fprintf(stderr, "PS-B draw#%llu size=%zu b:",
-                             static_cast<unsigned long long>(state.draw_count),
-                             pixel_uniforms.size());
-                for (size_t i = 256 * 4; i < 256 * 4 + 12 && i < pixel_uniforms.size(); ++i)
-                    std::fprintf(stderr, " %g", std::bit_cast<float>(pixel_uniforms[i]));
-                std::fputc('\n', stderr);
-            }
-            static bool done = false;
-            if (!done) {
-                done = true;
-                std::fprintf(stderr, "FRAG-DUMP draw#%llu\n---VERT---\n%s\n---FRAG---\n%s\n",
-                             static_cast<unsigned long long>(state.draw_count),
-                             translated.vertex_glsl.c_str(),
-                             translated.fragment_glsl.c_str());
             }
         }
         const auto pipeline_key =
