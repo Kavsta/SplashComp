@@ -645,6 +645,46 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         if (current_->state == ThreadState::running) {
             enqueue(*current_);
         }
+        // NWIIU_IDLE_SKIP=1 (default off). Guest worker threads that
+        // poll a flag with OSYieldThread never block, so virtual time (one
+        // tick per executed instruction) only advances by burning host CPU on
+        // their spin loops while the game sleeps in GX2WaitForVsync / OSSleep.
+        // When every runnable thread keeps ending tiny slices, nothing makes
+        // progress: jump virtual time to the earliest sleeper instead.
+        {
+            static const bool idle_skip =
+                std::getenv("NWIIU_IDLE_SKIP") != nullptr;
+            if (idle_skip) {
+                static uint32_t spin_streak = 0;
+                if (slice.category == SliceCategory::reschedule && delta < 600) {
+                    uint32_t live = 0;
+                    for (const auto& t : threads_) {
+                        if (t.state != ThreadState::waiting &&
+                            t.state != ThreadState::moribund) {
+                            ++live;
+                        }
+                    }
+                    if (++spin_streak >= 4 * (live == 0 ? 1 : live)) {
+                        spin_streak = 0;
+                        Thread* earliest = nullptr;
+                        for (auto& t : threads_) {
+                            if (t.state == ThreadState::waiting && t.sleeping &&
+                                (earliest == nullptr ||
+                                 t.wake_tick < earliest->wake_tick)) {
+                                earliest = &t;
+                            }
+                        }
+                        if (earliest != nullptr &&
+                            earliest->wake_tick > coreinit_.ticks()) {
+                            coreinit_.advance_ticks(earliest->wake_tick -
+                                                    coreinit_.ticks());
+                        }
+                    }
+                } else {
+                    spin_streak = 0;
+                }
+            }
+        }
         current_ = nullptr;
     }
 
