@@ -1739,10 +1739,72 @@ private:
             }
             std::fputc('\n', stderr);
         }
+        // blend config for the pipeline key (bit31 = blending
+        // enabled, bits 0..29 = CB_BLEND0_CONTROL). NWIIU_BLEND=0 restores the
+        // old always-opaque behaviour for A/B tests.
+        static const bool blend_enabled_by_env = [] {
+            const char* v = std::getenv("NWIIU_BLEND");
+            return v == nullptr || v[0] != '0';
+        }();
+        const uint32_t blend_word =
+            blend_enabled_by_env && ((state.cb_color_control >> 8) & 1u) != 0
+                ? (0x80000000u | (state.cb_blend0_control & 0x3FFFFFFFu))
+                : uint32_t{0};
+        if (std::getenv("NWIIU_BLEND_TRACE") != nullptr) {
+            static std::set<uint64_t> seen;
+            const uint64_t k = (static_cast<uint64_t>(blend_word) << 32) |
+                               state.cb_color_control;
+            if (seen.insert(k).second && seen.size() < 64) {
+                std::fprintf(stderr,
+                             "BLEND-TRACE draw#%llu mode=%u word=%08X blend0=%08X cc=%08X tm=%08X\n",
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.last_draw.mode, blend_word,
+                             state.cb_blend0_control, state.cb_color_control,
+                             state.cb_target_mask);
+            }
+        }
+        if (const char* fd = std::getenv("NWIIU_FRAG_DUMP");
+            fd != nullptr && state.last_draw.mode == std::strtoul(fd, nullptr, 0)) {
+            // NWIIU_FRAG_DUMP=<primitive mode> prints the translated GLSL once.
+            for (uint32_t blk = 0; blk < state.pixel_uniform_blocks.size(); ++blk)
+                if (state.pixel_uniform_blocks[blk].valid && blk == 9) dbg_ub_addr_ = state.pixel_uniform_blocks[blk].address;
+            {
+                static int ub_dumps = 0;
+                if (ub_dumps++ < 3)
+                    for (uint32_t blk = 0; blk < state.pixel_uniform_blocks.size(); ++blk)
+                        if (state.pixel_uniform_blocks[blk].valid)
+                            std::fprintf(stderr, "PS-UBLK draw#%llu blk=%u addr=%08X size=%u\n",
+                                         static_cast<unsigned long long>(state.draw_count), blk,
+                                         state.pixel_uniform_blocks[blk].address, state.pixel_uniform_blocks[blk].size);
+                    if (ub_dumps == 1 && state.pixel_uniform_blocks[9].valid) {
+                        std::fprintf(stderr, "PS-UB9 rows:");
+                        for (uint32_t i = 0; i < 24; ++i)
+                            std::fprintf(stderr, "%s%g", (i % 4) ? " " : " |", std::bit_cast<float>(mem_.read32(state.pixel_uniform_blocks[9].address + i * 4, 0)));
+                        std::fputc('\n', stderr);
+                    }
+            }
+            static int pu_dumps = 0;
+            if (pu_dumps++ < 12) {
+                std::fprintf(stderr, "PS-B draw#%llu size=%zu b:",
+                             static_cast<unsigned long long>(state.draw_count),
+                             pixel_uniforms.size());
+                for (size_t i = 256 * 4; i < 256 * 4 + 12 && i < pixel_uniforms.size(); ++i)
+                    std::fprintf(stderr, " %g", std::bit_cast<float>(pixel_uniforms[i]));
+                std::fputc('\n', stderr);
+            }
+            static bool done = false;
+            if (!done) {
+                done = true;
+                std::fprintf(stderr, "FRAG-DUMP draw#%llu\n---VERT---\n%s\n---FRAG---\n%s\n",
+                             static_cast<unsigned long long>(state.draw_count),
+                             translated.vertex_glsl.c_str(),
+                             translated.fragment_glsl.c_str());
+            }
+        }
         const auto pipeline_key =
-            std::tuple{state.vertex_shader_address,
-                       state.pixel_shader_address,
-                       state.fetch_shader_address};
+            std::tuple{static_cast<uint32_t>(current_shader_hash_),
+                       static_cast<uint32_t>(current_shader_hash_ >> 32),
+                       blend_word};
         if (state.last_draw.mode == 0x13 &&
             uses_constant_indexed_rect_shader(translated)) {
             const auto rects = expand_constant_rects(source_indices,
