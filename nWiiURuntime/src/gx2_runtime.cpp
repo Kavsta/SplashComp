@@ -1448,6 +1448,8 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                 name == "GX2SetColorBuffer" ||
                 name == "GX2SetColorBufferRegs"
             ? kTextureSize
+        : (name == "GX2SetBlendControlReg" || name == "GX2SetColorControlReg")
+            ? 8u
             : 0);
     display_list_handler_names_.push_back(std::move(name));
     display_list_handlers_.push_back(std::move(handler));
@@ -2992,6 +2994,11 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             const auto args = integer_arguments<4>(cpu, memory_);
             state_.color_control = {true, args};
+            // Cemu GX2InitColorControlReg layout
+            state_.cb_color_control = (args[2] != 0 ? 2u : 0u) |
+                                      (args[3] == 0 ? 0x10u : 0u) |
+                                      ((args[1] & 0xFFu) << 8) |
+                                      ((args[0] & 0xFFu) << 16);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3003,6 +3010,13 @@ runtime.register_handler(
                                  cpu.pc, MemoryAccess::read);
             }
             state_.blend_controls[args[0]] = {true, args};
+            if (args[0] == 0) {  // Cemu GX2InitBlendControlReg layout
+                state_.cb_blend0_control =
+                    (args[1] & 0x1Fu) | ((args[3] & 7u) << 5) |
+                    ((args[2] & 0x1Fu) << 8) | ((args[5] & 0x1Fu) << 16) |
+                    ((args[7] & 7u) << 21) | ((args[6] & 0x1Fu) << 24) |
+                    ((args[4] != 0 ? 1u : 0u) << 29);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3376,6 +3390,11 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             const auto args = integer_arguments<8>(cpu, memory_);
             state_.target_channel_masks = {true, args};
+            {
+                uint32_t mask = 0;  // CB_TARGET_MASK, 4 bits per target
+                for (uint32_t i = 0; i < 8; ++i) mask |= (args[i] & 0xFu) << (4 * i);
+                state_.cb_target_mask = mask;
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3414,9 +3433,41 @@ runtime.register_handler(
             state_ = pending;
             return HleAction::return_to_lr;
         });
+    // Reg variants apply the Latte register word (payload copied for
+    // display-list replay, see register_display_list_handler).
+    runtime.register_handler(
+        "gx2", "GX2SetBlendControlReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] != 0) {
+                const uint32_t index = memory_.read32(cpu.gpr[3], cpu.pc);
+                if (index == 0) {
+                    state_.cb_blend0_control =
+                        memory_.read32(cpu.gpr[3] + 4, cpu.pc);
+                }
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetColorControlReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] != 0) {
+                state_.cb_color_control = memory_.read32(cpu.gpr[3], cpu.pc);
+            }
+            return HleAction::return_to_lr;
+        });
+    // internal command used to re-issue blend registers decoded from
+    // raw PM4 display lists (r3=blend0, r4=color_control, r5=target_mask,
+    // r6=valid bits).
+    runtime.register_handler(
+        "gx2", "NWIIU_SetLatteBlendRegs",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[6] & 1u) state_.cb_blend0_control = cpu.gpr[3];
+            if (cpu.gpr[6] & 2u) state_.cb_color_control = cpu.gpr[4];
+            if (cpu.gpr[6] & 4u) state_.cb_target_mask = cpu.gpr[5];
+            return HleAction::return_to_lr;
+        });
     for (const char* symbol :
          {"GX2SetAlphaTestReg", "GX2SetBlendConstantColorReg",
-          "GX2SetBlendControlReg", "GX2SetColorControlReg",
           "GX2SetDepthStencilControlReg", "GX2SetGeometrySampler",
           "GX2SetGeometrySamplerBorderColor", "GX2SetGeometryShader",
           "GX2SetGeometryShaderInputRingBuffer",
