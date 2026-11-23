@@ -100,11 +100,18 @@ void validate_instruction(const PpcInstruction& instruction) {
         if (xo == 528 || xo == 560 || xo == 592 || xo == 624) {
             return;
         }
-        if ((instruction.xo5() == 12 || instruction.xo5() == 13 ||
-             instruction.xo5() == 25) &&
-            instruction.rb() == 0) {
-            return;
-        }
+      if ((instruction.xo5() == 12 || instruction.xo5() == 13 ||
+     instruction.xo5() == 25) &&
+    instruction.rb() == 0) {
+    return;
+}
+
+if (instruction.xo5() == 18 && instruction.frc() == 0) {
+    return;
+}
+if (xo == 72 && instruction.ra() == 0) {
+    return;
+}
         if (instruction.xo5() == 10 || instruction.xo5() == 11 ||
             instruction.xo5() == 14 || instruction.xo5() == 15 ||
             instruction.xo5() == 23 || instruction.xo5() == 28 ||
@@ -183,6 +190,7 @@ void validate_instruction(const PpcInstruction& instruction) {
         }
         throw std::invalid_argument("reserved update store form");
     case 49:
+    case 51:
         if (instruction.ra() != 0) {
             return;
         }
@@ -257,6 +265,8 @@ void validate_instruction(const PpcInstruction& instruction) {
         case 24:
         case 40:
         case 124:
+        case 476:
+        case 284:
         case 136:
         case 235:
         case 266:
@@ -286,6 +296,8 @@ void validate_instruction(const PpcInstruction& instruction) {
         case 712:
         case 202:
         case 714:
+        case 234:
+        case 746:
             if (instruction.rb() == 0) {
                 return;
             }
@@ -302,6 +314,11 @@ void validate_instruction(const PpcInstruction& instruction) {
                 return;
             }
             break;
+case 599:
+    if (!instruction.rc()) {
+        return;
+    }
+    break;
         case 567:
             if (!instruction.rc() && instruction.ra() != 0) {
                 return;
@@ -374,6 +391,9 @@ void validate_instruction(const PpcInstruction& instruction) {
     case 59:
         if (instruction.rc()) {
             break;
+        }
+        if (instruction.xo5() == 18 && instruction.frc() == 0) {
+            return;
         }
         if ((instruction.xo5() == 20 ||
              instruction.xo5() == 21) &&
@@ -472,6 +492,14 @@ void emit_instruction(std::ostringstream& output,
             output << "    nwii::runtime::ppc::" << name << "(cpu, "
                    << instruction.rt() << ", " << instruction.ra() << ", "
                    << instruction.rb() << ");\n";
+        } else if (xo == 72) {
+            output << "    nwii::runtime::ppc::ps_mr(cpu, "
+                   << instruction.rt() << ", " << instruction.rb()
+                   << ");\n";
+        } else if (instruction.xo5() == 18) {
+            output << "    nwii::runtime::ppc::ps_div(cpu, "
+                   << instruction.rt() << ", " << instruction.ra()
+                   << ", " << instruction.rb() << ");\n";
         } else if (xo == 40) {
             output << "    nwii::runtime::ppc::ps_neg(cpu, "
                    << instruction.rt() << ", " << instruction.rb() << ");\n";
@@ -680,6 +708,11 @@ void emit_instruction(std::ostringstream& output,
                    << instruction.ra() << ", " << instruction.rb()
                    << ");\n";
             return;
+case 599:
+    output << "    nwii::runtime::ppc::lfdx(cpu, memory, "
+           << instruction.rt() << ", " << instruction.ra() << ", "
+           << instruction.rb() << ");\n";
+    return;
         case 20:
         case 119:
         case 375:
@@ -758,6 +791,13 @@ void emit_instruction(std::ostringstream& output,
                    << boolean(xo == 714) << ", "
                    << boolean(instruction.rc()) << ");\n";
             return;
+  case 234:
+        case 746:
+            output << "    nwii::runtime::ppc::addme(cpu, "
+                   << instruction.rt() << ", " << instruction.ra() << ", "
+                   << boolean(xo == 746) << ", "
+                   << boolean(instruction.rc()) << ");\n";
+            return;
         case 138:
             output << "    nwii::runtime::ppc::adde(cpu, "
                    << instruction.rt() << ", " << instruction.ra() << ", "
@@ -808,6 +848,8 @@ void emit_instruction(std::ostringstream& output,
         case 24:
         case 536:
         case 124:
+        case 476:
+        case 284:
         case 316:
         case 28:
         case 60:
@@ -821,6 +863,15 @@ void emit_instruction(std::ostringstream& output,
                           "    cpu.pc += 4;\n";
                 return;
             }
+            if (xo == 476 || xo == 284) {
+                output << "    nwii::runtime::ppc::"
+                       << (xo == 476 ? "nand_" : "eqv")
+                       << "(cpu, " << instruction.ra() << ", "
+                       << instruction.rs() << ", " << instruction.rb()
+                       << ", " << boolean(instruction.rc()) << ");\n";
+                return;
+            }
+
             const char* name = xo == 24    ? "slw"
                                : xo == 28  ? "and_"
                                : xo == 60  ? "andc"
@@ -920,6 +971,7 @@ void emit_instruction(std::ostringstream& output,
     case 48:
     case 49:
     case 50:
+    case 51:
     case 52:
     case 53:
     case 54:
@@ -927,6 +979,7 @@ void emit_instruction(std::ostringstream& output,
         const char* name = opcode == 48   ? "lfs"
                            : opcode == 49 ? "lfsu"
                            : opcode == 50 ? "lfd"
+                           : opcode == 51 ? "lfdu"
                            : opcode == 52 ? "stfs"
                            : opcode == 53 ? "stfsu"
                            : opcode == 54 ? "stfd"

@@ -473,7 +473,23 @@ inline void nor_(CPUContext& cpu, uint32_t ra, uint32_t rs, uint32_t rb, bool rc
     }
     cpu.pc += 4;
 }
+inline void nand_(CPUContext& cpu, uint32_t ra, uint32_t rs,
+                  uint32_t rb, bool rc) {
+    cpu.gpr[ra] = ~(cpu.gpr[rs] & cpu.gpr[rb]);
+    if (rc) {
+        set_integer_cr(cpu, 0, cpu.gpr[ra]);
+    }
+    cpu.pc += 4;
+}
 
+inline void eqv(CPUContext& cpu, uint32_t ra, uint32_t rs,
+                uint32_t rb, bool rc) {
+    cpu.gpr[ra] = ~(cpu.gpr[rs] ^ cpu.gpr[rb]);
+    if (rc) {
+        set_integer_cr(cpu, 0, cpu.gpr[ra]);
+    }
+    cpu.pc += 4;
+}
 inline void mulhwu(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc) {
     const uint64_t product = static_cast<uint64_t>(cpu.gpr[ra]) * cpu.gpr[rb];
     cpu.gpr[rt] = static_cast<uint32_t>(product >> 32);
@@ -564,6 +580,25 @@ inline void addze(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc) {
     if (rc) {
         set_integer_cr(cpu, 0, cpu.gpr[rt]);
     }
+    cpu.pc += 4;
+}
+inline void addme(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc) {
+    const uint32_t a = cpu.gpr[ra];
+    const bool carry_in = (cpu.xer & kXerCa) != 0;
+    const uint64_t result =
+        static_cast<uint64_t>(a) + (carry_in ? 0ULL : 0xFFFFFFFFULL);
+
+    cpu.gpr[rt] = static_cast<uint32_t>(result);
+    set_ca(cpu, (result >> 32) != 0);
+
+    if (oe) {
+        set_ov(cpu, !carry_in && a == 0x80000000);
+    }
+
+    if (rc) {
+        set_integer_cr(cpu, 0, cpu.gpr[rt]);
+    }
+
     cpu.pc += 4;
 }
 inline void adde(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool oe,
@@ -1122,7 +1157,21 @@ inline void lfd(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
     cpu.fpr[frt][0] = memory.read64(address, cpu.pc);
     cpu.pc += 4;
 }
+inline void lfdu(CPUContext& cpu, GuestMemory& memory, uint32_t frt,
+                 uint32_t ra, int32_t displacement) {
+    require_update_form(cpu, frt, ra, false);
 
+    const uint32_t address = effective_address(cpu, ra, displacement);
+    cpu.fpr[frt][0] = memory.read64(address, cpu.pc);
+    cpu.gpr[ra] = address;
+    cpu.pc += 4;
+}
+inline void lfdx(CPUContext& cpu, GuestMemory& memory, uint32_t frt,
+                 uint32_t ra, uint32_t rb) {
+    const uint32_t address = indexed_address(cpu, ra, rb);
+    cpu.fpr[frt][0] = memory.read64(address, cpu.pc);
+    cpu.pc += 4;
+}
 inline void stfs(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
           int32_t displacement) {
     const uint32_t address = effective_address(cpu, ra, displacement);
@@ -1386,6 +1435,24 @@ inline void ps_merge11(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb
 inline void ps_neg(CPUContext& cpu, uint32_t frt, uint32_t frb) {
     cpu.fpr[frt][0] = cpu.fpr[frb][0] ^ (uint64_t{1} << 63);
     cpu.fpr[frt][1] = cpu.fpr[frb][1] ^ (uint64_t{1} << 63);
+    cpu.pc += 4;
+}
+inline void ps_mr(CPUContext& cpu, uint32_t frt, uint32_t frb) {
+    cpu.fpr[frt][0] = cpu.fpr[frb][0];
+    cpu.fpr[frt][1] = cpu.fpr[frb][1];
+    cpu.pc += 4;
+}
+
+inline void ps_div(CPUContext& cpu, uint32_t frt, uint32_t fra,
+                   uint32_t frb) {
+    const float lane0 =
+        static_cast<float>(std::bit_cast<double>(cpu.fpr[fra][0])) /
+        static_cast<float>(std::bit_cast<double>(cpu.fpr[frb][0]));
+    const float lane1 =
+        static_cast<float>(std::bit_cast<double>(cpu.fpr[fra][1])) /
+        static_cast<float>(std::bit_cast<double>(cpu.fpr[frb][1]));
+    cpu.fpr[frt][0] = std::bit_cast<uint64_t>(static_cast<double>(lane0));
+    cpu.fpr[frt][1] = std::bit_cast<uint64_t>(static_cast<double>(lane1));
     cpu.pc += 4;
 }
 

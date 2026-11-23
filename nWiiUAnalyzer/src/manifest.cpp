@@ -329,7 +329,20 @@ void write_manifest(std::ostream& out, const RpxImage& image,
     out << ",\"input_size\":";
     write_integer(out, image.input_size);
 
-    out << "},\"sections\":";
+
+   out << "},\"file_info\":";
+if (image.file_info.has_value()) {
+    out << "{\"sda_base\":";
+    write_address(out, image.file_info->sda_base);
+    out << ",\"sda2_base\":";
+    write_address(out, image.file_info->sda2_base);
+out << ",\"core_stack_size\":";
+write_integer(out, image.file_info->core_stack_size);
+    out.put('}');
+} else {
+    out << "null";
+}
+out << ",\"sections\":";
     const auto sections =
         sorted_view(image.sections, [](const Section& left,
                                        const Section& right) {

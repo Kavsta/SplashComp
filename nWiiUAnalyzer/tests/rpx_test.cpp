@@ -108,7 +108,42 @@ int main() {
                   "local REL24 target");
     test::require(image.relocations[1].target_address == 0xC0001000,
                   "import REL24 target");
+    const auto check_relocation_type = [&](uint32_t type) {
+        auto fixture = test::build_test_rpx();
 
+        const uint32_t offset =
+            be32(fixture, 0x40 + 2 * 40 + 16);
+
+        fixture.at(offset + 7) = std::byte{static_cast<uint8_t>(type)};
+
+        const auto fixture_path =
+            temp.path() / ("relocation-type-" + std::to_string(type) + ".rpx");
+
+        test::write_bytes(fixture_path, fixture);
+
+        const std::string fixture_hash =
+            nwiiu::analyzer::sha256_file(fixture_path);
+
+        const nwiiu::analyzer::Target fixture_target{
+            "fixture", "fixture", 0, fixture_hash, 0x02000000};
+
+        const auto parsed =
+            nwiiu::analyzer::load_rpx(fixture_path, fixture_target);
+
+        return parsed.relocations.at(0).type;
+    };
+
+    test::require(check_relocation_type(251) ==
+                      nwiiu::analyzer::kRppcRel16Hi,
+                  "REL16_HI relocation parsed");
+
+    test::require(check_relocation_type(252) ==
+                      nwiiu::analyzer::kRppcRel16Ha,
+                  "REL16_HA relocation parsed");
+
+    test::require(check_relocation_type(253) ==
+                      nwiiu::analyzer::kRppcRel16Lo,
+                  "REL16_LO relocation parsed");
     auto short_file_info = test::build_test_rpx();
     test::put_be32(short_file_info, file_info_header + 20, 60);
     expect_failure(temp, std::move(short_file_info), "RPX validation error",

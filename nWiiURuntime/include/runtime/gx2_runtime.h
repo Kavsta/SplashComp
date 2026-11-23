@@ -132,6 +132,17 @@ struct Gx2State {
     std::array<Gx2ScalarState<8>, 8> blend_controls;
     std::array<Gx2ScalarState<2>, 8> color_buffers;
     uint32_t depth_buffer_address{};
+    uint32_t primitive_restart_index{0xFFFFFFFF};
+    Gx2ScalarState<8> stream_out_enable;
+    Gx2ScalarState<8> tessellation;
+    Gx2ScalarState<2> tessellation_limits;
+    Gx2ScalarState<8> depth_only_control;
+    Gx2ScalarState<8> cull_only_control;
+    Gx2ScalarState<8> polygon_offset;
+    Gx2ScalarState<8> point_limits;
+    Gx2ScalarState<8> stencil_mask_reg;
+    Gx2ScalarState<8> stream_out_buffer;
+    Gx2ScalarState<8> stream_out_context;
     Gx2ScalarState<5> last_color_clear;
     uint64_t color_clear_count{};
     Gx2ScalarState<4> last_depth_stencil_clear;
@@ -152,6 +163,8 @@ struct Gx2State {
     uint64_t scan_copy_count{};
     Gx2ScalarState<2> tv_scale;
     Gx2ScalarState<2> drc_scale;
+    Gx2ScalarState<2> default_allocator;
+    Gx2ScalarState<2> special_state;
     uint32_t swap_interval{1};
     uint64_t vsync_wait_count{};
     uint32_t swap_count{};
@@ -162,6 +175,8 @@ struct Gx2State {
     uint32_t vertex_shader_address{};
     uint32_t pixel_shader_address{};
     uint32_t fetch_shader_address{};
+    uint32_t compute_shader_address{};
+    Gx2ScalarState<2> drc_gamma;
     std::array<uint32_t, 32> pixel_texture_addresses{};
     std::array<Gx2AttribBufferState, 16> attribute_buffers{};
     uint64_t draw_count{};

@@ -60,6 +60,8 @@ target_compile_definitions(recompile_cli_test PRIVATE
 target_compile_options(recompile_cli_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME recompile_cli_test COMMAND recompile_cli_test)
+set_tests_properties(recompile_cli_test PROPERTIES
+    ENVIRONMENT "PKG_CONFIG_PATH=${SHADERC_LIBDIR}/pkgconfig")
 
 # Shader AOT tests. Helper defined once; every later shader test is one line.
 # Mirrors add_nwiiu_test in nWiiUAnalyzer/CMakeLists.txt:20-26.

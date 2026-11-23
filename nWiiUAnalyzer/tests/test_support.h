@@ -231,6 +231,7 @@ void require_throws(Function&& function, std::string_view expected,
     try {
         function();
     } catch (const std::exception& error) {
+std::cerr << "TEST CAUGHT: " << error.what() << '\n';
         require(std::string_view(error.what()).find(expected) != std::string_view::npos,
                 message);
         return;

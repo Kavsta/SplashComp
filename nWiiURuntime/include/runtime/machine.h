@@ -74,6 +74,8 @@ public:
         callback_thread_address_ = 0;
     }
     void block_current(uint32_t wait_object);
+    void sleep_current_on(uint32_t wait_object, uint64_t delta_ticks);
+    bool is_waiting_on(uint32_t thread_address, uint32_t wait_object) const;
     void exit_current(int32_t value);
     void block_thread(uint32_t thread_address, uint32_t wait_object);
     void wake_thread(uint32_t thread_address);

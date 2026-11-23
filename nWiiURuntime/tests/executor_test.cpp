@@ -1018,6 +1018,37 @@ void test_startup_opcode31() {
                           cpu.cr[0] == test_case.cr,
                       "addze applies CA, OE, and Rc semantics");
     }
+    struct AddmeCase {
+        uint32_t word;
+        uint32_t input;
+        uint32_t xer;
+        uint32_t result;
+        uint32_t expected_xer;
+        uint8_t cr;
+    };
+
+    constexpr std::array addme_cases{
+        AddmeCase{x_form(31, 3, 3, 0, 234, false),
+                  0, 0x01234567, 0xFFFFFFFF, 0x01234567, 0x6},
+        AddmeCase{x_form(31, 3, 3, 0, 234, true),
+                  1, 0x01234567, 0, 0x21234567, 0x2},
+        AddmeCase{x_form(31, 3, 3, 0, 746, true),
+                  0x80000000, 0x01234567, 0x7FFFFFFF,
+                  0xE1234567, 0x5},
+    };
+
+    for (const auto& test_case : addme_cases) {
+        auto image = make_image({0});
+        CPUContext cpu;
+        cpu.gpr[3] = test_case.input;
+        cpu.xer = test_case.xer;
+        cpu.cr[0] = 0x6;
+        step_word(test_case.word, cpu, image);
+        test::require(cpu.gpr[3] == test_case.result &&
+                          cpu.xer == test_case.expected_xer &&
+                          cpu.cr[0] == test_case.cr,
+                      "addme applies CA, OE, and Rc semantics");
+    }
     auto subfze_image = make_image({0});
     CPUContext subfze_cpu;
     subfze_cpu.gpr[0] = 0x12345678;
@@ -1562,7 +1593,12 @@ void test_startup_float_forms() {
     cpu.gpr[1] = kData;
     step_word(d_form(50, 3, 1, 8), cpu, image);
     test::require(cpu.fpr[3][0] == 0x7FF8123456789ABC, "lfd raw payload");
-
+    cpu.gpr[1] = kData;
+    cpu.gpr[7] = 12;
+    image.memory.write64(kData + 12, 0xFEDCBA9876543210, 0);
+    step_word(x_form(31, 6, 1, 7, 599), cpu, image);
+    test::require(cpu.fpr[6][0] == 0xFEDCBA9876543210,
+                  "lfdx loads indexed 64-bit payload");
     cpu.fpr[4][0] = double_bits(1.0 / 3.0);
     step_word(d_form(52, 4, 1, 16), cpu, image);
     test::require(image.memory.read32(kData + 16, 0) ==

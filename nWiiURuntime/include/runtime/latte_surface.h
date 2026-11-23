@@ -2,6 +2,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <variant>
 
 namespace nwii::runtime {
@@ -94,6 +95,7 @@ using LatteSurfaceComputeResult =
 
 LatteSurfaceComputeResult
 calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface);
+std::optional<uint32_t> gx2_surface_format_bits(uint32_t format);
 
 LatteByteCountResult
 checked_surface_byte_count(uint32_t width, uint32_t height, uint32_t depth,

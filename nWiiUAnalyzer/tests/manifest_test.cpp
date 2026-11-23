@@ -202,8 +202,8 @@ int main() {
     test::require(!manifest.empty() && manifest.back() == '\n',
                   "manifest ends with one newline");
 
-    const std::vector<std::string_view> expected_top_level_keys{
-        "target",     "sections",  "imports", "exports",
+        const std::vector<std::string_view> expected_top_level_keys{
+        "target", "file_info", "sections", "imports", "exports",
         "relocations", "functions", "unresolved", "summary"};
     test::require(top_level_keys(manifest) == expected_top_level_keys,
                   "top-level keys are exact and canonical");

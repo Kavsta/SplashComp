@@ -40,7 +40,15 @@ public:
             SDL_Quit();
             fail("SDL_CreateWindow");
         }
-        renderer_ = SDL_CreateRenderer(window_, "vulkan");
+        const char* renderer_driver = std::getenv("NWIIU_RENDER_DRIVER");
+        if (renderer_driver == nullptr) {
+#if defined(__APPLE__)
+            renderer_driver = "metal";
+#else
+            renderer_driver = "vulkan";
+#endif
+        }
+        renderer_ = SDL_CreateRenderer(window_, renderer_driver);
         if (renderer_ == nullptr) {
             SDL_DestroyWindow(window_);
             window_ = nullptr;
@@ -122,7 +130,14 @@ public:
         if (key[SDL_SCANCODE_RETURN] || key[SDL_SCANCODE_SPACE]) {
             buttons |= 1u << 15;
         }
-        if (std::getenv("NWIIU_AUTO_A") != nullptr && swap_count_ < 2 &&
+        const char* auto_a_duration = std::getenv("NWIIU_AUTO_A_MS");
+        const uint64_t auto_a_limit =
+            auto_a_duration == nullptr
+                ? 5000u
+                : static_cast<uint64_t>(
+                      std::strtoull(auto_a_duration, nullptr, 10));
+        if (std::getenv("NWIIU_AUTO_A") != nullptr &&
+            SDL_GetTicks() < auto_a_limit &&
             (SDL_GetTicks() / 500) % 2 == 0) {
             buttons |= 1u << 15;
         }
@@ -139,6 +154,8 @@ private:
         SDL_Texture* texture{};
         uint32_t width{};
         uint32_t height{};
+        bool static_texture{};
+        std::vector<uint8_t> pixels;
     };
 
     struct Surface {
@@ -881,7 +898,9 @@ private:
                                     source[i]);
                 }
             }
-        } else if (mode == 0x13) {
+        } else if (mode == 0x13 || mode == 0x11) {
+            // This GX2 rect path supplies four VertexID positions on the
+            // native host; triangulate each four-vertex rectangle as a quad.
             for (size_t i = 0; i + 3 < source.size(); i += 4) {
                 append_triangle(triangles, source[i], source[i + 1],
                                 source[i + 2]);
@@ -985,6 +1004,58 @@ private:
                          gpu_->create_texture(value.width, value.height, pixels))
                 .first->second;
         }
+        for (const auto& [candidate_key, candidate] : gpu_targets_) {
+            if (std::get<0>(candidate_key) != value.image ||
+                std::get<3>(candidate_key) != value.format ||
+                std::get<4>(candidate_key) != value.image_size ||
+                std::get<5>(candidate_key) != value.mode ||
+                std::get<6>(candidate_key) != value.swizzle ||
+                std::get<7>(candidate_key) != value.pitch) {
+                continue;
+            }
+            // A GX2 texture view can describe the same backing image with
+            // reduced logical dimensions while preserving its full pitch and
+            // allocation size. Sample the live GPU target instead of stale
+            // guest memory, retaining the dimensions of the backing image.
+            const auto pixels = gpu_->download(candidate);
+            if (auto snapshot = gpu_sample_copies_.find(target_key_value);
+                snapshot != gpu_sample_copies_.end()) {
+                gpu_->upload(snapshot->second, pixels);
+                return snapshot->second;
+            }
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "GPU-SOURCE-ALIAS image=%08X view=%ux%u backing=%ux%u\n",
+                             value.image, value.width, value.height,
+                             std::get<1>(candidate_key),
+                             std::get<2>(candidate_key));
+            }
+            return gpu_sample_copies_
+                .emplace(target_key_value,
+                         gpu_->create_texture(std::get<1>(candidate_key),
+                                              std::get<2>(candidate_key),
+                                              pixels))
+                .first->second;
+        }
+        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            static uint32_t miss_logs = 0;
+            if (miss_logs++ < 12) {
+                std::fprintf(stderr,
+                             "GPU-SOURCE-MISS image=%08X %ux%u size=%08X fmt=%08X pitch=%u mode=%u targets=",
+                             value.image, value.width, value.height,
+                             value.image_size, value.format, value.pitch,
+                             value.mode);
+                for (const auto& [key, target] : gpu_targets_) {
+                    static_cast<void>(target);
+                    if (std::get<0>(key) == value.image) {
+                        std::fprintf(stderr, " %ux%u,size=%08X,fmt=%08X",
+                                     std::get<1>(key), std::get<2>(key),
+                                     std::get<4>(key), std::get<3>(key));
+                    }
+                }
+                std::fputc('\n', stderr);
+            }
+        }
         if (value.image == 0) {
             if (gpu_null_texture_.handle == nullptr) {
                 static constexpr std::array<uint8_t, 4> transparent{};
@@ -1075,6 +1146,26 @@ private:
         return translate_latte({vs_regs, vs, ps_regs, ps, fs});
     }
 
+    const LatteTranslation& cached_shader(const Gx2State& state) {
+        const auto key = std::tuple{
+            state.vertex_shader_address, state.pixel_shader_address,
+            state.fetch_shader_address};
+        if (const auto found = shader_translations_.find(key);
+            found != shader_translations_.end()) {
+            return found->second;
+        }
+        // The GPU pipeline cache uses the same guest shader-address key. Keep
+        // its GLSL-to-SPIR-V inputs cached too, instead of recompiling on each
+        // repeated draw of a shader already translated in this session.
+        if (shader_translations_.size() >= 512) {
+            uncached_shader_ = translate_shader(state);
+            return uncached_shader_;
+        }
+        return shader_translations_
+            .emplace(key, translate_shader(state))
+            .first->second;
+    }
+
     static std::pair<SDL_GPUVertexElementFormat, uint32_t>
     gpu_vertex_format(uint32_t format) {
         switch (format) {
@@ -1107,12 +1198,40 @@ private:
                 return false;
             }
         }
-        LatteTranslation translated;
+        const LatteTranslation* translated_ptr{};
         try {
-            translated = translate_shader(state);
-        } catch (const std::exception&) {
+            translated_ptr = &cached_shader(state);
+        } catch (const std::exception& error) {
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+                state.draw_count <= 40) {
+                std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
+                             static_cast<unsigned long long>(state.draw_count),
+                             error.what());
+                const uint32_t address = state.vertex_shader_address;
+                const uint32_t size = image_.memory.read32(address + 0xD0, 0);
+                const uint32_t data = image_.memory.read32(address + 0xD4, 0);
+                std::fprintf(stderr,
+                             "GPU-VS-DATA shader=%08X size=%08X data=%08X bytes=",
+                             address, size, data);
+                for (uint32_t i = 0; i < 16 && i < size; ++i) {
+                    std::fprintf(stderr, "%02X",
+                                 image_.memory.read8(data + i, 0));
+                }
+                std::fputc('\n', stderr);
+                static bool shader_dumped = false;
+                if (!shader_dumped) {
+                    shader_dumped = true;
+                    std::vector<uint8_t> bytes(size);
+                    image_.memory.read_bytes(data, bytes, 0);
+                    std::ofstream dump("/tmp/colorsplash-vs.bin",
+                                       std::ios::binary);
+                    dump.write(reinterpret_cast<const char*>(bytes.data()),
+                               static_cast<std::streamsize>(bytes.size()));
+                }
+            }
             return false;
         }
+        const LatteTranslation& translated = *translated_ptr;
         if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(
@@ -1289,13 +1408,45 @@ private:
             }
             std::fputc('\n', stderr);
         }
+        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            state.draw_count >= 3 && state.draw_count <= 8) {
+            for (size_t index = 0; index < sampled.size(); ++index) {
+                const auto pixels = gpu_->download(sampled[index]);
+                uint8_t max_rgb = 0;
+                size_t visible = 0;
+                for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+                    const uint8_t rgb = std::max(
+                        pixels[i], std::max(pixels[i + 1], pixels[i + 2]));
+                    max_rgb = std::max(max_rgb, rgb);
+                    visible += rgb != 0;
+                }
+                const uint32_t slot = translated.ps_sampler_slots[index];
+                const auto value =
+                    surface(state.pixel_texture_addresses[slot]);
+                std::fprintf(stderr,
+                             "GPU-INPUT draw#%llu slot=%u image=%08X %ux%u rgb=%u visible=%zu first=%u,%u,%u,%u\n",
+                             static_cast<unsigned long long>(state.draw_count),
+                             slot, value.image, sampled[index].width,
+                             sampled[index].height, max_rgb, visible,
+                             pixels[0], pixels[1], pixels[2], pixels[3]);
+            }
+            std::fprintf(stderr, "GPU-VREGS draw#%llu",
+                         static_cast<unsigned long long>(state.draw_count));
+            for (size_t i = 0;
+                 i < 16 && i < state.vertex_uniform_registers.size(); ++i) {
+                std::fprintf(stderr, " %08X",
+                             state.vertex_uniform_registers[i]);
+            }
+            std::fputc('\n', stderr);
+        }
         gpu_->draw(
             {state.vertex_shader_address, state.pixel_shader_address,
              state.fetch_shader_address},
             translated, output, streams, indices,
             vertex_uniforms, pixel_uniforms,
             sampled);
-        if (std::getenv("NWIIU_GPU_OUTPUT_TRACE") != nullptr &&
+        if ((std::getenv("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
+             std::getenv("NWIIU_RENDER_TRACE") != nullptr) &&
             state.draw_count <= 40) {
             const auto pixels = gpu_->download(output);
             uint8_t max_rgb = 0;
@@ -1376,8 +1527,7 @@ private:
             swap_count_ < std::strtoull(skip, nullptr, 10)) {
             return;
         }
-        if (!state.color_buffers[0].valid ||
-            !state.attribute_buffers[0].valid) {
+        if (!state.color_buffers[0].valid) {
             return;
         }
         trace_shader(state);
@@ -1619,7 +1769,8 @@ private:
             auto& destination = scan_targets_[scan_target];
             if (destination.texture == nullptr ||
                 destination.width != value.width ||
-                destination.height != value.height) {
+                destination.height != value.height ||
+                !destination.static_texture) {
                 SDL_DestroyTexture(destination.texture);
                 destination.texture = SDL_CreateTexture(
                     renderer_, SDL_PIXELFORMAT_RGBA32,
@@ -1628,17 +1779,104 @@ private:
                     static_cast<int>(value.height));
                 destination.width = value.width;
                 destination.height = value.height;
+                destination.static_texture = true;
                 if (destination.texture == nullptr ||
                     !SDL_SetTextureScaleMode(destination.texture,
-                                             SDL_SCALEMODE_LINEAR)) {
+                                             SDL_SCALEMODE_LINEAR) ||
+                    !SDL_SetTextureBlendMode(destination.texture,
+                                             SDL_BLENDMODE_NONE)) {
                     fail("SDL GPU scan target");
                 }
             }
             const auto pixels = gpu_->download(gpu_source->second);
+            destination.pixels = pixels;
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+                scan_copies_ < 8) {
+                uint8_t max_rgb = 0;
+                size_t visible = 0;
+                for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+                    const uint8_t rgb = std::max(
+                        pixels[i], std::max(pixels[i + 1], pixels[i + 2]));
+                    max_rgb = std::max(max_rgb, rgb);
+                    visible += rgb != 0;
+                }
+                ++scan_copies_;
+                std::fprintf(stderr,
+                             "GPU-SCANCOPY image=%08X scan=%u rgb=%u visible=%zu\n",
+                             value.image, scan_target, max_rgb, visible);
+            }
             if (!SDL_UpdateTexture(destination.texture, nullptr,
                                    pixels.data(),
                                    static_cast<int>(value.width * 4))) {
                 fail("SDL GPU scan download");
+            }
+            return;
+        }
+        for (const auto& [candidate_key, candidate] : gpu_targets_) {
+            if (std::get<0>(candidate_key) != value.image ||
+                std::get<3>(candidate_key) != value.format ||
+                std::get<4>(candidate_key) != value.image_size ||
+                std::get<5>(candidate_key) != value.mode ||
+                std::get<6>(candidate_key) != value.swizzle ||
+                std::get<7>(candidate_key) != value.pitch) {
+                continue;
+            }
+            auto& destination = scan_targets_[scan_target];
+            if (destination.texture == nullptr ||
+                destination.width != std::get<1>(candidate_key) ||
+                destination.height != std::get<2>(candidate_key) ||
+                !destination.static_texture) {
+                SDL_DestroyTexture(destination.texture);
+                destination.texture = SDL_CreateTexture(
+                    renderer_, SDL_PIXELFORMAT_RGBA32,
+                    SDL_TEXTUREACCESS_STATIC,
+                    static_cast<int>(std::get<1>(candidate_key)),
+                    static_cast<int>(std::get<2>(candidate_key)));
+                destination.width = std::get<1>(candidate_key);
+                destination.height = std::get<2>(candidate_key);
+                destination.static_texture = true;
+                if (destination.texture == nullptr ||
+                    !SDL_SetTextureScaleMode(destination.texture,
+                                             SDL_SCALEMODE_LINEAR) ||
+                    !SDL_SetTextureBlendMode(destination.texture,
+                                             SDL_BLENDMODE_NONE)) {
+                    fail("SDL GPU scan view");
+                }
+            }
+            const auto pixels = gpu_->download(candidate);
+            destination.pixels = pixels;
+            if (!SDL_UpdateTexture(
+                    destination.texture, nullptr, pixels.data(),
+                    static_cast<int>(std::get<1>(candidate_key) * 4u))) {
+                fail("SDL GPU scan view upload");
+            }
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "GPU-SCANCOPY-ALIAS image=%08X source=%ux%u scan=%ux%u allocated=%ux%u bytes=%zu scan=%u\n",
+                             value.image, std::get<1>(candidate_key),
+                             std::get<2>(candidate_key), value.width,
+                             value.height, destination.width,
+                             destination.height, destination.pixels.size(),
+                             scan_target);
+                if (scan_target == 1 && scan_probe_logs_ < 8) {
+                    uint8_t max_rgb = 0;
+                    size_t visible = 0;
+                    for (size_t i = 0; i + 3 < pixels.size(); i += 4) {
+                        const uint8_t rgb = std::max(
+                            pixels[i], std::max(pixels[i + 1], pixels[i + 2]));
+                        max_rgb = std::max(max_rgb, rgb);
+                        visible += rgb != 0;
+                    }
+                    ++scan_probe_logs_;
+                    std::fprintf(stderr,
+                                 "SCANALIAS-PROBE copy#%llu src_rgb=%u "
+                                 "src_visible=%zu src_first=%u,%u,%u,%u "
+                                 "uploaded=1\n",
+                                 static_cast<unsigned long long>(
+                                     state.scan_copy_count),
+                                 max_rgb, visible, pixels[0], pixels[1],
+                                 pixels[2], pixels[3]);
+                }
             }
             return;
         }
@@ -1664,7 +1902,8 @@ private:
         auto& destination = scan_targets_[scan_target];
         if (destination.texture == nullptr ||
             destination.width != source->second.width ||
-            destination.height != source->second.height) {
+            destination.height != source->second.height ||
+            destination.static_texture) {
             SDL_DestroyTexture(destination.texture);
             destination.texture = SDL_CreateTexture(
                 renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
@@ -1672,6 +1911,8 @@ private:
                 static_cast<int>(source->second.height));
             destination.width = source->second.width;
             destination.height = source->second.height;
+            destination.static_texture = false;
+            destination.pixels.clear();
             if (destination.texture == nullptr ||
                 !SDL_SetTextureScaleMode(destination.texture,
                                          SDL_SCALEMODE_LINEAR)) {
@@ -1715,7 +1956,7 @@ private:
 
     void swap(const Gx2State& state) {
         ++swap_count_;
-        const auto& source = scan_targets_[1];
+        auto& source = scan_targets_[1];
         static const uint64_t dump_interval = [] {
             const char* value = std::getenv("NWIIU_FRAME_DUMP_INTERVAL");
             return value == nullptr
@@ -1728,27 +1969,34 @@ private:
             dir != nullptr && swap_count_ % dump_interval == 0) {
             std::filesystem::create_directories(dir);
             std::fprintf(stderr,
-                         "FRAME swap=%llu scan1=%p %ux%u draw_count=%llu "
+                         "FRAME swap=%llu scan1=%p %ux%u bytes=%zu draw_count=%llu "
                          "scan_copy_count=%llu flush_count=%u "
                          "vsync_wait_count=%llu\n",
                          static_cast<unsigned long long>(swap_count_),
                          static_cast<void*>(source.texture), source.width,
-                         source.height,
+                         source.height, source.pixels.size(),
                          static_cast<unsigned long long>(state.draw_count),
                          static_cast<unsigned long long>(
                              state.scan_copy_count),
                          state.flush_count,
                          static_cast<unsigned long long>(
                              state.vsync_wait_count));
-            auto dump_texture = [&](SDL_Texture* texture,
+            auto dump_texture = [&](Target& target,
                                     const std::string& name) {
-                if (texture == nullptr) {
+                if (target.texture == nullptr) {
                     return;
                 }
-                SDL_SetRenderTarget(renderer_, texture);
-                if (SDL_Surface* shot =
-                        SDL_RenderReadPixels(renderer_, nullptr);
-                    shot != nullptr) {
+                SDL_Surface* shot = nullptr;
+                if (target.static_texture && !target.pixels.empty()) {
+                    shot = SDL_CreateSurfaceFrom(
+                        static_cast<int>(target.width),
+                        static_cast<int>(target.height),
+                        SDL_PIXELFORMAT_RGBA32, target.pixels.data(),
+                        static_cast<int>(target.width * 4));
+                } else if (SDL_SetRenderTarget(renderer_, target.texture)) {
+                    shot = SDL_RenderReadPixels(renderer_, nullptr);
+                }
+                if (shot != nullptr) {
                     const auto path =
                         std::filesystem::path(dir) /
                         (name + "_" + std::to_string(swap_count_) + ".bmp");
@@ -1756,25 +2004,35 @@ private:
                     SDL_DestroySurface(shot);
                 }
             };
-            dump_texture(source.texture, "frame");
+            dump_texture(source, "frame");
             if (swap_count_ == 128) {
                 size_t index = 0;
-                for (const auto& [key, target] : targets_) {
+                for (auto& [key, target] : targets_) {
                     char name[64];
                     std::snprintf(name, sizeof(name), "target%zu_%08X_%ux%u",
                                   index++, std::get<0>(key), target.width,
                                   target.height);
-                    dump_texture(target.texture, name);
+                    dump_texture(target, name);
                 }
             }
         }
         if (source.texture == nullptr) {
             return;
         }
+        int output_width = 0;
+        int output_height = 0;
+        if (!SDL_GetRenderOutputSize(renderer_, &output_width,
+                                     &output_height)) {
+            fail("SDL_GetRenderOutputSize");
+        }
+        const SDL_FRect destination{
+            0.0f, 0.0f, static_cast<float>(output_width),
+            static_cast<float>(output_height)};
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
-            !SDL_RenderTexture(renderer_, source.texture, nullptr, nullptr) ||
+            !SDL_RenderTexture(renderer_, source.texture, nullptr,
+                               &destination) ||
             !SDL_RenderPresent(renderer_)) {
             fail("SDL GX2 present");
         }
@@ -1953,6 +2211,9 @@ private:
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, LatteTranslation>
+        shader_translations_;
+    LatteTranslation uncached_shader_;
     std::array<Target, 5> scan_targets_{};
     Target feedback_target_;
     std::set<std::string> dumped_;

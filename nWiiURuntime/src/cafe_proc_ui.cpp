@@ -21,9 +21,33 @@ void CafeProcUi::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "proc_ui", "ProcUIInitEx",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t callback = cpu.gpr[3];
+            const uint32_t arg = cpu.gpr[4];
+
+            if (callback == 0 || callback % 4 != 0) {
+                throw GuestFault("invalid ProcUI save callback", callback, 4,
+                                 cpu.pc, MemoryAccess::execute);
+            }
+
+            memory_.validate(callback, 4, cpu.pc, MemoryAccess::execute);
+            state_ = {true, callback, arg};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "proc_ui", "ProcUIProcessMessages",
         [](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "proc_ui", "ProcUIDrawDoneRelease",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "proc_ui", "ProcUIShutdown",
+        [this](CPUContext&, GuestMemory&) {
+            state_.running = false;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

@@ -33,10 +33,41 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     CPUContext main;
     initialize_cpu(image_, main);
     threads_.push_back(
-        {main, coreinit_.main_thread_address(), 16, ThreadState::ready, 7, 0,
+        // Cafe starts the RPX entry point on core 1. Letting the main thread
+        // migrate to core 0 or 2 breaks core-mask rendezvous: guest code uses
+        // the logical core ID as its rendezvous slot.
+        {main, coreinit_.main_thread_address(), 16, ThreadState::ready, 2, 0,
          enqueue_sequence_++});
     coreinit_.initialize_thread(coreinit_.main_thread_address(), 1, 16,
                                 image_.stack_top, image_.stack_base);
+    abi::write_u8(image_.memory, coreinit_.main_thread_address(),
+                  abi::kOsThreadAttrOffset, 2, 0);
+
+    const auto add_default_thread = [&](uint32_t address, uint8_t core,
+                                        uint32_t stack_bottom,
+                                        uint32_t stack_top) {
+        for (uint32_t offset = 0; offset < abi::kOsThreadSize; ++offset) {
+            image_.memory.write8(address + offset, 0, 0);
+        }
+        coreinit_.initialize_thread(address, 0x8000, 16, stack_top,
+                                    stack_bottom);
+        coreinit_.set_thread_state(address, 0);
+        CPUContext context;
+        initialize_cpu(image_, context);
+        context.pc = 0;
+        context.lr = 0;
+        context.gpr[1] = (stack_top & ~uint32_t{7}) - 8;
+        context.gpr[2] = main.gpr[2];
+        context.gpr[13] = main.gpr[13];
+        add_suspended_thread(address, std::move(context), 16,
+                             static_cast<uint8_t>(1u << core));
+    };
+    add_default_thread(abi::kDefaultThreadCore0, 0,
+                       abi::kDefaultThreadCore0StackBottom,
+                       abi::kDefaultThreadCore0StackTop);
+    add_default_thread(abi::kDefaultThreadCore2, 2,
+                       abi::kDefaultThreadCore2StackBottom,
+                       abi::kDefaultThreadCore2StackTop);
 }
 
 CPUContext& Machine::main_context() { return threads_.front().cpu; }
@@ -137,6 +168,19 @@ const CPUContext& Machine::context(uint32_t thread_address) const {
 
 Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
     const auto schedule = [this](Thread& thread, uint32_t core) {
+        if (std::getenv("NWIIU_SCHED_TRACE") != nullptr) {
+            static uint64_t selection_count = 0;
+            const uint64_t sequence = selection_count++;
+            if (sequence < 120 || sequence % 2048 == 0) {
+                std::fprintf(stderr,
+                             "SCHED sequence=%llu thread=%08X pc=%08X "
+                             "priority=%d affinity=%02X core=%u "
+                             "pinned=%u\n",
+                             static_cast<unsigned long long>(sequence),
+                             thread.address, thread.cpu.pc, thread.priority,
+                             thread.affinity, core, thread.pinned_core);
+            }
+        }
         current_core_ = core;
         scheduled_threads_[scheduler_slot_++] = thread.address;
         if (scheduler_slot_ == scheduled_threads_.size()) {
@@ -147,8 +191,16 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
     };
 
     const auto core_available = [this](const Thread& thread, uint32_t core) {
-        return pinned_threads_[core] == 0 ||
-               pinned_threads_[core] == thread.address;
+        const uint32_t pinned_address = pinned_threads_[core];
+        if (pinned_address == 0 || pinned_address == thread.address) {
+            return true;
+        }
+        const auto& pinned = this->thread(pinned_address);
+        // A blocked pin owner cannot make progress until another thread gets
+        // the core; the owner remains restricted to this core when awakened.
+        return pinned.state == ThreadState::waiting ||
+               pinned.state == ThreadState::suspended ||
+               pinned.state == ThreadState::moribund;
     };
     if (cross_core_wake_ != 0 && cross_core_wake_ != excluded_thread) {
         auto& woken = thread(cross_core_wake_);
@@ -173,7 +225,7 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
 
     constexpr std::array<uint32_t, 3> core_order{1, 0, 2};
     for (uint32_t tried = 0; tried < 6; ++tried) {
-        const uint32_t core = core_order[scheduler_slot_];
+        const uint32_t core = core_order[scheduler_slot_ % core_order.size()];
         Thread* selected = nullptr;
         for (auto& candidate : threads_) {
             if (candidate.state != ThreadState::ready ||
@@ -290,6 +342,173 @@ ExecutionStop Machine::scheduler_stop(StopCategory category, const char* reason,
         const auto& cpu = last_active_thread_ == 0
                               ? threads_.front().cpu
                               : thread(last_active_thread_).cpu;
+        if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+            static uint64_t next_report = 250'000'000;
+            if (cpu.instruction_count >= next_report) {
+                uint32_t ready_threads = 0;
+                uint32_t waiting_threads = 0;
+                for (const auto& candidate : threads_) {
+                    ready_threads += candidate.state == ThreadState::ready;
+                    waiting_threads +=
+                        candidate.state == ThreadState::waiting;
+                }
+                const uint32_t wait_object = cpu.gpr[31];
+                uint32_t nested_object = 0;
+                uint8_t wait_flag = 0xFF;
+                uint8_t nested_wait_flag = 0xFF;
+                try {
+                    wait_flag = image_.memory.read8(wait_object + 0x77,
+                                                    cpu.pc);
+                    nested_object = image_.memory.read32(wait_object,
+                                                         cpu.pc);
+                    if (nested_object != 0) {
+                        nested_wait_flag = image_.memory.read8(
+                            nested_object + 0x77, cpu.pc);
+                    }
+                } catch (const GuestFault&) {
+                }
+                std::fprintf(stderr,
+                             "GUEST_PROGRESS thread=%08X pc=%08X lr=%08X "
+                             "r3=%08X r4=%08X r5=%08X r6=%08X r7=%08X "
+                             "r8=%08X r9=%08X r10=%08X "
+                             "priority=%d ready=%u waiting=%u "
+                             "wait_object=%08X flag=%02X nested=%08X "
+                             "nested_flag=%02X instructions=%llu\n",
+                             last_active_thread_, cpu.pc, cpu.lr, cpu.gpr[3],
+                             cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[7],
+                             cpu.gpr[8], cpu.gpr[9], cpu.gpr[10],
+                             thread(last_active_thread_).priority,
+                             ready_threads, waiting_threads, wait_object,
+                             wait_flag, nested_object, nested_wait_flag,
+                             static_cast<unsigned long long>(
+                                 cpu.instruction_count));
+                const auto& gpu = cafe_runtime_.gx2().state();
+                std::fprintf(
+                    stderr,
+                    "GUEST_GPU draws=%llu swaps=%u flips=%u vsync=%llu\n",
+                    static_cast<unsigned long long>(gpu.draw_count),
+                    gpu.swap_count, gpu.flip_count,
+                    static_cast<unsigned long long>(gpu.vsync_wait_count));
+                const auto& color = gpu.color_buffers[0];
+                const auto& attribute = gpu.attribute_buffers[0];
+                std::fprintf(
+                    stderr,
+                    "GUEST_GPU_STATE color=%u/%08X+%08X attribute=%u/"
+                    "%08X+%08X/%u shaders=%08X,%08X,%08X "
+                    "draw=%u/%u/%u scan_copy=%llu/%u/%08X\n",
+                    color.valid, color.args[0], color.args[1],
+                    attribute.valid, attribute.address, attribute.size,
+                    attribute.stride, gpu.vertex_shader_address,
+                    gpu.pixel_shader_address, gpu.fetch_shader_address,
+                    gpu.last_draw.valid, gpu.last_draw.mode,
+                    gpu.last_draw.count,
+                    static_cast<unsigned long long>(gpu.scan_copy_count),
+                    gpu.last_scan_copy.valid, gpu.last_scan_copy.args[0]);
+                for (const auto& candidate : threads_) {
+                    const uint32_t event_address =
+                        candidate.wait_object != 0
+                            ? candidate.wait_object
+                            : candidate.cpu.gpr[3];
+                    uint32_t event_value = 0xFFFFFFFF;
+                    uint32_t event_mode = 0xFFFFFFFF;
+                    if (event_address != 0 &&
+                        (candidate.wait_object != 0 ||
+                         candidate.cpu.pc == 0xC00047C0)) {
+                        try {
+                            event_value = image_.memory.read32(
+                                event_address + 0x0C, candidate.cpu.pc);
+                            event_mode = image_.memory.read32(
+                                event_address + 0x20, candidate.cpu.pc);
+                        } catch (const GuestFault&) {
+                        }
+                    }
+                    std::fprintf(
+                        stderr,
+                        "GUEST_THREAD address=%08X priority=%d state=%u "
+                        "pc=%08X lr=%08X r3=%08X r29=%08X r30=%08X "
+                        "r31=%08X entry=%08X wait=%08X "
+                        "event=%08X value=%08X mode=%08X affinity=%02X\n",
+                        candidate.address, candidate.priority,
+                        static_cast<unsigned>(candidate.state),
+                        candidate.cpu.pc, candidate.cpu.lr,
+                        candidate.cpu.gpr[3], candidate.cpu.gpr[29],
+                        candidate.cpu.gpr[30], candidate.cpu.gpr[31],
+                        image_.memory.read32(
+                            candidate.address + abi::kOsThreadEntryOffset,
+                            candidate.cpu.pc),
+                        candidate.wait_object,
+                        event_address, event_value, event_mode,
+                        candidate.affinity);
+                    if (candidate.cpu.pc >= 0x025E1F04 &&
+                        candidate.cpu.pc <= 0x025E2130) {
+                        uint32_t queue_head = 0;
+                        uint8_t queue_flag = 0xFF;
+                        try {
+                            queue_head = image_.memory.read32(
+                                candidate.cpu.gpr[31], candidate.cpu.pc);
+                            if (queue_head != 0) {
+                                queue_flag = image_.memory.read8(
+                                    queue_head + 0x77, candidate.cpu.pc);
+                            }
+                        } catch (const GuestFault&) {
+                        }
+                        std::fprintf(
+                            stderr,
+                            "GUEST_SPIN_QUEUE thread=%08X object=%08X "
+                            "head=%08X flag=%02X\n",
+                            candidate.address, candidate.cpu.gpr[31],
+                            queue_head, queue_flag);
+                    }
+                    if (candidate.cpu.lr == 0x02379AC0) {
+                        uint32_t condition_object = 0;
+                        uint8_t condition_ready = 0xFF;
+                        uint8_t condition_pending = 0xFF;
+                        uint32_t phase_a = 0xFFFFFFFF;
+                        uint32_t phase_b = 0xFFFFFFFF;
+                        try {
+                            condition_object = image_.memory.read32(
+                                candidate.cpu.gpr[29], candidate.cpu.pc);
+                            if (condition_object != 0) {
+                                condition_ready = image_.memory.read8(
+                                    condition_object, candidate.cpu.pc);
+                                condition_pending = image_.memory.read8(
+                                    condition_object + 1, candidate.cpu.pc);
+                            }
+                            phase_a = image_.memory.read32(
+                                candidate.cpu.gpr[30] + 0x80,
+                                candidate.cpu.pc);
+                            phase_b = image_.memory.read32(
+                                candidate.cpu.gpr[30] + 0x84,
+                                candidate.cpu.pc);
+                        } catch (const GuestFault&) {
+                        }
+                        std::fprintf(
+                            stderr,
+                            "GUEST_WAIT_CONTEXT thread=%08X obj=%08X "
+                            "flags=%02X/%02X phase=%08X/%08X\n",
+                            candidate.address, condition_object,
+                            condition_ready, condition_pending, phase_a,
+                            phase_b);
+                        std::fprintf(stderr,
+                                     "GUEST_WAIT_WORDS thread=%08X",
+                                     candidate.address);
+                        for (uint32_t offset = 0; offset < 0x80;
+                             offset += 4) {
+                            uint32_t word = 0xFFFFFFFF;
+                            try {
+                                word = image_.memory.read32(
+                                    condition_object + offset,
+                                    candidate.cpu.pc);
+                            } catch (const GuestFault&) {
+                            }
+                            std::fprintf(stderr, " %08X", word);
+                        }
+                        std::fprintf(stderr, "\n");
+                    }
+                }
+                next_report += 250'000'000;
+            }
+        }
         stop.pc = cpu.pc;
         stop.lr = cpu.lr;
         stop.history_size = cpu.history_size;
@@ -311,6 +530,16 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         throw std::invalid_argument("scheduler quantum must be positive");
     }
     uint64_t executed = 0;
+    const bool sync_trace = std::getenv("NWIIU_CS_SYNC_TRACE") != nullptr;
+    constexpr std::array<uint32_t, 12> sync_watch_addresses{
+        0x2C5A23C3u, 0x4DEA63E8u, 0x4DEA63E9u,
+        0x4DEA6424u, 0x4DEA6448u, 0x4DEA6498u,
+        0x1054CA5Cu, 0x1054CA80u, 0x1054CA84u, 0x1054CA88u,
+        0x1054CA8Cu, 0x10130744u};
+    constexpr std::array<uint8_t, 12> sync_watch_widths{
+        1, 1, 1, 4, 4, 4, 4, 4, 4, 4, 4, 4};
+    std::array<uint32_t, sync_watch_addresses.size()> previous_sync_values{};
+    previous_sync_values.fill(std::numeric_limits<uint32_t>::max());
     if (global_instruction_budget == 0) {
         return scheduler_stop(StopCategory::instruction_budget,
                               "global instruction budget exhausted", 0);
@@ -356,6 +585,52 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         const uint64_t delta = current_->cpu.instruction_count - before;
         executed += delta;
         coreinit_.advance_ticks(delta);
+
+        if (sync_trace) {
+            static uint32_t last_sync_method_sample =
+                std::numeric_limits<uint32_t>::max();
+            const uint32_t sync_vtable_entry =
+                image_.memory.read32(0x10130744u, current_->cpu.pc);
+            if (sync_vtable_entry != 0) {
+                const uint32_t dispatch_object = image_.memory.read32(
+                    sync_vtable_entry + 4, current_->cpu.pc);
+                if (dispatch_object != 0) {
+                    const uint32_t method = image_.memory.read32(
+                        dispatch_object + 20, current_->cpu.pc);
+                    if (method != 0 && method != last_sync_method_sample) {
+                        std::fprintf(stderr,
+                                     "CS_SYNC_METHOD_SAMPLE thread=%08X pc=%08X "
+                                     "vtable=%08X dispatch=%08X "
+                                     "method=%08X\n",
+                                     current_->address, current_->cpu.pc,
+                                     sync_vtable_entry, dispatch_object,
+                                     method);
+                        last_sync_method_sample = method;
+                    }
+                }
+            }
+            for (size_t index = 0; index < sync_watch_addresses.size();
+                 ++index) {
+                const uint32_t address = sync_watch_addresses[index];
+                uint32_t value = 0;
+                try {
+                    value = sync_watch_widths[index] == 1
+                                ? image_.memory.read8(address, current_->cpu.pc)
+                                : image_.memory.read32(address,
+                                                       current_->cpu.pc);
+                } catch (const GuestFault&) {
+                    continue;
+                }
+                if (value != previous_sync_values[index]) {
+                    std::fprintf(stderr,
+                                 "CS_SYNC_STATE thread=%08X pc=%08X "
+                                 "address=%08X width=%u value=%08X\n",
+                                 current_->address, current_->cpu.pc, address,
+                                 sync_watch_widths[index], value);
+                    previous_sync_values[index] = value;
+                }
+            }
+        }
 
         if (slice.category == SliceCategory::terminal) {
             if (slice.terminal->category == StopCategory::guest_exit) {
@@ -435,6 +710,33 @@ void Machine::block_current(uint32_t wait_object) {
         throw std::logic_error("no current Cafe thread");
     }
     block_thread(current_->address, wait_object);
+}
+
+void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
+    if (current_ == nullptr) {
+        throw std::logic_error("no current Cafe thread");
+    }
+    current_->state = ThreadState::waiting;
+    current_->wait_object = wait_object;
+    current_->sleeping = true;
+    const uint64_t now = current_time_ticks();
+    current_->wake_tick =
+        delta_ticks > std::numeric_limits<uint64_t>::max() - now
+            ? std::numeric_limits<uint64_t>::max()
+            : now + delta_ticks;
+    coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
+}
+
+bool Machine::is_waiting_on(uint32_t thread_address,
+                            uint32_t wait_object) const {
+    const auto found = std::find_if(
+        threads_.begin(), threads_.end(),
+        [thread_address](const Thread& candidate) {
+            return candidate.address == thread_address;
+        });
+    return found != threads_.end() &&
+           found->state == ThreadState::waiting &&
+           found->wait_object == wait_object;
 }
 
 void Machine::exit_current(int32_t value) {

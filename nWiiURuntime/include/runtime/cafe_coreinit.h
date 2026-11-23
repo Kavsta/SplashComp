@@ -35,6 +35,23 @@ public:
     uint32_t create_frame_heap(uint32_t base, uint32_t size, uint32_t flags,
                                uint32_t pc);
     uint32_t destroy_frame_heap(uint32_t handle, uint32_t pc);
+    uint32_t create_unit_heap(uint32_t base, uint32_t size,
+                              uint32_t block_size, uint32_t alignment,
+                              uint32_t flags, uint32_t pc);
+    uint32_t destroy_unit_heap(uint32_t handle, uint32_t pc);
+    uint32_t allocate_unit(uint32_t handle, uint32_t pc);
+    void free_unit(uint32_t handle, uint32_t address, uint32_t pc);
+    uint32_t unit_free_count(uint32_t handle, uint32_t pc) const;
+uint32_t init_block_heap(uint32_t handle, uint32_t start, uint32_t end,
+                         uint32_t tracking, uint32_t tracking_size,
+                         uint32_t flags, uint32_t pc);
+int32_t add_block_heap_tracking(uint32_t handle, uint32_t tracking,
+                                uint32_t tracking_size, uint32_t pc);
+uint32_t allocate_block(uint32_t handle, uint32_t size,
+                        int32_t alignment, uint32_t pc);
+void free_block(uint32_t handle, uint32_t address, uint32_t pc);
+uint32_t block_allocatable(uint32_t handle, int32_t alignment,
+                           uint32_t pc) const;
     uint32_t allocate_frame(uint32_t handle, uint32_t size,
                             int32_t alignment, uint32_t pc);
     uint32_t frame_allocatable(uint32_t handle, int32_t alignment,
@@ -47,6 +64,7 @@ public:
     uint32_t expanded_total_free(uint32_t handle, uint32_t pc) const;
 
     void init_mutex(uint32_t address, uint32_t pc);
+void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
     void initialize_thread(uint32_t address, uint16_t id, int32_t priority,
                            uint32_t stack_start, uint32_t stack_end);
     void set_thread_state(uint32_t address, uint8_t state);
@@ -91,7 +109,25 @@ private:
         uint32_t flags;
         bool mirror_blocks;
     };
-
+    struct UnitHeap {
+        uint32_t handle;
+        uint32_t start;
+        uint32_t end;
+        uint32_t block_size;
+        uint32_t free_head;
+        uint32_t flags;
+        std::map<uint32_t, bool> allocated;
+    };
+    struct BlockHeap {
+        uint32_t handle;
+        uint32_t start;
+        uint32_t end;
+        uint32_t flags;
+    };
+struct DynloadNotifyCallback {
+    uint32_t callback;
+    uint32_t user_context;
+};
     struct MutexWaiter {
         uint32_t thread;
         int32_t priority;
@@ -104,7 +140,12 @@ private:
         uint32_t granted{};
         std::vector<MutexWaiter> waiters;
     };
-
+struct FastMutexState {
+    uint32_t owner{};
+    uint32_t recursion{};
+    uint32_t granted{};
+    std::vector<MutexWaiter> waiters;
+};
     struct MessageQueueState {
         // ponytail: ring first/used/size live only in the guest-mirrored
         // OSMessageQueue fields; host state is the waiter bookkeeping.
@@ -115,6 +156,7 @@ private:
     struct EventState {
         std::vector<MutexWaiter> waiters;
         std::vector<uint32_t> granted;
+        std::map<uint32_t, uint64_t> timed_wait_deadlines;
     };
 
     [[noreturn]] void fault(const char* reason, uint32_t address,
@@ -133,6 +175,11 @@ private:
     ExpandedHeap& expanded_heap(uint32_t handle, uint32_t pc);
     const ExpandedHeap& expanded_heap(uint32_t handle, uint32_t pc) const;
     MutexState& mutex(uint32_t address, uint32_t pc);
+FastMutexState& fast_mutex(uint32_t address, uint32_t pc);
+void mirror_fast_mutex(uint32_t address, const FastMutexState& state,
+                       uint32_t pc);
+HleAction lock_fast_mutex(uint32_t address, CPUContext& cpu);
+HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     void mirror_frame(const FrameHeap& heap);
     void mirror_expanded(const ExpandedHeap& heap, uint32_t pc);
     void mirror_mutex(uint32_t address, const MutexState& state, uint32_t pc);
@@ -148,6 +195,7 @@ private:
     HleAction receive_message(CPUContext& cpu);
     EventState& event(uint32_t address, uint32_t pc);
     HleAction wait_event(CPUContext& cpu);
+    HleAction wait_event_with_timeout(CPUContext& cpu);
     HleAction signal_event(CPUContext& cpu, bool all);
     static bool waiter_before(const MutexWaiter& left,
                               const MutexWaiter& right);
@@ -157,11 +205,15 @@ private:
     Machine* machine_{};
     std::map<uint32_t, FrameHeap> frame_heaps_;
     std::map<uint32_t, ExpandedHeap> expanded_heaps_;
+    std::map<uint32_t, UnitHeap> unit_heaps_;
+std::map<uint32_t, BlockHeap> block_heaps_;
     std::map<uint32_t, MutexState> mutexes_;
+std::map<uint32_t, FastMutexState> fast_mutexes_;
     std::map<uint32_t, MessageQueueState> message_queues_;
     std::vector<uint8_t> shared_font_;
     uint32_t dynload_alloc_{};
     uint32_t dynload_free_{};
+std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     uint32_t shared_font_address_{};
     std::array<uint32_t, 15> exception_callbacks_{};
     uint16_t next_thread_id_{2};

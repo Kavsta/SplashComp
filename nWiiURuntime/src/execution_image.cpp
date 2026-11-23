@@ -17,6 +17,35 @@ bool is_mapped_section(const nwiiu::analyzer::Section& section) {
             section.type == nwiiu::analyzer::kShtNobits ||
             section.type == nwiiu::analyzer::kShtRplImports);
 }
+struct SdaRelocation {
+    uint32_t base;
+    uint32_t register_index;
+};
+
+SdaRelocation get_sda_relocation(
+    const nwiiu::analyzer::RpxImage& rpx,
+    const ExecutionImage& image,
+    uint32_t target) {
+    for (const auto& section : rpx.sections) {
+        if (target < section.address ||
+            target - section.address >= section.decompressed_size) {
+            continue;
+        }
+
+        if (section.name == ".sdata" || section.name == ".sbss") {
+            return {image.sda_base, 13};
+        }
+
+        if (section.name == ".sdata2") {
+            return {image.sda2_base, 2};
+        }
+
+        throw std::runtime_error(
+            "unsupported SDA21 target section: " + section.name);
+    }
+
+    throw std::runtime_error("SDA21 target is outside all sections");
+}
 } // namespace
 
 ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
@@ -36,6 +65,15 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
     image.stack_top = kStackTop;
     image.sda_base = file_info.sda_base;
     image.sda2_base = file_info.sda2_base;
+
+    // Cafe apps use MEM1-A at guest address zero; leave the valid low page
+    // mapped even when the RPX has no section there.
+    image.memory.map(0, kPageSize, {true, true, false});
+
+    // Cemu maps this low range as CODE_LOW0 (Cemuhook code cave). Color Splash
+    // reads guest address 0x000CC270 during resource setup, so preserve the
+    // same addressable window instead of turning it into a host-side fault.
+    image.memory.map(0x00010000, 0x000F0000, {true, true, false});
 
     for (const auto& section : rpx.sections) {
         if (!is_mapped_section(section)) {
@@ -67,11 +105,15 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
         switch (relocation.type) {
         case nwiiu::analyzer::kRppcAddr32:
         case nwiiu::analyzer::kRppcRel24:
+        case nwiiu::analyzer::kRppcEmbSda21:
             width = 4;
             break;
         case nwiiu::analyzer::kRppcAddr16Lo:
         case nwiiu::analyzer::kRppcAddr16Hi:
         case nwiiu::analyzer::kRppcAddr16Ha:
+case nwiiu::analyzer::kRppcRel16Lo:
+case nwiiu::analyzer::kRppcRel16Hi:
+case nwiiu::analyzer::kRppcRel16Ha:
             width = 2;
             break;
         default:
@@ -118,6 +160,30 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
                 static_cast<uint16_t>((static_cast<uint64_t>(target) + 0x8000) >>
                                       16));
             break;
+        case nwiiu::analyzer::kRppcRel16Lo: {
+            const uint32_t displacement =
+                target - relocation.source_address;
+            image.memory.patch16(relocation.source_address,
+                                 static_cast<uint16_t>(displacement));
+            break;
+        }
+
+        case nwiiu::analyzer::kRppcRel16Hi: {
+            const uint32_t displacement =
+                target - relocation.source_address;
+            image.memory.patch16(relocation.source_address,
+                                 static_cast<uint16_t>(displacement >> 16));
+            break;
+        }
+
+        case nwiiu::analyzer::kRppcRel16Ha: {
+            const uint32_t displacement =
+                target - relocation.source_address;
+            image.memory.patch16(
+                relocation.source_address,
+                static_cast<uint16_t>((displacement + 0x8000U) >> 16));
+            break;
+        }
         case nwiiu::analyzer::kRppcRel24: {
             if (relocation.source_address % 4 != 0) {
                 throw std::runtime_error("REL24 source must be aligned");
@@ -136,6 +202,35 @@ ExecutionImage make_execution_image(const nwiiu::analyzer::RpxImage& rpx) {
                      .second) {
                 throw std::runtime_error("duplicate branch override");
             }
+            break;
+        }
+        case nwiiu::analyzer::kRppcEmbSda21: {
+            if (relocation.source_address % 4 != 0) {
+                throw std::runtime_error("SDA21 source must be aligned");
+            }
+
+            const SdaRelocation sda =
+                get_sda_relocation(rpx, image, target);
+
+            const int64_t displacement =
+                static_cast<int64_t>(target) -
+                static_cast<int64_t>(sda.base);
+
+            if (displacement < -32768 || displacement > 32767) {
+                throw std::runtime_error(
+                    "SDA21 displacement is outside signed 16-bit range");
+            }
+
+            const uint32_t instruction =
+                image.memory.fetch32(relocation.source_address);
+
+            const uint32_t patched =
+                (instruction & 0xFFE00000U) |
+                (sda.register_index << 16) |
+                static_cast<uint16_t>(
+                    static_cast<int16_t>(displacement));
+
+            image.memory.patch32(relocation.source_address, patched);
             break;
         }
         default:

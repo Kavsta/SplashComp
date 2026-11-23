@@ -1,6 +1,8 @@
 #pragma once
 
 #include <array>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <span>
@@ -97,6 +99,7 @@ public:
         return read64_slow(address, pc);
     }
     void write8(uint32_t address, uint8_t value, uint32_t pc) {
+        trace_sync_write(address, 1, value, pc);
         if (flat_base_ != nullptr) {
             mutable_flat()[address] = value;
             return;
@@ -104,6 +107,7 @@ public:
         write8_slow(address, value, pc);
     }
     void write16(uint32_t address, uint16_t value, uint32_t pc) {
+        trace_sync_write(address, 2, value, pc);
         if (flat_base_ != nullptr) {
             const uint16_t raw = NWII_BSWAP16(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
@@ -112,6 +116,7 @@ public:
         write16_slow(address, value, pc);
     }
     void write32(uint32_t address, uint32_t value, uint32_t pc) {
+        trace_sync_write(address, 4, value, pc);
         if (flat_base_ != nullptr) {
             const uint32_t raw = NWII_BSWAP32(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
@@ -120,6 +125,7 @@ public:
         write32_slow(address, value, pc);
     }
     void write64(uint32_t address, uint64_t value, uint32_t pc) {
+        trace_sync_write(address, 8, value, pc);
         if (flat_base_ != nullptr) {
             const uint64_t raw = NWII_BSWAP64(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
@@ -143,6 +149,25 @@ public:
 
 private:
     static constexpr uint32_t kPageSize = 0x1000;
+
+    static void trace_sync_write(uint32_t address, uint32_t width,
+                                 uint64_t value, uint32_t pc) {
+        static const bool enabled =
+            std::getenv("NWIIU_CS_SYNC_TRACE") != nullptr;
+        static uint32_t count = 0;
+        const bool watched =
+            (address >= 0x4DEA63E8u && address < 0x4DEA6490u) ||
+            (address >= 0x1054CA80u && address < 0x1054CA90u) ||
+            (address >= 0x2C5A234Cu && address < 0x2C5A2360u) ||
+            (address >= 0x2C5A23C0u && address < 0x2C5A23D0u);
+        if (enabled && watched && count++ < 512) {
+            std::fprintf(stderr,
+                         "CS_SYNC_WRITE pc=%08X address=%08X width=%u "
+                         "value=%016llX\n",
+                         pc, address, width,
+                         static_cast<unsigned long long>(value));
+        }
+    }
 
     struct Mapping {
         uint32_t address;

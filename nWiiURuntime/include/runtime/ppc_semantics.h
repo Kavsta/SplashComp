@@ -59,6 +59,8 @@ void cntlzw(CPUContext& cpu, uint32_t ra, uint32_t rs, bool rc);
 void and_(CPUContext& cpu, uint32_t ra, uint32_t rs, uint32_t rb, bool rc);
 void andc(CPUContext& cpu, uint32_t ra, uint32_t rs, uint32_t rb, bool rc);
 void nor_(CPUContext& cpu, uint32_t ra, uint32_t rs, uint32_t rb, bool rc);
+void nand_(CPUContext& cpu, uint32_t ra, uint32_t rs, uint32_t rb, bool rc);
+void eqv(CPUContext& cpu, uint32_t ra, uint32_t rs, uint32_t rb, bool rc);
 void mulhwu(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
 void mulhw(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
 void mullw(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
@@ -68,6 +70,7 @@ void divw(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool oe,
 void add(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
 void addc(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool rc);
 void addze(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc);
+void addme(CPUContext& cpu, uint32_t rt, uint32_t ra, bool oe, bool rc);
 void adde(CPUContext& cpu, uint32_t rt, uint32_t ra, uint32_t rb, bool oe,
           bool rc);
 void or_(CPUContext& cpu, uint32_t ra, uint32_t rs, uint32_t rb, bool rc);
@@ -163,6 +166,8 @@ void stfsx(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
            uint32_t rb);
 void lfsx(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
           uint32_t rb);
+void lfdx(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
+          uint32_t rb);
 void lfsux(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
            uint32_t rb);
 void stfsux(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
@@ -182,6 +187,8 @@ void lfsu(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
           int32_t displacement);
 void lfd(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
          int32_t displacement);
+void lfdu(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
+          int32_t displacement);
 void stfs(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
           int32_t displacement);
 void stfsu(CPUContext& cpu, GuestMemory& memory, uint32_t frs, uint32_t ra,
@@ -227,6 +234,8 @@ void ps_merge10(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb);
 void ps_merge01(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb);
 void ps_merge11(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb);
 void ps_neg(CPUContext& cpu, uint32_t frt, uint32_t frb);
+void ps_mr(CPUContext& cpu, uint32_t frt, uint32_t frb);
+void ps_div(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb);
 void ps_muls0(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc);
 void ps_mul(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc);
 void ps_muls1(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc);

@@ -44,6 +44,7 @@ private:
         uint32_t client{};
         std::filesystem::path path;
         std::fstream stream;
+        std::vector<uint8_t> decoded_contents;
         uint64_t position{};
         bool read{};
         bool write{};
@@ -126,6 +127,7 @@ private:
     bool save_initialized_{};
     uint32_t next_handle_{1};
     std::set<uint32_t> clients_;
+    std::map<uint32_t, std::string> current_directories_;
     std::set<uint32_t> commands_;
     std::map<uint32_t, uint32_t> command_priorities_;
     std::map<uint32_t, int32_t> last_errors_;

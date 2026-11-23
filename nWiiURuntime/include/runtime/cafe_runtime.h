@@ -9,6 +9,8 @@
 #include <array>
 #include <map>
 #include <string>
+#include <tuple>
+#include <utility>
 
 namespace nwii::runtime {
 class Machine;
@@ -47,6 +49,7 @@ private:
         bool playing{};
         bool looping{};
         bool streaming{};
+        bool protected_state{};
         uint16_t format{};
         uint16_t volume{0x8000};
         int16_t volume_delta{};
@@ -71,7 +74,11 @@ private:
     ExecutionImage& image_;
     Machine* machine_{};
     std::array<uint32_t, 2> final_mix_callbacks_{};
+    std::map<uint32_t, uint32_t> device_upsample_stages_;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
+             std::pair<uint32_t, uint32_t>> aux_callbacks_;
     uint32_t app_frame_callback_{};
+    uint32_t drcvs_mode_{};
     int32_t audio_protect_depth_{};
     uint32_t audio_sample_phase_{};
     std::array<AxVoice, 96> ax_voices_{};

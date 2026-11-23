@@ -242,6 +242,10 @@ LatteSurfaceComputeError surface_error(LatteSurfaceComputeErrorCode code,
 }
 }  // namespace
 
+std::optional<uint32_t> gx2_surface_format_bits(uint32_t format) {
+    return surface_element_bits(format);
+}
+
 // Source: Decaf gx2_surface.cpp GX2CalcSurfaceSizeAndAlignment + gx2_addrlib.cpp
 // internal::getSurfaceInfo. Reproduces the Default -> Tiled2DThin1 promotion,
 // the AddrLib macro alignment, and GX2's own too-small-surface degrade to
@@ -262,6 +266,7 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
                              surface);
     }
     if (surface.tile_mode != kTileDefault &&
+        surface.tile_mode != kTileLinearAligned &&
         surface.tile_mode != kTile1DThin1 &&
         surface.tile_mode != kTile2DThin1 &&
         surface.tile_mode != kTileLinearSpecial) {

@@ -136,7 +136,7 @@ void clear_color_surface(GuestMemory& memory, uint32_t descriptor,
     const uint32_t format = read_be32(memory, descriptor + 0x14, pc) & 0x3Fu;
     const uint32_t image_size = read_be32(memory, descriptor + 0x20, pc);
     const uint32_t image = read_be32(memory, descriptor + 0x24, pc);
-    if ((format != 0x19 && format != 0x1A) || image == 0 ||
+    if ((format != 0x16 && format != 0x19 && format != 0x1A) || image == 0 ||
         image_size == 0) {
         throw GuestFault("unsupported GX2 color clear surface", descriptor,
                          kColorBufferSize, pc, MemoryAccess::read);
@@ -784,6 +784,21 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
         break;
     }
 
+    if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "GX2_COPY_TRACE src=%08X dst=%08X args=%u/%u/%u/%u/%u\n"
+                     " src=%ux%u fmt=%08X aa=%u image=%08X/%u mode=%u swz=%08X pitch=%u\n"
+                     " dst=%ux%u fmt=%08X aa=%u image=%08X/%u mode=%u swz=%08X pitch=%u\n",
+                     source, destination, cpu.gpr[4], cpu.gpr[5],
+                     cpu.gpr[7], cpu.gpr[8], cpu.gpr[9], source_width,
+                     source_height, source_format, source_aa, source_image,
+                     source_image_size, source_mode, source_swizzle,
+                     source_pitch, destination_width, destination_height,
+                     destination_format, destination_aa, destination_image,
+                     destination_image_size, destination_mode,
+                     destination_swizzle, destination_pitch);
+    }
+
     const auto supported_mode = supported_surface_mode;
     if (cpu.gpr[4] != 0 || cpu.gpr[5] != 0 || cpu.gpr[7] != 0 ||
         cpu.gpr[8] != 0 || bytes_per_element == 0 ||
@@ -848,6 +863,108 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
     }
 }
 
+// Cemu's GX2ConvertDepthBufferToTextureSurface copies the depth surface into a
+// texture surface with GX2CopySurface semantics. The title's reached call uses
+// one un-antialiased slice, so perform the same layout-aware pixel copy here.
+void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
+                                             CPUContext& cpu) {
+    constexpr uint32_t kSurfaceSize = 0x74;
+    const uint32_t depth_buffer = cpu.gpr[3];
+    const uint32_t destination = cpu.gpr[4];
+    const uint32_t destination_mip = cpu.gpr[5];
+    const uint32_t destination_slice = cpu.gpr[6];
+    const uint32_t pc = cpu.pc;
+    memory.validate_range(depth_buffer, kDepthBufferSize, pc,
+                          MemoryAccess::read);
+    memory.validate_range(destination, kSurfaceSize, pc, MemoryAccess::read);
+
+    const uint32_t source_mip = read_be32(memory, depth_buffer + 0x74, pc);
+    const uint32_t source_slice = read_be32(memory, depth_buffer + 0x78, pc);
+    const uint32_t source_slices = std::max<uint32_t>(
+        1u, read_be32(memory, depth_buffer + 0x7C, pc));
+    const uint32_t source_width = read_be32(memory, depth_buffer + 0x04, pc);
+    const uint32_t source_height = read_be32(memory, depth_buffer + 0x08, pc);
+    const uint32_t destination_width =
+        read_be32(memory, destination + 0x04, pc);
+    const uint32_t destination_height =
+        read_be32(memory, destination + 0x08, pc);
+    const uint32_t source_format = read_be32(memory, depth_buffer + 0x14, pc);
+    const uint32_t destination_format =
+        read_be32(memory, destination + 0x14, pc);
+    const uint32_t source_aa = read_be32(memory, depth_buffer + 0x18, pc);
+    const uint32_t destination_aa =
+        read_be32(memory, destination + 0x18, pc);
+    const uint32_t source_image_size =
+        read_be32(memory, depth_buffer + 0x20, pc);
+    const uint32_t destination_image_size =
+        read_be32(memory, destination + 0x20, pc);
+    const uint32_t source_image = read_be32(memory, depth_buffer + 0x24, pc);
+    const uint32_t destination_image =
+        read_be32(memory, destination + 0x24, pc);
+    const uint32_t source_mode = read_be32(memory, depth_buffer + 0x30, pc);
+    const uint32_t destination_mode =
+        read_be32(memory, destination + 0x30, pc);
+    const uint32_t source_swizzle =
+        read_be32(memory, depth_buffer + 0x34, pc);
+    const uint32_t destination_swizzle =
+        read_be32(memory, destination + 0x34, pc);
+    const uint32_t source_pitch = read_be32(memory, depth_buffer + 0x3C, pc);
+    const uint32_t destination_pitch =
+        read_be32(memory, destination + 0x3C, pc);
+
+    const auto source_bits = gx2_surface_format_bits(source_format);
+    const auto destination_bits = gx2_surface_format_bits(destination_format);
+    if (source_mip != 0 || destination_mip != 0 || source_slice != 0 ||
+        destination_slice != 0 || source_slices != 1 || source_aa != 0 ||
+        destination_aa != 0 || source_width == 0 || source_height == 0 ||
+        destination_width == 0 || destination_height == 0 ||
+        destination_width > source_width ||
+        destination_height > source_height || !source_bits ||
+        !destination_bits || *source_bits != *destination_bits ||
+        (*source_bits != 16 && *source_bits != 32) ||
+        !supported_surface_mode(source_mode) ||
+        !supported_surface_mode(destination_mode) || source_pitch == 0 ||
+        destination_pitch == 0 || source_image_size < *source_bits / 8 ||
+        destination_image_size < *source_bits / 8 || source_image == 0 ||
+        destination_image == 0) {
+        throw GuestFault("unsupported GX2 depth-to-texture layout",
+                         depth_buffer, kDepthBufferSize, pc,
+                         MemoryAccess::read);
+    }
+    if (source_image == destination_image) {
+        return;
+    }
+
+    memory.validate_range(source_image, source_image_size, pc,
+                          MemoryAccess::read);
+    memory.validate_range(destination_image, destination_image_size, pc,
+                          MemoryAccess::write);
+    std::vector<uint8_t> source_bytes(source_image_size);
+    memory.read_bytes(source_image, source_bytes, pc);
+    const uint32_t bytes_per_element = *source_bits / 8;
+    for (uint32_t y = 0; y < destination_height; ++y) {
+        for (uint32_t x = 0; x < destination_width; ++x) {
+            const uint32_t source_offset = surface_pixel_offset(
+                x, y, source_pitch, source_mode, source_swizzle,
+                bytes_per_element);
+            const uint32_t destination_offset = surface_pixel_offset(
+                x, y, destination_pitch, destination_mode,
+                destination_swizzle, bytes_per_element);
+            if (source_offset > source_image_size - bytes_per_element ||
+                destination_offset >
+                    destination_image_size - bytes_per_element) {
+                throw GuestFault("GX2 depth-to-texture pixel exceeds surface",
+                                 source_image + source_offset,
+                                 bytes_per_element, pc, MemoryAccess::read);
+            }
+            for (uint32_t byte = 0; byte < bytes_per_element; ++byte) {
+                memory.write8(destination_image + destination_offset + byte,
+                              source_bytes[source_offset + byte], pc);
+            }
+        }
+    }
+}
+
 
 // Source: Decaf gx2_texture.cpp GX2InitTextureRegs + latte_registers_sq.h
 // SQ_TEX_RESOURCE_WORD{0,1,4,5,6}_N bit layouts / latte_enum_sq.h enum values.
@@ -858,6 +975,27 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
 void init_texture_regs(GuestMemory& memory, CPUContext& cpu) {
     const uint32_t address = cpu.gpr[3];
     const uint32_t pc = cpu.pc;
+    if (address == 0 &&
+        std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+        std::fprintf(stderr,
+                     "COLOR_NULL_GX2_TEXTURE_REGS pc=%08X lr=%08X "
+                     "r3=%08X r4=%08X r5=%08X r6=%08X\n",
+                     pc, cpu.lr, address, cpu.gpr[4], cpu.gpr[5],
+                     cpu.gpr[6]);
+    }
+
+    // This title's caller adds 4 to a null optional texture pointer. Treat
+    // that derived value as a null texture instead of scribbling GX2 register
+    // words into guest address 0x94, which later becomes a table offset.
+    if (address == 4u) {
+        if (std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "COLOR_SKIP_LOW_GX2_TEXTURE_REGS pc=%08X lr=%08X "
+                         "address=%08X\n",
+                         pc, cpu.lr, address);
+        }
+        return;
+    }
 
     // Preflight the full struct range up front so a short/unbacked struct
     // faults before any field is read or written (atomic).
@@ -1232,9 +1370,18 @@ void Gx2Runtime::copy_color_buffer_to_scan(
     const uint32_t swizzle = read_be32(memory_, descriptor + 0x34, pc);
     const uint32_t pitch = read_be32(memory_, descriptor + 0x3C, pc);
     if (width == 0 || height == 0 || pitch < width ||
-        (format != 0x19 && format != 0x1A) || aa != 0 ||
+        (format != 0x16 && format != 0x19 && format != 0x1A) || aa != 0 ||
         !supported_surface_mode(mode) || image == 0 || image_size < 4) {
-        throw GuestFault("unsupported GX2 color scan-copy surface",
+        throw GuestFault("unsupported GX2 color scan-copy surface: width=" +
+                             std::to_string(width) + " height=" +
+                             std::to_string(height) + " format=" +
+                             std::to_string(format) + " aa=" +
+                             std::to_string(aa) + " mode=" +
+                             std::to_string(mode) + " swizzle=" +
+                             std::to_string(swizzle) + " pitch=" +
+                             std::to_string(pitch) + " image=" +
+                             std::to_string(image) + " image_size=" +
+                             std::to_string(image_size),
                          descriptor, kColorBufferSize, pc,
                          MemoryAccess::read);
     }
@@ -1317,6 +1464,14 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
     const uint32_t command_size = kDisplayListCommandTokenSize;
     if (display_list.size > display_list.capacity ||
         display_list.capacity - display_list.size < command_size) {
+        std::fprintf(stderr,
+                     "DL_CAPACITY address=%08X capacity=%08X used=%08X "
+                     "command=%u name=%s core=%u pc=%08X\n",
+                     display_list.address, display_list.capacity,
+                     display_list.size, command,
+                     display_list_handler_names_[command - 1].c_str(),
+                     machine_ == nullptr ? 0 : machine_->current_core_id(),
+                     cpu.pc);
         throw GuestFault("GX2 display list capacity exceeded",
                          display_list.address + display_list.size,
                          command_size, cpu.pc, MemoryAccess::write);
@@ -1459,6 +1614,155 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
 }
 
 void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
+    runtime.register_handler(
+        "gx2", "GX2DebugTagUserStringVA",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "gx2", "GX2DebugTagUserString",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "gx2", "GX2QueryBegin",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "gx2", "GX2QueryEnd",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "gx2", "GX2QueryGetOcclusionResult",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[5] != 0) {
+                memory.write64(cpu.gpr[5], 0, cpu.pc);
+            }
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2Shutdown",
+        [this](CPUContext&, GuestMemory&) {
+            state_.initialized = false;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetPrimitiveRestartIndex",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.primitive_restart_index = cpu.gpr[3];
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetStreamOutEnable",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.stream_out_enable = {true, integer_arguments<8>(cpu, memory_)};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetTessellation",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.tessellation = {true, integer_arguments<8>(cpu, memory_)};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetMaxTessellationLevel",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.tessellation_limits.args[0] =
+                float_arguments<1>(cpu)[0];
+            state_.tessellation_limits.valid = true;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetMinTessellationLevel",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.tessellation_limits.args[1] =
+                float_arguments<1>(cpu)[0];
+            state_.tessellation_limits.valid = true;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetDepthOnlyControl",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.depth_only_control =
+                {true, integer_arguments<8>(cpu, memory_)};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetCullOnlyControl",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.cull_only_control =
+                {true, integer_arguments<8>(cpu, memory_)};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetPolygonOffset",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto values = float_arguments<3>(cpu);
+            std::copy(values.begin(), values.end(),
+                      state_.polygon_offset.args.begin());
+            state_.polygon_offset.valid = true;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetPointLimits",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto values = float_arguments<2>(cpu);
+            std::copy(values.begin(), values.end(),
+                      state_.point_limits.args.begin());
+            state_.point_limits.valid = true;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetStencilMaskReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.stencil_mask_reg =
+                {true, integer_arguments<8>(cpu, memory_)};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetStreamOutBuffer",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.stream_out_buffer =
+                {true, integer_arguments<8>(cpu, memory_)};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetStreamOutContext",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.stream_out_context =
+                {true, integer_arguments<8>(cpu, memory_)};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetDRCGamma",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.drc_gamma = {true, {cpu.gpr[3], cpu.gpr[4]}};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetComputeShader",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.compute_shader_address = cpu.gpr[3];
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SurfaceIsCompressed",
+        [](CPUContext& cpu, GuestMemory&) {
+            const uint32_t format = cpu.gpr[3] & 0xFF;
+            cpu.gpr[3] = format >= 0x31 && format <= 0x35;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetSurfaceFormatBits",
+        [](CPUContext& cpu, GuestMemory&) {
+            const auto bits = gx2_surface_format_bits(cpu.gpr[3]);
+            cpu.gpr[3] = bits.value_or(0);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetSurfaceSwizzle",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t surface = cpu.gpr[3];
+            memory.validate_range(surface + 0x34, 4, cpu.pc,
+                                  MemoryAccess::read);
+            cpu.gpr[3] = memory.read32(surface + 0x34, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     // AGL retires command-ring sections once the sampled GPU cycle,
     // converted through GX2GPUTimeToCPUTime (identity here), is in the
     // past. Report the current tick so sampled points always appear
@@ -1477,6 +1781,18 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2GPUTimeToCPUTime",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+runtime.register_handler(
+    "gx2", "GX2GetSystemTVScanMode",
+    [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 3; // GX2_TV_SCAN_MODE_720P
+        return HleAction::return_to_lr;
+    });
+runtime.register_handler(
+    "gx2", "GX2GetSystemTVAspectRatio",
+    [](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 1; // GX2_ASPECT_RATIO_16_9
+        return HleAction::return_to_lr;
+    });
     runtime.register_handler(
         "gx2", "GX2Flush", [this](CPUContext&, GuestMemory&) {
             ++state_.flush_count;
@@ -1554,6 +1870,64 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
             state_ = pending;
             return HleAction::return_to_lr;
         });
+    runtime.register_handler(
+        "gx2", "GX2PatchDisplayList",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t display_list = cpu.gpr[3];
+            const uint32_t patch_type = cpu.gpr[4];
+            const uint32_t patch_offset = cpu.gpr[5];
+            const uint32_t shader = cpu.gpr[6];
+            if ((patch_offset & 3u) != 0) {
+                throw GuestFault("unaligned GX2 display-list patch offset",
+                                 patch_offset, 4, cpu.pc,
+                                 MemoryAccess::write);
+            }
+
+            uint32_t program_address_offset = 0;
+            uint32_t shader_size = 0;
+            switch (patch_type) {
+            case 1:  // GX2_FETCH_SHADER
+                program_address_offset = 0x0C;
+                shader_size = 0x20;
+                break;
+            case 2:  // GX2_VERTEX_SHADER
+                program_address_offset = 0xD4;
+                shader_size = 0x134;
+                break;
+            case 3:  // GX2_GEOMETRY_COPY_SHADER
+                program_address_offset = 0x58;
+                shader_size = 0xB0;
+                break;
+            case 4:  // GX2_GEOMETRY_SHADER
+                program_address_offset = 0x50;
+                shader_size = 0xB0;
+                break;
+            case 5:  // GX2_PIXEL_SHADER
+                program_address_offset = 0xA8;
+                shader_size = 0xE8;
+                break;
+            default:
+                throw GuestFault("unsupported GX2 display-list patch type",
+                                 patch_type, 4, cpu.pc,
+                                 MemoryAccess::read);
+            }
+
+            const uint64_t patch_address =
+                static_cast<uint64_t>(display_list) + patch_offset + 8u;
+            if (patch_address + 4u > (uint64_t{1} << 32)) {
+                throw GuestFault("GX2 display-list patch address overflow",
+                                 display_list, patch_offset + 12u, cpu.pc,
+                                 MemoryAccess::write);
+            }
+            memory.validate_range(shader, shader_size, cpu.pc,
+                                  MemoryAccess::read);
+            const uint32_t target = static_cast<uint32_t>(patch_address);
+            memory.validate_range(target, 4, cpu.pc, MemoryAccess::write);
+            const uint32_t program =
+                memory.read32(shader + program_address_offset, cpu.pc);
+            memory.write32(target, program >> 8, cpu.pc);
+            return HleAction::return_to_lr;
+        });
     const auto call_display_list = [this](CPUContext& cpu, GuestMemory&) {
         memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                MemoryAccess::read);
@@ -1567,6 +1941,17 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler("gx2", "GX2CallDisplayList", call_display_list);
     runtime.register_handler("gx2", "GX2DirectCallDisplayList",
                              call_display_list);
+    runtime.register_handler(
+        "gx2", "GX2CopyDisplayList",
+        [this](CPUContext& cpu, GuestMemory&) {
+            memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
+                                   MemoryAccess::read);
+            if (std::getenv("NWIIU_DL_TRACE") != nullptr) {
+                std::fprintf(stderr, "DLCOPY address=%08X size=%u\n",
+                             cpu.gpr[3], cpu.gpr[4]);
+            }
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2BeginDisplayListEx",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -1604,6 +1989,12 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
             display_list.capacity = cpu.gpr[4];
             display_list.size = 0;
             display_list.profiling = cpu.gpr[5] != 0;
+            if (cpu.gpr[4] == 0x1000u) {
+                std::fprintf(stderr,
+                             "DL_BEGIN address=%08X capacity=%08X "
+                             "core=%u pc=%08X lr=%08X\n",
+                             cpu.gpr[3], cpu.gpr[4], core, cpu.pc, cpu.lr);
+            }
             if (std::getenv("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLBEGIN address=%08X capacity=%u\n",
                              cpu.gpr[3], cpu.gpr[4]);
@@ -1639,10 +2030,25 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "gx2", "GX2GetDisplayListWriteStatus",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = current_display_list().active ? 1 : 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "gx2", "GX2EndDisplayList",
         [this](CPUContext& cpu, GuestMemory&) {
             auto& display_list = current_display_list();
             const uint32_t size = display_list.size;
+            if (display_list.capacity == 0x1000u) {
+                std::fprintf(stderr,
+                             "DL_END address=%08X capacity=%08X used=%08X "
+                             "core=%u pc=%08X lr=%08X\n",
+                             display_list.address, display_list.capacity,
+                             size,
+                             machine_ == nullptr ? 0 : machine_->current_core_id(),
+                             cpu.pc, cpu.lr);
+            }
             if (size > 0x100000u &&
                 std::getenv("NWIIU_POOL_TRACE") != nullptr) {
                 std::fprintf(stderr,
@@ -1794,6 +2200,12 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2CopySurface", [this](CPUContext& cpu, GuestMemory&) {
             copy_surface(memory_, cpu);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2ConvertDepthBufferToTextureSurface",
+        [this](CPUContext& cpu, GuestMemory&) {
+            convert_depth_buffer_to_texture_surface(memory_, cpu);
             return HleAction::return_to_lr;
         });
     for (const char* symbol :
@@ -1951,6 +2363,73 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
             state_.last_scan_copy = {true, {cpu.gpr[3], target}};
             ++state_.scan_copy_count;
             notify(Gx2Event::copy_scan_buffer);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetLastFrame", [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t target = cpu.gpr[3];
+            const Gx2ScanBufferState* scan =
+                target == 1 ? &state_.tv_scan_buffer
+                : target == 4 ? &state_.drc_scan_buffer
+                              : nullptr;
+            if (scan == nullptr || !scan->valid || scan->width == 0 ||
+                scan->height == 0 || scan->pitch < scan->width ||
+                scan->format != 0x1A) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+
+            const uint64_t image_size =
+                static_cast<uint64_t>(scan->pitch) * scan->height * 4;
+            if (image_size > scan->size ||
+                image_size > std::numeric_limits<uint32_t>::max()) {
+                throw GuestFault("invalid GX2 last-frame buffer layout",
+                                 scan->address, scan->size, cpu.pc,
+                                 MemoryAccess::read);
+            }
+
+            const uint32_t texture = cpu.gpr[4];
+            memory_.validate_range(texture, kTextureSize, cpu.pc,
+                                   MemoryAccess::write);
+            memory_.validate_range(scan->address,
+                                   static_cast<uint32_t>(image_size), cpu.pc,
+                                   MemoryAccess::read);
+            constexpr std::array<uint8_t, 4> zeros{};
+            memory_.fill(texture, kTextureSize, zeros, cpu.pc);
+
+            write_be32(memory_, texture + 0x00, 1, cpu.pc);  // Texture2D
+            write_be32(memory_, texture + 0x04, scan->width, cpu.pc);
+            write_be32(memory_, texture + 0x08, scan->height, cpu.pc);
+            write_be32(memory_, texture + 0x0C, 1, cpu.pc);  // depth
+            write_be32(memory_, texture + 0x10, 1, cpu.pc);  // mip levels
+            write_be32(memory_, texture + 0x14, scan->format, cpu.pc);
+            write_be32(memory_, texture + 0x1C, 1, cpu.pc);  // texture use
+            write_be32(memory_, texture + 0x20,
+                       static_cast<uint32_t>(image_size), cpu.pc);
+            write_be32(memory_, texture + 0x24, scan->address, cpu.pc);
+            write_be32(memory_, texture + 0x30, 1, cpu.pc);  // linear aligned
+            write_be32(memory_, texture + 0x38, 0x100, cpu.pc);
+            write_be32(memory_, texture + 0x3C, scan->pitch, cpu.pc);
+            write_be32(memory_, texture + 0x78, 1, cpu.pc);  // view mip count
+            write_be32(memory_, texture + 0x80, 1, cpu.pc);  // view slice count
+            write_be32(memory_, texture + 0x84, 0x00010203, cpu.pc);
+
+            CPUContext texture_cpu = cpu;
+            texture_cpu.gpr[3] = texture;
+            init_texture_regs(memory_, texture_cpu);
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetDefaultAllocator",
+        [this](CPUContext& cpu, GuestMemory&) {
+            // Cemu GX2_Memory.cpp stores these two callback pointers as-is.
+            state_.default_allocator = {true, {cpu.gpr[3], cpu.gpr[4]}};
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetSpecialState", [this](CPUContext& cpu, GuestMemory&) {
+            state_.special_state = {true, {cpu.gpr[3], cpu.gpr[4]}};
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -2200,12 +2679,32 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2SetAttribBuffer",
         [this](CPUContext& cpu, GuestMemory&) {
+            static uint32_t trace_count = 0;
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+                trace_count++ < 32) {
+                std::fprintf(stderr,
+                             "GX2_ATTR lr=%08X index=%u size=%08X stride=%u address=%08X\n",
+                             cpu.lr, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                             cpu.gpr[6]);
+            }
             bind_attrib_buffer(memory_, cpu, state_.attribute_buffers);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2DrawEx",
         [this](CPUContext& cpu, GuestMemory&) {
+            static uint32_t trace_count = 0;
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+                trace_count++ < 16) {
+                std::fprintf(stderr,
+                             "GX2_DRAW lr=%08X indexed=0 mode=%u count=%u attr0=%u/%08X/%u color0=%u/%08X\n",
+                             cpu.lr, cpu.gpr[3], cpu.gpr[4],
+                             state_.attribute_buffers[0].valid,
+                             state_.attribute_buffers[0].address,
+                             state_.attribute_buffers[0].stride,
+                             state_.color_buffers[0].valid,
+                             state_.color_buffers[0].args[0]);
+            }
             state_.last_draw = {true, false, cpu.gpr[3], cpu.gpr[4], 0, 0,
                                 cpu.gpr[5], cpu.gpr[6]};
             ++state_.draw_count;
@@ -2215,6 +2714,18 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2DrawIndexedEx",
         [this](CPUContext& cpu, GuestMemory&) {
+            static uint32_t trace_count = 0;
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+                trace_count++ < 16) {
+                std::fprintf(stderr,
+                             "GX2_DRAW lr=%08X indexed=1 mode=%u count=%u attr0=%u/%08X/%u color0=%u/%08X\n",
+                             cpu.lr, cpu.gpr[3], cpu.gpr[4],
+                             state_.attribute_buffers[0].valid,
+                             state_.attribute_buffers[0].address,
+                             state_.attribute_buffers[0].stride,
+                             state_.color_buffers[0].valid,
+                             state_.color_buffers[0].args[0]);
+            }
             const uint32_t index_type = cpu.gpr[5];
             uint32_t index_size = 0;
             if (index_type == 0 || index_type == 4) {

@@ -4,8 +4,12 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <iostream>
 #include <stdexcept>
 #include <utility>
+#include <zlib.h>
 
 namespace nwii::runtime {
 namespace {
@@ -25,12 +29,82 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     padscore_.register_handlers(*this);
     act_.register_handlers(*this);
     gx2_.register_handlers(*this);
+    register_handler(
+        "vpad", "VPADControlMotor",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    register_handler(
+        "vpad", "VPADStopMotor",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    register_handler(
+        "mic", "MICInit",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[6] != 0) {
+                memory.write32(cpu.gpr[6], static_cast<uint32_t>(-5),
+                               cpu.pc);
+            }
+            cpu.gpr[3] = static_cast<uint32_t>(-1);
+            return HleAction::return_to_lr;
+        });
+    for (const char* symbol : {"MICOpen", "MICGetStatus", "MICClose",
+                               "MICSetDataConsumed", "MICUninit"}) {
+        register_handler(
+            "mic", symbol,
+            [](CPUContext& cpu, GuestMemory&) {
+                cpu.gpr[3] = static_cast<uint32_t>(-2);
+                return HleAction::return_to_lr;
+            });
+    }
+    register_handler(
+        "zlib125", "crc32",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            uLong checksum = cpu.gpr[3];
+            const uint32_t address = cpu.gpr[4];
+            memory.validate_range(address, cpu.gpr[5], cpu.pc,
+                                  MemoryAccess::read);
+            for (uint32_t offset = 0; offset < cpu.gpr[5]; ++offset) {
+                const Bytef byte = memory.read8(address + offset, cpu.pc);
+                checksum = ::crc32(checksum, &byte, 1);
+            }
+            cpu.gpr[3] = static_cast<uint32_t>(checksum);
+            return HleAction::return_to_lr;
+        });
     const auto init_audio = [this](CPUContext&, GuestMemory&) {
         ax_voices_.fill({});
+        device_upsample_stages_.clear();
+        aux_callbacks_.clear();
         return HleAction::return_to_lr;
     };
     register_handler("snd_core", "AXInit", init_audio);
     register_handler("snd_core", "AXInitProfile", init_audio);
+    register_handler(
+        "sndcore2", "AXInitWithParams",
+        [init_audio](CPUContext& cpu, GuestMemory& memory) {
+            constexpr int32_t kInitInvalidRenderer = -2;
+            constexpr int32_t kInitInvalidFrameSize = -3;
+            constexpr int32_t kInitInvalidPipeline = -4;
+            if (cpu.gpr[3] == 0) {
+                cpu.gpr[3] = static_cast<uint32_t>(kInitInvalidRenderer);
+                return HleAction::return_to_lr;
+            }
+            memory.validate_range(cpu.gpr[3], 12, cpu.pc,
+                                 MemoryAccess::read);
+            const uint32_t renderer = memory.read32(cpu.gpr[3], cpu.pc);
+            const uint32_t frame_size =
+                memory.read32(cpu.gpr[3] + 4, cpu.pc);
+            const uint32_t pipeline =
+                memory.read32(cpu.gpr[3] + 8, cpu.pc);
+            if (renderer > 1) {
+                cpu.gpr[3] = static_cast<uint32_t>(kInitInvalidRenderer);
+            } else if (frame_size != 0) {
+                cpu.gpr[3] = static_cast<uint32_t>(kInitInvalidFrameSize);
+            } else if (pipeline > 1) {
+                cpu.gpr[3] = static_cast<uint32_t>(kInitInvalidPipeline);
+            } else {
+                init_audio(cpu, memory);
+                cpu.gpr[3] = 0;
+            }
+            return HleAction::return_to_lr;
+        });
     register_handler(
         "snd_core", "AXQuit",
         [this](CPUContext&, GuestMemory&) {
@@ -62,11 +136,53 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
+        "snd_core", "AXAcquireVoice",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
+                auto& state = ax_voices_[index];
+                if (state.acquired) {
+                    continue;
+                }
+                state = {};
+                state.acquired = true;
+                const uint32_t voice = kAxVoiceBase + index * kAxVoiceSize;
+                for (uint32_t offset = 0; offset < kAxVoiceSize; ++offset) {
+                    memory.write8(voice + offset, 0, cpu.pc);
+                }
+                memory.write32(voice, index, cpu.pc);
+                memory.write32(voice + 0x1C, cpu.gpr[3], cpu.pc);
+                memory.write32(voice + 0x24, cpu.gpr[5], cpu.pc);
+                memory.write32(voice + 0x48, cpu.gpr[4], cpu.pc);
+                cpu.gpr[3] = voice;
+                return HleAction::return_to_lr;
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
         "snd_core", "AXFreeVoice",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
             voice = {};
             memory.write32(cpu.gpr[3] + 4, 0, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "sndcore2", "AXVoiceBegin",
+        [this](CPUContext& cpu, GuestMemory&) {
+            ax_voice(cpu.gpr[3]).protected_state = true;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "sndcore2", "AXVoiceEnd",
+        [this](CPUContext& cpu, GuestMemory&) {
+            ax_voice(cpu.gpr[3]).protected_state = false;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "sndcore2", "AXVoiceIsProtected",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = ax_voice(cpu.gpr[3]).protected_state;
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -101,6 +217,14 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
+        "sndcore2", "AXCheckVoiceOffsets",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            memory.validate_range(cpu.gpr[3], 0x14, cpu.pc,
+                                  MemoryAccess::read);
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
         "snd_core", "AXGetVoiceCurrentOffsetEx",
         [this](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = ax_voice(cpu.gpr[3]).current_offset;
@@ -123,6 +247,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
+        "snd_core", "AXSetVoiceEndOffset",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            ax_voice(cpu.gpr[3]).end_offset = cpu.gpr[4];
+            memory.write32(cpu.gpr[3] + 0x3C, cpu.gpr[4], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
         "snd_core", "AXSetVoiceLoopOffsetEx",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
@@ -130,6 +261,29 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             voice.data = cpu.gpr[5];
             memory.write32(cpu.gpr[3] + 0x38, voice.loop_offset, cpu.pc);
             memory.write32(cpu.gpr[3] + 0x44, voice.data, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetVoiceLoopOffset",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            ax_voice(cpu.gpr[3]).loop_offset = cpu.gpr[4];
+            memory.write32(cpu.gpr[3] + 0x38, cpu.gpr[4], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetVoiceSamplesAddr",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            ax_voice(cpu.gpr[3]).data = cpu.gpr[4];
+            memory.write32(cpu.gpr[3] + 0x44, cpu.gpr[4], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXSetVoiceVeDelta",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            ax_voice(cpu.gpr[3]).volume_delta =
+                static_cast<int16_t>(cpu.gpr[4]);
+            memory.write16(cpu.gpr[3] + 0x0A,
+                           static_cast<uint16_t>(cpu.gpr[4]), cpu.pc);
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -293,6 +447,58 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             return HleAction::return_to_lr;
         });
     register_handler(
+        "sndcore2", "AXRegisterFrameCallback",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t callback = cpu.gpr[3];
+            if (callback != 0) {
+                if ((callback & 3) != 0) {
+                    throw GuestFault("invalid AX frame callback", callback,
+                                     4, cpu.pc, MemoryAccess::execute);
+                }
+                memory.validate(callback, 4, cpu.pc,
+                                MemoryAccess::execute);
+            }
+            app_frame_callback_ = callback;
+            if (callback != 0 && machine_ != nullptr) {
+                machine_->queue_callback(callback, 0);
+            }
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "sndcore2", "AXRegisterAuxCallback",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const auto key =
+                std::make_tuple(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
+            if (cpu.gpr[6] == 0) {
+                aux_callbacks_.erase(key);
+            } else {
+                aux_callbacks_[key] = {cpu.gpr[6], cpu.gpr[7]};
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "sndcore2", "AXGetAuxCallback",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const auto callback = aux_callbacks_.find(
+                std::make_tuple(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]));
+            if (cpu.gpr[6] != 0) {
+                memory.write32(cpu.gpr[6],
+                               callback == aux_callbacks_.end()
+                                   ? 0
+                                   : callback->second.first,
+                               cpu.pc);
+            }
+            if (cpu.gpr[7] != 0) {
+                memory.write32(cpu.gpr[7],
+                               callback == aux_callbacks_.end()
+                                   ? 0
+                                   : callback->second.second,
+                               cpu.pc);
+            }
+            return HleAction::return_to_lr;
+        });
+    register_handler(
         "snd_core", "AXUserBegin",
         [this](CPUContext& cpu, GuestMemory&) {
             cpu.gpr[3] = static_cast<uint32_t>(audio_protect_depth_++);
@@ -334,10 +540,26 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    register_handler(
+        "snd_core", "AXSetDRCVSMode",
+        [this](CPUContext& cpu, GuestMemory&) {
+            drcvs_mode_ = cpu.gpr[3];
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "snd_core", "AXGetDRCVSMode",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] != 0) {
+                memory.write32(cpu.gpr[3], drcvs_mode_, cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
     const char* const audio_success[] = {
         "AXSetDefaultMixerSelect", "AXSetDeviceLinearUpsampler",
-        "AXSetDeviceUpsampleStage", "AXSetDeviceCompressor",
-        "AXSetDRCVSMode", "AXSetDRCVSLC",
+        "AXSetDeviceCompressor",
+        "AXSetDRCVSLC",
         "AXSetDRCVSDownmixBalance", "AXSetDRCVSLimiter",
         "AXSetDRCVSLimiterThreshold", "AXSetDRCVSOutputGain",
         "AXSetDRCVSSpeakerPosition", "AXSetDRCVSSurroundDepth",
@@ -351,6 +573,28 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                              return HleAction::return_to_lr;
                          });
     }
+    register_handler(
+        "sndcore2", "AXSetDeviceUpsampleStage",
+        [this](CPUContext& cpu, GuestMemory&) {
+            device_upsample_stages_[cpu.gpr[3]] = cpu.gpr[4];
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    register_handler(
+        "sndcore2", "AXGetDeviceUpsampleStage",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t device = cpu.gpr[3];
+            if (cpu.gpr[4] != 0) {
+                const auto stage = device_upsample_stages_.find(device);
+                memory.write32(cpu.gpr[4],
+                               stage == device_upsample_stages_.end()
+                                   ? 0
+                                   : stage->second,
+                               cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
     const char* const audio_void[] = {
         "AXComputeLpfCoefs", "AXDecodeAdpcmData", "AXRmtAdvancePtr",
         "AXSetVoiceBiquad", "AXSetVoiceBiquadCoefs", "AXSetVoiceLpf",
@@ -389,6 +633,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "vpad", "VPADRead",
         [this](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t kVpadStatusSize = 0xAC;
+            const uint32_t channel = cpu.gpr[3];
             uint32_t samples = 0;
             uint32_t error = 0xFFFFFFFF;
             if (cpu.gpr[5] != 0) {
@@ -432,6 +677,15 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.write32(cpu.gpr[6], error, cpu.pc);
             }
             cpu.gpr[3] = samples;
+            static uint32_t vpad_trace_count = 0;
+            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+                vpad_trace_count++ < 32) {
+                std::fprintf(stderr,
+                             "VPAD_READ caller=%08X channel=%u buttons=%08X "
+                             "connected=%u samples=%u error=%08X\n",
+                             cpu.lr, channel, vpad_buttons_,
+                             vpad_connected_, samples, error);
+            }
             return HleAction::return_to_lr;
         });
     for (const char* symbol : {"Initialize__Q2_2nn2acFv",
@@ -498,6 +752,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     for (const char* symbol :
          {"Initialize__Q2_2nn4bossFv", "Finalize__Q2_2nn4bossFv",
           "Initialize__Q3_2nn4boss17PlayReportSettingFPvUi",
+          "Set__Q3_2nn4boss17PlayReportSettingFPCcUi",
           "Initialize__Q3_2nn4boss4TaskFPCcUi",
           "Register__Q3_2nn4boss4TaskFRQ3_2nn4boss11TaskSetting",
           "Set__Q3_2nn4boss17PlayReportSettingFUiT1",
@@ -729,10 +984,31 @@ void CafeRuntime::service_audio_frame() {
 
 void CafeRuntime::register_handler(std::string module, std::string symbol,
                                    HleHandler handler) {
+    const bool is_gx2_query_or_setup =
+        symbol.starts_with("GX2Get") || symbol.starts_with("GX2Calc") ||
+        symbol.starts_with("GX2Init") || symbol.starts_with("GX2Query") ||
+        symbol.starts_with("GX2Temp") || symbol.starts_with("GX2Sample") ||
+        symbol.starts_with("GX2GPUTime") ||
+        symbol.starts_with("GX2DebugTag") ||
+        symbol == "GX2SurfaceIsCompressed" ||
+        symbol == "GX2SetDefaultAllocator" ||
+        symbol == "GX2CopyDisplayList" ||
+        symbol == "GX2SetSurfaceSwizzle" ||
+        symbol == "GX2CopySurface" || symbol == "GX2Flush" ||
+        symbol == "GX2DrawDone" || symbol == "GX2WaitForVsync" ||
+        symbol == "GX2SwapScanBuffers" || symbol == "GX2SetTVBuffer" ||
+        symbol == "GX2SetDRCBuffer" || symbol == "GX2SetTVEnable" ||
+        symbol == "GX2SetDRCEnable" || symbol == "GX2SetTVScale" ||
+        symbol == "GX2SetDRCScale" || symbol == "GX2SetSwapInterval" ||
+        symbol == "GX2SetDRCGamma" || symbol == "GX2Shutdown";
     const bool records_display_command =
         module == "gx2" && symbol != "GX2BeginDisplayListEx" &&
         symbol != "GX2GetCurrentDisplayList" &&
-        symbol != "GX2EndDisplayList";
+        symbol != "GX2EndDisplayList" &&
+        symbol != "GX2PatchDisplayList" &&
+        // Queries, setup routines, and list-copy helpers execute immediately;
+        // only GPU state/draw calls belong in the deferred command stream.
+        !is_gx2_query_or_setup;
     if (records_display_command) {
         const uint32_t command =
             gx2_.register_display_list_handler(symbol, handler);
@@ -746,6 +1022,12 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
         };
     }
     auto module_it = handlers_.try_emplace(std::move(module)).first;
+    if (module_it->first == "snd_core") {
+        auto& compatibility_handlers = handlers_["sndcore2"];
+        if (!compatibility_handlers.contains(symbol)) {
+            compatibility_handlers.emplace(symbol, handler);
+        }
+    }
     const auto [handler_it, inserted] =
         module_it->second.emplace(std::move(symbol), std::move(handler));
     if (!inserted) {
@@ -756,15 +1038,30 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
 }
 
 void CafeRuntime::register_imports(Executor& executor) const {
+    size_t missing_count = 0;
+
     for (const auto& [address, target] : image_.imports) {
-        const auto module = handlers_.find(target.module);
-        if (module == handlers_.end()) {
+        // _iob is data, initialized by CafeCoreinit at its import address.
+        if (target.module == "coreinit" && target.symbol == "_iob") {
             continue;
         }
-        const auto handler = module->second.find(target.symbol);
-        if (handler != module->second.end()) {
-            executor.register_hle(address, handler->second);
+        const auto module = handlers_.find(target.module);
+
+        if (module != handlers_.end()) {
+            const auto handler = module->second.find(target.symbol);
+
+            if (handler != module->second.end()) {
+                executor.register_hle(address, handler->second);
+                continue;
+            }
         }
+
+        ++missing_count;
+        std::cout << "MISSING HLE: " << target.module << "::"
+                  << target.symbol << " at 0x" << std::hex << address
+                  << std::dec << '\n';
     }
+
+    std::cout << "Total missing HLE imports: " << missing_count << '\n';
 }
 } // namespace nwii::runtime

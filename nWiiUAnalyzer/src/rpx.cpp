@@ -359,11 +359,15 @@ RpxImage load_rpx(const std::filesystem::path& path, Target target) {
             switch (type) {
             case kRppcAddr32:
             case kRppcRel24:
+case kRppcEmbSda21:
                 width = 4;
                 break;
             case kRppcAddr16Lo:
             case kRppcAddr16Hi:
             case kRppcAddr16Ha:
+            case kRppcRel16Lo:
+            case kRppcRel16Hi:
+            case kRppcRel16Ha:
                 width = 2;
                 break;
             default:

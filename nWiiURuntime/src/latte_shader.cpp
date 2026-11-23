@@ -43,12 +43,24 @@ std::string unsupported(const char* stage, size_t offset, uint32_t first,
 
 uint32_t components(uint32_t format) {
     switch (format) {
+    case 1:
+    case 5:
+    case 6:
     case 13:
     case 14: return 1;
+    case 2:
+    case 7:
+    case 15:
+    case 16:
     case 29:
     case 30: return 2;
+    case 22:
     case 47:
     case 48: return 3;
+    case 26:
+    case 27:
+    case 31:
+    case 32: return 4;
     case 34:
     case 35: return 4;
     default:
@@ -82,6 +94,11 @@ parse_fetch(std::span<const uint8_t> program) {
     }
     const uint32_t address = word(program, 0, "fetch");
     const uint32_t cf = word(program, 4, "fetch");
+    // GX2InitFetchShader emits a lone RETURN for a shader with no vertex
+    // attributes. Such shaders can generate their vertices from VertexID.
+    if (address == 0 && ((cf >> 23) & 0x7Fu) == 0x14u) {
+        return {};
+    }
     if (((cf >> 23) & 0x7Fu) != 3) {
         throw std::runtime_error(unsupported("fetch CF", 0, address, cf));
     }
@@ -129,6 +146,7 @@ uint32_t source_count(const AluInstruction& instruction) {
     }
     switch ((instruction.w1 >> 7) & 0x7FFu) {
     case 0x19: return 1;
+    case 0x16: return 1;
     case 0x50: return 2;
     default: return 2;
     }
@@ -165,6 +183,11 @@ std::string source(const AluInstruction& instruction, uint32_t index,
         channel = (instruction.w1 >> 10) & 3u;
         negate = ((instruction.w1 >> 12) & 1u) != 0;
     }
+    const bool relative = index == 0
+                              ? ((instruction.w0 >> 9) & 1u) != 0
+                          : index == 1
+                              ? ((instruction.w0 >> 22) & 1u) != 0
+                              : ((instruction.w1 >> 9) & 1u) != 0;
 
     std::string value;
     if (selector < 128) {
@@ -183,8 +206,18 @@ std::string source(const AluInstruction& instruction, uint32_t index,
                     static_cast<size_t>(found - block_refs.begin())) +
                 "]." + kChannel[channel];
     } else if (selector >= 256) {
-        value = "c[" + std::to_string(selector - 256) + "]." +
-                kChannel[channel];
+        std::string address = std::to_string(selector - 256);
+        if (relative) {
+            constexpr std::array<const char*, 4> kIndexChannel{
+                "x", "y", "z", "w"};
+            const uint32_t mode = (instruction.w0 >> 26) & 7u;
+            if (mode >= kIndexChannel.size()) {
+                throw std::runtime_error(
+                    "unsupported Latte relative constant index mode");
+            }
+            address += " + int(AR." + std::string{kIndexChannel[mode]} + ")";
+        }
+        value = "c[" + address + "]." + kChannel[channel];
     } else {
         switch (selector) {
         case 248: value = "0.0"; break;
@@ -375,6 +408,15 @@ private:
                 encoding == 0 ? (instruction.w1 >> 7) & 0x7FFu
                               : (instruction.w1 >> 13) & 0x1Fu;
             if (encoding == 0 && opcode == 0x1A) {
+                continue;
+            }
+
+            if (encoding == 0 && opcode == 0x16) {
+                const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                writes << "  AR." << kChannel[channel] << " = clamp(floor("
+                       << source(instruction, 0, literals, kcache_,
+                                 kcache_banks_, uniform_blocks_)
+                       << "), -256.0, 255.0);\n";
                 continue;
             }
 
@@ -800,6 +842,7 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
            << "]; };\n"
               "void main() {\n"
               "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
+              "  vec4 AR=vec4(0.0);\n"
               "  bool execActive=true, predicateState=false; "
               "bool execStack[4]; int execStackIndex=0;\n";
     vertex << "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n"

@@ -35,6 +35,13 @@ ExecutionStop make_stop(StopCategory category, const char* reason,
 
 ExecutionStop make_guest_fault_stop(const GuestFault& fault,
                                     const CPUContext& cpu) {
+    if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+        std::fprintf(stderr, "FAULT_REGS pc=%08X", cpu.pc);
+        for (size_t index = 0; index < cpu.gpr.size(); ++index) {
+            std::fprintf(stderr, " r%zu=%08X", index, cpu.gpr[index]);
+        }
+        std::fputc('\n', stderr);
+    }
     auto stop =
         make_stop(StopCategory::guest_fault, fault.what(), cpu);
     stop.pc = fault.pc;
@@ -246,6 +253,7 @@ void Executor::step(CPUContext& cpu) {
     case 48:
     case 49:
     case 50:
+    case 51:
     case 52:
     case 53:
     case 54:
@@ -314,6 +322,7 @@ void Executor::step(CPUContext& cpu) {
         case 311:
         case 535:
         case 567:
+        case 599:
         case 55:
         case 183:
         case 695:
@@ -345,6 +354,8 @@ void Executor::step(CPUContext& cpu) {
         case 60:
         case 104:
         case 124:
+        case 476:
+        case 284:
         case 136:
         case 138:
         case 412:
@@ -352,6 +363,8 @@ void Executor::step(CPUContext& cpu) {
         case 712:
         case 202:
         case 714:
+        case 234:
+        case 746:
         case 235:
         case 536:
         case 266:
@@ -377,7 +390,8 @@ void Executor::step(CPUContext& cpu) {
             instruction.rb() != 0) {
             unsupported(pc, "reserved opcode-31 RB field");
         }
-        if ((xo == 200 || xo == 202 || xo == 712 || xo == 714) &&
+        if ((xo == 200 || xo == 202 || xo == 712 || xo == 714 ||
+             xo == 234 || xo == 746) &&
             instruction.rb() != 0) {
             unsupported(pc, "reserved zero-operand RB field");
         }
@@ -701,9 +715,14 @@ void Executor::step(CPUContext& cpu) {
             ppc::lfsx(cpu, image_.memory, instruction.rt(), instruction.ra(),
                       instruction.rb());
             return;
-        case 567:
+                case 567:
             ppc::lfsux(cpu, image_.memory, instruction.rt(), instruction.ra(),
                        instruction.rb());
+            return;
+
+        case 599:
+            ppc::lfdx(cpu, image_.memory, instruction.rt(), instruction.ra(),
+                      instruction.rb());
             return;
         case 55:
             ppc::lwzux(cpu, image_.memory, instruction.rt(), instruction.ra(),
@@ -794,6 +813,15 @@ void Executor::step(CPUContext& cpu) {
             ppc::nor_(cpu, instruction.ra(), instruction.rs(),
                       instruction.rb(), instruction.rc());
             return;
+        case 476:
+            ppc::nand_(cpu, instruction.ra(), instruction.rs(),
+                       instruction.rb(), instruction.rc());
+            return;
+
+        case 284:
+            ppc::eqv(cpu, instruction.ra(), instruction.rs(),
+                     instruction.rb(), instruction.rc());
+            return;
         case 136:
             ppc::subfe(cpu, instruction.rt(), instruction.ra(),
                        instruction.rb(), instruction.rc());
@@ -818,6 +846,11 @@ void Executor::step(CPUContext& cpu) {
         case 202:
         case 714:
             ppc::addze(cpu, instruction.rt(), instruction.ra(), xo == 714,
+                       instruction.rc());
+            return;
+        case 234:
+        case 746:
+            ppc::addme(cpu, instruction.rt(), instruction.ra(), xo == 746,
                        instruction.rc());
             return;
         case 138:
@@ -984,6 +1017,10 @@ void Executor::step(CPUContext& cpu) {
     case 50:
         ppc::lfd(cpu, image_.memory, instruction.rt(), instruction.ra(),
                  instruction.simm());
+        return;
+    case 51:
+        ppc::lfdu(cpu, image_.memory, instruction.rt(), instruction.ra(),
+                  instruction.simm());
         return;
     case 52:
         ppc::stfs(cpu, image_.memory, instruction.rs(), instruction.ra(),
@@ -1212,6 +1249,57 @@ ExecutionSlice Executor::run_slice(
             try {
                 native->thunk(cpu, image_.memory);
             } catch (const GuestFault& fault) {
+                if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+                    for (const uint32_t base : {cpu.gpr[10], cpu.gpr[12]}) {
+                        std::fprintf(stderr, "FAULT_MEMORY base=%08X", base);
+                        const uint32_t start = base & ~uint32_t{0x1F};
+                        for (uint32_t offset = 0; offset < 0x60; offset += 4) {
+                            uint32_t value = 0;
+                            try {
+                                value = image_.memory.read32(start + offset,
+                                                             cpu.pc);
+                            } catch (const GuestFault&) {
+                                break;
+                            }
+                            std::fprintf(stderr, " %08X:%08X", start + offset,
+                                         value);
+                        }
+                        std::fputc('\n', stderr);
+                    }
+                    uint32_t frame = cpu.gpr[1];
+                    for (uint32_t depth = 0; depth < 12; ++depth) {
+                        try {
+                            const uint32_t caller =
+                                image_.memory.read32(frame, cpu.pc);
+                            if (caller <= frame || caller - frame > 0x100000) {
+                                break;
+                            }
+                            const uint32_t return_address =
+                                image_.memory.read32(caller + 4, cpu.pc);
+                            std::fprintf(stderr,
+                                         "FAULT_STACK depth=%u frame=%08X "
+                                         "caller=%08X return=%08X\n",
+                                         depth, frame, caller, return_address);
+                            if (depth == 0) {
+                                std::fprintf(stderr,
+                                             "FAULT_CALLER_WORDS base=%08X",
+                                             caller);
+                                for (uint32_t offset = 0; offset < 0x50;
+                                     offset += 4) {
+                                    const uint32_t value =
+                                        image_.memory.read32(caller + offset,
+                                                             cpu.pc);
+                                    std::fprintf(stderr, " %08X:%08X",
+                                                 caller + offset, value);
+                                }
+                                std::fputc('\n', stderr);
+                            }
+                            frame = caller;
+                        } catch (const GuestFault&) {
+                            break;
+                        }
+                    }
+                }
                 return terminal(with_faulting_word(
                     make_guest_fault_stop(fault, cpu)));
             }

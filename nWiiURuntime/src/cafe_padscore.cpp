@@ -76,6 +76,36 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
         "padscore", "WPADDisconnect",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
     runtime.register_handler(
+        "padscore", "WPADDisableBluetooth",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "padscore", "WPADCanSendStreamData",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "padscore", "WPADControlSpeaker",
+        [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    runtime.register_handler(
+        "padscore", "WPADSendStreamData",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0xFFFFFFFF;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "padscore", "WENCGetEncodeData",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "padscore", "KPADRead",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "padscore", "KPADReadEx",
         [](CPUContext& cpu, GuestMemory& memory) {
             if (cpu.gpr[6] != 0) {

@@ -25,7 +25,10 @@ inline constexpr uint32_t kRppcAddr16Lo = 4;
 inline constexpr uint32_t kRppcAddr16Hi = 5;
 inline constexpr uint32_t kRppcAddr16Ha = 6;
 inline constexpr uint32_t kRppcRel24 = 10;
-
+inline constexpr uint32_t kRppcEmbSda21 = 109;
+inline constexpr uint32_t kRppcRel16Hi = 251;
+inline constexpr uint32_t kRppcRel16Ha = 252;
+inline constexpr uint32_t kRppcRel16Lo = 253;
 struct Section {
     uint32_t index{};
     std::string name;

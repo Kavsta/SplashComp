@@ -33,8 +33,8 @@ RpxImage make_rpx() {
           0x60, 0x00, 0x00, 0x00}});
     rpx.sections.push_back(
         {1, ".data", nwiiu::analyzer::kShtProgbits,
-         nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfWrite, kData, 12,
-         12, 0, 0, 4, 0, std::vector<uint8_t>(12)});
+         nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfWrite, kData, 16,
+         16, 0, 0, 4, 0, std::vector<uint8_t>(16)});
     rpx.sections.push_back(
         {2, ".bss", nwiiu::analyzer::kShtNobits,
          nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfWrite, kBss, 0,
@@ -88,6 +88,17 @@ RpxImage make_rpx() {
                                "OSGetCurrentThread", 0, kImport});
     rpx.relocations.push_back({0, kCode, nwiiu::analyzer::kRppcRel24, 0,
                                "backward", -4, kCode - 4});
+    rpx.relocations.push_back(
+        {1, kData + 10, nwiiu::analyzer::kRppcRel16Hi, 1,
+         "target", 0, kTarget});
+
+    rpx.relocations.push_back(
+        {1, kData + 12, nwiiu::analyzer::kRppcRel16Ha, 1,
+         "target", 0, 0x1234F000});
+
+    rpx.relocations.push_back(
+        {1, kData + 14, nwiiu::analyzer::kRppcRel16Lo, 1,
+         "target", 0, kTarget});
     return rpx;
 }
 
@@ -108,6 +119,14 @@ int main() {
                   "ADDR16_HI materialized");
     test::require(image.memory.read16(kData + 8, 0) == 0x1235,
                   "ADDR16_HA materialized");
+    test::require(image.memory.read16(kData + 10, 0) == 0x0234,
+                  "REL16_HI materialized");
+
+    test::require(image.memory.read16(kData + 12, 0) == 0x0235,
+                  "REL16_HA materialized");
+
+    test::require(image.memory.read16(kData + 14, 0) == 0x7FF2,
+                  "REL16_LO materialized");
     test::require(image.branch_overrides.at(kCode + 4) == kImport,
                   "external REL24 semantic target");
     test::require(image.branch_overrides.at(kCode) == kCode - 4,
@@ -274,7 +293,7 @@ int main() {
                     "ineligible relocation source section rejected");
 
     auto truncated_source_field = make_rpx();
-    truncated_source_field.relocations.front().source_address = kData + 10;
+    truncated_source_field.relocations.front().source_address = kData + 14;
     require_invalid(std::move(truncated_source_field), "source section",
                     "relocation field crossing its section end rejected");
 

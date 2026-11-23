@@ -3,6 +3,29 @@
 Conventions and hard-won facts for nWiiURecomp. Read before changing the
 recompiler, the runtime, or the Cemu-derived port.
 
+## Repository Synchronization
+
+- Work in this local checkout. Do not poll GitHub or check the remote during
+  ordinary development.
+- Fetch and integrate remote changes once at the start of a session only when
+  the user explicitly asks for a synchronization check. The user may choose
+  not to synchronize because collaborators can be working in different time
+  zones.
+- Do not do an automatic end-of-session fetch. If the user requested a start
+  sync, use that fetched state for the session and report any integration
+  conflicts without discarding local work.
+- Make changes and run requested verification locally. Do not repeatedly
+  upload files or contact the remote while working.
+- Commit completed changes only when the user has asked for a commit or the
+  task explicitly calls for one. Include only changes belonging to that task;
+  preserve unrelated and pre-existing work in the checkout.
+- Push only when the user has explicitly asked to publish the completed work,
+  and only if it can be done without force-pushing or overwriting collaborators'
+  changes. Never force-push.
+- If synchronization or publishing is requested but cannot be completed
+  safely, stop that remote operation and explain the conflict; do not reset,
+  clean, or discard local changes to make it pass.
+
 ## Project Overview
 
 nWiiURecomp statically recompiles Nintendo Wii U executables (`.rpx`/`.rpl`)

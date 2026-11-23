@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cctype>
 #include <limits>
+#include <iterator>
 #include <system_error>
 
 namespace nwii::runtime {
@@ -50,6 +51,119 @@ constexpr int32_t kErrorNotDir = -0x30029;
 constexpr int32_t kErrorTooBig = -0x3002A;
 constexpr int32_t kErrorOutOfRange = -0x3002B;
 constexpr int32_t kErrorOutOfResources = -0x3002C;
+
+std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
+    if (path.extension() != ".lz" ||
+        !path.filename().string().ends_with(".bfres.lz")) {
+        return std::nullopt;
+    }
+    std::ifstream input(path, std::ios::binary);
+    std::array<uint8_t, 16> header{};
+    input.read(reinterpret_cast<char*>(header.data()), header.size());
+    if (input.gcount() != static_cast<std::streamsize>(header.size())) {
+        return std::nullopt;
+    }
+    const auto le32 = [&header](size_t offset) {
+        return static_cast<uint32_t>(header[offset]) |
+               (static_cast<uint32_t>(header[offset + 1]) << 8) |
+               (static_cast<uint32_t>(header[offset + 2]) << 16) |
+               (static_cast<uint32_t>(header[offset + 3]) << 24);
+    };
+    const uint32_t size = le32(4);
+    if (size == 0 || size > 256u * 1024u * 1024u || le32(0) != size ||
+        header[8] != 0x13 || header[12] != 0x11 ||
+        header[9] != static_cast<uint8_t>(size) ||
+        header[10] != static_cast<uint8_t>(size >> 8) ||
+        header[11] != static_cast<uint8_t>(size >> 16) ||
+        header[13] != static_cast<uint8_t>(size) ||
+        header[14] != static_cast<uint8_t>(size >> 8) ||
+        header[15] != static_cast<uint8_t>(size >> 16)) {
+        return std::nullopt;
+    }
+    return size;
+}
+
+std::optional<std::vector<uint8_t>> decode_pmcs_bfres_lz(
+    const std::filesystem::path& path) {
+    const auto decoded_size = pmcs_bfres_lz_size(path);
+    if (!decoded_size) {
+        return std::nullopt;
+    }
+    std::ifstream input(path, std::ios::binary);
+    std::vector<uint8_t> encoded{std::istreambuf_iterator<char>{input},
+                                 std::istreambuf_iterator<char>{}};
+    std::vector<uint8_t> decoded;
+    decoded.reserve(*decoded_size);
+    size_t source = 16;
+    while (decoded.size() < *decoded_size) {
+        if (source >= encoded.size()) {
+            return std::nullopt;
+        }
+        const uint8_t flags = encoded[source++];
+        for (uint32_t bit = 0; bit < 8 && decoded.size() < *decoded_size;
+             ++bit) {
+            if ((flags & (0x80u >> bit)) == 0) {
+                if (source >= encoded.size()) {
+                    return std::nullopt;
+                }
+                decoded.push_back(encoded[source++]);
+                continue;
+            }
+            if (source >= encoded.size()) {
+                return std::nullopt;
+            }
+            const uint8_t first = encoded[source++];
+            uint32_t length{};
+            uint32_t distance{};
+            switch (first >> 4) {
+            case 0: {
+                if (encoded.size() - source < 2) {
+                    return std::nullopt;
+                }
+                const uint8_t second = encoded[source++];
+                const uint8_t third = encoded[source++];
+                length = (((first & 0x0Fu) << 4) | (second >> 4)) + 0x11u;
+                distance = (((second & 0x0Fu) << 8) | third) + 1u;
+                break;
+            }
+            case 1: {
+                if (encoded.size() - source < 3) {
+                    return std::nullopt;
+                }
+                const uint8_t second = encoded[source++];
+                const uint8_t third = encoded[source++];
+                const uint8_t fourth = encoded[source++];
+                length = (((first & 0x0Fu) << 12) | (second << 4) |
+                          (third >> 4)) + 0x111u;
+                distance = (((third & 0x0Fu) << 8) | fourth) + 1u;
+                break;
+            }
+            default: {
+                if (source >= encoded.size()) {
+                    return std::nullopt;
+                }
+                const uint8_t second = encoded[source++];
+                length = (first >> 4) + 1u;
+                distance = (((first & 0x0Fu) << 8) | second) + 1u;
+                break;
+            }
+            }
+            if (distance > decoded.size()) {
+                return std::nullopt;
+            }
+            const size_t count = std::min<size_t>(
+                length, static_cast<size_t>(*decoded_size) - decoded.size());
+            for (size_t index = 0; index < count; ++index) {
+                decoded.push_back(decoded[decoded.size() - distance]);
+            }
+        }
+    }
+    if (decoded.size() < 4 || decoded[0] != 'F' || decoded[1] != 'R' ||
+        decoded[2] != 'E' || decoded[3] != 'S') {
+        return std::nullopt;
+    }
+    return decoded;
+}
 
 constexpr uint32_t kFlagAlreadyOpen = 0x2;
 constexpr uint32_t kFlagExists = 0x4;
@@ -294,8 +408,30 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
     while (!relative.empty() && relative.front() == '/') {
         relative.remove_prefix(1);
     }
-    const auto path = resolve_under(content_root_, relative, allow_missing,
-                                    detail);
+    auto path = resolve_under(content_root_, relative, allow_missing, detail);
+    // Color Splash's EU boot loader opens its language-prefixed BootBg path
+    // before adding the language and BFRES suffix. The runtime's configured
+    // UC language is English, so resolve that incomplete key to the matching
+    // English asset when the exact path is absent.
+    if (!path && !allow_missing && detail == kErrorNotFound &&
+        relative.ends_with("EUR_")) {
+        std::string localized{relative};
+        localized += "en.bfres.lz";
+        int32_t localized_detail{};
+        path = resolve_under(content_root_, localized, false,
+                             localized_detail);
+        if (path) {
+            detail = kErrorOk;
+            if (std::getenv("NWIIU_FS_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "FSLOCALIZED_FALLBACK source=%.*s target=%s\n",
+                             static_cast<int>(relative.size()),
+                             relative.data(), path->string().c_str());
+            }
+        } else {
+            detail = localized_detail;
+        }
+    }
     if (!path) {
         return std::nullopt;
     }
@@ -404,10 +540,14 @@ void CafeFilesystem::write_stat(uint32_t address,
     }
     uint32_t size{};
     if (file) {
-        const auto host_size = std::filesystem::file_size(path, error);
-        if (!error) {
-            size = static_cast<uint32_t>(std::min<uintmax_t>(
-                host_size, std::numeric_limits<uint32_t>::max()));
+        if (const auto decoded_size = pmcs_bfres_lz_size(path)) {
+            size = *decoded_size;
+        } else {
+            const auto host_size = std::filesystem::file_size(path, error);
+            if (!error) {
+                size = static_cast<uint32_t>(std::min<uintmax_t>(
+                    host_size, std::numeric_limits<uint32_t>::max()));
+            }
         }
     }
     abi::write_u32(memory_, address, 0x00, flags, pc);
@@ -671,6 +811,19 @@ int32_t CafeFilesystem::open_file(
                                               : kErrorNotFound,
                       error_mask);
     }
+    if (parsed->read && !guest_path.ends_with(".lz") &&
+        file.path.filename().string().ends_with(".bfres.lz")) {
+        if (auto decoded = decode_pmcs_bfres_lz(file.path)) {
+            file.decoded_contents = std::move(*decoded);
+            if (std::getenv("NWIIU_FS_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "FSDECODE_ALIAS guest=%.*s physical=%s size=%zu\n",
+                             static_cast<int>(guest_path.size()),
+                             guest_path.data(), file.path.string().c_str(),
+                             file.decoded_contents.size());
+            }
+        }
+    }
     if (parsed->append && !parsed->read) {
         file.stream.seekp(0, std::ios::end);
         const auto end = file.stream.tellp();
@@ -746,6 +899,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         files_.clear();
         directories_.clear();
         clients_.clear();
+        current_directories_.clear();
         commands_.clear();
         command_priorities_.clear();
         last_errors_.clear();
@@ -767,6 +921,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorAlreadyOpen, mask);
         }
         clients_.insert(client);
+        current_directories_[client] = "/vol/content";
         last_errors_[client] = kErrorOk;
         return kStatusOk;
     });
@@ -777,6 +932,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         }
         close_client_handles(client);
         clients_.erase(client);
+        current_directories_.erase(client);
         last_errors_.erase(client);
         notifications_.erase(client);
         return kStatusOk;
@@ -807,13 +963,40 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
              }
              return kStatusOk;
          });
+    bind("coreinit", "FSChangeDir", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto path = guest_string(cpu.gpr[5], kPathLimit, cpu.pc);
+        if (!path) {
+            return finish(client, kErrorInvalidPath, mask);
+        }
+        int32_t detail{};
+        const auto resolved = resolve_content(*path, false, detail);
+        if (!resolved) {
+            return finish(client, detail, mask);
+        }
+        std::error_code error;
+        if (!std::filesystem::is_directory(resolved->path, error)) {
+            return finish(client, error ? error_from_code(error)
+                                        : kErrorNotDir,
+                          mask);
+        }
+        current_directories_[client] = *path;
+        return success(client);
+    });
     bind("coreinit", "FSGetCwd", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[7];
         if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
             return *failure;
         }
-        constexpr std::string_view cwd = "/vol/content";
+        const auto found = current_directories_.find(client);
+        const std::string_view cwd = found == current_directories_.end()
+                                         ? std::string_view{"/vol/content"}
+                                         : std::string_view{found->second};
         if (cpu.gpr[5] == 0 || cpu.gpr[6] <= cwd.size()) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
@@ -877,8 +1060,27 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[7], mask,
                       false, 0, cpu.pc);
         if (std::getenv("NWIIU_FS_TRACE") != nullptr) {
-            std::fprintf(stderr, "FSOPEN result=%d path=%s\n", result,
-                         path->c_str());
+            std::fprintf(stderr,
+                         "FSOPEN result=%d path=%s caller=%08X\n", result,
+                         path->c_str(), cpu.lr);
+            if (path->find("/dbg/scenes/A_Boot.txt") !=
+                std::string::npos) {
+                uint32_t frame = cpu.gpr[1];
+                std::fprintf(stderr, "FSOPEN_DEBUG_STACK sp=%08X", frame);
+                for (uint32_t depth = 0; depth < 4 && frame != 0; ++depth) {
+                    try {
+                        const uint32_t previous = memory_.read32(frame, cpu.pc);
+                        const uint32_t saved_lr = memory_.read32(frame + 4,
+                                                                 cpu.pc);
+                        std::fprintf(stderr, " frame%u=%08X:%08X", depth,
+                                     frame, saved_lr);
+                        frame = previous;
+                    } catch (const GuestFault&) {
+                        break;
+                    }
+                }
+                std::fprintf(stderr, "\n");
+            }
         }
         return result;
     });
@@ -926,6 +1128,10 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (!file.read) {
             return finish(client, kErrorPermission, mask);
         }
+        static uint32_t trace_count = 0;
+        const bool trace_read = std::getenv("NWIIU_FS_TRACE") != nullptr &&
+                                trace_count++ < 128;
+        const uint64_t trace_position = file.position;
         const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
             return success(client);
@@ -933,31 +1139,158 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (cpu.gpr[5] == 0 || total > std::numeric_limits<uint32_t>::max()) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
+        uint64_t transferred{};
+        if (!file.decoded_contents.empty()) {
+            const uint64_t available =
+                file.position < file.decoded_contents.size()
+                    ? file.decoded_contents.size() - file.position
+                    : 0;
+            transferred = std::min(total, available);
+            for (uint64_t index = 0; index < transferred; ++index) {
+                memory_.write8(
+                    cpu.gpr[5] + static_cast<uint32_t>(index),
+                    file.decoded_contents[static_cast<size_t>(file.position +
+                                                               index)],
+                    cpu.pc);
+            }
+        } else {
+            file.stream.clear();
+            file.stream.seekg(static_cast<std::streamoff>(file.position),
+                              std::ios::beg);
+            if (file.stream.fail()) {
+                return finish(client, kErrorOutOfRange, mask);
+            }
+            std::array<char, 4096> bytes{};
+            while (transferred < total) {
+                const auto amount = static_cast<std::streamsize>(
+                    std::min<uint64_t>(bytes.size(), total - transferred));
+                file.stream.read(bytes.data(), amount);
+                const auto read = file.stream.gcount();
+                for (std::streamsize index = 0; index < read; ++index) {
+                    memory_.write8(
+                        cpu.gpr[5] +
+                            static_cast<uint32_t>(transferred + index),
+                        static_cast<uint8_t>(bytes[index]), cpu.pc);
+                }
+                transferred += static_cast<uint64_t>(read);
+                if (read != amount) {
+                    break;
+                }
+            }
+        }
+        file.position += transferred;
         file.stream.clear();
-        file.stream.seekg(static_cast<std::streamoff>(file.position),
+        if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {
+            std::fprintf(stderr,
+                         "FSREAD path=%s pos=%llu requested=%llu "
+                         "transferred=%llu buffer=%08X\n",
+                         file.path.string().c_str(),
+                         static_cast<unsigned long long>(trace_position),
+                         static_cast<unsigned long long>(total),
+                         static_cast<unsigned long long>(transferred),
+                         cpu.gpr[5]);
+            if (file.path.filename() == "Mask_HP.bfres.lz") {
+                std::fprintf(stderr,
+                             "FSREAD_MASK_HP_DETAIL api=FSReadFile src=%s "
+                             "pos=%llu bytes=%llu dest=%08X first=%08X\n",
+                             file.decoded_contents.empty() ? "raw"
+                                                           : "decoded",
+                             static_cast<unsigned long long>(trace_position),
+                             static_cast<unsigned long long>(transferred),
+                             cpu.gpr[5], memory_.read32(cpu.gpr[5], cpu.pc));
+            }
+        }
+        if (transferred == 0) {
+            finish(client, kErrorEndFile, mask);
+            return kStatusOk;
+        }
+        return success(client,
+                       static_cast<int32_t>(transferred / cpu.gpr[6]));
+    });
+    bind("coreinit", "FSReadFileWithPos", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const uint64_t mask_address =
+            static_cast<uint64_t>(cpu.gpr[1]) + 8;
+        if (mask_address > std::numeric_limits<uint32_t>::max()) {
+            return finish(client, kErrorInvalidBuffer, 0);
+        }
+        const auto mask = memory_.read32(static_cast<uint32_t>(mask_address),
+                                         cpu.pc);
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto found = files_.find(cpu.gpr[9]);
+        if (found == files_.end() || found->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        auto& file = found->second;
+        if (!file.read) {
+            return finish(client, kErrorPermission, mask);
+        }
+        static uint32_t trace_count = 0;
+        const bool trace_read = std::getenv("NWIIU_FS_TRACE") != nullptr &&
+                                trace_count++ < 128;
+        const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
+        if (cpu.gpr[6] == 0 || total == 0) {
+            return success(client);
+        }
+        if (cpu.gpr[5] == 0 || total > std::numeric_limits<uint32_t>::max()) {
+            return finish(client, kErrorInvalidBuffer, mask);
+        }
+        const uint64_t position = cpu.gpr[8];
+        uint64_t transferred{};
+        file.stream.clear();
+        file.stream.seekg(static_cast<std::streamoff>(position),
                           std::ios::beg);
         if (file.stream.fail()) {
             return finish(client, kErrorOutOfRange, mask);
         }
         std::array<char, 4096> bytes{};
-        uint64_t transferred{};
         while (transferred < total) {
             const auto amount = static_cast<std::streamsize>(
                 std::min<uint64_t>(bytes.size(), total - transferred));
             file.stream.read(bytes.data(), amount);
             const auto read = file.stream.gcount();
             for (std::streamsize index = 0; index < read; ++index) {
-                memory_.write8(cpu.gpr[5] +
-                                   static_cast<uint32_t>(transferred + index),
-                               static_cast<uint8_t>(bytes[index]), cpu.pc);
+                memory_.write8(
+                    cpu.gpr[5] +
+                        static_cast<uint32_t>(transferred + index),
+                    static_cast<uint8_t>(bytes[index]), cpu.pc);
             }
             transferred += static_cast<uint64_t>(read);
             if (read != amount) {
                 break;
             }
         }
-        file.position += transferred;
+        file.position = position + transferred;
         file.stream.clear();
+        if (trace_read || file.path.filename() == "Mask_HP.bfres.lz") {
+            std::fprintf(stderr,
+                         "FSREAD path=%s pos=%u requested=%llu "
+                         "transferred=%llu buffer=%08X\n",
+                         file.path.string().c_str(), cpu.gpr[8],
+                         static_cast<unsigned long long>(total),
+                         static_cast<unsigned long long>(transferred),
+                         cpu.gpr[5]);
+            if (file.path.filename() == "Mask_HP.bfres.lz") {
+                std::fprintf(stderr,
+                             "FSREAD_MASK_HP_DETAIL api=FSReadFileWithPos "
+                             "src=%s pos=%llu bytes=%llu dest=%08X first=%08X\n",
+                             "raw",
+                             static_cast<unsigned long long>(position),
+                             static_cast<unsigned long long>(transferred),
+                             cpu.gpr[5], memory_.read32(cpu.gpr[5], cpu.pc));
+            }
+            if (file.path.filename() == "Mask_HP.bfres.lz" &&
+                transferred >= 0x20) {
+                std::fprintf(stderr, "FSREAD_MASK_HP_SAMPLE");
+                for (uint32_t offset = 0; offset < 0x20; offset += 4) {
+                    std::fprintf(stderr, " %08X:%08X", cpu.gpr[5] + offset,
+                                 memory_.read32(cpu.gpr[5] + offset, cpu.pc));
+                }
+                std::fputc('\n', stderr);
+            }
+        }
         if (transferred == 0) {
             finish(client, kErrorEndFile, mask);
             return kStatusOk;
@@ -1045,6 +1378,23 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         file->second.stream.clear();
         return success(client);
     });
+    bind("coreinit", "FSGetPosFile", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto file = files_.find(cpu.gpr[5]);
+        if (file == files_.end() || file->second.client != client) {
+            return finish(client, kErrorInvalidFile, mask);
+        }
+        if (cpu.gpr[6] == 0) {
+            return finish(client, kErrorInvalidBuffer, mask);
+        }
+        memory_.write32(cpu.gpr[6], static_cast<uint32_t>(file->second.position),
+                        cpu.pc);
+        return success(client);
+    });
     bind("coreinit", "FSOpenDir", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[7];
@@ -1075,6 +1425,20 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         write_directory_entry(
             cpu.gpr[6],
             directory->second.entries[directory->second.position++], cpu.pc);
+        return success(client);
+    });
+    bind("coreinit", "FSRewindDir", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto directory = directories_.find(cpu.gpr[5]);
+        if (directory == directories_.end() ||
+            directory->second.client != client) {
+            return finish(client, kErrorInvalidDir, mask);
+        }
+        directory->second.position = 0;
         return success(client);
     });
     bind("coreinit", "FSCloseDir", [this](CPUContext& cpu) {

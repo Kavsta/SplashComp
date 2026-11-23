@@ -18,6 +18,17 @@ void CafeAct::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = kNnResultSuccess;
             return HleAction::return_to_lr;
         });
+    runtime.register_handler(
+        "nn_act", "Finalize__Q2_2nn3actFv",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (state_.init_ref_count == 0) {
+                cpu.gpr[3] = kActResultNotInitialised;
+            } else {
+                --state_.init_ref_count;
+                cpu.gpr[3] = kNnResultSuccess;
+            }
+            return HleAction::return_to_lr;
+        });
     // SlotNo nn::act::GetSlotNo(void) -- GetSlotNo__Q2_2nn3actFv. Decaf
     // nn_act_clientstandardservice.cpp routes to GetCommonInfo(InfoType::SlotNo),
     // which the IOS fpd server answers with getSlotNoForAccount(currentAccount).

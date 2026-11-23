@@ -263,7 +263,7 @@ void test_sparse_cafe_memory_and_collision() {
     auto collision = make_image();
     collision.memory.map(0x30000000, 0x1000, {true, true, false});
     test::require_throws([&] { CafeCoreinit rejected(collision); },
-                         "Cafe memory collision",
+                         "overlapping memory map",
                          "memory collision fails without relocation");
 }
 
@@ -407,7 +407,7 @@ void test_default_heap_data_import_handlers() {
 void test_ghs_file_lock_pointer() {
     auto image = make_image();
     constexpr uint32_t data_import = 0xC000A970;
-    image.memory.map(0xC000A900, 0x90, {true, true, false});
+    image.memory.map(0xC000A900, 0xA0, {true, true, false});
     image.memory.write32(data_import, data_import, 0);
     image.imports.emplace(
         data_import, nwii::runtime::ImportTarget{"coreinit", "_iob"});
@@ -2208,7 +2208,56 @@ void test_os_resume_thread_returns_counter_and_hands_off() {
             abi::kThreadMoribund,
         "OSExitThread removes the worker from dispatch");
 }
+void test_os_fast_mutex_lifecycle() {
+    constexpr uint32_t init = kImportBase;
+    constexpr uint32_t lock = kImportBase + 4;
+    constexpr uint32_t unlock = kImportBase + 8;
+    constexpr uint32_t name = kData + 0x100;
 
+    auto image = make_image();
+    image.imports.emplace(
+        init, nwii::runtime::ImportTarget{"coreinit", "OSFastMutex_Init"});
+    image.imports.emplace(
+        lock, nwii::runtime::ImportTarget{"coreinit", "OSFastMutex_Lock"});
+    image.imports.emplace(
+        unlock, nwii::runtime::ImportTarget{"coreinit", "OSFastMutex_Unlock"});
+
+    image.memory.map(kData, 0x200, {true, true, false});
+
+    Machine machine(image);
+    machine.coreinit().init_fast_mutex(kData, name, 0);
+
+    const uint32_t current = machine.main_thread_address();
+
+    test::require(
+        image.memory.read32(kData + abi::kMutexTagOffset, 0) ==
+                abi::kOsFastMutexTag &&
+            image.memory.read32(kData + 0x04, 0) == name &&
+            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+        "OSFastMutex_Init writes tag, name and empty queue");
+
+    test::require(
+        invoke(machine, lock, {kData}).category ==
+                StopCategory::instruction_budget &&
+            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+        "OSFastMutex_Lock acquires an uncontended fast mutex");
+
+    test::require(
+        invoke(machine, unlock, {kData}).category ==
+                StopCategory::instruction_budget &&
+            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+        "OSFastMutex_Unlock releases an uncontended fast mutex");
+
+    test::require(
+        invoke(machine, unlock, {kData}).category ==
+                StopCategory::guest_fault,
+        "OSFastMutex_Unlock rejects an unowned fast mutex");
+
+    (void)current;
+}
 void test_os_try_lock_mutex_lifecycle_and_faults() {
     constexpr uint32_t try_lock = kImportBase;
     constexpr uint32_t unlock = kImportBase + 4;
@@ -2464,6 +2513,7 @@ int main() {
     test_os_set_thread_name_preserves_guest_pointer();
     test_os_set_thread_affinity_updates_scheduler_metadata();
     test_os_resume_thread_returns_counter_and_hands_off();
+    test_os_fast_mutex_lifecycle();
     test_os_try_lock_mutex_lifecycle_and_faults();
     test_os_enable_home_button_menu_stores_flag();
     test_im_is_dim_enabled_writes_runtime_parameter();
