@@ -1178,6 +1178,19 @@ ExecutionSlice Executor::run_slice(
         }
         return ExecutionSlice{SliceCategory::terminal, std::move(stop)};
     };
+    // Counted locally and published once per slice: a shared counter bumped
+    // per block would bounce a cache line between host core threads.
+    struct CountFlush {
+        Executor& self;
+        uint64_t dispatches{};
+        uint64_t fallbacks{};
+        ~CountFlush() {
+            self.native_dispatch_count_.fetch_add(dispatches,
+                                                  std::memory_order_relaxed);
+            self.native_fallback_count_.fetch_add(fallbacks,
+                                                  std::memory_order_relaxed);
+        }
+    } counts{*this};
     while (true) {
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
@@ -1243,7 +1256,7 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr &&
             native->instruction_count <=
                 absolute_instruction_endpoint - cpu.instruction_count) {
-            ++native_dispatch_count_;
+            ++counts.dispatches;
             cpu.current_instruction.reset();
             cpu.native_instruction_endpoint = absolute_instruction_endpoint;
             cpu.native_executor = this;
@@ -1307,7 +1320,7 @@ ExecutionSlice Executor::run_slice(
             continue;
         }
         if (native != nullptr) {
-            ++native_fallback_count_;
+            ++counts.fallbacks;
         }
 
         const auto import = image_.imports.find(cpu.pc);
@@ -1323,6 +1336,44 @@ ExecutionSlice Executor::run_slice(
                 return terminal(std::move(stop));
             }
             cpu.current_instruction.reset();
+            struct GateScope {
+                HleGate* gate;
+                explicit GateScope(HleGate* g) : gate(g) {
+                    if (gate != nullptr) {
+                        gate->enter();
+                    }
+                }
+                ~GateScope() {
+                    if (gate != nullptr) {
+                        gate->leave();
+                    }
+                }
+            } gate_scope{hle_gate_};
+            // NWIIU_IMPORT_TRACE=1 logs the first call of every import
+            // (thread, lr) and a per-import call count table at exit.
+            {
+                static const bool import_trace =
+                    NWII_CACHED_GETENV("NWIIU_IMPORT_TRACE") != nullptr;
+                if (import_trace) {
+                    struct Counts {
+                        std::unordered_map<std::string, uint64_t> map;
+                        ~Counts() {
+                            for (const auto& e : map)
+                                std::fprintf(stderr, "IMPCOUNT %s %llu\n",
+                                             e.first.c_str(),
+                                             static_cast<unsigned long long>(e.second));
+                        }
+                    };
+                    static Counts counts;
+                    const std::string key =
+                        import->second.module + "::" + import->second.symbol;
+                    if (counts.map[key]++ == 0) {
+                        std::fprintf(stderr, "IMPFIRST %s thread=%u lr=%08X insn=%llu\n",
+                                     key.c_str(), active_thread, cpu.lr,
+                                     static_cast<unsigned long long>(cpu.instruction_count));
+                    }
+                }
+            }
             const size_t trace_slot =
                 trace_enter(cpu.pc, active_thread, import->second);
             HleAction action;

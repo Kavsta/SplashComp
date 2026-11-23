@@ -2413,7 +2413,6 @@ private:
                 break;
             case Gx2Event::swap_scan_buffers:
                 self.swap(state);
-                self.fps_tick(state.swap_count);
                 self.evict_invalidated_textures();
                 self.queue_audio();
                 self.cafe_.service_audio_frame();

@@ -12,6 +12,7 @@
 #include <deque>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <ostream>
 #include <string>
@@ -31,6 +32,7 @@ public:
         std::optional<std::filesystem::path> shared_font = std::nullopt,
         const std::map<uint32_t, std::string>& hle_hooks =
             default_hle_hooks());
+    ~Machine();
     Machine(const Machine&) = delete;
     Machine& operator=(const Machine&) = delete;
     Machine(Machine&&) = delete;
@@ -82,6 +84,10 @@ public:
     void wake_waiters(uint32_t wait_object);
     void sleep_current(uint64_t delta_ticks);
     void dump_threads(std::ostream& output) const;
+    // Host threads running Cafe cores (NWIIU_HOST_THREADS); 0 = cooperative.
+    uint32_t host_thread_count() const { return host_thread_count_; }
+    // Host-thread mode: would OSYieldThread hand this core to another thread?
+    bool yield_would_switch() const;
 
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };
@@ -115,6 +121,26 @@ private:
     ExecutionStop scheduler_stop(StopCategory category, const char* reason,
                                  uint64_t instruction_count) const;
 
+    // Host-thread mode (machine_host_threads.cpp).
+    struct HostThreads;
+    struct HostThreadsDeleter {
+        void operator()(HostThreads* host) const;
+    };
+    ExecutionStop run_host_threads(uint64_t global_instruction_budget,
+                                   uint64_t quantum);
+    void host_worker(uint32_t worker);
+    Thread* select_for_core(uint32_t core);
+    void notify_host_threads();
+    // cooperative scheduler on a dedicated guest host thread while
+    // the main thread renders (only when the renderer enabled async mode).
+    struct CoopAsync;
+    struct CoopAsyncDeleter {
+        void operator()(CoopAsync* coop) const;
+    };
+    ExecutionStop run_coop_async(uint64_t global_instruction_budget,
+                                 uint64_t quantum);
+    static thread_local bool coop_guest_thread_;
+
     ExecutionImage& image_;
     CafeCoreinit coreinit_;
     CafeFilesystem filesystem_;
@@ -122,19 +148,25 @@ private:
     CafeRuntime cafe_runtime_;
     Executor executor_;
     std::deque<Thread> threads_;
-    Thread* current_{};
-    uint64_t slice_start_instruction_count_{};
+    // Per host thread: in host-thread mode each host core thread runs its
+    // own current Cafe thread. Cooperative mode only uses the main thread's.
+    static thread_local Thread* current_;
+    static thread_local uint64_t slice_start_instruction_count_;
+    static thread_local uint32_t current_core_;
+    static thread_local bool requeue_self_;
     uint32_t last_active_thread_{};
     uint32_t cross_core_wake_{};
     std::array<uint32_t, 3> scheduled_threads_{};
     std::array<uint32_t, 3> pinned_threads_{};
     uint8_t scheduler_slot_{};
-    uint32_t current_core_{};
     uint64_t enqueue_sequence_{};
     std::deque<PendingCallback> pending_callbacks_;
     std::optional<CPUContext> callback_saved_context_;
     std::optional<PendingCallback> active_callback_;
     uint32_t callback_thread_address_{};
     uint32_t callback_return_address_{};
+    uint32_t host_thread_count_{};
+    std::unique_ptr<HostThreads, HostThreadsDeleter> host_;
+    std::unique_ptr<CoopAsync, CoopAsyncDeleter> coop_async_;
 };
 } // namespace nwii::runtime

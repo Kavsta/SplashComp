@@ -10,6 +10,11 @@
 
 namespace nwii::runtime {
 
+thread_local Machine::Thread* Machine::current_ = nullptr;
+thread_local uint64_t Machine::slice_start_instruction_count_ = 0;
+thread_local uint32_t Machine::current_core_ = 0;
+thread_local bool Machine::requeue_self_ = false;
+
 Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                  std::optional<std::filesystem::path> save_root,
                  std::optional<std::filesystem::path> shared_font,
@@ -17,6 +22,17 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     : image_(image), coreinit_(image, std::move(shared_font)),
       filesystem_(image, std::move(title_root), std::move(save_root)),
       olv_(image), cafe_runtime_(image), executor_(image) {
+    current_ = nullptr;
+    slice_start_instruction_count_ = 0;
+    current_core_ = 0;
+    if (const char* host_threads = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
+        host_threads != nullptr) {
+        // 1 = on with one host thread per Cafe core (3); 2/3 = that many host
+        // threads sharing the 3 cores; 0/unset = cooperative (reference).
+        const unsigned long value = std::strtoul(host_threads, nullptr, 10);
+        host_thread_count_ =
+            value == 0 ? 0 : (value == 1 || value > 3 ? 3 : static_cast<uint32_t>(value));
+    }
     coreinit_.attach_machine(*this);
     cafe_runtime_.attach_machine(*this);
     coreinit_.register_handlers(cafe_runtime_);
@@ -265,6 +281,9 @@ void Machine::enqueue(Thread& candidate) {
     candidate.sleeping = false;
     candidate.enqueue_sequence = enqueue_sequence_++;
     coreinit_.set_thread_state(candidate.address, abi::kThreadReady);
+    if (host_ != nullptr) {
+        notify_host_threads();
+    }
 }
 void Machine::queue_callback(uint32_t function, uint32_t argument,
                              bool external) {
@@ -529,6 +548,12 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                            uint64_t quantum) {
     if (quantum == 0) {
         throw std::invalid_argument("scheduler quantum must be positive");
+    }
+    if (host_thread_count_ != 0) {
+        return run_host_threads(global_instruction_budget, quantum);
+    }
+    if (!coop_guest_thread_ && cafe_runtime_.gx2().async_render()) {
+        return run_coop_async(global_instruction_budget, quantum);
     }
     uint64_t executed = 0;
     const bool sync_trace = NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
