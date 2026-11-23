@@ -52,6 +52,7 @@ constexpr int32_t kErrorTooBig = -0x3002A;
 constexpr int32_t kErrorOutOfRange = -0x3002B;
 constexpr int32_t kErrorOutOfResources = -0x3002C;
 
+static bool g_stat_raw_lz = false;  // raw .lz stat unless alias
 std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
     if (path.extension() != ".lz" ||
         !path.filename().string().ends_with(".bfres.lz")) {
@@ -540,7 +541,7 @@ void CafeFilesystem::write_stat(uint32_t address,
     }
     uint32_t size{};
     if (file) {
-        if (const auto decoded_size = pmcs_bfres_lz_size(path)) {
+        if (const auto decoded_size = g_stat_raw_lz ? std::nullopt : pmcs_bfres_lz_size(path)) {
             size = *decoded_size;
         } else {
             const auto host_size = std::filesystem::file_size(path, error);
@@ -1045,7 +1046,9 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (!resolved) {
             return finish(client, detail, mask);
         }
+        g_stat_raw_lz = path->ends_with(".lz");
         write_stat(cpu.gpr[6], resolved->path, false, cpu.pc);
+        g_stat_raw_lz = false;
         return success(client);
     });
     bind("coreinit", "FSOpenFile", [this](CPUContext& cpu) {
@@ -1110,8 +1113,10 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (cpu.gpr[6] == 0) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
+        g_stat_raw_lz = file->second.decoded_contents.empty();
         write_stat(cpu.gpr[6], file->second.path,
                    file->second.namespace_writable, cpu.pc);
+        g_stat_raw_lz = false;
         return success(client);
     });
     bind("coreinit", "FSReadFile", [this](CPUContext& cpu) {
