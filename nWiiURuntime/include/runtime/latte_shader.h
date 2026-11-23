@@ -40,6 +40,11 @@ struct LatteUniformBlockRef {
     bool operator==(const LatteUniformBlockRef&) const = default;
 };
 
+// shaders that VTX-fetch (opcode 0, resource >= 0x80) from a GX2 uniform
+// block get the first kLatteFetchBlockVectors vec4 of that block copied into
+// the uniform buffer (GLSL fbN[]), after c[] and b[].
+constexpr uint32_t kLatteFetchBlockVectors = 1536;
+
 struct LatteTranslation {
     std::vector<uint32_t> vertex_spirv;
     std::vector<uint32_t> fragment_spirv;
@@ -47,6 +52,8 @@ struct LatteTranslation {
     std::vector<uint32_t> ps_sampler_slots;  // reached PS texture resource ids
     std::vector<LatteUniformBlockRef> vertex_uniform_blocks;
     std::vector<LatteUniformBlockRef> fragment_uniform_blocks;
+    std::vector<uint32_t> vertex_fetch_blocks;    // GX2 uniform block ids (fb0..)
+    std::vector<uint32_t> fragment_fetch_blocks;
     std::string vertex_glsl;    // diagnostics / tests
     std::string fragment_glsl;  // diagnostics / tests
 };

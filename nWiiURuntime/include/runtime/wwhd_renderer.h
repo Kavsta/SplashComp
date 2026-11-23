@@ -1191,10 +1191,26 @@ private:
     std::vector<uint32_t> gpu_uniforms(
         std::span<const uint32_t> registers,
         std::span<const Gx2UniformBlockState> blocks,
-        std::span<const LatteUniformBlockRef> refs) {
+        std::span<const LatteUniformBlockRef> refs,
+        std::span<const uint32_t> fetch_blocks = {}) {
         std::vector<uint32_t> values(registers.begin(), registers.end());
+        const auto append_fetch_blocks = [&] {
+            for (const uint32_t block : fetch_blocks) {
+                const size_t first = values.size();
+                values.resize(first + kLatteFetchBlockVectors * 4);
+                if (block < blocks.size() && blocks[block].valid) {
+                    const uint32_t words = std::min<uint32_t>(
+                        blocks[block].size / 4, kLatteFetchBlockVectors * 4);
+                    for (uint32_t i = 0; i < words; ++i) {
+                        values[first + i] = SDL_Swap32(mem_.read32(
+                            blocks[block].address + i * 4, 0));
+                    }
+                }
+            }
+        };
         if (refs.empty()) {
             values.resize(values.size() + 4);
+            append_fetch_blocks();
             return values;
         }
         values.reserve(values.size() + refs.size() * 4);
@@ -1211,6 +1227,7 @@ private:
                     image_.memory.read32(address + component * 4, 0)));
             }
         }
+        append_fetch_blocks();
         return values;
     }
 
@@ -1349,13 +1366,72 @@ private:
             if (!source.valid || source.stride == 0) {
                 return false;
             }
+            const bool narrow = input.data_format == 32 ||
+                                input.data_format == 16 ||
+                                input.data_format == 26 ||
+                                input.data_format == 7;
+            const uint32_t narrow_n =
+                (input.data_format == 16 || input.data_format == 7) ? 2u : 4u;
             const auto [format, components] =
-                gpu_vertex_format(input.data_format);
+                narrow ? std::pair{SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 4u}
+                       : gpu_vertex_format(input.data_format);
             const uint32_t vertices = source.size / source.stride;
             WwhdGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
             stream.data.resize(static_cast<size_t>(vertices) *
                                stream.pitch);
+            if (narrow) {
+                // 16_16_16_16_FLOAT (32) and 8_8_8_8 (26) attributes,
+                // expanded to float4 on the CPU.
+                const auto half_to_float = [](uint16_t h) {
+                    const uint32_t sign = (h >> 15) & 1u;
+                    uint32_t exponent = (h >> 10) & 0x1Fu;
+                    uint32_t mantissa = h & 0x3FFu;
+                    float value;
+                    if (exponent == 0) {
+                        value = std::ldexp(static_cast<float>(mantissa),
+                                           -24);
+                    } else if (exponent == 31) {
+                        value = mantissa ? std::numeric_limits<float>::quiet_NaN()
+                                         : std::numeric_limits<float>::infinity();
+                    } else {
+                        value = std::ldexp(
+                            static_cast<float>(mantissa | 0x400u),
+                            static_cast<int>(exponent) - 25);
+                    }
+                    return sign ? -value : value;
+                };
+                for (uint32_t vertex = 0; vertex < vertices; ++vertex) {
+                    const uint32_t base = source.address +
+                                          vertex * source.stride + input.offset;
+                    for (uint32_t component = 0; component < 4; ++component) {
+                        float value = component == 3 ? 1.0f : 0.0f;
+                        if (component >= narrow_n) {
+                        } else if (input.data_format == 32 ||
+                                   input.data_format == 16) {
+                            value = half_to_float(
+                                mem_.read16(base + component * 2, 0));
+                        } else {
+                            const uint8_t b =
+                                mem_.read8(base + component, 0);
+                            value = input.num_format == 0
+                                        ? (input.is_signed
+                                               ? std::max(-1.0f,
+                                                          static_cast<int8_t>(b) / 127.0f)
+                                               : b / 255.0f)
+                                        : (input.is_signed
+                                               ? static_cast<float>(static_cast<int8_t>(b))
+                                               : static_cast<float>(b));
+                        }
+                        std::memcpy(stream.data.data() +
+                                        static_cast<size_t>(vertex) * stream.pitch +
+                                        component * 4,
+                                    &value, 4);
+                    }
+                }
+                streams.push_back(std::move(stream));
+                continue;
+            }
             for (uint32_t vertex = 0; vertex < vertices; ++vertex) {
                 for (uint32_t component = 0; component < components;
                      ++component) {
@@ -1472,11 +1548,13 @@ private:
             vertex_uniforms =
                 gpu_uniforms(state.vertex_uniform_registers,
                              state.vertex_uniform_blocks,
-                             translated.vertex_uniform_blocks);
+                             translated.vertex_uniform_blocks,
+                             translated.vertex_fetch_blocks);
             pixel_uniforms =
                 gpu_uniforms(state.pixel_uniform_registers,
                              state.pixel_uniform_blocks,
-                             translated.fragment_uniform_blocks);
+                             translated.fragment_uniform_blocks,
+                             translated.fragment_fetch_blocks);
         } catch (const std::exception& error) {
             if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
