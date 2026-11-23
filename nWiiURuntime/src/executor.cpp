@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/env_cache.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -35,7 +36,7 @@ ExecutionStop make_stop(StopCategory category, const char* reason,
 
 ExecutionStop make_guest_fault_stop(const GuestFault& fault,
                                     const CPUContext& cpu) {
-    if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
         std::fprintf(stderr, "FAULT_REGS pc=%08X", cpu.pc);
         for (size_t index = 0; index < cpu.gpr.size(); ++index) {
             std::fprintf(stderr, " r%zu=%08X", index, cpu.gpr[index]);
@@ -1158,7 +1159,7 @@ ExecutionSlice Executor::run_slice(
     uint32_t active_thread) {
     static std::unordered_map<uint32_t, uint64_t> opening_profile;
     const bool profile_opening =
-        std::getenv("NWIIU_OPEN_PROFILE") != nullptr;
+        NWII_CACHED_GETENV("NWIIU_OPEN_PROFILE") != nullptr;
     const auto terminal = [this, active_thread,
                            profile_opening](ExecutionStop stop) {
         snapshot_trace(stop, active_thread);
@@ -1186,7 +1187,7 @@ ExecutionSlice Executor::run_slice(
             return {SliceCategory::quantum, std::nullopt};
         }
         static std::unordered_map<uint32_t, uint64_t> logo_phase_calls;
-        if (std::getenv("NWIIU_OPEN_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_OPEN_TRACE") != nullptr &&
             (cpu.pc == 0x025AC1D4 || cpu.pc == 0x025AC3B8 ||
              cpu.pc == 0x025AC494 || cpu.pc == 0x025AC5E0)) {
             const uint64_t calls = ++logo_phase_calls[cpu.pc];
@@ -1201,7 +1202,7 @@ ExecutionSlice Executor::run_slice(
             }
         }
         static uint64_t logo_phase_returns = 0;
-        if (std::getenv("NWIIU_OPEN_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_OPEN_TRACE") != nullptr &&
             cpu.pc == 0x02019FAC) {
             const uint64_t calls = logo_phase_returns++;
             if (calls < 10 || calls % 4096 == 0) {
@@ -1249,7 +1250,7 @@ ExecutionSlice Executor::run_slice(
             try {
                 native->thunk(cpu, image_.memory);
             } catch (const GuestFault& fault) {
-                if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+                if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
                     for (const uint32_t base : {cpu.gpr[10], cpu.gpr[12]}) {
                         std::fprintf(stderr, "FAULT_MEMORY base=%08X", base);
                         const uint32_t start = base & ~uint32_t{0x1F};

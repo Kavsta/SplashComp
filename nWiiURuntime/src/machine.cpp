@@ -1,4 +1,5 @@
 #include "runtime/machine.h"
+#include "runtime/env_cache.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -168,7 +169,7 @@ const CPUContext& Machine::context(uint32_t thread_address) const {
 
 Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
     const auto schedule = [this](Thread& thread, uint32_t core) {
-        if (std::getenv("NWIIU_SCHED_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_SCHED_TRACE") != nullptr) {
             static uint64_t selection_count = 0;
             const uint64_t sequence = selection_count++;
             if (sequence < 120 || sequence % 2048 == 0) {
@@ -291,7 +292,7 @@ void Machine::begin_callback(Thread& candidate) {
     const auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();
     cafe_runtime_.prepare_audio_frame(callback.argument);
-    if (std::getenv("NWIIU_CALLBACK_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "CALLBACK begin function=%08X thread=%08X saved_pc=%08X "
                      "sp=%08X r3=%08X\n",
@@ -311,7 +312,7 @@ bool Machine::return_from_callback() {
         current_->address != callback_thread_address_) {
         return false;
     }
-    if (std::getenv("NWIIU_CALLBACK_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "CALLBACK return thread=%08X callback_pc=%08X "
                      "restore_pc=%08X sp=%08X r3=%08X\n",
@@ -342,7 +343,7 @@ ExecutionStop Machine::scheduler_stop(StopCategory category, const char* reason,
         const auto& cpu = last_active_thread_ == 0
                               ? threads_.front().cpu
                               : thread(last_active_thread_).cpu;
-        if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
             static uint64_t next_report = 250'000'000;
             if (cpu.instruction_count >= next_report) {
                 uint32_t ready_threads = 0;
@@ -530,7 +531,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         throw std::invalid_argument("scheduler quantum must be positive");
     }
     uint64_t executed = 0;
-    const bool sync_trace = std::getenv("NWIIU_CS_SYNC_TRACE") != nullptr;
+    const bool sync_trace = NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
     constexpr std::array<uint32_t, 12> sync_watch_addresses{
         0x2C5A23C3u, 0x4DEA63E8u, 0x4DEA63E9u,
         0x4DEA6424u, 0x4DEA6448u, 0x4DEA6498u,

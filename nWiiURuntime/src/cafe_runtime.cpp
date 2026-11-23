@@ -1,4 +1,5 @@
 #include "runtime/cafe_runtime.h"
+#include "runtime/env_cache.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
@@ -678,7 +679,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             }
             cpu.gpr[3] = samples;
             static uint32_t vpad_trace_count = 0;
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 vpad_trace_count++ < 32) {
                 std::fprintf(stderr,
                              "VPAD_READ caller=%08X channel=%u buttons=%08X "

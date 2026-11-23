@@ -1,4 +1,5 @@
 #include "runtime/cafe_coreinit.h"
+#include "runtime/env_cache.h"
 
 #include "runtime/cafe_runtime.h"
 #include "runtime/machine.h"
@@ -144,7 +145,7 @@ uint32_t CafeCoreinit::alignment_magnitude(int32_t alignment, uint32_t pc,
         return 4;
     }
     if (alignment == std::numeric_limits<int32_t>::min()) {
-        if (std::getenv("NWIIU_POOL_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "BAD_HEAP_ALIGNMENT pc=%08X heap=%08X value=%d\n",
                          pc, address, alignment);
@@ -155,7 +156,7 @@ uint32_t CafeCoreinit::alignment_magnitude(int32_t alignment, uint32_t pc,
     const uint32_t magnitude = static_cast<uint32_t>(
         alignment < 0 ? -alignment : alignment);
     if ((magnitude & (magnitude - 1)) != 0) {
-        if (std::getenv("NWIIU_POOL_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "BAD_HEAP_ALIGNMENT pc=%08X heap=%08X value=%d\n",
                          pc, address, alignment);
@@ -1071,7 +1072,7 @@ uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
                                allocation_end - result, alignment < 0});
         mirror_expanded(heap, pc);
         if (result == 0x4DEACB80u &&
-            std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+            NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
             std::array<uint32_t, 8> payload{};
             for (size_t word = 0; word < payload.size(); ++word) {
                 payload[word] = memory_.read32(
@@ -1206,7 +1207,7 @@ void CafeCoreinit::init_mutex(uint32_t address, uint32_t pc) {
 }
 void CafeCoreinit::init_fast_mutex(uint32_t address, uint32_t name,
                                    uint32_t pc) {
-    if (std::getenv("NWIIU_MUTEX_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_MUTEX_TRACE") != nullptr) {
         static uint32_t traces = 0;
         if (traces++ < 256) {
             std::fprintf(stderr,
@@ -1256,7 +1257,7 @@ CafeCoreinit::FastMutexState& CafeCoreinit::fast_mutex(
         tag = abi::read_u32(memory_, address, abi::kMutexTagOffset, pc);
     }
     if (found == fast_mutexes_.end() || tag != abi::kOsFastMutexTag) {
-        if (std::getenv("NWIIU_MUTEX_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_MUTEX_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FASTMUTEX invalid address=%08X pc=%08X tag=%08X "
                          "known=%u\n",
@@ -1548,7 +1549,7 @@ HleAction CafeCoreinit::wait_event(CPUContext& cpu) {
     }
     const uint32_t current = machine_->current_thread_address();
     static uint32_t wait_trace_count = 0;
-    const bool trace_wait = std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+    const bool trace_wait = NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                             wait_trace_count++ < 160;
     if (trace_wait) {
         uint32_t r29_target = 0;
@@ -1717,7 +1718,7 @@ HleAction CafeCoreinit::signal_event(CPUContext& cpu, bool all) {
         state.timed_wait_deadlines.erase(timed);
         return true;
     });
-    if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
         address == 0x4DEA6418u) {
         uint32_t head = 0;
         uint32_t callback = 0;
@@ -1736,7 +1737,7 @@ HleAction CafeCoreinit::signal_event(CPUContext& cpu, bool all) {
                      machine_->current_thread_address(), cpu.pc, head,
                      callback, pending, state.waiters.size());
     }
-    if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
         !state.waiters.empty()) {
         std::fprintf(stderr,
                      "EVENT_SIGNAL address=%08X thread=%08X pc=%08X "
@@ -2108,7 +2109,7 @@ runtime.register_handler(
             const int32_t alignment = static_cast<int32_t>(cpu.gpr[5]);
             cpu.gpr[3] = allocate_expanded(heap, size, alignment, cpu.pc);
             if (cpu.gpr[3] == 0x4DEACB80u &&
-                std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+                NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "COLOR_OBJECT_ALLOC_CALL lr=%08X heap=%08X "
                              "size=%08X alignment=%d result=%08X\n",
@@ -2698,7 +2699,7 @@ runtime.register_handler(
             memory.write32(aligned_stack - 8, 0, cpu.pc);
             memory.write32(stack_end, 0xDEADBABE, cpu.pc);
             static uint32_t create_trace_count = 0;
-            if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 create_trace_count++ < 128) {
                 std::fprintf(stderr,
                              "THREAD_CREATE thread=%08X entry=%08X argc=%08X "
@@ -3259,7 +3260,7 @@ runtime.register_handler(
         "coreinit", "OSResetEvent",
         [this](CPUContext& cpu, GuestMemory&) {
             static_cast<void>(event(cpu.gpr[3], cpu.pc));
-            if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 cpu.gpr[3] == 0x4DEA643Cu) {
                 std::fprintf(stderr,
                              "EVENT_RESET address=%08X thread=%08X pc=%08X\n",
@@ -3349,7 +3350,7 @@ runtime.register_handler(
                 }
             }
             static uint32_t rendezvous_trace_count = 0;
-            if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 rendezvous == 0x10165D44u &&
                 rendezvous_trace_count++ < 32) {
                 std::fprintf(stderr,

@@ -1,3 +1,4 @@
+#include "runtime/env_cache.h"
 #include "runtime/latte_shader.h"
 
 #include <shaderc/shaderc.hpp>
@@ -880,8 +881,8 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
         static_cast<void>(count);
     }
     vertex << vertex_body.str();
-    if (std::getenv("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
-        std::getenv("NWIIU_GPU_DEBUG_VERTEX") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_VERTEX") != nullptr) {
         vertex << "  const vec2 debugPositions[4] = vec2[4]("
                   "vec2(-1.0,-1.0),vec2(1.0,-1.0),"
                   "vec2(-1.0,1.0),vec2(1.0,1.0));\n"
@@ -913,7 +914,7 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
                  << ";\n";
     }
     fragment << "void main() {\n";
-    if (std::getenv("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
         !result.ps_sampler_slots.empty()) {
         fragment << "  outColor0 = texelFetch(tex"
                  << result.ps_sampler_slots.front() << ", ivec2(0), 0);\n";
@@ -926,8 +927,8 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
             fragment << "  R[" << location << "] = v" << location << ";\n";
         }
         fragment << pixel_body.str();
-        if (std::getenv("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
-            std::getenv("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
+            NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
             fragment << "  outColor0 = vec4(1.0,0.0,0.0,1.0);\n";
         }
     }

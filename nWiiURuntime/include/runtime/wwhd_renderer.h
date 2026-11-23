@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/env_cache.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/gx2_runtime.h"
@@ -42,7 +43,7 @@ public:
             SDL_Quit();
             fail("SDL_CreateWindow");
         }
-        const char* renderer_driver = std::getenv("NWIIU_RENDER_DRIVER");
+        const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
 #if defined(__APPLE__)
             renderer_driver = "metal";
@@ -132,18 +133,18 @@ public:
         if (key[SDL_SCANCODE_RETURN] || key[SDL_SCANCODE_SPACE]) {
             buttons |= 1u << 15;
         }
-        const char* auto_a_duration = std::getenv("NWIIU_AUTO_A_MS");
+        const char* auto_a_duration = NWII_CACHED_GETENV("NWIIU_AUTO_A_MS");
         const uint64_t auto_a_limit =
             auto_a_duration == nullptr
                 ? 5000u
                 : static_cast<uint64_t>(
                       std::strtoull(auto_a_duration, nullptr, 10));
-        if (std::getenv("NWIIU_AUTO_A") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_AUTO_A") != nullptr &&
             SDL_GetTicks() < auto_a_limit &&
             (SDL_GetTicks() / 500) % 2 == 0) {
             buttons |= 1u << 15;
         }
-        if (std::getenv("NWIIU_AUTO_START") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_AUTO_START") != nullptr &&
             (SDL_GetTicks() / 500) % 2 == 0) {
             buttons |= 1u << 3;
         }
@@ -686,10 +687,10 @@ private:
         }
         apply_component_map(value.component_map, pixels);
         if (value.image == 0x1EB65000 &&
-            std::getenv("NWIIU_SHADER_DUMP") != nullptr &&
+            NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr &&
             dumped_.insert("splash-texture").second) {
             std::ofstream out(
-                std::filesystem::path(std::getenv("NWIIU_SHADER_DUMP")) /
+                std::filesystem::path(NWII_CACHED_GETENV("NWIIU_SHADER_DUMP")) /
                     "splash.ppm",
                 std::ios::binary);
             out << "P6\n" << value.width << ' ' << value.height << "\n255\n";
@@ -697,7 +698,7 @@ private:
                 out.write(reinterpret_cast<const char*>(pixels.data() + i), 3);
             }
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
             uint64_t sum_rgb = 0;
             uint64_t sum_a = 0;
             for (size_t i = 0; i < pixels.size(); i += 4) {
@@ -731,7 +732,7 @@ private:
     }
 
     void trace_shader(const Gx2State& state) {
-        if (std::getenv("NWIIU_SHADER_TRACE") == nullptr ||
+        if (NWII_CACHED_GETENV("NWIIU_SHADER_TRACE") == nullptr ||
             state.vertex_shader_address == 0 ||
             state.pixel_shader_address == 0 ||
             state.fetch_shader_address == 0) {
@@ -771,7 +772,7 @@ private:
                 bytes(state.fetch_shader_address, 0x08, 0x0C);
             const auto translated = translate_latte(
                 {vs_regs, vs, ps_regs, ps, fs});
-            if (const char* dir = std::getenv("NWIIU_SHADER_DUMP");
+            if (const char* dir = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP");
                 dir != nullptr) {
                 std::filesystem::create_directories(dir);
                 const auto stem =
@@ -1083,7 +1084,7 @@ private:
             // ponytail: CPU snapshot avoids render-target sampling hazards;
             // replace with a GPU copy when this path is performance-critical.
             const auto pixels = gpu_->download(target->second);
-            if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SOURCE target image=%08X first=%u,%u,%u,%u\n",
                              value.image, pixels[0], pixels[1], pixels[2],
@@ -1118,7 +1119,7 @@ private:
                 gpu_->upload(snapshot->second, pixels);
                 return snapshot->second;
             }
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SOURCE-ALIAS image=%08X view=%ux%u backing=%ux%u\n",
                              value.image, value.width, value.height,
@@ -1132,7 +1133,7 @@ private:
                                               pixels))
                 .first->second;
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
             static uint32_t miss_logs = 0;
             if (miss_logs++ < 12) {
                 std::fprintf(stderr,
@@ -1161,14 +1162,14 @@ private:
         const auto key = texture_key(value);
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
-            if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
                              value.image);
             }
             return found->second;
         }
         auto pixels = decoded_pixels(value);
-        if (std::getenv("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
             value.image == 0x1EB65000) {
             for (size_t offset = 0; offset < pixels.size(); offset += 4) {
                 pixels[offset] = 255;
@@ -1177,7 +1178,7 @@ private:
                 pixels[offset + 3] = 255;
             }
         }
-        if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "GPU-SOURCE static image=%08X first=%u,%u,%u,%u\n",
                          value.image, pixels[0], pixels[1], pixels[2],
@@ -1284,7 +1285,7 @@ private:
             state.fetch_shader_address == 0) {
             return false;
         }
-        if (const char* skip = std::getenv("NWIIU_GPU_SKIP_SHADER");
+        if (const char* skip = NWII_CACHED_GETENV("NWIIU_GPU_SKIP_SHADER");
             skip != nullptr) {
             const uint32_t address =
                 static_cast<uint32_t>(std::strtoul(skip, nullptr, 16));
@@ -1297,7 +1298,7 @@ private:
         try {
             translated_ptr = &cached_shader(state);
         } catch (const std::exception& error) {
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 state.draw_count <= 40) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
                              static_cast<unsigned long long>(state.draw_count),
@@ -1327,7 +1328,7 @@ private:
             return false;
         }
         const LatteTranslation& translated = *translated_ptr;
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(
                 stderr,
@@ -1373,7 +1374,7 @@ private:
             }
             streams.push_back(std::move(stream));
         }
-        if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count <= 20) {
             for (size_t stream_index = 0; stream_index < streams.size();
                  ++stream_index) {
@@ -1418,7 +1419,7 @@ private:
                 sampled.push_back(gpu_sampled_texture(
                     state.pixel_texture_addresses[slot]));
             } catch (const std::exception& error) {
-                if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+                if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     const auto value =
                         surface(state.pixel_texture_addresses[slot]);
                     std::fprintf(
@@ -1433,7 +1434,7 @@ private:
                 return false;
             }
         }
-        if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count >= 15 && state.draw_count <= 19) {
             for (size_t index = 0; index < sampled.size(); ++index) {
                 const auto pixels = gpu_->download(sampled[index]);
@@ -1478,7 +1479,7 @@ private:
                              state.pixel_uniform_blocks,
                              translated.fragment_uniform_blocks);
         } catch (const std::exception& error) {
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
                              static_cast<unsigned long long>(state.draw_count),
                              error.what());
@@ -1591,7 +1592,7 @@ private:
             gpu_->clear(output, clear->second);
             pending_clears_.erase(clear);
         }
-        if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr &&
             state.draw_count >= 15 && state.draw_count <= 17) {
             std::fprintf(stderr, "GPU-BIND draw#%llu output=%p",
                          static_cast<unsigned long long>(state.draw_count),
@@ -1602,7 +1603,7 @@ private:
             }
             std::fputc('\n', stderr);
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count >= 3 && state.draw_count <= 8) {
             for (size_t index = 0; index < sampled.size(); ++index) {
                 const auto pixels = gpu_->download(sampled[index]);
@@ -1657,8 +1658,8 @@ private:
             gpu_->draw(pipeline_key, translated, output, streams, indices,
                        vertex_uniforms, pixel_uniforms, sampled);
         }
-        if ((std::getenv("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
-             std::getenv("NWIIU_RENDER_TRACE") != nullptr) &&
+        if ((NWII_CACHED_GETENV("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
+             NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) &&
             state.draw_count <= 40) {
             const auto pixels = gpu_->download(output);
             uint8_t max_rgb = 0;
@@ -1729,12 +1730,12 @@ private:
     }
 
     void draw(const Gx2State& state) {
-        if (const char* render = std::getenv("NWIIU_GPU_RENDER_SWAP");
+        if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
             return;
         }
-        if (const char* skip = std::getenv("NWIIU_GPU_SKIP_TO_SWAP");
+        if (const char* skip = NWII_CACHED_GETENV("NWIIU_GPU_SKIP_TO_SWAP");
             skip != nullptr &&
             swap_count_ < std::strtoull(skip, nullptr, 10)) {
             return;
@@ -1750,7 +1751,7 @@ private:
         sync_gpu_target(surface(state.color_buffers[0].args[0]),
                         output.texture);
         apply_pending_clear(output.texture);
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             (state.draw_count <= 40 || state.draw_count % 2000 == 0)) {
             const auto value = surface(state.color_buffers[0].args[0]);
             std::fprintf(
@@ -1765,7 +1766,7 @@ private:
                 state.last_draw.count, state.last_draw.indices,
                 state.last_draw.index_type);
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.last_draw.mode == 0x13 && quad_logs_ < 24) {
             ++quad_logs_;
             const auto& ab = state.attribute_buffers[0];
@@ -1800,7 +1801,7 @@ private:
             vertex_count =
                 std::max(vertex_count, static_cast<uint32_t>(index) + 1u);
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(stderr, "DRAWARGS draw#%llu vertices=%u source=",
                          static_cast<unsigned long long>(state.draw_count),
@@ -1840,7 +1841,7 @@ private:
         }
         SDL_Texture* texture =
             sampled_texture(state.pixel_texture_addresses[0]);
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             overlay_logs_ < 64) {
             for (size_t slot = 0;
                  slot < state.pixel_texture_addresses.size(); ++slot) {
@@ -1870,7 +1871,7 @@ private:
                 break;
             }
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             composite_logs_ < 24) {
             ++composite_logs_;
@@ -1948,7 +1949,7 @@ private:
                 " ab0_size=" + std::to_string(attribute.size) +
                 " ab0_stride=" + std::to_string(attribute.stride) + "]");
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             probe_logs_ < 8) {
             ++probe_logs_;
@@ -2002,7 +2003,7 @@ private:
             }
             const auto pixels = gpu_->download(gpu_source->second);
             destination.pixels = pixels;
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 scan_copies_ < 8) {
                 uint8_t max_rgb = 0;
                 size_t visible = 0;
@@ -2062,7 +2063,7 @@ private:
                     static_cast<int>(std::get<1>(candidate_key) * 4u))) {
                 fail("SDL GPU scan view upload");
             }
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SCANCOPY-ALIAS image=%08X source=%ux%u scan=%ux%u allocated=%ux%u bytes=%zu scan=%u\n",
                              value.image, std::get<1>(candidate_key),
@@ -2094,7 +2095,7 @@ private:
         }
         const auto source = targets_.find(target_key(value));
         if (source == targets_.end()) {
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "SCANMISS image=%08X %ux%u fmt=%08X scan=%u "
                              "targets=%zu\n",
@@ -2103,7 +2104,7 @@ private:
             }
             return;
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             (scan_copies_ < 40 || state.scan_copy_count % 500 == 0)) {
             ++scan_copies_;
             std::fprintf(stderr,
@@ -2140,7 +2141,7 @@ private:
                                      SDL_BLENDMODE_BLEND)) {
             fail("SDL GX2 scan copy");
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr && scan_target == 1 &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr && scan_target == 1 &&
             (scan_probe_logs_ < 8 || state.scan_copy_count % 500 == 0)) {
             ++scan_probe_logs_;
             const SDL_Rect probe{
@@ -2170,14 +2171,14 @@ private:
         ++swap_count_;
         auto& source = scan_targets_[1];
         static const uint64_t dump_interval = [] {
-            const char* value = std::getenv("NWIIU_FRAME_DUMP_INTERVAL");
+            const char* value = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
             return value == nullptr
                        ? uint64_t{64}
                        : std::max(uint64_t{1}, static_cast<uint64_t>(
                                                        std::strtoull(
                                                            value, nullptr, 10)));
         }();
-        if (const char* dir = std::getenv("NWIIU_FRAME_DUMP");
+        if (const char* dir = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP");
             dir != nullptr && swap_count_ % dump_interval == 0) {
             std::filesystem::create_directories(dir);
             std::fprintf(stderr,
@@ -2251,11 +2252,11 @@ private:
     }
 
     void dump_draw(const Gx2State& state) {
-        const char* dir = std::getenv("NWIIU_SHADER_DUMP");
+        const char* dir = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP");
         if (dir == nullptr) {
             return;
         }
-        if (const char* render = std::getenv("NWIIU_GPU_RENDER_SWAP");
+        if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
             return;

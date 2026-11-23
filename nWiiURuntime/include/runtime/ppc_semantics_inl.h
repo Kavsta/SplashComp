@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/ppc_semantics.h"
+#include "runtime/env_cache.h"
 
 #include <array>
 #include <algorithm>
@@ -817,7 +818,7 @@ inline void lbzu(CPUContext& cpu, GuestMemory& memory, uint32_t rt, uint32_t ra,
 inline void stw(CPUContext& cpu, GuestMemory& memory, uint32_t rs, uint32_t ra,
          int32_t displacement) {
     const uint32_t address = effective_address(cpu, ra, displacement);
-    if (std::getenv("NWIIU_MATRIX_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
         cpu.pc >= 0x02877A8Cu && cpu.pc <= 0x02877AA4u) {
         std::fprintf(stderr,
                      "MATRIX-STW pc=%08X r9=%08X r11=%08X rs=%u ra=%u\n",

@@ -1,10 +1,12 @@
 #include "runtime/memory.h"
+#include "runtime/env_cache.h"
 
 #include <algorithm>
 #include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <new>
 #include <utility>
 
 namespace nwii::runtime {
@@ -26,9 +28,19 @@ bool overlaps_matrix_trace(uint32_t address, uint64_t size) {
            (address < 0x17F80434u && end > 0x17F80404u) ||
            (address < 0x17F80708u && end > 0x17F806D8u);
 }
+// the write-trace hooks below only matter with their env vars set;
+// one cached test keeps them off the hot slow path.
+bool mem_trace_enabled() {
+    static const bool enabled =
+        NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr;
+    return enabled;
+}
 void trace_color_table_write(uint32_t address, uint64_t size, uint32_t pc) {
     static const bool enabled =
-        std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr;
+        NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr;
     static uint32_t count = 0;
     static uint32_t low_count = 0;
     constexpr uint64_t kWatchStart = 0x4DEACB80u;
@@ -52,7 +64,7 @@ void trace_common_bfres_write(uint32_t address, uint32_t width,
     constexpr uint64_t kWatchStart = 0x3AA9A430u;
     constexpr uint64_t kWatchEnd = 0x3AA9A460u;
     const uint64_t end = static_cast<uint64_t>(address) + width;
-    if (std::getenv("NWIIU_FS_TRACE") != nullptr && address < kWatchEnd &&
+    if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr && address < kWatchEnd &&
         end > kWatchStart && count++ < 128) {
         std::fprintf(stderr,
                      "COMMON_BFRES_WRITE pc=%08X address=%08X width=%u value=%016llX\n",
@@ -100,6 +112,14 @@ void GuestMemory::map(uint32_t address, uint32_t size,
     if (initial.size() > size) {
         throw std::runtime_error("initial data exceeds memory map");
     }
+    const std::lock_guard map_lock(map_mutex_);
+    // Readers (check/validate_range) do not lock: keep the storage stable.
+    if (mappings_.capacity() < 1024) {
+        mappings_.reserve(1024);
+    }
+    if (mappings_.size() == mappings_.capacity()) {
+        throw std::runtime_error("guest memory map table full");
+    }
 
     const auto next = std::lower_bound(
         mappings_.begin(), mappings_.end(), address,
@@ -130,6 +150,16 @@ std::fprintf(stderr,
     }
 
     mappings_.insert(next, Mapping{address, size, permissions});
+    if (page_perm_ != nullptr) {
+        const uint8_t bits = (permissions.readable ? 1u : 0u) |
+                             (permissions.writable ? 2u : 0u) |
+                             (permissions.executable ? 4u : 0u);
+        for (uint64_t pg = address >> 12; pg <= (end - 1) >> 12; ++pg) {
+            const bool full = (pg << 12) >= address &&
+                              ((pg + 1) << 12) <= end;
+            page_perm_[pg] = full ? bits : uint8_t{0x80};
+        }
+    }
     for (std::size_t copied = 0; copied < initial.size();) {
         const uint32_t current = address + static_cast<uint32_t>(copied);
         const auto count = std::min<std::size_t>(
@@ -148,7 +178,7 @@ uint64_t GuestMemory::mapped_bytes() const {
 }
 
 uint64_t GuestMemory::resident_bytes() const {
-    return static_cast<uint64_t>(pages_.size()) * kPageSize;
+    return resident_pages_.load(std::memory_order_relaxed) * kPageSize;
 }
 
 void GuestMemory::check(uint32_t address, uint32_t width, uint32_t pc,
@@ -156,6 +186,30 @@ void GuestMemory::check(uint32_t address, uint32_t width, uint32_t pc,
     if (external()) {
         return;
     }
+    if (check_permissions && page_perm_ != nullptr) {
+        const uint8_t perm = page_perm_[address >> 12];
+        const uint8_t need = access == MemoryAccess::read    ? 1u
+                             : access == MemoryAccess::write ? 2u
+                                                             : 4u;
+        if ((perm & 0x80u) == 0 && (perm & need) != 0 &&
+            ((static_cast<uint64_t>(address) + width - 1) >> 12) ==
+                (address >> 12)) {
+            return;
+        }
+    }
+    try {
+        check_mapping(address, width, pc, access, check_permissions);
+    } catch (const GuestFault&) {
+        // map() may have been shifting mappings_ under a concurrent reader;
+        // a fault is terminal, so confirm it against a stable table first.
+        const std::lock_guard map_lock(map_mutex_);
+        check_mapping(address, width, pc, access, check_permissions);
+    }
+}
+
+void GuestMemory::check_mapping(uint32_t address, uint32_t width, uint32_t pc,
+                                MemoryAccess access,
+                                bool check_permissions) const {
     const uint64_t end = static_cast<uint64_t>(address) + width;
     static thread_local const GuestMemory* cached_memory{};
     static thread_local size_t cached_index{};
@@ -256,19 +310,63 @@ void GuestMemory::validate_range(uint32_t address, uint32_t size, uint32_t pc,
 }
 
 const uint8_t* GuestMemory::page(uint32_t address) const {
-    const auto found = pages_.find(address >> 12);
-    if (found == pages_.end()) {
+    const uint8_t* base =
+        page_table_[address >> 12].load(std::memory_order_acquire);
+    if (base == nullptr) {
         return nullptr;
     }
-    return found->second.data() + (address & (kPageSize - 1));
+    return base + (address & (kPageSize - 1));
 }
 
 uint8_t* GuestMemory::page(uint32_t address) {
-    auto [found, inserted] = pages_.try_emplace(address >> 12);
-    if (inserted) {
-        found->second.fill(0);
+    auto& slot = page_table_[address >> 12];
+    uint8_t* base = slot.load(std::memory_order_acquire);
+    if (base == nullptr) {
+        auto* fresh = new (std::align_val_t{64}) uint8_t[kPageSize]();
+        if (slot.compare_exchange_strong(base, fresh,
+                                         std::memory_order_acq_rel,
+                                         std::memory_order_acquire)) {
+            base = fresh;
+            resident_pages_.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            ::operator delete[](fresh, std::align_val_t{64});
+        }
     }
-    return found->second.data() + (address & (kPageSize - 1));
+    return base + (address & (kPageSize - 1));
+}
+
+GuestMemory::~GuestMemory() {
+    if (page_table_ == nullptr) {
+        return;
+    }
+    for (uint64_t index = 0; index < (uint64_t{1} << 20); ++index) {
+        if (uint8_t* base = page_table_[index].load(std::memory_order_relaxed)) {
+            ::operator delete[](base, std::align_val_t{64});
+        }
+    }
+}
+
+GuestMemory::GuestMemory(GuestMemory&& other) noexcept
+    : callbacks_(other.callbacks_), flat_base_(other.flat_base_),
+      mappings_(std::move(other.mappings_)),
+      page_table_(std::move(other.page_table_)),
+      page_perm_(std::move(other.page_perm_)),
+      resident_pages_(other.resident_pages_.load()) {
+    other.resident_pages_ = 0;
+}
+
+GuestMemory& GuestMemory::operator=(GuestMemory&& other) noexcept {
+    if (this != &other) {
+        this->~GuestMemory();
+        callbacks_ = other.callbacks_;
+        flat_base_ = other.flat_base_;
+        mappings_ = std::move(other.mappings_);
+        page_table_ = std::move(other.page_table_);
+        page_perm_ = std::move(other.page_perm_);
+        resident_pages_ = other.resident_pages_.load();
+        other.resident_pages_ = 0;
+    }
+    return *this;
 }
 
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
@@ -354,9 +452,11 @@ void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
         return;
     }
     check(address, 1, pc, MemoryAccess::write);
-    trace_color_table_write(address, 1, pc);
-    trace_common_bfres_write(address, 1, value, pc);
-    if (std::getenv("NWIIU_FS_TRACE") != nullptr &&
+    if (mem_trace_enabled()) {
+        trace_color_table_write(address, 1, pc);
+        trace_common_bfres_write(address, 1, value, pc);
+    }
+    if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
         address >= 0x372CC000u && address < 0x372CC080u) {
         static uint32_t object_write_trace_count = 0;
         if (object_write_trace_count++ < 256) {
@@ -367,7 +467,7 @@ void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
         }
     }
     if ((address == 0x39DE6FE0u || address == 0x39DE7000u) &&
-        std::getenv("NWIIU_POOL_TRACE") != nullptr) {
+        NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
         std::fprintf(stderr, "POOLBYTE pc=%08X address=%08X value=%02X\n",
                      pc, address, value);
     }
@@ -380,9 +480,11 @@ void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
         return;
     }
     check(address, 2, pc, MemoryAccess::write);
-    trace_color_table_write(address, 2, pc);
-    trace_common_bfres_write(address, 2, value, pc);
-    if (std::getenv("NWIIU_POOL_TRACE") != nullptr &&
+    if (mem_trace_enabled()) {
+        trace_color_table_write(address, 2, pc);
+        trace_common_bfres_write(address, 2, value, pc);
+    }
+    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
         ((address <= 0x39DE6FE0u && 0x39DE6FE0u - address < 2) ||
          (address <= 0x39DE7000u && 0x39DE7000u - address < 2))) {
         std::fprintf(stderr, "POOL16 pc=%08X address=%08X value=%04X\n",
@@ -407,21 +509,23 @@ void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
         return;
     }
     check(address, 4, pc, MemoryAccess::write);
-    trace_color_table_write(address, 4, pc);
-    trace_common_bfres_write(address, 4, value, pc);
-    if (std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr &&
+    if (mem_trace_enabled()) {
+        trace_color_table_write(address, 4, pc);
+        trace_common_bfres_write(address, 4, value, pc);
+    }
+    if (NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr &&
         address >= 0x4DEACB80u && address < 0x4DEACBDCu) {
         std::fprintf(stderr,
                      "COLOR_OBJECT_WRITE32 pc=%08X address=%08X value=%08X\n",
                      pc, address, value);
     }
-    if (std::getenv("NWIIU_POOL_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
         (address == 0x39DE6FE0u || address == 0x39DE7000u) &&
         value > 0x100000u) {
         std::fprintf(stderr, "POOL32 pc=%08X address=%08X value=%08X\n",
                      pc, address, value);
     }
-    if (std::getenv("NWIIU_MATRIX_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
         overlaps_matrix_trace(address, 4)) {
         std::fprintf(stderr, "MATRIX32 pc=%08X address=%08X value=%08X\n",
                      pc, address, value);
@@ -447,15 +551,17 @@ void GuestMemory::write64_slow(uint32_t address, uint64_t value, uint32_t pc) {
         return;
     }
     check(address, 8, pc, MemoryAccess::write);
-    trace_color_table_write(address, 8, pc);
-    trace_common_bfres_write(address, 8, value, pc);
-    if (std::getenv("NWIIU_POOL_TRACE") != nullptr &&
+    if (mem_trace_enabled()) {
+        trace_color_table_write(address, 8, pc);
+        trace_common_bfres_write(address, 8, value, pc);
+    }
+    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
         ((address <= 0x39DE6FE0u && 0x39DE6FE0u - address < 8) ||
          (address <= 0x39DE7000u && 0x39DE7000u - address < 8))) {
         std::fprintf(stderr, "POOL64 pc=%08X address=%08X value=%016llX\n",
                      pc, address, static_cast<unsigned long long>(value));
     }
-    if (std::getenv("NWIIU_MATRIX_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
         overlaps_matrix_trace(address, 8)) {
         std::fprintf(stderr, "MATRIX64 pc=%08X address=%08X value=%016llX\n",
                      pc, address, static_cast<unsigned long long>(value));
@@ -515,7 +621,7 @@ void GuestMemory::write_bytes(uint32_t address,
     validate_range(address, static_cast<uint32_t>(input.size()), pc,
                    MemoryAccess::write);
     trace_color_table_write(address, input.size(), pc);
-    if (std::getenv("NWIIU_POOL_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
         ((address <= 0x39DE6FE0u &&
           0x39DE6FE0u - address < input.size()) ||
          (address <= 0x39DE7000u &&
@@ -523,7 +629,7 @@ void GuestMemory::write_bytes(uint32_t address,
         std::fprintf(stderr, "POOLBYTES pc=%08X address=%08X size=%zu\n",
                      pc, address, input.size());
     }
-    if (std::getenv("NWIIU_MATRIX_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
         overlaps_matrix_trace(address, input.size())) {
         std::fprintf(stderr, "MATRIXBYTES pc=%08X address=%08X size=%zu\n",
                      pc, address, input.size());
@@ -557,13 +663,13 @@ void GuestMemory::fill(uint32_t address, uint32_t size,
     }
     validate_range(address, size, pc, MemoryAccess::write);
     trace_color_table_write(address, size, pc);
-    if (std::getenv("NWIIU_POOL_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr &&
         ((address <= 0x39DE6FE0u && 0x39DE6FE0u - address < size) ||
          (address <= 0x39DE7000u && 0x39DE7000u - address < size))) {
         std::fprintf(stderr, "POOLFILL pc=%08X address=%08X size=%u\n",
                      pc, address, size);
     }
-    if (std::getenv("NWIIU_MATRIX_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
         overlaps_matrix_trace(address, size)) {
         std::fprintf(stderr, "MATRIXFILL pc=%08X address=%08X size=%u\n",
                      pc, address, size);
