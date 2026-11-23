@@ -353,7 +353,12 @@ uint32_t CafeCoreinit::create_expanded_heap(uint32_t base, uint32_t size,
 
 uint32_t CafeCoreinit::destroy_expanded_heap(uint32_t handle, uint32_t pc) {
     const auto& heap = expanded_heap(handle, pc);
-    if (!heap.allocated.empty()) {
+    // Cemu MEMDestroyExpHeap (coreinit_MEM_ExpHeap.cpp:439) only
+    // validates the handle and unlinks the heap; blocks still allocated die
+    // with it (games tear down whole scene heaps this way).
+    // NWIIU_HEAP_STRICT_DESTROY=1 restores the old fault for debugging.
+    if (!heap.allocated.empty() &&
+        std::getenv("NWIIU_HEAP_STRICT_DESTROY") != nullptr) {
         fault("expanded heap has live allocations", handle,
               abi::kExpandedHeapSize, pc);
     }
@@ -480,7 +485,8 @@ uint32_t CafeCoreinit::destroy_unit_heap(uint32_t handle, uint32_t pc) {
         fault("invalid unit heap", handle, abi::kUnitHeapSize, pc);
     }
 
-    if (!found->second.allocated.empty()) {
+    if (!found->second.allocated.empty() &&
+        std::getenv("NWIIU_HEAP_STRICT_DESTROY") != nullptr) {
         fault("unit heap has live allocations", handle,
               abi::kUnitHeapSize, pc);
     }
