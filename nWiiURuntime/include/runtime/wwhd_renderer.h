@@ -1241,17 +1241,45 @@ private:
         return translate_latte({vs_regs, vs, ps_regs, ps, fs});
     }
 
+    // shader objects are re-loaded at recycled guest addresses
+    // (Color Splash text/effect shaders), so the translation and pipeline
+    // caches must be keyed by program content, not only by address.
+    uint64_t shader_content_hash(const Gx2State& state) {
+        uint64_t h = 1469598103934665603ull;
+        const auto mix = [&h](uint32_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        const auto program = [&](uint32_t descriptor, uint32_t size_offset,
+                                 uint32_t data_offset, uint32_t regs_bytes) {
+            for (uint32_t i = 0; i < regs_bytes / 4; ++i) {
+                mix(mem_.read32(descriptor + i * 4, 0));
+            }
+            const uint32_t size =
+                mem_.read32(descriptor + size_offset, 0);
+            const uint32_t data =
+                mem_.read32(descriptor + data_offset, 0);
+            mix(size);
+            for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
+                mix(mem_.read32(data + i, 0));
+            }
+        };
+        program(state.vertex_shader_address, 0xD0, 0xD4, 0xD0);
+        program(state.pixel_shader_address, 0xA4, 0xA8, 0xA4);
+        program(state.fetch_shader_address, 0x08, 0x0C, 0);
+        return h;
+    }
+
     const LatteTranslation& cached_shader(const Gx2State& state) {
+        const uint64_t content = shader_content_hash(state);
+        current_shader_hash_ = content;
         const auto key = std::tuple{
             state.vertex_shader_address, state.pixel_shader_address,
-            state.fetch_shader_address};
+            state.fetch_shader_address, content};
         if (const auto found = shader_translations_.find(key);
             found != shader_translations_.end()) {
             return found->second;
         }
-        // The GPU pipeline cache uses the same guest shader-address key. Keep
-        // its GLSL-to-SPIR-V inputs cached too, instead of recompiling on each
-        // repeated draw of a shader already translated in this session.
         if (shader_translations_.size() >= 512) {
             uncached_shader_ = translate_shader(state);
             return uncached_shader_;
@@ -2438,8 +2466,10 @@ private:
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, LatteTranslation>
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
+             LatteTranslation>
         shader_translations_;
+    uint64_t current_shader_hash_{};
     LatteTranslation uncached_shader_;
     std::array<Target, 5> scan_targets_{};
     Target feedback_target_;

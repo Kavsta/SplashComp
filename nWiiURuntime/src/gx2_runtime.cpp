@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <string>
 #include <vector>
@@ -1638,6 +1639,14 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     }
 }
 
+// Color Splash builds shader-binding display lists as raw PM4
+// buffers, patches them with GX2PatchDisplayList, then GX2CopyDisplayList /
+// GX2CallDisplayList's them. The HLE only knows recorded token lists, so a
+// patched raw buffer used to be dropped and the shader never changed. Remember
+// which shader each patched buffer binds and re-issue it as the equivalent
+// GX2Set*Shader command when the buffer is copied or called.
+static std::map<uint32_t, std::pair<uint32_t, uint32_t>> g_patched_shader_lists;
+
 void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     // minimal dmae / h264 stubs.
     runtime.register_handler(
@@ -1985,7 +1994,7 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2PatchDisplayList",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t display_list = cpu.gpr[3];
             const uint32_t patch_type = cpu.gpr[4];
             const uint32_t patch_offset = cpu.gpr[5];
@@ -2034,6 +2043,7 @@ runtime.register_handler(
             }
             memory.validate_range(shader, shader_size, cpu.pc,
                                   MemoryAccess::read);
+            g_patched_shader_lists[display_list] = {patch_type, shader};
             const uint32_t target = static_cast<uint32_t>(patch_address);
             memory.validate_range(target, 4, cpu.pc, MemoryAccess::write);
             const uint32_t program =
@@ -2041,12 +2051,235 @@ runtime.register_handler(
             memory.write32(target, program >> 8, cpu.pc);
             return HleAction::return_to_lr;
         });
-    const auto call_display_list = [this](CPUContext& cpu, GuestMemory&) {
+    // raw PM4 shader-binding display lists. The game keeps tiny fake
+    // GX2 shader objects (only the program pointer is valid) and the real
+    // shader state lives in the PM4 buffer itself (SET_CONTEXT_REG packets,
+    // patched with the program address >> 8 by GX2PatchDisplayList). Decode the
+    // buffer like Latte does, synthesise real GX2VertexShader / PixelShader /
+    // FetchShader objects from the register values in a private guest region and
+    // bind them with the equivalent GX2Set*Shader command.
+    const auto apply_patched_shader_list = [this](CPUContext& cpu) {
+        static const bool enabled =
+            std::getenv("NWIIU_DL_PATCH_SHADERS") != nullptr;
+        if (!enabled) {
+            return false;
+        }
+        static const bool trace = std::getenv("NWIIU_DL_NAMES") != nullptr;
+        const uint32_t list = cpu.gpr[3];
+        const uint32_t bytes = cpu.gpr[4] & ~3u;
+        std::map<uint32_t, uint32_t> ctx;  // context reg offset (reg-0xA000)
+        uint32_t pos = 0;
+        bool bad = false;
+        while (pos + 4 <= bytes) {
+            const uint32_t w = memory_.read32(list + pos, cpu.pc);
+            const uint32_t type = w >> 30;
+            if (type == 2) {  // type-2 filler
+                pos += 4;
+                continue;
+            }
+            const uint32_t cnt = ((w >> 16) & 0x3FFF) + 1;
+            if (type == 0) {
+                pos += 4 + cnt * 4;
+                continue;
+            }
+            if (type != 3 || pos + 4 + cnt * 4 > bytes) {
+                bad = true;
+                break;
+            }
+            const uint32_t op = (w >> 8) & 0xFF;
+            if (op == 0x69 && cnt >= 2) {  // IT_SET_CONTEXT_REG
+                const uint32_t reg =
+                    memory_.read32(list + pos + 4, cpu.pc);
+                for (uint32_t i = 1; i < cnt; ++i) {
+                    ctx[reg + i - 1] =
+                        memory_.read32(list + pos + 4 + i * 4, cpu.pc);
+                }
+            } else if (trace && op != 0x10) {
+                std::fprintf(stderr, "PM4 list=%08X pos=%X op=%02X cnt=%u\n",
+                             list, pos, op, cnt);
+            }
+            pos += 4 + cnt * 4;
+        }
+        if (ctx.empty()) {
+            return false;
+        }
+        {
+            // blend / color-control / target-mask registers.
+            uint32_t valid = 0;
+            if (ctx.count(0x1E0)) valid |= 1u;
+            if (ctx.count(0x202)) valid |= 2u;
+            if (ctx.count(0x08E)) valid |= 4u;
+            if (valid != 0) {
+                for (size_t index = 0; index < display_list_handler_names_.size();
+                     ++index) {
+                    if (display_list_handler_names_[index] !=
+                        "NWIIU_SetLatteBlendRegs") {
+                        continue;
+                    }
+                    CPUContext issue = cpu;
+                    issue.gpr[3] = ctx.count(0x1E0) ? ctx[0x1E0] : 0;
+                    issue.gpr[4] = ctx.count(0x202) ? ctx[0x202] : 0;
+                    issue.gpr[5] = ctx.count(0x08E) ? ctx[0x08E] : 0;
+                    issue.gpr[6] = valid;
+                    if (!record_display_list_command(
+                            static_cast<uint32_t>(index + 1), issue)) {
+                        display_list_handlers_[index](issue, memory_);
+                    }
+                    break;
+                }
+            }
+        }
+        const auto reg = [&](uint32_t r) -> uint32_t {
+            const auto f = ctx.find(r);
+            return f == ctx.end() ? 0 : f->second;
+        };
+        const auto run = [&](uint32_t first, uint32_t limit) -> uint32_t {
+            uint32_t n = 0;  // number of consecutive regs set from `first`
+            while (n < limit && ctx.count(first + n)) {
+                ++n;
+            }
+            return n;
+        };
+        // Private guest region for the synthesised objects.
+        constexpr uint32_t kBase = 0x60000000, kSize = 0x1000000;
+        static uint32_t next = 0;
+        static std::map<uint64_t, uint32_t> cache;
+        try {
+            memory_.validate_range(kBase, kSize, 0, MemoryAccess::write);
+        } catch (const GuestFault&) {
+            memory_.map(kBase, kSize, {true, true, false});
+        }
+        // The game rewrites its dynamic shader program buffers after the draw
+        // is queued, so snapshot the program bytes into the private region
+        // (words[size_word] = size bytes, words[ptr_word] = program address).
+        const auto synth = [&](std::vector<uint32_t> words, uint32_t size_word,
+                               uint32_t ptr_word) {
+            const uint32_t prog = words[ptr_word];
+            const uint32_t size = std::min<uint32_t>(words[size_word], 0x10000);
+            std::vector<uint8_t> code(size);
+            if (size != 0) {
+                memory_.read_bytes(prog, code, cpu.pc);
+            }
+            uint64_t h = 1469598103934665603ull;
+            for (uint32_t i = 0; i < words.size(); ++i) {
+                if (i != ptr_word) h = (h ^ words[i]) * 1099511628211ull;
+            }
+            for (const uint8_t v : code) {
+                h = (h ^ v) * 1099511628211ull;
+            }
+            const auto f = cache.find(h);
+            if (f != cache.end()) {
+                return f->second;
+            }
+            const uint32_t span = 0x200 + ((size + 15) & ~15u);
+            if (next + span > kSize) {
+                next = 0;
+                cache.clear();
+            }
+            const uint32_t addr = kBase + next;
+            next += span;
+            words[ptr_word] = addr + 0x200;
+            for (uint32_t i = 0; i < 0x200; i += 4) {
+                memory_.write32(addr + i, i / 4 < words.size() ? words[i / 4] : 0,
+                                cpu.pc);
+            }
+            if (size != 0) {
+                memory_.write_bytes(addr + 0x200, code, cpu.pc);
+            }
+            cache[h] = addr;
+            return addr;
+        };
+        const auto issue_shader = [&](const char* wanted, uint32_t object) {
+            for (size_t index = 0; index < display_list_handler_names_.size();
+                 ++index) {
+                if (display_list_handler_names_[index] != wanted) {
+                    continue;
+                }
+                CPUContext issue = cpu;
+                issue.gpr[3] = object;
+                if (trace) {
+                    std::fprintf(stderr, "PM4-ISSUE %s obj=%08X dl=%08X\n",
+                                 wanted, object, list);
+                }
+                if (!record_display_list_command(
+                        static_cast<uint32_t>(index + 1), issue)) {
+                    display_list_handlers_[index](issue, memory_);
+                }
+                return true;
+            }
+            return false;
+        };
+        bool any = false;
+        if (ctx.count(0x216)) {  // SQ_PGM_START_VS block
+            std::vector<uint32_t> w(0x134 / 4, 0);
+            w[0] = reg(0x216 + 4);
+            w[1] = reg(0x2A1);
+            w[2] = reg(0x1B1);
+            const uint32_t n_out = run(0x185, 10);
+            w[3] = n_out;
+            for (uint32_t i = 0; i < n_out; ++i) {
+                w[4 + i] = reg(0x185 + i);
+            }
+            w[0x38 / 4] = reg(0x207);
+            const uint32_t n_sem = run(0xE0, 32);
+            w[0x40 / 4] = n_sem;
+            for (uint32_t i = 0; i < n_sem; ++i) {
+                w[0x44 / 4 + i] = reg(0xE0 + i);
+            }
+            w[0xD0 / 4] = reg(0x217) << 3;
+            w[0xD4 / 4] = reg(0x216) << 8;
+            any |= issue_shader("GX2SetVertexShader", synth(w, 0xD0 / 4, 0xD4 / 4));
+        }
+        if (ctx.count(0x210)) {  // SQ_PGM_START_PS block
+            std::vector<uint32_t> w(0xE8 / 4, 0);
+            w[0] = reg(0x210 + 4);
+            w[2] = reg(0x1B3);
+            w[3] = reg(0x1B4);
+            const uint32_t n_in = run(0x191, 32);
+            w[4] = n_in;
+            for (uint32_t i = 0; i < n_in; ++i) {
+                w[5 + i] = reg(0x191 + i);
+            }
+            w[37] = reg(0x8F);
+            w[38] = reg(0x1E8);
+            w[39] = reg(0x203);
+            w[40] = reg(0x1B6);
+            w[0xA4 / 4] = reg(0x211) << 3;
+            w[0xA8 / 4] = reg(0x210) << 8;
+            if (trace) {
+                std::fprintf(stderr, "PM4-PS list=%08X prog=%08X size=%X res0=%X ps_in=%X/%X nin=%u prog:",
+                             list, w[0xA8 / 4], w[0xA4 / 4], w[0], w[2], w[3], n_in);
+                for (uint32_t o = 0; o < std::min<uint32_t>(w[0xA4 / 4], 0x200); o += 4) {
+                    std::fprintf(stderr, " %08X", memory_.read32(w[0xA8 / 4] + o, cpu.pc));
+                }
+                std::fputc('\n', stderr);
+            }
+            any |= issue_shader("GX2SetPixelShader", synth(w, 0xA4 / 4, 0xA8 / 4));
+        }
+        if (ctx.count(0x225)) {  // SQ_PGM_START_FS block
+            std::vector<uint32_t> w(0x20 / 4, 0);
+            w[1] = reg(0x225 + 4);
+            w[2] = reg(0x226) << 3;
+            w[3] = reg(0x225) << 8;
+            any |= issue_shader("GX2SetFetchShader", synth(w, 2, 3));
+        }
+        if (trace) {
+            std::fprintf(stderr, "PM4-DL list=%08X bytes=%u regs=%zu bad=%d\n",
+                         list, bytes, ctx.size(), bad);
+        }
+        return any;
+    };
+    const auto call_display_list = [this, apply_patched_shader_list](CPUContext& cpu, GuestMemory&) {
         memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                MemoryAccess::read);
         if (std::getenv("NWIIU_DL_TRACE") != nullptr) {
             std::fprintf(stderr, "DLCALL address=%08X size=%u\n", cpu.gpr[3],
                          cpu.gpr[4]);
+        }
+        if (recorded_display_lists_.find(cpu.gpr[3]) ==
+            recorded_display_lists_.end()) {
+            CPUContext issue = cpu;
+            apply_patched_shader_list(issue);
         }
         replay_display_list(cpu.gpr[3], cpu.gpr[4], cpu.pc);
         return HleAction::return_to_lr;
@@ -2056,9 +2289,13 @@ runtime.register_handler(
                              call_display_list);
     runtime.register_handler(
         "gx2", "GX2CopyDisplayList",
-        [this](CPUContext& cpu, GuestMemory&) {
+        [this, apply_patched_shader_list](CPUContext& cpu, GuestMemory&) {
             memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                    MemoryAccess::read);
+            {
+                CPUContext issue = cpu;
+                apply_patched_shader_list(issue);
+            }
             if (std::getenv("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLCOPY address=%08X size=%u\n",
                              cpu.gpr[3], cpu.gpr[4]);
