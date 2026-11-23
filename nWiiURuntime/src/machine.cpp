@@ -301,6 +301,18 @@ void Machine::begin_callback(Thread& candidate) {
     callback_saved_context_ = candidate.cpu;
     active_callback_ = callback;
     callback_thread_address_ = candidate.address;
+    // a callback borrows a guest thread at an arbitrary instruction,
+    // possibly inside a function prologue (LR already stored in the caller
+    // frame slot 4(r1), stwu not yet run). The callback prologue would
+    // overwrite that slot, so the interrupted function later returned into the
+    // exit stub (thread died, main hung waiting for it). Real hardware runs
+    // callbacks on a separate context; give it a fresh frame below the
+    // interrupted stack (gap), restored by return_from_callback.
+    if (std::getenv("NWIIU_CALLBACK_SHARED_STACK") == nullptr) {
+        const uint32_t sp = (candidate.cpu.gpr[1] - 0x400u) & ~0xFu;
+        image_.memory.write32(sp, 0, candidate.cpu.pc);
+        candidate.cpu.gpr[1] = sp;
+    }
     candidate.cpu.pc = callback.function;
     candidate.cpu.lr = callback_return_address_;
     candidate.cpu.gpr[3] = callback.argument;
