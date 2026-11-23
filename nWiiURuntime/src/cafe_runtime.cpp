@@ -167,6 +167,35 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             memory.write32(cpu.gpr[3] + 4, 0, cpu.pc);
             return HleAction::return_to_lr;
         });
+    // snduser2 (MIX / AXFX effects) accepted as no-ops. There is no
+    // mixer yet; the guest only needs the calls to succeed. GetMemSize reports
+    // a small buffer so the guest allocates something non-null.
+    for (const char* name :
+         {"MIXInit", "MIXQuit", "MIXReleaseChannel", "MIXUpdateSettings",
+          "AXFXSetHooks", "AXFXGetHooks"}) {
+        register_handler("snduser2", name,
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0;
+                             return HleAction::return_to_lr;
+                         });
+    }
+    for (const char* fx : {"ChorusExp", "DelayExp", "ReverbHiExp",
+                           "ReverbStdExp"}) {
+        const std::string base = std::string("AXFX") + fx;
+        for (const char* suffix : {"Init", "Shutdown", "Settings",
+                                   "SettingsUpdate", "Callback"}) {
+            register_handler("snduser2", base + suffix,
+                             [](CPUContext& cpu, GuestMemory&) {
+                                 cpu.gpr[3] = 1;
+                                 return HleAction::return_to_lr;
+                             });
+        }
+        register_handler("snduser2", base + "GetMemSize",
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0x100;
+                             return HleAction::return_to_lr;
+                         });
+    }
     register_handler(
         "sndcore2", "AXVoiceBegin",
         [this](CPUContext& cpu, GuestMemory&) {

@@ -59,6 +59,9 @@ uint32_t block_allocatable(uint32_t handle, int32_t alignment,
     uint32_t allocate_expanded(uint32_t handle, uint32_t size,
                                int32_t alignment, uint32_t pc);
     void free_expanded(uint32_t handle, uint32_t address, uint32_t pc);
+    // MEMResizeForMBlockExpHeap; returns the resulting block size, 0 on failure.
+    uint32_t resize_expanded(uint32_t handle, uint32_t address,
+                             uint32_t new_size, uint32_t pc);
     uint32_t expanded_allocatable(uint32_t handle, int32_t alignment,
                                   uint32_t pc) const;
     uint32_t expanded_total_free(uint32_t handle, uint32_t pc) const;
