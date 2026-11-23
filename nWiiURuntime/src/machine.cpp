@@ -4,6 +4,9 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
+#include <atomic>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
@@ -124,6 +127,8 @@ void Machine::resume_thread(uint32_t thread_address) {
 
 
 
+extern std::atomic<bool> nwii_ring_dump_req;
+static std::atomic<bool> g_dump_threads_req{false};
 void Machine::dump_threads(std::ostream& output) const {
     for (const auto& item : threads_) {
         output << "THREAD address=0x" << std::hex << item.address
@@ -558,7 +563,13 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                               "global instruction budget exhausted", 0);
     }
 
+    static const bool sig_dump_on = [] {
+        if (std::getenv("NWIIU_DISPATCH_RING") != nullptr)
+            std::signal(SIGUSR2, [](int) { g_dump_threads_req.store(true); });
+        return true; }();
+    (void)sig_dump_on;
     while (executed < global_instruction_budget) {
+        if (g_dump_threads_req.exchange(false)) { std::cerr << "THREADDUMP\n"; dump_threads(std::cerr); std::cerr << std::dec; }
         wake_elapsed_sleepers();
         current_ = select_ready();
         if (current_ == nullptr) {
@@ -799,6 +810,12 @@ void Machine::exit_current(int32_t value) {
     image_.memory.write32(
         current_->address + abi::kOsThreadExitValueOffset,
         static_cast<uint32_t>(value), current_->cpu.pc);
+    if (std::getenv("NWIIU_THREAD_TRACE") != nullptr)
+        std::fprintf(stderr, "THREAD-EXIT addr=%08X entry=%08X lr=%08X val=%d\n", current_->address,
+                     image_.memory.read32(current_->address + abi::kOsThreadEntryOffset, current_->cpu.pc),
+                     current_->cpu.lr, value);
+    if (const char* tt = std::getenv("NWIIU_THREAD_TRACE"); tt != nullptr && tt[0] == 50)
+        nwii_ring_dump_req.store(true);
     current_->state = ThreadState::moribund;
     coreinit_.set_thread_state(current_->address, abi::kThreadMoribund);
 }

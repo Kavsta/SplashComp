@@ -2183,6 +2183,12 @@ runtime.register_handler(
             const uint32_t size = cpu.gpr[4];
             const int32_t alignment = static_cast<int32_t>(cpu.gpr[5]);
             cpu.gpr[3] = allocate_expanded(heap, size, alignment, cpu.pc);
+            if (std::getenv("NWIIU_HEAP_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "HEAP alloc heap=%08X size=%08X align=%d -> %08X "
+                             "lr=%08X\n",
+                             heap, size, alignment, cpu.gpr[3], cpu.lr);
+            }
             if (cpu.gpr[3] == 0x4DEACB80u &&
                 NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
                 std::fprintf(stderr,
@@ -2325,8 +2331,13 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "MEMGetAllocatableSizeForExpHeapEx",
         [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t heap_arg = cpu.gpr[3];
             cpu.gpr[3] = expanded_allocatable(
                 cpu.gpr[3], static_cast<int32_t>(cpu.gpr[4]), cpu.pc);
+            if (std::getenv("NWIIU_HEAP_TRACE") != nullptr) {
+                std::fprintf(stderr, "HEAP allocatable heap=%08X align=%d -> %08X\n",
+                             heap_arg, static_cast<int32_t>(cpu.gpr[4]), cpu.gpr[3]);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

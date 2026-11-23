@@ -879,10 +879,16 @@ private:
                              translated.fragment_glsl.c_str());
             }
         } catch (const std::exception& error) {
-            std::fprintf(stderr, "SHADER-FAIL vs=%08X ps=%08X fs=%08X %s\n",
+            std::fprintf(stderr, "SHADER-FAIL vs=%08X ps=%08X fs=%08X %s [vs_size=%X vs_ptr=%08X ps_size=%X ps_ptr=%08X fs_size=%X fs_ptr=%08X]\n",
                          state.vertex_shader_address,
                          state.pixel_shader_address,
-                         state.fetch_shader_address, error.what());
+                         state.fetch_shader_address, error.what(),
+                         mem_.read32(state.vertex_shader_address + 0xD0, 0),
+                         mem_.read32(state.vertex_shader_address + 0xD4, 0),
+                         mem_.read32(state.pixel_shader_address + 0xA4, 0),
+                         mem_.read32(state.pixel_shader_address + 0xA8, 0),
+                         mem_.read32(state.fetch_shader_address + 8, 0),
+                         mem_.read32(state.fetch_shader_address + 0xC, 0));
         }
     }
 
@@ -1655,7 +1661,8 @@ private:
             return false;
         }
         if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr &&
-            state.draw_count >= 265 && state.draw_count <= 270) {
+            state.draw_count >= (std::getenv("NWIIU_DIAG_LO") ? std::strtoull(std::getenv("NWIIU_DIAG_LO"), nullptr, 10) : 265ull) &&
+            state.draw_count <= (std::getenv("NWIIU_DIAG_HI") ? std::strtoull(std::getenv("NWIIU_DIAG_HI"), nullptr, 10) : 270ull)) {
             std::fprintf(stderr,
                          "GPU-DIAG draw#%llu indexed=%u mode=%u count=%u "
                          "index_type=%u index_addr=%08X offset=%u "
@@ -1836,6 +1843,35 @@ private:
                                                      vertex_uniforms);
             if (!rects.has_value()) {
                 return false;
+            }
+            if (std::getenv("NWIIU_RECT_DUMP") != nullptr) {
+                static int rect_dumps = 0; // NWIIU_RECT_DUMP=N dumps first N rect draws
+                if (rect_dumps++ < std::atoi(std::getenv("NWIIU_RECT_DUMP"))) {
+                    std::fprintf(stderr,
+                                 "RECT-DUMP draw#%llu vs=%08X ps=%08X fs=%08X inputs=%zu streams=%zu\n%s\n---FRAG---\n%s\n",
+                                 static_cast<unsigned long long>(state.draw_count),
+                                 state.vertex_shader_address,
+                                 state.pixel_shader_address,
+                                 state.fetch_shader_address,
+                                 translated.vertex_inputs.size(), streams.size(),
+                                 translated.vertex_glsl.c_str(),
+                                 translated.fragment_glsl.c_str());
+                    for (size_t r = 0; r < rects->size() && r < 3; ++r) {
+                        const auto& q = (*rects)[r];
+                        std::fprintf(stderr, "RECT-DUMP rect%zu", r);
+                        const auto* v = &q;
+                        (void)v;
+                    }
+                    std::fprintf(stderr, "\nRECT-DUMP-CONST");
+                    for (size_t i = 0; i < 16 && i * 4 + 3 < vertex_uniforms.size(); ++i) {
+                        std::fprintf(stderr, " c%zu=%g,%g,%g,%g", i,
+                            std::bit_cast<float>(vertex_uniforms[i*4]),
+                            std::bit_cast<float>(vertex_uniforms[i*4+1]),
+                            std::bit_cast<float>(vertex_uniforms[i*4+2]),
+                            std::bit_cast<float>(vertex_uniforms[i*4+3]));
+                    }
+                    std::fputc('\n', stderr);
+                }
             }
             if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr) {
                 std::fprintf(stderr,
@@ -2361,6 +2397,14 @@ private:
 
     void swap(const Gx2State& state) {
         ++swap_count_;
+        if (std::getenv("NWIIU_FRAG_DUMP") != nullptr && dbg_ub_addr_ != 0 &&
+            swap_count_ % 20 == 0) {
+            std::fprintf(stderr, "UB-AT-SWAP swap=%llu addr=%08X:", 
+                         static_cast<unsigned long long>(swap_count_), dbg_ub_addr_);
+            for (uint32_t i = 0; i < 12; ++i)
+                std::fprintf(stderr, " %g", std::bit_cast<float>(mem_.read32(dbg_ub_addr_ + i * 4, 0)));
+            std::fputc('\n', stderr);
+        }
         auto& source = scan_targets_[1];
         static const uint64_t dump_interval = [] {
             const char* value = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
@@ -2640,6 +2684,7 @@ private:
     Target feedback_target_;
     std::set<std::string> dumped_;
     uint64_t swap_count_{};
+    uint32_t dbg_ub_addr_{};  // debug
     uint64_t scan_copies_{};
     uint64_t composite_logs_{};
     uint64_t probe_logs_{};
