@@ -1615,6 +1615,94 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
 }
 
 void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
+    // minimal dmae / h264 stubs.
+    runtime.register_handler(
+        "dmae", "DMAECopyMem", [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t dst = cpu.gpr[3], src = cpu.gpr[4];
+            const uint32_t count = cpu.gpr[5], endian = cpu.gpr[6];
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t v = memory_.read32(src + i * 4, cpu.pc);
+                if (endian == 2) {
+                    v = __builtin_bswap32(v);
+                } else if (endian == 1) {
+                    v = ((v & 0x00FF00FFu) << 8) | ((v >> 8) & 0x00FF00FFu);
+                }
+                memory_.write32(dst + i * 4, v, cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            cpu.gpr[4] = 1;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "dmae", "DMAEFillMem", [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t dst = cpu.gpr[3], pattern = cpu.gpr[4];
+            for (uint32_t i = 0; i < cpu.gpr[5]; ++i) {
+                memory_.write32(dst + i * 4, pattern, cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            cpu.gpr[4] = 1;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "dmae", "DMAEWaitDone", [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "dmae", "DMAEGetRetiredTimeStamp", [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            cpu.gpr[4] = 1;
+            return HleAction::return_to_lr;
+        });
+    // Cemu h264_avc: MemoryRequirement sizes the work buffer, CheckMemSegmentation
+    // accepts any range. Games do not tolerate MemoryRequirement failing.
+    runtime.register_handler(
+        "h264", "H264DECMemoryRequirement",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t profile = cpu.gpr[3], level = cpu.gpr[4];
+            const uint32_t width = cpu.gpr[5], height = cpu.gpr[6];
+            const uint32_t out = cpu.gpr[7];
+            if (width < 32 || height < 32 || width > 2800 || height > 1408 ||
+                out == 0 || level >= 52 ||
+                (profile != 66 && profile != 77 && profile != 100)) {
+                cpu.gpr[3] = 0x1010000;
+                return HleAction::return_to_lr;
+            }
+            uint32_t size = 0;
+            if (level < 0xB) size = 0x18Cu << 10;
+            else if (level == 0xB) size = 0x384u << 10;
+            else if (level <= 0x14) size = 0x948u << 10;
+            else if (level == 0x15) size = 0x1290u << 10;
+            else if (level <= 0x1E) size = 0x1FA4u << 10;
+            else if (level == 0x1F) size = 0x4650u << 10;
+            else if (level == 0x20) size = 0x1400000;
+            else if (level <= 0x29) size = 0x8000u << 10;
+            else if (level == 0x2A) size = 0x2200000;
+            else if (level <= 0x32) size = 0x1AF40u << 10;
+            else size = 0x2D000u << 10;
+            memory.write32(out, size + 0x447, cpu.pc);
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "h264", "H264DECCheckMemSegmentation",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // No hardware decoder: every other H264DEC call fails with INVALID_PARAM so
+    // the guest takes its "movie unavailable" path.
+    for (const char* name :
+         {"H264DECOpen", "H264DECBegin", "H264DECClose", "H264DECEnd",
+          "H264DECExecute", "H264DECInitParam", "H264DECSetBitstream",
+          "H264DECSetParam_FPTR_OUTPUT", "H264DECSetParam_OUTPUT_PER_FRAME",
+          "H264DECSetParam_USER_MEMORY"}) {
+        runtime.register_handler(
+            "h264", name, [](CPUContext& cpu, GuestMemory&) {
+                cpu.gpr[3] = 0x1010000;  // INVALID_PARAM: game skips video
+                return HleAction::return_to_lr;
+            });
+    }
     runtime.register_handler(
         "gx2", "GX2DebugTagUserStringVA",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });

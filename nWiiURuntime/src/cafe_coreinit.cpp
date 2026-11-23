@@ -1132,6 +1132,75 @@ void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
     mirror_expanded(heap, pc);
 }
 
+uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
+                                       uint32_t new_size, uint32_t pc) {
+    auto& heap = expanded_heap(handle, pc);
+    const auto found = heap.allocated.find(address);
+    if (found == heap.allocated.end()) {
+        fault("invalid expanded allocation", address, 4, pc);
+    }
+    auto& block = found->second;
+    new_size = (new_size + 3u) & ~3u;
+    if (new_size == 0) {
+        new_size = 4;
+    }
+    const uint32_t minimum_split =
+        heap.mirror_blocks ? abi::kExpandedBlockSize + 4 : 1;
+    const uint32_t current_end = block.raw_address + block.raw_size;
+    const uint32_t wanted_end = address + new_size;
+    if (wanted_end == current_end) {
+        return new_size;
+    }
+    if (wanted_end < current_end) {
+        if (current_end - wanted_end < minimum_split) {
+            return block.size;  // too small to split off
+        }
+        const FreeBlock released{wanted_end, current_end - wanted_end};
+        block.raw_size = wanted_end - block.raw_address;
+        block.size = new_size;
+        const auto position = std::lower_bound(
+            heap.free.begin(), heap.free.end(), released.address,
+            [](const FreeBlock& f, uint32_t v) { return f.address < v; });
+        const size_t index = static_cast<size_t>(position - heap.free.begin());
+        heap.free.insert(position, released);
+        if (index + 1 < heap.free.size() &&
+            heap.free[index].address + heap.free[index].size ==
+                heap.free[index + 1].address) {
+            heap.free[index].size += heap.free[index + 1].size;
+            heap.free.erase(heap.free.begin() +
+                            static_cast<ptrdiff_t>(index + 1));
+        }
+        mirror_expanded(heap, pc);
+        return new_size;
+    }
+    // Grow: needs a free block starting right after the allocation.
+    for (size_t index = 0; index < heap.free.size(); ++index) {
+        auto& f = heap.free[index];
+        if (f.address != current_end) {
+            continue;
+        }
+        const uint32_t need = wanted_end - current_end;
+        if (f.size < need) {
+            return 0;
+        }
+        uint32_t take = need;
+        if (f.size - need < minimum_split) {
+            take = f.size;
+        }
+        block.raw_size += take;
+        block.size = block.raw_address + block.raw_size - address;
+        if (take == f.size) {
+            heap.free.erase(heap.free.begin() + static_cast<ptrdiff_t>(index));
+        } else {
+            f.address += take;
+            f.size -= take;
+        }
+        mirror_expanded(heap, pc);
+        return block.size;
+    }
+    return 0;
+}
+
 uint32_t CafeCoreinit::expanded_allocatable(uint32_t handle,
                                             int32_t alignment,
                                             uint32_t pc) const {
@@ -2123,6 +2192,13 @@ runtime.register_handler(
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
+        "coreinit", "MEMResizeForMBlockExpHeap",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = resize_expanded(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                                         cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
         "coreinit", "MEMFreeToExpHeap",
         [this](CPUContext& cpu, GuestMemory&) {
             if (cpu.gpr[4] != 0) {
@@ -2871,6 +2947,62 @@ runtime.register_handler(
             }
             cpu.gpr[3] = memory.read8(thread + abi::kOsThreadStateOffset,
                                       cpu.pc) == abi::kThreadMoribund;
+            return HleAction::return_to_lr;
+        });
+    // OSJoinThread (Cemu coreinit_Thread): TRUE and *result = exit
+    // value once the thread is moribund; otherwise yield and retry the call.
+    runtime.register_handler(
+        "coreinit", "OSJoinThread",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t thread = cpu.gpr[3];
+            const uint32_t result = cpu.gpr[4];
+            memory.validate_range(thread, abi::kOsThreadSize, cpu.pc,
+                                  MemoryAccess::read);
+            if (memory.read8(thread + abi::kOsThreadStateOffset, cpu.pc) ==
+                abi::kThreadMoribund) {
+                if (result != 0) {
+                    memory.write32(result,
+                                   memory.read32(thread +
+                                                     abi::kOsThreadExitValueOffset,
+                                                 cpu.pc),
+                                   cpu.pc);
+                }
+                cpu.gpr[3] = 1;
+                return HleAction::return_to_lr;
+            }
+            if (machine_ == nullptr) {
+                fault("OSJoinThread requires Cafe scheduler", cpu.pc, 4,
+                      cpu.pc);
+            }
+            return HleAction::reschedule;  // pc stays: the join re-executes
+        });
+    // MEMAllocator over an expanded heap (Cemu coreinit_MEMAllocator:
+    // struct {func*, heap, align}). Custom guest allocator functions are not
+    // dispatched; the heap is always treated as an expanded heap.
+    runtime.register_handler(
+        "coreinit", "MEMInitAllocatorForExpHeap",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            memory.write32(cpu.gpr[3] + 0, 0, cpu.pc);
+            memory.write32(cpu.gpr[3] + 4, cpu.gpr[4], cpu.pc);
+            memory.write32(cpu.gpr[3] + 8, cpu.gpr[5], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "MEMAllocFromAllocator",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
+            const int32_t align = static_cast<int32_t>(
+                memory.read32(cpu.gpr[3] + 8, cpu.pc));
+            cpu.gpr[3] = allocate_expanded(heap, cpu.gpr[4], align, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "MEMFreeToAllocator",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
+            if (cpu.gpr[4] != 0) {
+                free_expanded(heap, cpu.gpr[4], cpu.pc);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
