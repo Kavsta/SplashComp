@@ -149,6 +149,11 @@ struct Gx2State {
     uint64_t depth_stencil_clear_count{};
     Gx2ScalarState<4> blend_constant;
     Gx2ScalarState<3> alpha_test;
+    // Latte register mirrors used by the renderer pipeline blend state
+    // (CB_BLEND0_CONTROL 0xA1E0, CB_COLOR_CONTROL 0xA202, CB_TARGET_MASK 0xA08E).
+    uint32_t cb_blend0_control{0};
+    uint32_t cb_color_control{0x00CC0000};
+    uint32_t cb_target_mask{0xF};
     Gx2ScalarState<8> target_channel_masks;
     Gx2ScalarState<2> alpha_to_mask;
     Gx2ScalarState<2> context_setup;
