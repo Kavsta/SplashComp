@@ -777,6 +777,7 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
         bytes_per_element = 2;
         break;
     case 0x0E:
+    case 0x16:
         bytes_per_element = 4;
         break;
     case 0x1A:

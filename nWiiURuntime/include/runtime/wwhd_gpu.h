@@ -30,6 +30,13 @@ public:
         std::vector<uint8_t> data;
     };
 
+    struct RectVertex {
+        std::array<uint32_t, 4> position{};
+        std::array<uint32_t, 4> varying{};
+    };
+
+    using RectQuad = std::array<RectVertex, 4>;
+
     WwhdGpu() {
         device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true,
                                       "vulkan");
@@ -213,6 +220,97 @@ public:
                                         sampler_bindings.size());
         }
         SDL_DrawGPUIndexedPrimitives(pass, indices.size(), 1, 0, 0, 0);
+        SDL_EndGPURenderPass(pass);
+        submit(command);
+        for (auto* transfer : transfers) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        }
+        for (auto* buffer : buffers) {
+            SDL_ReleaseGPUBuffer(device_, buffer);
+        }
+    }
+
+    void draw_rects(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+        const LatteTranslation& translated, Texture target,
+        std::span<const VertexStream> streams,
+        std::span<const RectQuad> rects,
+        std::span<const uint32_t> base_vertex_uniforms,
+        std::span<const uint32_t> fragment_uniforms,
+        std::span<const Texture> sampled) {
+        if (base_vertex_uniforms.size() < 8 * 4) {
+            throw std::runtime_error("short GX2 rect vertex uniform table");
+        }
+        auto* pipeline = graphics_pipeline(key, translated, streams);
+        std::vector<SDL_GPUBuffer*> buffers;
+        std::vector<SDL_GPUTransferBuffer*> transfers;
+        std::vector<SDL_GPUBufferBinding> vertex_bindings;
+        buffers.reserve(streams.size() + 1);
+        transfers.reserve(streams.size() + 1);
+        vertex_bindings.reserve(streams.size());
+
+        constexpr std::array<uint32_t, 6> quad_indices{0, 1, 2, 1, 2, 3};
+        const auto index_bytes = std::span<const uint8_t>{
+            reinterpret_cast<const uint8_t*>(quad_indices.data()),
+            sizeof(quad_indices)};
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        for (const auto& stream : streams) {
+            auto [buffer, transfer] = upload_buffer(
+                copy, SDL_GPU_BUFFERUSAGE_VERTEX, stream.data);
+            buffers.push_back(buffer);
+            transfers.push_back(transfer);
+            vertex_bindings.push_back({buffer, 0});
+        }
+        auto [index_buffer, index_transfer] = upload_buffer(
+            copy, SDL_GPU_BUFFERUSAGE_INDEX, index_bytes);
+        buffers.push_back(index_buffer);
+        transfers.push_back(index_transfer);
+        SDL_EndGPUCopyPass(copy);
+
+        SDL_PushGPUFragmentUniformData(
+            command, 0, fragment_uniforms.data(),
+            static_cast<uint32_t>(fragment_uniforms.size_bytes()));
+        const SDL_GPUColorTargetInfo color{
+            target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
+            SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
+        auto* pass = SDL_BeginGPURenderPass(command, &color, 1, nullptr);
+        SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        if (!vertex_bindings.empty()) {
+            SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
+                                     vertex_bindings.size());
+        }
+        const SDL_GPUBufferBinding index_binding{index_buffer, 0};
+        SDL_BindGPUIndexBuffer(pass, &index_binding,
+                               SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
+        sampler_bindings.reserve(sampled.size());
+        for (const auto texture : sampled) {
+            sampler_bindings.push_back({texture.handle, sampler_});
+        }
+        if (!sampler_bindings.empty()) {
+            SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
+                                        sampler_bindings.size());
+        }
+
+        std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
+                                              base_vertex_uniforms.end());
+        for (const auto& rect : rects) {
+            for (size_t vertex = 0; vertex < rect.size(); ++vertex) {
+                std::copy(rect[vertex].position.begin(),
+                          rect[vertex].position.end(),
+                          vertex_uniforms.begin() + vertex * 4);
+                std::copy(rect[vertex].varying.begin(),
+                          rect[vertex].varying.end(),
+                          vertex_uniforms.begin() + (4 + vertex) * 4);
+            }
+            SDL_PushGPUVertexUniformData(
+                command, 0, vertex_uniforms.data(),
+                static_cast<uint32_t>(vertex_uniforms.size() *
+                                      sizeof(uint32_t)));
+            SDL_DrawGPUIndexedPrimitives(pass, quad_indices.size(), 1, 0, 0,
+                                         0);
+        }
         SDL_EndGPURenderPass(pass);
         submit(command);
         for (auto* transfer : transfers) {

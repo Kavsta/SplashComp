@@ -41,10 +41,22 @@
   scratch memory for this one asset; the same parser then walks all 86 rows
   with valid offsets and advances past the previous fault without crashing.
   This is a confirmed decoder-buffer overlap issue, not bad table metadata or
-  missing MEM2. The running build now reaches 134+ frames, but the captured
-  image still has a corrupted font atlas and a large triangle. Next make the
-  input staging general and safe in the real generation/runtime path, then
-  continue tracing the remaining rendering corruption.
+  missing MEM2. The title scene is coherent through swap 89; the font-atlas
+  corruption and large triangle first appear at swap 90 with auto-button input
+  disabled. The suspicious draw is GX2 primitive mode `0x13` (RECTS), count
+  208, using the font atlas. Cemu's Metal path confirms that this mode consumes
+  three indices per rectangle and synthesizes the fourth corner. A targeted
+  constant-indexed shader path now expands the draw into 69 quads, and the
+  triangle-list renderer submits them as two triangles each. The run still
+  shows atlas/line corruption, so this is not yet a rendering fix; next trace
+  the generated corner ordering, shader uniform mapping, and sampled texture
+  state against Cemu. The RGBA8 `GX2CopySurface` format (`0x16`) is now accepted;
+  the latest observed run passes that call and stops later in a display list
+  at `GX2ClearColor: unsupported GX2 color clear surface` (PC `0xC0004E98`, LR
+  `0x02384C9C`). Investigate that clear-surface descriptor before another
+  visual run. WWHD Recomp documents RECT primitives as an unimplemented gap
+  because WWHD does not use them, so it has no drop-in fix for this title;
+  Cemu's Metal implementation remains the relevant reference.
 - [ ] Implement the Paper Mario HLE imports currently reported missing (82
   import slots, 81 unique symbols). Static analysis found 372 direct call
   sites. Start with coreinit allocation/thread/file APIs, then LZMA, audio,

@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -18,6 +19,7 @@
 #include <fstream>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -914,6 +916,99 @@ private:
         return triangles;
     }
 
+    static bool uses_constant_indexed_rect_shader(
+        const LatteTranslation& translated) {
+        return translated.vertex_inputs.empty() &&
+               translated.vertex_glsl.find(
+                   "R[0] = vec4(intBitsToFloat(gl_VertexIndex)") !=
+                   std::string::npos &&
+               translated.vertex_glsl.find(
+                   "c[0 + int(AR.x)].x") != std::string::npos &&
+               translated.vertex_glsl.find(
+                   "c[4 + int(AR.x)].x") != std::string::npos;
+    }
+
+    static std::optional<std::vector<WwhdGpu::RectQuad>>
+    expand_constant_rects(const std::vector<uint32_t>& indices,
+                          std::span<const uint32_t> uniforms) {
+        if (uniforms.size() < 256 * 4 || indices.size() < 3) {
+            return std::nullopt;
+        }
+        std::vector<WwhdGpu::RectQuad> rects;
+        rects.reserve(indices.size() / 3);
+        const auto read_vector = [uniforms](uint32_t index) {
+            std::array<uint32_t, 4> result{};
+            std::copy_n(uniforms.begin() + index * 4, 4, result.begin());
+            return result;
+        };
+        const auto generate = [](const auto& a, const auto& b,
+                                 const auto& c, char variant) {
+            std::array<uint32_t, 4> result{};
+            for (size_t lane = 0; lane < result.size(); ++lane) {
+                const float av = std::bit_cast<float>(a[lane]);
+                const float bv = std::bit_cast<float>(b[lane]);
+                const float cv = std::bit_cast<float>(c[lane]);
+                float value{};
+                if (variant == 'A') {
+                    value = bv - (cv - av);
+                } else if (variant == 'B') {
+                    value = cv - (bv - av);
+                } else {
+                    value = cv + (bv - av);
+                }
+                result[lane] = std::bit_cast<uint32_t>(value);
+            }
+            return result;
+        };
+        for (size_t offset = 0; offset + 2 < indices.size(); offset += 3) {
+            const auto i0 = indices[offset];
+            const auto i1 = indices[offset + 1];
+            const auto i2 = indices[offset + 2];
+            if (std::max({i0, i1, i2}) >= 252) {
+                return std::nullopt;
+            }
+            const std::array<uint32_t, 3> ids{i0, i1, i2};
+            std::array<WwhdGpu::RectVertex, 3> input{};
+            for (size_t vertex = 0; vertex < input.size(); ++vertex) {
+                input[vertex].position = read_vector(ids[vertex]);
+                input[vertex].varying = read_vector(ids[vertex] + 4);
+            }
+            const auto distance_squared = [](const auto& a, const auto& b) {
+                const float dx = std::bit_cast<float>(a.position[0]) -
+                                 std::bit_cast<float>(b.position[0]);
+                const float dy = std::bit_cast<float>(a.position[1]) -
+                                 std::bit_cast<float>(b.position[1]);
+                return dx * dx + dy * dy;
+            };
+            const float d01 = distance_squared(input[0], input[1]);
+            const float d02 = distance_squared(input[0], input[2]);
+            const float d12 = distance_squared(input[1], input[2]);
+
+            WwhdGpu::RectQuad rect{};
+            if (d01 > d02 && d01 > d12) {
+                rect = {input[2], input[1], input[0],
+                        {generate(input[0].position, input[1].position,
+                                  input[2].position, 'A'),
+                         generate(input[0].varying, input[1].varying,
+                                  input[2].varying, 'A')}};
+            } else if (d02 > d01 && d02 > d12) {
+                rect = {input[1], input[2], input[0],
+                        {generate(input[0].position, input[1].position,
+                                  input[2].position, 'B'),
+                         generate(input[0].varying, input[1].varying,
+                                  input[2].varying, 'B')}};
+            } else {
+                rect = {input[0], input[1], input[2],
+                        {generate(input[0].position, input[1].position,
+                                  input[2].position, 'C'),
+                         generate(input[0].varying, input[1].varying,
+                                  input[2].varying, 'C')}};
+            }
+            rects.push_back(rect);
+        }
+        return rects;
+    }
+
     WwhdGpu::Texture& gpu_target(uint32_t descriptor,
                                  SDL_Texture* software_target) {
         const auto value = surface(descriptor);
@@ -1390,6 +1485,105 @@ private:
             }
             return false;
         }
+        if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr &&
+            state.draw_count >= 265 && state.draw_count <= 270) {
+            std::fprintf(stderr,
+                         "GPU-DIAG draw#%llu indexed=%u mode=%u count=%u "
+                         "index_type=%u index_addr=%08X offset=%u "
+                         "vs_regs=%zu vs_uniforms=%zu vs_blocks:",
+                         static_cast<unsigned long long>(state.draw_count),
+                         state.last_draw.indexed, state.last_draw.mode,
+                         state.last_draw.count, state.last_draw.index_type,
+                         state.last_draw.indices, state.last_draw.offset,
+                         state.vertex_uniform_registers.size(),
+                         vertex_uniforms.size());
+            for (size_t block = 0;
+                 block < state.vertex_uniform_blocks.size(); ++block) {
+                const auto& value = state.vertex_uniform_blocks[block];
+                if (value.valid) {
+                    std::fprintf(stderr, " [%zu]=%08X+%u", block,
+                                 value.address, value.size);
+                }
+            }
+            std::fputc('\n', stderr);
+            std::fprintf(stderr, "GPU-DIAG-INDICES draw#%llu",
+                         static_cast<unsigned long long>(state.draw_count));
+            for (const uint32_t index : source_indices) {
+                std::fprintf(stderr, " %u", index);
+            }
+            std::fputc('\n', stderr);
+            for (size_t vector = 0; vector < 16 &&
+                                    vector * 4 + 3 < vertex_uniforms.size();
+                 ++vector) {
+                std::fprintf(stderr, "GPU-DIAG-VS-C draw#%llu c[%zu]=",
+                             static_cast<unsigned long long>(state.draw_count),
+                             vector);
+                for (size_t component = 0; component < 4; ++component) {
+                    std::fprintf(stderr, "%s%.8g", component ? "," : "",
+                                 as_float(vertex_uniforms[vector * 4 +
+                                                         component]));
+                }
+                std::fputc('\n', stderr);
+            }
+            for (size_t buffer = 0;
+                 buffer < state.attribute_buffers.size(); ++buffer) {
+                const auto& attribute = state.attribute_buffers[buffer];
+                if (!attribute.valid) {
+                    continue;
+                }
+                std::fprintf(stderr,
+                             "GPU-DIAG-ATTR draw#%llu buffer=%zu addr=%08X "
+                             "size=%u stride=%u first=",
+                             static_cast<unsigned long long>(state.draw_count),
+                             buffer, attribute.address, attribute.size,
+                             attribute.stride);
+                const uint32_t words = std::min<uint32_t>(
+                    8, attribute.stride / sizeof(uint32_t));
+                for (uint32_t vertex = 0; vertex < 3; ++vertex) {
+                    if (vertex * attribute.stride >= attribute.size) {
+                        break;
+                    }
+                    std::fprintf(stderr, " {v%u", vertex);
+                    for (uint32_t word = 0; word < words; ++word) {
+                        std::fprintf(stderr, " %08X",
+                                     image_.memory.read32(
+                                         attribute.address +
+                                             vertex * attribute.stride +
+                                             word * sizeof(uint32_t),
+                                         0));
+                    }
+                    std::fputc('}', stderr);
+                }
+                std::fputc('\n', stderr);
+            }
+            for (const uint32_t slot : translated.ps_sampler_slots) {
+                if (slot >= state.pixel_texture_addresses.size()) {
+                    continue;
+                }
+                const uint32_t descriptor =
+                    state.pixel_texture_addresses[slot];
+                const auto texture = surface(descriptor);
+                std::fprintf(
+                    stderr,
+                    "GPU-DIAG-TEX draw#%llu slot=%u descriptor=%08X "
+                    "image=%08X %ux%u fmt=%08X pitch=%u size=%08X "
+                    "mode=%u swizzle=%08X component=%08X\n",
+                    static_cast<unsigned long long>(state.draw_count), slot,
+                    descriptor, texture.image, texture.width, texture.height,
+                    texture.format, texture.pitch, texture.image_size,
+                    texture.mode, texture.swizzle, texture.component_map);
+            }
+            std::fprintf(stderr, "GPU-DIAG-VIEW draw#%llu viewport=",
+                         static_cast<unsigned long long>(state.draw_count));
+            for (const uint32_t value : state.viewport.args) {
+                std::fprintf(stderr, " %08X", value);
+            }
+            std::fprintf(stderr, " scissor=");
+            for (const uint32_t value : state.scissor.args) {
+                std::fprintf(stderr, " %08X", value);
+            }
+            std::fputc('\n', stderr);
+        }
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
         if (const auto clear = pending_clears_.find(software_target);
@@ -1439,12 +1633,30 @@ private:
             }
             std::fputc('\n', stderr);
         }
-        gpu_->draw(
-            {state.vertex_shader_address, state.pixel_shader_address,
-             state.fetch_shader_address},
-            translated, output, streams, indices,
-            vertex_uniforms, pixel_uniforms,
-            sampled);
+        const auto pipeline_key =
+            std::tuple{state.vertex_shader_address,
+                       state.pixel_shader_address,
+                       state.fetch_shader_address};
+        if (state.last_draw.mode == 0x13 &&
+            uses_constant_indexed_rect_shader(translated)) {
+            const auto rects = expand_constant_rects(source_indices,
+                                                     vertex_uniforms);
+            if (!rects.has_value()) {
+                return false;
+            }
+            if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "GPU-RECT-EXPAND draw#%llu input=%zu rects=%zu "
+                             "shader=constant-indexed\n",
+                             static_cast<unsigned long long>(state.draw_count),
+                             source_indices.size(), rects->size());
+            }
+            gpu_->draw_rects(pipeline_key, translated, output, streams, *rects,
+                             vertex_uniforms, pixel_uniforms, sampled);
+        } else {
+            gpu_->draw(pipeline_key, translated, output, streams, indices,
+                       vertex_uniforms, pixel_uniforms, sampled);
+        }
         if ((std::getenv("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
              std::getenv("NWIIU_RENDER_TRACE") != nullptr) &&
             state.draw_count <= 40) {
@@ -2095,6 +2307,21 @@ private:
                                      0x0C);
         if (state.vertex_shader_address != 0) {
             dump_range("vs_regs.bin", state.vertex_shader_address, 0xD0);
+            char object_name[64];
+            std::snprintf(object_name, sizeof(object_name),
+                          "vs_object_%08X.bin", state.vertex_shader_address);
+            dump_range(object_name, state.vertex_shader_address, 0x128);
+            const uint32_t attrib_count =
+                memory.read32(state.vertex_shader_address + 0x104, 0);
+            const uint32_t attrib_vars =
+                memory.read32(state.vertex_shader_address + 0x108, 0);
+            if (attrib_count > 0 && attrib_count <= 32 && attrib_vars != 0) {
+                char attrib_name[64];
+                std::snprintf(attrib_name, sizeof(attrib_name),
+                              "vs_attribs_%08X_%u.bin", attrib_vars,
+                              attrib_count);
+                dump_range(attrib_name, attrib_vars, attrib_count * 16);
+            }
         }
         if (state.pixel_shader_address != 0) {
             dump_range("ps_regs.bin", state.pixel_shader_address, 0xA4);
