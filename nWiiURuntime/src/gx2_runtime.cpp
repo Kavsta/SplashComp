@@ -1478,6 +1478,11 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
                          command_size, cpu.pc, MemoryAccess::write);
     }
 
+    if (std::getenv("NWIIU_DL_NAMES") != nullptr) {
+        std::fprintf(stderr, "DLREC %s r3=%08X r4=%08X r5=%08X lr=%08X\n",
+                     display_list_handler_names_[command - 1].c_str(),
+                     cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.lr);
+    }
     RecordedDisplayListCommand recorded;
     recorded.command = command;
     for (uint32_t index = 0; index < 8; ++index) {
@@ -1873,11 +1878,28 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2PatchDisplayList",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t display_list = cpu.gpr[3];
             const uint32_t patch_type = cpu.gpr[4];
             const uint32_t patch_offset = cpu.gpr[5];
             const uint32_t shader = cpu.gpr[6];
+            if (std::getenv("NWIIU_DL_NAMES") != nullptr) {
+                const auto rec = recorded_display_lists_.find(display_list);
+                std::fprintf(stderr,
+                             "PATCHDL dl=%08X type=%u off=%u shader=%08X rec=%d ncmd=%zu lr=%08X",
+                             display_list, patch_type, patch_offset, shader,
+                             rec != recorded_display_lists_.end(),
+                             rec == recorded_display_lists_.end() ? size_t{0} : rec->second.commands.size(),
+                             cpu.lr);
+                if (rec != recorded_display_lists_.end()) {
+                    const size_t idx = patch_offset / 4;
+                    if (idx < rec->second.commands.size()) {
+                        std::fprintf(stderr, " cmd[off/4]=%s",
+                            display_list_handler_names_[rec->second.commands[idx].command - 1].c_str());
+                    }
+                }
+                std::fputc('\n', stderr);
+            }
             if ((patch_offset & 3u) != 0) {
                 throw GuestFault("unaligned GX2 display-list patch offset",
                                  patch_offset, 4, cpu.pc,
@@ -1926,6 +1948,17 @@ runtime.register_handler(
             memory.validate_range(target, 4, cpu.pc, MemoryAccess::write);
             const uint32_t program =
                 memory.read32(shader + program_address_offset, cpu.pc);
+            if (std::getenv("NWIIU_DL_NAMES") != nullptr) {
+                std::fprintf(stderr, "PATCHDL-DUMP type=%u prog=%08X obj:", patch_type, program);
+                for (uint32_t o = 0; o < shader_size; o += 4) {
+                    std::fprintf(stderr, " %X:%08X", o, memory.read32(shader + o, cpu.pc));
+                }
+                std::fprintf(stderr, "\n  dl before:");
+                for (uint32_t o = 0; o < 0x30; o += 4) {
+                    std::fprintf(stderr, " %08X", memory.read32(display_list + o, cpu.pc));
+                }
+                std::fputc('\n', stderr);
+            }
             memory.write32(target, program >> 8, cpu.pc);
             return HleAction::return_to_lr;
         });
@@ -2005,6 +2038,9 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2GetCurrentDisplayList",
         [this](CPUContext& cpu, GuestMemory&) {
+            if (std::getenv("NWIIU_DL_NAMES") != nullptr) {
+                std::fprintf(stderr, "DLGETCUR lr=%08X\n", cpu.lr);
+            }
             auto& display_list = current_display_list();
             if (!display_list.active) {
                 cpu.gpr[3] = 0;
@@ -2130,6 +2166,7 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], 0x134, cpu.pc,
                                    MemoryAccess::read);
             state_.vertex_shader_address = cpu.gpr[3];
+            if (std::getenv("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET VS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -2138,6 +2175,7 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], 0xE8, cpu.pc,
                                    MemoryAccess::read);
             state_.pixel_shader_address = cpu.gpr[3];
+            if (std::getenv("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET PS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -2146,6 +2184,7 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], 0x20, cpu.pc,
                                    MemoryAccess::read);
             state_.fetch_shader_address = cpu.gpr[3];
+            if (std::getenv("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET FS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
