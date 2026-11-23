@@ -134,12 +134,12 @@ int main() {
     };
 
     test::require(check_relocation_type(251) ==
-                      nwiiu::analyzer::kRppcRel16Hi,
-                  "REL16_HI relocation parsed");
+                      nwiiu::analyzer::kRppcRel16Ha,
+                  "REL16_HA relocation parsed (Cemu R_PPC_REL16_HA = 251)");
 
     test::require(check_relocation_type(252) ==
-                      nwiiu::analyzer::kRppcRel16Ha,
-                  "REL16_HA relocation parsed");
+                      nwiiu::analyzer::kRppcRel16Hi,
+                  "REL16_HI relocation parsed (Cemu R_PPC_REL16_HI = 252)");
 
     test::require(check_relocation_type(253) ==
                       nwiiu::analyzer::kRppcRel16Lo,

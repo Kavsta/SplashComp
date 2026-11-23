@@ -1,6 +1,11 @@
 #pragma once
 
+#include "runtime/env_cache.h"
+
 #include <array>
+#include <atomic>
+#include <memory>
+#include <mutex>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -146,6 +151,11 @@ public:
     uint32_t fetch32(uint32_t address) const;
     void patch16(uint32_t address, uint16_t value);
     void patch32(uint32_t address, uint32_t value);
+    // Atomic stwcx.: stores `desired` only if the aligned word still holds
+    // `expected` (both guest/big-endian values). Lock-free on the host page,
+    // so it is correct when guest threads run on several host threads.
+    bool compare_exchange32(uint32_t address, uint32_t expected,
+                            uint32_t desired, uint32_t pc);
 
 private:
     static constexpr uint32_t kPageSize = 0x1000;
@@ -153,7 +163,10 @@ private:
     static void trace_sync_write(uint32_t address, uint32_t width,
                                  uint64_t value, uint32_t pc) {
         static const bool enabled =
-            std::getenv("NWIIU_CS_SYNC_TRACE") != nullptr;
+            NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
+        if (!enabled) {
+            return;
+        }
         static uint32_t count = 0;
         const bool watched =
             (address >= 0x4DEA63E8u && address < 0x4DEA6490u) ||
@@ -178,6 +191,8 @@ private:
 
     void check(uint32_t address, uint32_t width, uint32_t pc,
                MemoryAccess access, bool check_permissions = true) const;
+    void check_mapping(uint32_t address, uint32_t width, uint32_t pc,
+                       MemoryAccess access, bool check_permissions) const;
     const uint8_t* page(uint32_t address) const;
     uint8_t* page(uint32_t address);
 
@@ -198,6 +213,25 @@ private:
     GuestMemoryCallbacks callbacks_{};
     const uint8_t* flat_base_{};
     std::vector<Mapping> mappings_;
-    std::unordered_map<uint32_t, Page> pages_;
+    // Lazily materialised 4 KiB pages, indexed by page number. A flat table
+    // of atomic pointers (8 MiB) replaces the old hash map: lookups are one
+    // load, and pages can be created concurrently from several host threads
+    // (install by CAS) without a lock on the read path.
+    std::unique_ptr<std::atomic<uint8_t*>[]> page_table_{
+        new std::atomic<uint8_t*>[uint64_t{1} << 20]()};
+    // one permission byte per 4 KiB page (bit0 R, bit1 W, bit2 X;
+    // 0x80 = page only partly covered by a mapping, use the slow check).
+    // Lets check() accept the common access without the mapping search.
+    std::unique_ptr<uint8_t[]> page_perm_{new uint8_t[uint64_t{1} << 20]()};
+    std::atomic<uint64_t> resident_pages_{};
+    // Serialises map(); readers of mappings_ stay lock-free because the
+    // vector's capacity is reserved up front and never reallocates.
+    mutable std::mutex map_mutex_;
+public:
+    ~GuestMemory();
+    GuestMemory(const GuestMemory&) = delete;
+    GuestMemory& operator=(const GuestMemory&) = delete;
+    GuestMemory(GuestMemory&& other) noexcept;
+    GuestMemory& operator=(GuestMemory&& other) noexcept;
 };
 }

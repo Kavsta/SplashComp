@@ -1,4 +1,5 @@
 #include "runtime/native_hooks.h"
+#include "runtime/env_cache.h"
 
 #include <algorithm>
 #include <array>
@@ -15,7 +16,7 @@ namespace {
 // would overrun the remaining output budget the guest exits without copying it;
 // so do we.
 void yaz0_decode(CPUContext& cpu, GuestMemory& memory) {
-    if (std::getenv("NWIIU_YAZ0_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_YAZ0_TRACE") != nullptr) {
         std::fprintf(stderr, "YAZ0-HLE dst=%08X src=%08X\n", cpu.gpr[3],
                      cpu.gpr[4]);
     }

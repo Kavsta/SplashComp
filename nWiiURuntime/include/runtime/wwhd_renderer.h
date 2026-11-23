@@ -1,17 +1,26 @@
 #pragma once
 
+#include "runtime/env_cache.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/latte_shader.h"
 #include "runtime/wwhd_gpu.h"
+#include "runtime/async_render.h"
 
 #include <SDL3/SDL.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <exception>
+#include <mutex>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,13 +45,13 @@ public:
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
-        window_ = SDL_CreateWindow("The Wind Waker HD", 1280, 720,
+        window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
                                    SDL_WINDOW_RESIZABLE);
         if (window_ == nullptr) {
             SDL_Quit();
             fail("SDL_CreateWindow");
         }
-        const char* renderer_driver = std::getenv("NWIIU_RENDER_DRIVER");
+        const char* renderer_driver = NWII_CACHED_GETENV("NWIIU_RENDER_DRIVER");
         if (renderer_driver == nullptr) {
 #if defined(__APPLE__)
             renderer_driver = "metal";
@@ -76,9 +85,30 @@ public:
         gpu_ = std::make_unique<WwhdGpu>();
         cafe_.set_vpad_buttons(0);
         gx2_.attach_event_callback(this, render_event);
+        // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
+        // a command ring on the guest thread; this (SDL main) thread renders.
+        if (const char* async = NWII_CACHED_GETENV("NWIIU_ASYNC_RENDER");
+            async != nullptr && async[0] == '1') {
+            async_ = true;
+            if (const char* frames = NWII_CACHED_GETENV("NWIIU_ASYNC_FRAMES")) {
+                async_frames_ = std::max<uint32_t>(
+                    1, static_cast<uint32_t>(std::strtoul(frames, nullptr, 10)));
+            }
+            gx2_.set_async_render(
+                [this](int timeout_us) { async_service(timeout_us); },
+                [this] { async_wake(); });
+            std::fprintf(stderr,
+                         "ASYNC-RENDER on: ring, <= %u frames in flight\n",
+                         async_frames_);
+        }
     }
 
     ~WwhdRenderer() {
+        if (async_) {
+            gx2_.set_async_render({}, {});
+            std::lock_guard lock(async_mutex_);
+            async_queue_.clear();
+        }
         gx2_.attach_event_callback(nullptr, nullptr);
         for (const auto& [address, target] : targets_) {
             (void)address;
@@ -132,18 +162,18 @@ public:
         if (key[SDL_SCANCODE_RETURN] || key[SDL_SCANCODE_SPACE]) {
             buttons |= 1u << 15;
         }
-        const char* auto_a_duration = std::getenv("NWIIU_AUTO_A_MS");
+        const char* auto_a_duration = NWII_CACHED_GETENV("NWIIU_AUTO_A_MS");
         const uint64_t auto_a_limit =
             auto_a_duration == nullptr
                 ? 5000u
                 : static_cast<uint64_t>(
                       std::strtoull(auto_a_duration, nullptr, 10));
-        if (std::getenv("NWIIU_AUTO_A") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_AUTO_A") != nullptr &&
             SDL_GetTicks() < auto_a_limit &&
             (SDL_GetTicks() / 500) % 2 == 0) {
             buttons |= 1u << 15;
         }
-        if (std::getenv("NWIIU_AUTO_START") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_AUTO_START") != nullptr &&
             (SDL_GetTicks() / 500) % 2 == 0) {
             buttons |= 1u << 3;
         }
@@ -182,7 +212,7 @@ private:
     }
 
     Surface surface(uint32_t descriptor) const {
-        auto& memory = image_.memory;
+        auto& memory = mem_;
         return {
             memory.read32(descriptor + 0x04, 0),
             memory.read32(descriptor + 0x08, 0),
@@ -275,7 +305,7 @@ private:
                 std::array<uint8_t, 8> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        image_.memory.read8(surface.image + offset + i, 0);
+                        mem_.read8(surface.image + offset + i, 0);
                 }
                 const uint16_t c0 =
                     static_cast<uint16_t>(block[0] | (block[1] << 8));
@@ -340,7 +370,7 @@ private:
                 std::array<uint8_t, 16> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        image_.memory.read8(surface.image + offset + i, 0);
+                        mem_.read8(surface.image + offset + i, 0);
                 }
 
                 std::array<uint8_t, 8> alpha{block[0], block[1]};
@@ -419,7 +449,7 @@ private:
                 std::array<uint8_t, 8> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        image_.memory.read8(surface.image + offset + i, 0);
+                        mem_.read8(surface.image + offset + i, 0);
                 }
                 std::array<uint8_t, 8> values{block[0], block[1]};
                 if (block[0] > block[1]) {
@@ -473,7 +503,7 @@ private:
                 std::array<uint8_t, 16> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        image_.memory.read8(surface.image + offset + i, 0);
+                        mem_.read8(surface.image + offset + i, 0);
                 }
                 const auto channel = [&block](uint32_t base) {
                     std::array<uint8_t, 8> values{
@@ -535,18 +565,18 @@ private:
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
                 const uint8_t c0 =
-                    image_.memory.read8(surface.image + source, 0);
+                    mem_.read8(surface.image + source, 0);
                 const uint8_t c1 =
-                    image_.memory.read8(surface.image + source + 1, 0);
+                    mem_.read8(surface.image + source + 1, 0);
                 const uint8_t c2 =
-                    image_.memory.read8(surface.image + source + 2, 0);
+                    mem_.read8(surface.image + source + 2, 0);
                 pixels[destination] =
                     (surface.format & 0x3Fu) == 0x19 ? c2 : c0;
                 pixels[destination + 1] = c1;
                 pixels[destination + 2] =
                     (surface.format & 0x3Fu) == 0x19 ? c0 : c2;
                 pixels[destination + 3] =
-                    image_.memory.read8(surface.image + source + 3, 0);
+                    mem_.read8(surface.image + source + 3, 0);
             }
         }
     }
@@ -563,9 +593,9 @@ private:
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
                 pixels[destination + 0] =
-                    image_.memory.read8(surface.image + source, 0);
+                    mem_.read8(surface.image + source, 0);
                 pixels[destination + 1] =
-                    image_.memory.read8(surface.image + source + 1, 0);
+                    mem_.read8(surface.image + source + 1, 0);
                 pixels[destination + 2] = 0;
                 pixels[destination + 3] = 255;
             }
@@ -584,7 +614,7 @@ private:
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
                 pixels[destination + 0] =
-                    image_.memory.read8(surface.image + source, 0);
+                    mem_.read8(surface.image + source, 0);
                 pixels[destination + 1] = 0;
                 pixels[destination + 2] = 0;
                 pixels[destination + 3] = 255;
@@ -603,7 +633,7 @@ private:
                         "R32 float pixel exceeds GX2 surface");
                 }
                 const float sample = std::bit_cast<float>(
-                    image_.memory.read32(surface.image + source, 0));
+                    mem_.read32(surface.image + source, 0));
                 const uint8_t value = static_cast<uint8_t>(
                     std::clamp(sample, 0.0f, 1.0f) * 255.0f);
                 const size_t destination =
@@ -686,10 +716,10 @@ private:
         }
         apply_component_map(value.component_map, pixels);
         if (value.image == 0x1EB65000 &&
-            std::getenv("NWIIU_SHADER_DUMP") != nullptr &&
+            NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr &&
             dumped_.insert("splash-texture").second) {
             std::ofstream out(
-                std::filesystem::path(std::getenv("NWIIU_SHADER_DUMP")) /
+                std::filesystem::path(NWII_CACHED_GETENV("NWIIU_SHADER_DUMP")) /
                     "splash.ppm",
                 std::ios::binary);
             out << "P6\n" << value.width << ' ' << value.height << "\n255\n";
@@ -697,7 +727,7 @@ private:
                 out.write(reinterpret_cast<const char*>(pixels.data() + i), 3);
             }
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
             uint64_t sum_rgb = 0;
             uint64_t sum_a = 0;
             for (size_t i = 0; i < pixels.size(); i += 4) {
@@ -727,11 +757,17 @@ private:
             fail("SDL GX2 texture upload");
         }
         textures_.emplace(key, texture);
+        if (async_) {
+            // this key is re-decoded after a GX2Invalidate, so the
+            // guest must copy its image again (see async_record).
+            std::lock_guard lock(async_mutex_);
+            async_software_keys_.insert(key);
+        }
         return texture;
     }
 
     void trace_shader(const Gx2State& state) {
-        if (std::getenv("NWIIU_SHADER_TRACE") == nullptr ||
+        if (NWII_CACHED_GETENV("NWIIU_SHADER_TRACE") == nullptr ||
             state.vertex_shader_address == 0 ||
             state.pixel_shader_address == 0 ||
             state.fetch_shader_address == 0) {
@@ -746,18 +782,18 @@ private:
         const auto words = [this](uint32_t address, uint32_t count) {
             std::vector<uint32_t> values(count);
             for (uint32_t i = 0; i < count; ++i) {
-                values[i] = image_.memory.read32(address + i * 4, 0);
+                values[i] = mem_.read32(address + i * 4, 0);
             }
             return values;
         };
         const auto bytes = [this](uint32_t descriptor, uint32_t size_offset,
                                   uint32_t data_offset) {
             const uint32_t size =
-                image_.memory.read32(descriptor + size_offset, 0);
+                mem_.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                image_.memory.read32(descriptor + data_offset, 0);
+                mem_.read32(descriptor + data_offset, 0);
             std::vector<uint8_t> values(size);
-            image_.memory.read_bytes(data, values, 0);
+            mem_.read_bytes(data, values, 0);
             return values;
         };
         try {
@@ -771,7 +807,7 @@ private:
                 bytes(state.fetch_shader_address, 0x08, 0x0C);
             const auto translated = translate_latte(
                 {vs_regs, vs, ps_regs, ps, fs});
-            if (const char* dir = std::getenv("NWIIU_SHADER_DUMP");
+            if (const char* dir = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP");
                 dir != nullptr) {
                 std::filesystem::create_directories(dir);
                 const auto stem =
@@ -817,10 +853,16 @@ private:
                              translated.fragment_glsl.c_str());
             }
         } catch (const std::exception& error) {
-            std::fprintf(stderr, "SHADER-FAIL vs=%08X ps=%08X fs=%08X %s\n",
+            std::fprintf(stderr, "SHADER-FAIL vs=%08X ps=%08X fs=%08X %s [vs_size=%X vs_ptr=%08X ps_size=%X ps_ptr=%08X fs_size=%X fs_ptr=%08X]\n",
                          state.vertex_shader_address,
                          state.pixel_shader_address,
-                         state.fetch_shader_address, error.what());
+                         state.fetch_shader_address, error.what(),
+                         mem_.read32(state.vertex_shader_address + 0xD0, 0),
+                         mem_.read32(state.vertex_shader_address + 0xD4, 0),
+                         mem_.read32(state.pixel_shader_address + 0xA4, 0),
+                         mem_.read32(state.pixel_shader_address + 0xA8, 0),
+                         mem_.read32(state.fetch_shader_address + 8, 0),
+                         mem_.read32(state.fetch_shader_address + 0xC, 0));
         }
     }
 
@@ -865,17 +907,17 @@ private:
         for (uint32_t index = 0; index < draw.count; ++index) {
             const uint32_t address = draw.indices + index * size;
             if (draw.index_type == 0) {
-                indices[index] = image_.memory.read8(address, 0) |
-                                 (image_.memory.read8(address + 1, 0) << 8);
+                indices[index] = mem_.read8(address, 0) |
+                                 (mem_.read8(address + 1, 0) << 8);
             } else if (draw.index_type == 4) {
-                indices[index] = image_.memory.read16(address, 0);
+                indices[index] = mem_.read16(address, 0);
             } else if (draw.index_type == 1) {
-                indices[index] = image_.memory.read8(address, 0) |
-                                 (image_.memory.read8(address + 1, 0) << 8) |
-                                 (image_.memory.read8(address + 2, 0) << 16) |
-                                 (image_.memory.read8(address + 3, 0) << 24);
+                indices[index] = mem_.read8(address, 0) |
+                                 (mem_.read8(address + 1, 0) << 8) |
+                                 (mem_.read8(address + 2, 0) << 16) |
+                                 (mem_.read8(address + 3, 0) << 24);
             } else {
-                indices[index] = image_.memory.read32(address, 0);
+                indices[index] = mem_.read32(address, 0);
             }
             indices[index] += draw.offset;
         }
@@ -1083,7 +1125,7 @@ private:
             // ponytail: CPU snapshot avoids render-target sampling hazards;
             // replace with a GPU copy when this path is performance-critical.
             const auto pixels = gpu_->download(target->second);
-            if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SOURCE target image=%08X first=%u,%u,%u,%u\n",
                              value.image, pixels[0], pixels[1], pixels[2],
@@ -1118,7 +1160,7 @@ private:
                 gpu_->upload(snapshot->second, pixels);
                 return snapshot->second;
             }
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SOURCE-ALIAS image=%08X view=%ux%u backing=%ux%u\n",
                              value.image, value.width, value.height,
@@ -1132,7 +1174,7 @@ private:
                                               pixels))
                 .first->second;
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
             static uint32_t miss_logs = 0;
             if (miss_logs++ < 12) {
                 std::fprintf(stderr,
@@ -1161,14 +1203,14 @@ private:
         const auto key = texture_key(value);
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
-            if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
                              value.image);
             }
             return found->second;
         }
         auto pixels = decoded_pixels(value);
-        if (std::getenv("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
             value.image == 0x1EB65000) {
             for (size_t offset = 0; offset < pixels.size(); offset += 4) {
                 pixels[offset] = 255;
@@ -1177,7 +1219,7 @@ private:
                 pixels[offset + 3] = 255;
             }
         }
-        if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "GPU-SOURCE static image=%08X first=%u,%u,%u,%u\n",
                          value.image, pixels[0], pixels[1], pixels[2],
@@ -1191,10 +1233,26 @@ private:
     std::vector<uint32_t> gpu_uniforms(
         std::span<const uint32_t> registers,
         std::span<const Gx2UniformBlockState> blocks,
-        std::span<const LatteUniformBlockRef> refs) {
+        std::span<const LatteUniformBlockRef> refs,
+        std::span<const uint32_t> fetch_blocks = {}) {
         std::vector<uint32_t> values(registers.begin(), registers.end());
+        const auto append_fetch_blocks = [&] {
+            for (const uint32_t block : fetch_blocks) {
+                const size_t first = values.size();
+                values.resize(first + kLatteFetchBlockVectors * 4);
+                if (block < blocks.size() && blocks[block].valid) {
+                    const uint32_t words = std::min<uint32_t>(
+                        blocks[block].size / 4, kLatteFetchBlockVectors * 4);
+                    for (uint32_t i = 0; i < words; ++i) {
+                        values[first + i] = SDL_Swap32(mem_.read32(
+                            blocks[block].address + i * 4, 0));
+                    }
+                }
+            }
+        };
         if (refs.empty()) {
             values.resize(values.size() + 4);
+            append_fetch_blocks();
             return values;
         }
         values.reserve(values.size() + refs.size() * 4);
@@ -1208,9 +1266,10 @@ private:
                 blocks[ref.block].address + ref.vector * 16;
             for (uint32_t component = 0; component < 4; ++component) {
                 values.push_back(SDL_Swap32(
-                    image_.memory.read32(address + component * 4, 0)));
+                    mem_.read32(address + component * 4, 0)));
             }
         }
+        append_fetch_blocks();
         return values;
     }
 
@@ -1219,18 +1278,18 @@ private:
         const auto words = [this](uint32_t address, uint32_t count) {
             std::vector<uint32_t> values(count);
             for (uint32_t i = 0; i < count; ++i) {
-                values[i] = image_.memory.read32(address + i * 4, 0);
+                values[i] = mem_.read32(address + i * 4, 0);
             }
             return values;
         };
         const auto bytes = [this](uint32_t descriptor, uint32_t size_offset,
                                   uint32_t data_offset) {
             const uint32_t size =
-                image_.memory.read32(descriptor + size_offset, 0);
+                mem_.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                image_.memory.read32(descriptor + data_offset, 0);
+                mem_.read32(descriptor + data_offset, 0);
             std::vector<uint8_t> values(size);
-            image_.memory.read_bytes(data, values, 0);
+            mem_.read_bytes(data, values, 0);
             return values;
         };
         const auto vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
@@ -1241,17 +1300,45 @@ private:
         return translate_latte({vs_regs, vs, ps_regs, ps, fs});
     }
 
+    // shader objects are re-loaded at recycled guest addresses
+    // (Color Splash text/effect shaders), so the translation and pipeline
+    // caches must be keyed by program content, not only by address.
+    uint64_t shader_content_hash(const Gx2State& state) {
+        uint64_t h = 1469598103934665603ull;
+        const auto mix = [&h](uint32_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        const auto program = [&](uint32_t descriptor, uint32_t size_offset,
+                                 uint32_t data_offset, uint32_t regs_bytes) {
+            for (uint32_t i = 0; i < regs_bytes / 4; ++i) {
+                mix(mem_.read32(descriptor + i * 4, 0));
+            }
+            const uint32_t size =
+                mem_.read32(descriptor + size_offset, 0);
+            const uint32_t data =
+                mem_.read32(descriptor + data_offset, 0);
+            mix(size);
+            for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
+                mix(mem_.read32(data + i, 0));
+            }
+        };
+        program(state.vertex_shader_address, 0xD0, 0xD4, 0xD0);
+        program(state.pixel_shader_address, 0xA4, 0xA8, 0xA4);
+        program(state.fetch_shader_address, 0x08, 0x0C, 0);
+        return h;
+    }
+
     const LatteTranslation& cached_shader(const Gx2State& state) {
+        const uint64_t content = shader_content_hash(state);
+        current_shader_hash_ = content;
         const auto key = std::tuple{
             state.vertex_shader_address, state.pixel_shader_address,
-            state.fetch_shader_address};
+            state.fetch_shader_address, content};
         if (const auto found = shader_translations_.find(key);
             found != shader_translations_.end()) {
             return found->second;
         }
-        // The GPU pipeline cache uses the same guest shader-address key. Keep
-        // its GLSL-to-SPIR-V inputs cached too, instead of recompiling on each
-        // repeated draw of a shader already translated in this session.
         if (shader_translations_.size() >= 512) {
             uncached_shader_ = translate_shader(state);
             return uncached_shader_;
@@ -1284,7 +1371,7 @@ private:
             state.fetch_shader_address == 0) {
             return false;
         }
-        if (const char* skip = std::getenv("NWIIU_GPU_SKIP_SHADER");
+        if (const char* skip = NWII_CACHED_GETENV("NWIIU_GPU_SKIP_SHADER");
             skip != nullptr) {
             const uint32_t address =
                 static_cast<uint32_t>(std::strtoul(skip, nullptr, 16));
@@ -1297,27 +1384,27 @@ private:
         try {
             translated_ptr = &cached_shader(state);
         } catch (const std::exception& error) {
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 state.draw_count <= 40) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
                              static_cast<unsigned long long>(state.draw_count),
                              error.what());
                 const uint32_t address = state.vertex_shader_address;
-                const uint32_t size = image_.memory.read32(address + 0xD0, 0);
-                const uint32_t data = image_.memory.read32(address + 0xD4, 0);
+                const uint32_t size = mem_.read32(address + 0xD0, 0);
+                const uint32_t data = mem_.read32(address + 0xD4, 0);
                 std::fprintf(stderr,
                              "GPU-VS-DATA shader=%08X size=%08X data=%08X bytes=",
                              address, size, data);
                 for (uint32_t i = 0; i < 16 && i < size; ++i) {
                     std::fprintf(stderr, "%02X",
-                                 image_.memory.read8(data + i, 0));
+                                 mem_.read8(data + i, 0));
                 }
                 std::fputc('\n', stderr);
                 static bool shader_dumped = false;
                 if (!shader_dumped) {
                     shader_dumped = true;
                     std::vector<uint8_t> bytes(size);
-                    image_.memory.read_bytes(data, bytes, 0);
+                    mem_.read_bytes(data, bytes, 0);
                     std::ofstream dump("/tmp/colorsplash-vs.bin",
                                        std::ios::binary);
                     dump.write(reinterpret_cast<const char*>(bytes.data()),
@@ -1327,7 +1414,7 @@ private:
             return false;
         }
         const LatteTranslation& translated = *translated_ptr;
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(
                 stderr,
@@ -1349,18 +1436,77 @@ private:
             if (!source.valid || source.stride == 0) {
                 return false;
             }
+            const bool narrow = input.data_format == 32 ||
+                                input.data_format == 16 ||
+                                input.data_format == 26 ||
+                                input.data_format == 7;
+            const uint32_t narrow_n =
+                (input.data_format == 16 || input.data_format == 7) ? 2u : 4u;
             const auto [format, components] =
-                gpu_vertex_format(input.data_format);
+                narrow ? std::pair{SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 4u}
+                       : gpu_vertex_format(input.data_format);
             const uint32_t vertices = source.size / source.stride;
             WwhdGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
             stream.data.resize(static_cast<size_t>(vertices) *
                                stream.pitch);
+            if (narrow) {
+                // 16_16_16_16_FLOAT (32) and 8_8_8_8 (26) attributes,
+                // expanded to float4 on the CPU.
+                const auto half_to_float = [](uint16_t h) {
+                    const uint32_t sign = (h >> 15) & 1u;
+                    uint32_t exponent = (h >> 10) & 0x1Fu;
+                    uint32_t mantissa = h & 0x3FFu;
+                    float value;
+                    if (exponent == 0) {
+                        value = std::ldexp(static_cast<float>(mantissa),
+                                           -24);
+                    } else if (exponent == 31) {
+                        value = mantissa ? std::numeric_limits<float>::quiet_NaN()
+                                         : std::numeric_limits<float>::infinity();
+                    } else {
+                        value = std::ldexp(
+                            static_cast<float>(mantissa | 0x400u),
+                            static_cast<int>(exponent) - 25);
+                    }
+                    return sign ? -value : value;
+                };
+                for (uint32_t vertex = 0; vertex < vertices; ++vertex) {
+                    const uint32_t base = source.address +
+                                          vertex * source.stride + input.offset;
+                    for (uint32_t component = 0; component < 4; ++component) {
+                        float value = component == 3 ? 1.0f : 0.0f;
+                        if (component >= narrow_n) {
+                        } else if (input.data_format == 32 ||
+                                   input.data_format == 16) {
+                            value = half_to_float(
+                                mem_.read16(base + component * 2, 0));
+                        } else {
+                            const uint8_t b =
+                                mem_.read8(base + component, 0);
+                            value = input.num_format == 0
+                                        ? (input.is_signed
+                                               ? std::max(-1.0f,
+                                                          static_cast<int8_t>(b) / 127.0f)
+                                               : b / 255.0f)
+                                        : (input.is_signed
+                                               ? static_cast<float>(static_cast<int8_t>(b))
+                                               : static_cast<float>(b));
+                        }
+                        std::memcpy(stream.data.data() +
+                                        static_cast<size_t>(vertex) * stream.pitch +
+                                        component * 4,
+                                    &value, 4);
+                    }
+                }
+                streams.push_back(std::move(stream));
+                continue;
+            }
             for (uint32_t vertex = 0; vertex < vertices; ++vertex) {
                 for (uint32_t component = 0; component < components;
                      ++component) {
                     const uint32_t value = decode_latte_vertex_word(
-                        image_.memory.read32(
+                        mem_.read32(
                             source.address + vertex * source.stride +
                                 input.offset + component * 4,
                             0),
@@ -1373,7 +1519,7 @@ private:
             }
             streams.push_back(std::move(stream));
         }
-        if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count <= 20) {
             for (size_t stream_index = 0; stream_index < streams.size();
                  ++stream_index) {
@@ -1418,7 +1564,7 @@ private:
                 sampled.push_back(gpu_sampled_texture(
                     state.pixel_texture_addresses[slot]));
             } catch (const std::exception& error) {
-                if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+                if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     const auto value =
                         surface(state.pixel_texture_addresses[slot]);
                     std::fprintf(
@@ -1433,7 +1579,7 @@ private:
                 return false;
             }
         }
-        if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count >= 15 && state.draw_count <= 19) {
             for (size_t index = 0; index < sampled.size(); ++index) {
                 const auto pixels = gpu_->download(sampled[index]);
@@ -1472,21 +1618,24 @@ private:
             vertex_uniforms =
                 gpu_uniforms(state.vertex_uniform_registers,
                              state.vertex_uniform_blocks,
-                             translated.vertex_uniform_blocks);
+                             translated.vertex_uniform_blocks,
+                             translated.vertex_fetch_blocks);
             pixel_uniforms =
                 gpu_uniforms(state.pixel_uniform_registers,
                              state.pixel_uniform_blocks,
-                             translated.fragment_uniform_blocks);
+                             translated.fragment_uniform_blocks,
+                             translated.fragment_fetch_blocks);
         } catch (const std::exception& error) {
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-FALLBACK draw#%llu %s\n",
                              static_cast<unsigned long long>(state.draw_count),
                              error.what());
             }
             return false;
         }
-        if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr &&
-            state.draw_count >= 265 && state.draw_count <= 270) {
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
+            state.draw_count >= (NWII_CACHED_GETENV("NWIIU_DIAG_LO") ? std::strtoull(NWII_CACHED_GETENV("NWIIU_DIAG_LO"), nullptr, 10) : 265ull) &&
+            state.draw_count <= (NWII_CACHED_GETENV("NWIIU_DIAG_HI") ? std::strtoull(NWII_CACHED_GETENV("NWIIU_DIAG_HI"), nullptr, 10) : 270ull)) {
             std::fprintf(stderr,
                          "GPU-DIAG draw#%llu indexed=%u mode=%u count=%u "
                          "index_type=%u index_addr=%08X offset=%u "
@@ -1546,7 +1695,7 @@ private:
                     std::fprintf(stderr, " {v%u", vertex);
                     for (uint32_t word = 0; word < words; ++word) {
                         std::fprintf(stderr, " %08X",
-                                     image_.memory.read32(
+                                     mem_.read32(
                                          attribute.address +
                                              vertex * attribute.stride +
                                              word * sizeof(uint32_t),
@@ -1591,7 +1740,7 @@ private:
             gpu_->clear(output, clear->second);
             pending_clears_.erase(clear);
         }
-        if (std::getenv("NWIIU_GPU_SOURCE_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr &&
             state.draw_count >= 15 && state.draw_count <= 17) {
             std::fprintf(stderr, "GPU-BIND draw#%llu output=%p",
                          static_cast<unsigned long long>(state.draw_count),
@@ -1602,7 +1751,7 @@ private:
             }
             std::fputc('\n', stderr);
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count >= 3 && state.draw_count <= 8) {
             for (size_t index = 0; index < sampled.size(); ++index) {
                 const auto pixels = gpu_->download(sampled[index]);
@@ -1633,10 +1782,72 @@ private:
             }
             std::fputc('\n', stderr);
         }
+        // blend config for the pipeline key (bit31 = blending
+        // enabled, bits 0..29 = CB_BLEND0_CONTROL). NWIIU_BLEND=0 restores the
+        // old always-opaque behaviour for A/B tests.
+        static const bool blend_enabled_by_env = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_BLEND");
+            return v == nullptr || v[0] != '0';
+        }();
+        const uint32_t blend_word =
+            blend_enabled_by_env && ((state.cb_color_control >> 8) & 1u) != 0
+                ? (0x80000000u | (state.cb_blend0_control & 0x3FFFFFFFu))
+                : uint32_t{0};
+        if (NWII_CACHED_GETENV("NWIIU_BLEND_TRACE") != nullptr) {
+            static std::set<uint64_t> seen;
+            const uint64_t k = (static_cast<uint64_t>(blend_word) << 32) |
+                               state.cb_color_control;
+            if (seen.insert(k).second && seen.size() < 64) {
+                std::fprintf(stderr,
+                             "BLEND-TRACE draw#%llu mode=%u word=%08X blend0=%08X cc=%08X tm=%08X\n",
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.last_draw.mode, blend_word,
+                             state.cb_blend0_control, state.cb_color_control,
+                             state.cb_target_mask);
+            }
+        }
+        if (const char* fd = NWII_CACHED_GETENV("NWIIU_FRAG_DUMP");
+            fd != nullptr && state.last_draw.mode == std::strtoul(fd, nullptr, 0)) {
+            // NWIIU_FRAG_DUMP=<primitive mode> prints the translated GLSL once.
+            for (uint32_t blk = 0; blk < state.pixel_uniform_blocks.size(); ++blk)
+                if (state.pixel_uniform_blocks[blk].valid && blk == 9) dbg_ub_addr_ = state.pixel_uniform_blocks[blk].address;
+            {
+                static int ub_dumps = 0;
+                if (ub_dumps++ < 3)
+                    for (uint32_t blk = 0; blk < state.pixel_uniform_blocks.size(); ++blk)
+                        if (state.pixel_uniform_blocks[blk].valid)
+                            std::fprintf(stderr, "PS-UBLK draw#%llu blk=%u addr=%08X size=%u\n",
+                                         static_cast<unsigned long long>(state.draw_count), blk,
+                                         state.pixel_uniform_blocks[blk].address, state.pixel_uniform_blocks[blk].size);
+                    if (ub_dumps == 1 && state.pixel_uniform_blocks[9].valid) {
+                        std::fprintf(stderr, "PS-UB9 rows:");
+                        for (uint32_t i = 0; i < 24; ++i)
+                            std::fprintf(stderr, "%s%g", (i % 4) ? " " : " |", std::bit_cast<float>(mem_.read32(state.pixel_uniform_blocks[9].address + i * 4, 0)));
+                        std::fputc('\n', stderr);
+                    }
+            }
+            static int pu_dumps = 0;
+            if (pu_dumps++ < 12) {
+                std::fprintf(stderr, "PS-B draw#%llu size=%zu b:",
+                             static_cast<unsigned long long>(state.draw_count),
+                             pixel_uniforms.size());
+                for (size_t i = 256 * 4; i < 256 * 4 + 12 && i < pixel_uniforms.size(); ++i)
+                    std::fprintf(stderr, " %g", std::bit_cast<float>(pixel_uniforms[i]));
+                std::fputc('\n', stderr);
+            }
+            static bool done = false;
+            if (!done) {
+                done = true;
+                std::fprintf(stderr, "FRAG-DUMP draw#%llu\n---VERT---\n%s\n---FRAG---\n%s\n",
+                             static_cast<unsigned long long>(state.draw_count),
+                             translated.vertex_glsl.c_str(),
+                             translated.fragment_glsl.c_str());
+            }
+        }
         const auto pipeline_key =
-            std::tuple{state.vertex_shader_address,
-                       state.pixel_shader_address,
-                       state.fetch_shader_address};
+            std::tuple{static_cast<uint32_t>(current_shader_hash_),
+                       static_cast<uint32_t>(current_shader_hash_ >> 32),
+                       blend_word};
         if (state.last_draw.mode == 0x13 &&
             uses_constant_indexed_rect_shader(translated)) {
             const auto rects = expand_constant_rects(source_indices,
@@ -1644,7 +1855,36 @@ private:
             if (!rects.has_value()) {
                 return false;
             }
-            if (std::getenv("NWIIU_GPU_DRAW_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RECT_DUMP") != nullptr) {
+                static int rect_dumps = 0; // NWIIU_RECT_DUMP=N dumps first N rect draws
+                if (rect_dumps++ < std::atoi(NWII_CACHED_GETENV("NWIIU_RECT_DUMP"))) {
+                    std::fprintf(stderr,
+                                 "RECT-DUMP draw#%llu vs=%08X ps=%08X fs=%08X inputs=%zu streams=%zu\n%s\n---FRAG---\n%s\n",
+                                 static_cast<unsigned long long>(state.draw_count),
+                                 state.vertex_shader_address,
+                                 state.pixel_shader_address,
+                                 state.fetch_shader_address,
+                                 translated.vertex_inputs.size(), streams.size(),
+                                 translated.vertex_glsl.c_str(),
+                                 translated.fragment_glsl.c_str());
+                    for (size_t r = 0; r < rects->size() && r < 3; ++r) {
+                        const auto& q = (*rects)[r];
+                        std::fprintf(stderr, "RECT-DUMP rect%zu", r);
+                        const auto* v = &q;
+                        (void)v;
+                    }
+                    std::fprintf(stderr, "\nRECT-DUMP-CONST");
+                    for (size_t i = 0; i < 16 && i * 4 + 3 < vertex_uniforms.size(); ++i) {
+                        std::fprintf(stderr, " c%zu=%g,%g,%g,%g", i,
+                            std::bit_cast<float>(vertex_uniforms[i*4]),
+                            std::bit_cast<float>(vertex_uniforms[i*4+1]),
+                            std::bit_cast<float>(vertex_uniforms[i*4+2]),
+                            std::bit_cast<float>(vertex_uniforms[i*4+3]));
+                    }
+                    std::fputc('\n', stderr);
+                }
+            }
+            if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-RECT-EXPAND draw#%llu input=%zu rects=%zu "
                              "shader=constant-indexed\n",
@@ -1657,8 +1897,8 @@ private:
             gpu_->draw(pipeline_key, translated, output, streams, indices,
                        vertex_uniforms, pixel_uniforms, sampled);
         }
-        if ((std::getenv("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
-             std::getenv("NWIIU_RENDER_TRACE") != nullptr) &&
+        if ((NWII_CACHED_GETENV("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
+             NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) &&
             state.draw_count <= 40) {
             const auto pixels = gpu_->download(output);
             uint8_t max_rgb = 0;
@@ -1729,12 +1969,12 @@ private:
     }
 
     void draw(const Gx2State& state) {
-        if (const char* render = std::getenv("NWIIU_GPU_RENDER_SWAP");
+        if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
             return;
         }
-        if (const char* skip = std::getenv("NWIIU_GPU_SKIP_TO_SWAP");
+        if (const char* skip = NWII_CACHED_GETENV("NWIIU_GPU_SKIP_TO_SWAP");
             skip != nullptr &&
             swap_count_ < std::strtoull(skip, nullptr, 10)) {
             return;
@@ -1747,10 +1987,11 @@ private:
         if (gpu_draw(state, output.texture)) {
             return;
         }
+        async_software_used_.store(true, std::memory_order_relaxed);
         sync_gpu_target(surface(state.color_buffers[0].args[0]),
                         output.texture);
         apply_pending_clear(output.texture);
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             (state.draw_count <= 40 || state.draw_count % 2000 == 0)) {
             const auto value = surface(state.color_buffers[0].args[0]);
             std::fprintf(
@@ -1765,7 +2006,7 @@ private:
                 state.last_draw.count, state.last_draw.indices,
                 state.last_draw.index_type);
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.last_draw.mode == 0x13 && quad_logs_ < 24) {
             ++quad_logs_;
             const auto& ab = state.attribute_buffers[0];
@@ -1776,7 +2017,7 @@ private:
                 std::min<uint32_t>(16, ab.size / 4);
             for (uint32_t i = 0; i < floats; ++i) {
                 std::fprintf(stderr, " %g",
-                             as_float(image_.memory.read32(
+                             as_float(mem_.read32(
                                  ab.address + i * 4, 0)));
             }
             std::fprintf(stderr, " tex=%08X\n",
@@ -1800,7 +2041,7 @@ private:
             vertex_count =
                 std::max(vertex_count, static_cast<uint32_t>(index) + 1u);
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(stderr, "DRAWARGS draw#%llu vertices=%u source=",
                          static_cast<unsigned long long>(state.draw_count),
@@ -1815,8 +2056,8 @@ private:
         for (uint32_t index = 0; index < vertex_count; ++index) {
             const uint32_t address =
                 attribute.address + index * attribute.stride;
-            const float x = as_float(image_.memory.read32(address, 0));
-            const float y = as_float(image_.memory.read32(address + 4, 0));
+            const float x = as_float(mem_.read32(address, 0));
+            const float y = as_float(mem_.read32(address + 4, 0));
             float screen_x;
             float screen_y;
             float u;
@@ -1829,8 +2070,8 @@ private:
             } else {
                 screen_x = (x * 0.5f + 0.5f) * output.width;
                 screen_y = (0.5f - y * 0.5f) * output.height;
-                u = as_float(image_.memory.read32(address + 24, 0));
-                v = as_float(image_.memory.read32(address + 28, 0));
+                u = as_float(mem_.read32(address + 24, 0));
+                v = as_float(mem_.read32(address + 28, 0));
             }
             vertices[index] = {
                 {screen_x, screen_y},
@@ -1840,7 +2081,7 @@ private:
         }
         SDL_Texture* texture =
             sampled_texture(state.pixel_texture_addresses[0]);
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             overlay_logs_ < 64) {
             for (size_t slot = 0;
                  slot < state.pixel_texture_addresses.size(); ++slot) {
@@ -1863,14 +2104,14 @@ private:
                              slot, out_surface.image, output.width,
                              output.height, state.last_draw.mode,
                              state.last_draw.count, attribute.stride,
-                             as_float(image_.memory.read32(
+                             as_float(mem_.read32(
                                  attribute.address, 0)),
-                             as_float(image_.memory.read32(
+                             as_float(mem_.read32(
                                  attribute.address + 4, 0)));
                 break;
             }
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             composite_logs_ < 24) {
             ++composite_logs_;
@@ -1948,7 +2189,7 @@ private:
                 " ab0_size=" + std::to_string(attribute.size) +
                 " ab0_stride=" + std::to_string(attribute.stride) + "]");
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             probe_logs_ < 8) {
             ++probe_logs_;
@@ -2002,7 +2243,7 @@ private:
             }
             const auto pixels = gpu_->download(gpu_source->second);
             destination.pixels = pixels;
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 scan_copies_ < 8) {
                 uint8_t max_rgb = 0;
                 size_t visible = 0;
@@ -2062,7 +2303,7 @@ private:
                     static_cast<int>(std::get<1>(candidate_key) * 4u))) {
                 fail("SDL GPU scan view upload");
             }
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SCANCOPY-ALIAS image=%08X source=%ux%u scan=%ux%u allocated=%ux%u bytes=%zu scan=%u\n",
                              value.image, std::get<1>(candidate_key),
@@ -2094,7 +2335,7 @@ private:
         }
         const auto source = targets_.find(target_key(value));
         if (source == targets_.end()) {
-            if (std::getenv("NWIIU_RENDER_TRACE") != nullptr) {
+            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "SCANMISS image=%08X %ux%u fmt=%08X scan=%u "
                              "targets=%zu\n",
@@ -2103,7 +2344,7 @@ private:
             }
             return;
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             (scan_copies_ < 40 || state.scan_copy_count % 500 == 0)) {
             ++scan_copies_;
             std::fprintf(stderr,
@@ -2140,7 +2381,7 @@ private:
                                      SDL_BLENDMODE_BLEND)) {
             fail("SDL GX2 scan copy");
         }
-        if (std::getenv("NWIIU_RENDER_TRACE") != nullptr && scan_target == 1 &&
+        if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr && scan_target == 1 &&
             (scan_probe_logs_ < 8 || state.scan_copy_count % 500 == 0)) {
             ++scan_probe_logs_;
             const SDL_Rect probe{
@@ -2168,16 +2409,24 @@ private:
 
     void swap(const Gx2State& state) {
         ++swap_count_;
+        if (NWII_CACHED_GETENV("NWIIU_FRAG_DUMP") != nullptr && dbg_ub_addr_ != 0 &&
+            swap_count_ % 20 == 0) {
+            std::fprintf(stderr, "UB-AT-SWAP swap=%llu addr=%08X:", 
+                         static_cast<unsigned long long>(swap_count_), dbg_ub_addr_);
+            for (uint32_t i = 0; i < 12; ++i)
+                std::fprintf(stderr, " %g", std::bit_cast<float>(mem_.read32(dbg_ub_addr_ + i * 4, 0)));
+            std::fputc('\n', stderr);
+        }
         auto& source = scan_targets_[1];
         static const uint64_t dump_interval = [] {
-            const char* value = std::getenv("NWIIU_FRAME_DUMP_INTERVAL");
+            const char* value = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
             return value == nullptr
                        ? uint64_t{64}
                        : std::max(uint64_t{1}, static_cast<uint64_t>(
                                                        std::strtoull(
                                                            value, nullptr, 10)));
         }();
-        if (const char* dir = std::getenv("NWIIU_FRAME_DUMP");
+        if (const char* dir = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP");
             dir != nullptr && swap_count_ % dump_interval == 0) {
             std::filesystem::create_directories(dir);
             std::fprintf(stderr,
@@ -2251,17 +2500,17 @@ private:
     }
 
     void dump_draw(const Gx2State& state) {
-        const char* dir = std::getenv("NWIIU_SHADER_DUMP");
+        const char* dir = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP");
         if (dir == nullptr) {
             return;
         }
-        if (const char* render = std::getenv("NWIIU_GPU_RENDER_SWAP");
+        if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
             return;
         }
         std::filesystem::create_directories(dir);
-        auto& memory = image_.memory;
+        auto& memory = mem_;
         auto dump_range = [&](const char* name, uint32_t address,
                               uint32_t size) {
             const auto path = std::filesystem::path(dir) / name;
@@ -2353,8 +2602,8 @@ private:
         log << '\n';
     }
 
-    void evict_invalidated_textures() {
-        const auto ranges = gx2_.take_texture_invalidates();
+    void evict_invalidated_textures(
+        const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
         if (ranges.empty()) {
             return;
         }
@@ -2397,24 +2646,50 @@ private:
     static void render_event(void* context, Gx2Event event,
                              const Gx2State& state) {
         auto& self = *static_cast<WwhdRenderer*>(context);
-        const bool dumping = std::getenv("NWIIU_SHADER_DUMP") != nullptr;
+        if (self.async_) {
+            self.async_record(event, state);
+            return;
+        }
+        self.execute(event, state, nullptr);
+    }
+
+    // Runs one GX2 event. `async` is null in sync mode (guest-side swap work
+    // done here, as before); in async mode it carries what the guest thread
+    // already did at record time (texture invalidates, audio frames).
+    struct AsyncCommand;
+    void execute(Gx2Event event, const Gx2State& state,
+                 const AsyncCommand* async) {
+        const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
             case Gx2Event::clear_color:
-                self.clear(state);
+                clear(state);
                 break;
             case Gx2Event::draw:
-                self.dump_draw(state);
-                self.draw(state);
+                dump_draw(state);
+                draw(state);
                 break;
             case Gx2Event::copy_scan_buffer:
-                self.copy_to_scan(state);
+                copy_to_scan(state);
                 break;
             case Gx2Event::swap_scan_buffers:
-                self.swap(state);
-                self.evict_invalidated_textures();
-                self.queue_audio();
-                self.cafe_.service_audio_frame();
+                swap(state);
+                fps_tick(state.swap_count);
+                if (async == nullptr) {
+                    evict_invalidated_textures(
+                        gx2_.take_texture_invalidates());
+                    queue_audio();
+                    cafe_.service_audio_frame();
+                } else {
+                    evict_invalidated_textures(async->invalidates);
+                    if (!async->audio.empty() &&
+                        !SDL_PutAudioStreamData(
+                            audio_, async->audio.data(),
+                            static_cast<int>(async->audio.size() *
+                                             sizeof(int16_t)))) {
+                        fail("SDL_PutAudioStreamData");
+                    }
+                }
                 break;
             }
         } catch (const std::exception& error) {
@@ -2425,9 +2700,334 @@ private:
         }
     }
 
+    // ---- asynchronous render ring --------------------------------
+    struct AsyncCommand {
+        Gx2Event event{};
+        Gx2State state;
+        RenderSnapshot snapshot;
+        std::vector<std::pair<uint32_t, uint32_t>> invalidates;
+        std::vector<int16_t> audio;
+    };
+
+    // Guest-thread read of a surface descriptor (live memory, not mem_).
+    Surface surface_live(uint32_t descriptor) const {
+        auto& memory = image_.memory;
+        return {
+            memory.read32(descriptor + 0x04, 0),
+            memory.read32(descriptor + 0x08, 0),
+            memory.read32(descriptor + 0x14, 0),
+            memory.read32(descriptor + 0x20, 0),
+            memory.read32(descriptor + 0x24, 0),
+            memory.read32(descriptor + 0x30, 0),
+            memory.read32(descriptor + 0x34, 0),
+            memory.read32(descriptor + 0x3C, 0),
+            memory.read32(descriptor + 0x84, 0),
+        };
+    }
+
+    // Every guest range the renderer reads for this event (see the reads in
+    // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
+    // the vertex stream builder, draw_indices() and decoded_pixels()).
+    void async_capture(Gx2Event event, const Gx2State& state,
+                       RenderSnapshot& snap) {
+        auto& memory = image_.memory;
+        const auto descriptor = [&](uint32_t address) {
+            if (address != 0) {
+                snap.add(address, 0x9C);
+            }
+        };
+        // The renderer uses these descriptors without testing `valid`.
+        for (const auto& buffer : state.color_buffers) {
+            descriptor(buffer.args[0]);
+        }
+        descriptor(state.depth_buffer_address);
+        descriptor(state.last_color_clear.args[0]);
+        descriptor(state.last_scan_copy.args[0]);
+        if (event != Gx2Event::draw) {
+            return;
+        }
+        const auto program = [&](uint32_t address, uint32_t object_size,
+                                 uint32_t size_offset, uint32_t data_offset) {
+            if (address == 0) {
+                return;
+            }
+            snap.add(address, object_size);
+            try {
+                const uint32_t size = memory.read32(address + size_offset, 0);
+                const uint32_t data = memory.read32(address + data_offset, 0);
+                snap.add(data, std::min<uint32_t>(size, 0x100000u));
+            } catch (...) {
+            }
+        };
+        program(state.vertex_shader_address, 0x120, 0xD0, 0xD4);
+        program(state.pixel_shader_address, 0xC0, 0xA4, 0xA8);
+        program(state.fetch_shader_address, 0x20, 0x08, 0x0C);
+        for (const auto* blocks :
+             {&state.vertex_uniform_blocks, &state.pixel_uniform_blocks}) {
+            for (const auto& block : *blocks) {
+                if (block.valid) {
+                    snap.add(block.address, block.size);
+                }
+            }
+        }
+        for (const auto& buffer : state.attribute_buffers) {
+            if (buffer.valid) {
+                snap.add(buffer.address, buffer.size);
+            }
+        }
+        const auto& draw = state.last_draw;
+        if (draw.indexed) {
+            const uint32_t size =
+                draw.index_type == 0 || draw.index_type == 4 ? 2u : 4u;
+            snap.add(draw.indices, uint64_t{draw.count} * size);
+        }
+        for (const uint32_t address : state.pixel_texture_addresses) {
+            if (address == 0) {
+                continue;
+            }
+            descriptor(address);
+            Surface value;
+            try {
+                value = surface_live(address);
+            } catch (...) {
+                continue;
+            }
+            if (value.image == 0) {
+                continue;
+            }
+            // Texture images are copied only the first time the renderer may
+            // decode them (its caches are keyed by the descriptor fields and
+            // dropped by the same GX2Invalidate ranges, mirrored at swap).
+            if (async_known_textures_.insert(texture_key(value)).second) {
+                const uint64_t size =
+                    value.image_size != 0
+                        ? value.image_size
+                        : uint64_t{std::max(value.pitch, value.width)} *
+                              value.height * 16u;
+                snap.add(value.image, size);
+                ++async_texture_copies_;
+                async_texture_bytes_ += size;
+            }
+        }
+    }
+
+    void async_record(Gx2Event event, const Gx2State& state) {
+        {
+            std::lock_guard lock(async_mutex_);
+            if (async_error_) {
+                // Surface a render-thread failure on the guest thread, like
+                // the synchronous path did.
+                std::rethrow_exception(async_error_);
+            }
+        }
+        auto command = std::make_unique<AsyncCommand>();
+        command->event = event;
+        command->state = state;
+        async_capture(event, state, command->snapshot);
+        command->snapshot.finalize(image_.memory);
+        const bool swap = event == Gx2Event::swap_scan_buffers;
+        if (swap) {
+            command->invalidates = gx2_.take_texture_invalidates();
+            // Only the software path's cache (textures_) is evicted by
+            // invalidates; the GPU texture cache never is. Re-copy only keys
+            // the software path has decoded.
+            std::set<TextureKey> software;
+            {
+                std::lock_guard lock(async_mutex_);
+                software = async_software_keys_;
+            }
+            for (auto it = async_known_textures_.begin();
+                 it != async_known_textures_.end();) {
+                if (!software.count(*it)) {
+                    ++it;
+                    continue;
+                }
+                const uint32_t image = std::get<0>(it->first);
+                const uint32_t recorded = std::get<4>(it->first);
+                const uint32_t image_size = recorded != 0 ? recorded : 0x1000u;
+                bool overlaps = false;
+                for (const auto& [buffer, size] : command->invalidates) {
+                    if (size == 0xFFFFFFFFu ||
+                        (image < buffer + size && buffer < image + image_size)) {
+                        overlaps = true;
+                        break;
+                    }
+                }
+                it = overlaps ? async_known_textures_.erase(it) : std::next(it);
+            }
+            std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
+            while (cafe_.pop_audio_frame(samples)) {
+                command->audio.insert(command->audio.end(), samples.begin(),
+                                      samples.end());
+            }
+            cafe_.service_audio_frame();
+        }
+        async_snapshot_bytes_ += command->snapshot.size_bytes();
+        {
+            std::lock_guard lock(async_mutex_);
+            async_queue_.push_back(std::move(command));
+            if (swap) {
+                ++async_swaps_queued_;
+            }
+            ++async_commands_;
+        }
+        async_cv_.notify_all();
+        if (swap) {
+            // Flip queue depth: at most async_frames_ frames ahead of the
+            // render thread (like a console swap chain / GX2WaitForVsync).
+            std::unique_lock lock(async_mutex_);
+            if (async_swaps_queued_ - async_swaps_done_ > async_frames_) {
+                const auto start = std::chrono::steady_clock::now();
+                async_done_cv_.wait(lock, [&] {
+                    return async_swaps_queued_ - async_swaps_done_ <=
+                               async_frames_ ||
+                           async_error_ != nullptr;
+                });
+                async_guest_wait_us_ +=
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - start)
+                        .count();
+            }
+        }
+    }
+
+    void async_wake() {
+        {
+            std::lock_guard lock(async_mutex_);
+            async_wake_ = true;
+        }
+        async_cv_.notify_all();
+    }
+
+    // Main thread: consume ring commands until woken (a main-thread wait
+    // predicate may have changed) or the timeout passes with nothing queued.
+    void async_service(int timeout_us) {
+        std::unique_lock lock(async_mutex_);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::microseconds(timeout_us);
+        for (;;) {
+            if (async_wake_) {
+                async_wake_ = false;
+                return;
+            }
+            if (async_queue_.empty()) {
+                if (async_cv_.wait_until(lock, deadline) ==
+                        std::cv_status::timeout &&
+                    async_queue_.empty()) {
+                    async_wake_ = false;
+                    return;
+                }
+                continue;
+            }
+            auto command = std::move(async_queue_.front());
+            async_queue_.pop_front();
+            const bool failed = async_error_ != nullptr;
+            lock.unlock();
+            const auto start = std::chrono::steady_clock::now();
+            if (!failed) {
+                mem_.bind(&command->snapshot);
+                try {
+                    execute(command->event, command->state, command.get());
+                } catch (...) {
+                    std::lock_guard error_lock(async_mutex_);
+                    async_error_ = std::current_exception();
+                }
+                mem_.bind(nullptr);
+            }
+            async_render_us_ +=
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - start)
+                    .count();
+            const bool swap =
+                command->event == Gx2Event::swap_scan_buffers;
+            command.reset();
+            lock.lock();
+            if (swap || async_error_ != nullptr) {
+                if (swap) {
+                    ++async_swaps_done_;
+                }
+                if (async_error_ != nullptr) {
+                    async_swaps_done_ = async_swaps_queued_;
+                }
+                async_done_cv_.notify_all();
+            }
+        }
+    }
+
     ExecutionImage& image_;
     CafeRuntime& cafe_;
     Gx2Runtime& gx2_;
+    // all renderer guest reads go through mem_ (live in sync mode,
+    // the command's snapshot in async mode).
+    RenderMemory mem_{image_.memory};
+    bool async_{};
+    uint32_t async_frames_{2};
+    std::mutex async_mutex_;
+    std::condition_variable async_cv_;
+    std::condition_variable async_done_cv_;
+    std::deque<std::unique_ptr<AsyncCommand>> async_queue_;
+    bool async_wake_{};
+    uint64_t async_swaps_queued_{};
+    uint64_t async_swaps_done_{};
+    std::atomic<uint64_t> async_commands_{};
+    std::exception_ptr async_error_;
+    std::set<TextureKey> async_known_textures_;    // guest thread only
+    std::atomic<uint64_t> async_texture_copies_{}; // written by guest thread
+    std::atomic<uint64_t> async_snapshot_bytes_{};
+    std::atomic<uint64_t> async_guest_wait_us_{};
+    std::atomic<uint64_t> async_render_us_{};
+    std::atomic<bool> async_software_used_{};
+    std::atomic<uint64_t> async_texture_bytes_{};
+    std::set<TextureKey> async_software_keys_; // guarded by async_mutex_
+    // Generic FPS counter: window title once a second (NWIIU_TITLE_FPS=0 off),
+    // same line on stderr every 5 s.
+    void fps_tick(uint32_t swap) {
+        static const char* off = NWII_CACHED_GETENV("NWIIU_TITLE_FPS");
+        static const char* base_env = NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE");
+        const uint64_t now = SDL_GetTicks();
+        if (fps_last_ == 0) {
+            fps_last_ = now;
+            fps_log_ = now;
+            return;
+        }
+        ++fps_frames_;
+        if (now - fps_last_ < 1000) {
+            return;
+        }
+        const double seconds = (now - fps_last_) / 1000.0;
+        const double fps = fps_frames_ / seconds;
+        char line[160];
+        std::snprintf(line, sizeof line, "%s | %.1f fps | %.1f ms | swap %u",
+                      base_env != nullptr ? base_env : "nWiiURecomp", fps,
+                      fps > 0 ? 1000.0 / fps : 0.0, swap);
+        if ((off == nullptr || off[0] != '0') && window_ != nullptr) {
+            SDL_SetWindowTitle(window_, line);
+        }
+        if (now - fps_log_ >= 5000) {
+            std::fprintf(stderr, "FPS %s\n", line);
+            if (async_) {
+                const double window = (now - fps_log_) / 1000.0;
+                std::fprintf(
+                    stderr,
+                    "ASYNC-STATS cmds=%llu snapshot=%.1f MB/s guest_wait=%.0f "
+                    "ms/s render_busy=%.0f ms/s misses=%llu tex_copies=%llu "
+                    "tex=%.1f MB/s software_path=%d\n",
+                    static_cast<unsigned long long>(async_commands_.load()),
+                    async_snapshot_bytes_.exchange(0) / 1048576.0 / window,
+                    async_guest_wait_us_.exchange(0) / 1000.0 / window,
+                    async_render_us_.exchange(0) / 1000.0 / window,
+                    static_cast<unsigned long long>(mem_.misses()),
+                    static_cast<unsigned long long>(async_texture_copies_.load()),
+                    async_texture_bytes_.exchange(0) / 1048576.0 / window,
+                    async_software_used_.load() ? 1 : 0);
+            }
+            fps_log_ = now;
+        }
+        fps_frames_ = 0;
+        fps_last_ = now;
+    }
+    uint64_t fps_last_{}, fps_log_{};
+    uint32_t fps_frames_{};
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
@@ -2438,13 +3038,16 @@ private:
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, LatteTranslation>
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
+             LatteTranslation>
         shader_translations_;
+    uint64_t current_shader_hash_{};
     LatteTranslation uncached_shader_;
     std::array<Target, 5> scan_targets_{};
     Target feedback_target_;
     std::set<std::string> dumped_;
     uint64_t swap_count_{};
+    uint32_t dbg_ub_addr_{};  // debug
     uint64_t scan_copies_{};
     uint64_t composite_logs_{};
     uint64_t probe_logs_{};

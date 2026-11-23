@@ -1,13 +1,22 @@
 #include "runtime/machine.h"
+#include "runtime/env_cache.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
+#include <atomic>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <utility>
 
 namespace nwii::runtime {
+
+thread_local Machine::Thread* Machine::current_ = nullptr;
+thread_local uint64_t Machine::slice_start_instruction_count_ = 0;
+thread_local uint32_t Machine::current_core_ = 0;
+thread_local bool Machine::requeue_self_ = false;
 
 Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                  std::optional<std::filesystem::path> save_root,
@@ -16,6 +25,17 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     : image_(image), coreinit_(image, std::move(shared_font)),
       filesystem_(image, std::move(title_root), std::move(save_root)),
       olv_(image), cafe_runtime_(image), executor_(image) {
+    current_ = nullptr;
+    slice_start_instruction_count_ = 0;
+    current_core_ = 0;
+    if (const char* host_threads = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
+        host_threads != nullptr) {
+        // 1 = on with one host thread per Cafe core (3); 2/3 = that many host
+        // threads sharing the 3 cores; 0/unset = cooperative (reference).
+        const unsigned long value = std::strtoul(host_threads, nullptr, 10);
+        host_thread_count_ =
+            value == 0 ? 0 : (value == 1 || value > 3 ? 3 : static_cast<uint32_t>(value));
+    }
     coreinit_.attach_machine(*this);
     cafe_runtime_.attach_machine(*this);
     coreinit_.register_handlers(cafe_runtime_);
@@ -123,6 +143,8 @@ void Machine::resume_thread(uint32_t thread_address) {
 
 
 
+extern std::atomic<bool> nwii_ring_dump_req;
+static std::atomic<bool> g_dump_threads_req{false};
 void Machine::dump_threads(std::ostream& output) const {
     for (const auto& item : threads_) {
         output << "THREAD address=0x" << std::hex << item.address
@@ -168,7 +190,7 @@ const CPUContext& Machine::context(uint32_t thread_address) const {
 
 Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
     const auto schedule = [this](Thread& thread, uint32_t core) {
-        if (std::getenv("NWIIU_SCHED_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_SCHED_TRACE") != nullptr) {
             static uint64_t selection_count = 0;
             const uint64_t sequence = selection_count++;
             if (sequence < 120 || sequence % 2048 == 0) {
@@ -264,6 +286,9 @@ void Machine::enqueue(Thread& candidate) {
     candidate.sleeping = false;
     candidate.enqueue_sequence = enqueue_sequence_++;
     coreinit_.set_thread_state(candidate.address, abi::kThreadReady);
+    if (host_ != nullptr) {
+        notify_host_threads();
+    }
 }
 void Machine::queue_callback(uint32_t function, uint32_t argument,
                              bool external) {
@@ -291,7 +316,7 @@ void Machine::begin_callback(Thread& candidate) {
     const auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();
     cafe_runtime_.prepare_audio_frame(callback.argument);
-    if (std::getenv("NWIIU_CALLBACK_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "CALLBACK begin function=%08X thread=%08X saved_pc=%08X "
                      "sp=%08X r3=%08X\n",
@@ -301,6 +326,18 @@ void Machine::begin_callback(Thread& candidate) {
     callback_saved_context_ = candidate.cpu;
     active_callback_ = callback;
     callback_thread_address_ = candidate.address;
+    // a callback borrows a guest thread at an arbitrary instruction,
+    // possibly inside a function prologue (LR already stored in the caller
+    // frame slot 4(r1), stwu not yet run). The callback prologue would
+    // overwrite that slot, so the interrupted function later returned into the
+    // exit stub (thread died, main hung waiting for it). Real hardware runs
+    // callbacks on a separate context; give it a fresh frame below the
+    // interrupted stack (gap), restored by return_from_callback.
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_SHARED_STACK") == nullptr) {
+        const uint32_t sp = (candidate.cpu.gpr[1] - 0x400u) & ~0xFu;
+        image_.memory.write32(sp, 0, candidate.cpu.pc);
+        candidate.cpu.gpr[1] = sp;
+    }
     candidate.cpu.pc = callback.function;
     candidate.cpu.lr = callback_return_address_;
     candidate.cpu.gpr[3] = callback.argument;
@@ -311,7 +348,7 @@ bool Machine::return_from_callback() {
         current_->address != callback_thread_address_) {
         return false;
     }
-    if (std::getenv("NWIIU_CALLBACK_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_TRACE") != nullptr) {
         std::fprintf(stderr,
                      "CALLBACK return thread=%08X callback_pc=%08X "
                      "restore_pc=%08X sp=%08X r3=%08X\n",
@@ -342,7 +379,7 @@ ExecutionStop Machine::scheduler_stop(StopCategory category, const char* reason,
         const auto& cpu = last_active_thread_ == 0
                               ? threads_.front().cpu
                               : thread(last_active_thread_).cpu;
-        if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
             static uint64_t next_report = 250'000'000;
             if (cpu.instruction_count >= next_report) {
                 uint32_t ready_threads = 0;
@@ -529,8 +566,14 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
     if (quantum == 0) {
         throw std::invalid_argument("scheduler quantum must be positive");
     }
+    if (host_thread_count_ != 0) {
+        return run_host_threads(global_instruction_budget, quantum);
+    }
+    if (!coop_guest_thread_ && cafe_runtime_.gx2().async_render()) {
+        return run_coop_async(global_instruction_budget, quantum);
+    }
     uint64_t executed = 0;
-    const bool sync_trace = std::getenv("NWIIU_CS_SYNC_TRACE") != nullptr;
+    const bool sync_trace = NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
     constexpr std::array<uint32_t, 12> sync_watch_addresses{
         0x2C5A23C3u, 0x4DEA63E8u, 0x4DEA63E9u,
         0x4DEA6424u, 0x4DEA6448u, 0x4DEA6498u,
@@ -545,7 +588,13 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                               "global instruction budget exhausted", 0);
     }
 
+    static const bool sig_dump_on = [] {
+        if (NWII_CACHED_GETENV("NWIIU_DISPATCH_RING") != nullptr)
+            std::signal(SIGUSR2, [](int) { g_dump_threads_req.store(true); });
+        return true; }();
+    (void)sig_dump_on;
     while (executed < global_instruction_budget) {
+        if (g_dump_threads_req.exchange(false)) { std::cerr << "THREADDUMP\n"; dump_threads(std::cerr); std::cerr << std::dec; }
         wake_elapsed_sleepers();
         current_ = select_ready();
         if (current_ == nullptr) {
@@ -644,6 +693,46 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         }
         if (current_->state == ThreadState::running) {
             enqueue(*current_);
+        }
+        // NWIIU_IDLE_SKIP=1 (default off). Guest worker threads that
+        // poll a flag with OSYieldThread never block, so virtual time (one
+        // tick per executed instruction) only advances by burning host CPU on
+        // their spin loops while the game sleeps in GX2WaitForVsync / OSSleep.
+        // When every runnable thread keeps ending tiny slices, nothing makes
+        // progress: jump virtual time to the earliest sleeper instead.
+        {
+            static const bool idle_skip =
+                NWII_CACHED_GETENV("NWIIU_IDLE_SKIP") != nullptr;
+            if (idle_skip) {
+                static uint32_t spin_streak = 0;
+                if (slice.category == SliceCategory::reschedule && delta < 600) {
+                    uint32_t live = 0;
+                    for (const auto& t : threads_) {
+                        if (t.state != ThreadState::waiting &&
+                            t.state != ThreadState::moribund) {
+                            ++live;
+                        }
+                    }
+                    if (++spin_streak >= 4 * (live == 0 ? 1 : live)) {
+                        spin_streak = 0;
+                        Thread* earliest = nullptr;
+                        for (auto& t : threads_) {
+                            if (t.state == ThreadState::waiting && t.sleeping &&
+                                (earliest == nullptr ||
+                                 t.wake_tick < earliest->wake_tick)) {
+                                earliest = &t;
+                            }
+                        }
+                        if (earliest != nullptr &&
+                            earliest->wake_tick > coreinit_.ticks()) {
+                            coreinit_.advance_ticks(earliest->wake_tick -
+                                                    coreinit_.ticks());
+                        }
+                    }
+                } else {
+                    spin_streak = 0;
+                }
+            }
         }
         current_ = nullptr;
     }
@@ -746,6 +835,12 @@ void Machine::exit_current(int32_t value) {
     image_.memory.write32(
         current_->address + abi::kOsThreadExitValueOffset,
         static_cast<uint32_t>(value), current_->cpu.pc);
+    if (NWII_CACHED_GETENV("NWIIU_THREAD_TRACE") != nullptr)
+        std::fprintf(stderr, "THREAD-EXIT addr=%08X entry=%08X lr=%08X val=%d\n", current_->address,
+                     image_.memory.read32(current_->address + abi::kOsThreadEntryOffset, current_->cpu.pc),
+                     current_->cpu.lr, value);
+    if (const char* tt = NWII_CACHED_GETENV("NWIIU_THREAD_TRACE"); tt != nullptr && tt[0] == 50)
+        nwii_ring_dump_req.store(true);
     current_->state = ThreadState::moribund;
     coreinit_.set_thread_state(current_->address, abi::kThreadMoribund);
 }

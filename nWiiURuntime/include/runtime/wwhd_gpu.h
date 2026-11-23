@@ -139,7 +139,10 @@ public:
         SDL_UploadToGPUTexture(copy, &source, &destination, false);
         SDL_EndGPUCopyPass(copy);
         submit(command);
-        wait_idle();
+        // no wait_idle(): SDL_GPU defers the release of an in-flight
+        // transfer buffer until the copy has finished, and the queue orders
+        // the copy before later draws. (A device-wide wait per upload was
+        // ~10% of the title frame.)
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
     }
 
@@ -446,15 +449,49 @@ private:
             attributes.push_back({streams[slot].location, slot,
                                   streams[slot].format, 0});
         }
+        // blend state from the Latte CB_BLEND0_CONTROL word carried in
+        // the pipeline key (bit31 = enabled). Cemu semantics: when separate
+        // alpha blend is off the alpha factors/op follow the color ones.
+        const auto latte_factor = [](uint32_t f) {
+            switch (f) {
+            case 0: return SDL_GPU_BLENDFACTOR_ZERO;
+            case 1: return SDL_GPU_BLENDFACTOR_ONE;
+            case 2: return SDL_GPU_BLENDFACTOR_SRC_COLOR;
+            case 3: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_COLOR;
+            case 4: case 0xB: return SDL_GPU_BLENDFACTOR_SRC_ALPHA;
+            case 5: case 0xC: return SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA;
+            case 6: return SDL_GPU_BLENDFACTOR_DST_ALPHA;
+            case 7: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_ALPHA;
+            case 8: return SDL_GPU_BLENDFACTOR_DST_COLOR;
+            case 9: return SDL_GPU_BLENDFACTOR_ONE_MINUS_DST_COLOR;
+            case 0xA: return SDL_GPU_BLENDFACTOR_SRC_ALPHA_SATURATE;
+            case 0xD: case 0x13: return SDL_GPU_BLENDFACTOR_CONSTANT_COLOR;
+            case 0xE: case 0x14: return SDL_GPU_BLENDFACTOR_ONE_MINUS_CONSTANT_COLOR;
+            default: return SDL_GPU_BLENDFACTOR_ONE;
+            }
+        };
+        const auto latte_op = [](uint32_t f) {
+            switch (f) {
+            case 1: return SDL_GPU_BLENDOP_SUBTRACT;
+            case 2: return SDL_GPU_BLENDOP_MIN;
+            case 3: return SDL_GPU_BLENDOP_MAX;
+            case 4: return SDL_GPU_BLENDOP_REVERSE_SUBTRACT;
+            default: return SDL_GPU_BLENDOP_ADD;
+            }
+        };
+        const uint32_t blend_word = std::get<2>(key);
+        const bool blend_on = (blend_word & 0x80000000u) != 0;
+        const uint32_t c_src = blend_word & 0x1F, c_op = (blend_word >> 5) & 7,
+                       c_dst = (blend_word >> 8) & 0x1F;
+        const bool separate = ((blend_word >> 29) & 1u) != 0;
+        const uint32_t a_src = separate ? (blend_word >> 16) & 0x1F : c_src,
+                       a_op = separate ? (blend_word >> 21) & 7 : c_op,
+                       a_dst = separate ? (blend_word >> 24) & 0x1F : c_dst;
         const SDL_GPUColorTargetDescription color{
             SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-            {SDL_GPU_BLENDFACTOR_SRC_ALPHA,
-             SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-             SDL_GPU_BLENDOP_ADD,
-             SDL_GPU_BLENDFACTOR_ONE,
-             SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA,
-             SDL_GPU_BLENDOP_ADD,
-             0, false, false, 0, 0}};
+            {latte_factor(c_src), latte_factor(c_dst), latte_op(c_op),
+             latte_factor(a_src), latte_factor(a_dst), latte_op(a_op),
+             0, blend_on, false, 0, 0}};
         SDL_GPUGraphicsPipelineCreateInfo info{};
         info.vertex_shader = vertex;
         info.fragment_shader = fragment;

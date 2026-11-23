@@ -1,3 +1,4 @@
+#include "runtime/env_cache.h"
 #include "runtime/latte_shader.h"
 
 #include <shaderc/shaderc.hpp>
@@ -275,6 +276,17 @@ public:
                 } else if (opcode == 0x0E) {
                     output << "  execStackIndex -= " << (w1 & 7u)
                            << "; execActive = execStack[execStackIndex];\n";
+                } else if (opcode == 0x06 || opcode == 0x07) {
+                    // LOOP_START_DX10 / NO_AL, as Cemu's legacy
+                    // decompiler: loop while the exec mask stays active.
+                    output << "  { bool loopActive = execActive; int loopGuard"
+                           << cf_offset << " = 0;\n"
+                              "  while (execActive && loopGuard" << cf_offset
+                           << "++ < 256) {\n";
+                } else if (opcode == 0x05) {  // LOOP_END
+                    output << "  }\n  execActive = loopActive; }\n";
+                } else if (opcode == 0x09) {  // LOOP_BREAK
+                    output << "  if (execActive) break;\n";
                 } else if (opcode == 1) {
                     emit_texture(output, w0, w1);
                 } else {
@@ -290,6 +302,7 @@ public:
     }
 
     const std::vector<uint32_t>& samplers() const { return samplers_; }
+    const std::vector<uint32_t>& fetch_blocks() const { return fetch_blocks_; }
     const std::vector<LatteUniformBlockRef>& uniform_blocks() const {
         return uniform_blocks_;
     }
@@ -299,7 +312,7 @@ private:
         const size_t start = static_cast<size_t>(cf0 & 0x3FFFFFu) * 8;
         const uint32_t opcode = (cf1 >> 26) & 0xFu;
         if (opcode != 0x08 && opcode != 0x09 && opcode != 0x0A &&
-            opcode != 0x0B && opcode != 0x0F) {
+            opcode != 0x0B && opcode != 0x0E && opcode != 0x0F) {
             throw std::runtime_error(unsupported(stage_, start, cf0, cf1));
         }
         if (opcode == 0x09) {
@@ -358,6 +371,10 @@ private:
         } else if (opcode == 0x0F) {
             output << "  if (execStack[execStackIndex - 1]) "
                       "execActive = !execActive;\n";
+        } else if (opcode == 0x0E) {
+            // ALU_BREAK, leave the loop when the clause's predicate
+            // update cleared the exec mask (Cemu: aluBreak deferred).
+            output << "  if (!execActive) break;\n";
         }
     }
 
@@ -695,6 +712,43 @@ private:
             const uint32_t w1 = word(program_, offset + 4, stage_);
             const uint32_t w2 = word(program_, offset + 8, stage_);
             const uint32_t opcode = w0 & 0x1Fu;
+            if (opcode == 0 && ((w0 >> 8) & 0xFFu) >= 0x80u) {
+                // VTX_INST_FETCH from a uniform block (resource 0x80+n)
+                const uint32_t block = ((w0 >> 8) & 0xFFu) - 0x80u;
+                auto found = std::find(fetch_blocks_.begin(),
+                                       fetch_blocks_.end(), block);
+                if (found == fetch_blocks_.end()) {
+                    if (!fetch_blocks_.empty()) {
+                        throw std::runtime_error(
+                            "more than one Latte uniform-block fetch");
+                    }
+                    found = fetch_blocks_.insert(fetch_blocks_.end(), block);
+                }
+                const uint32_t fb = static_cast<uint32_t>(
+                    found - fetch_blocks_.begin());
+                const uint32_t src = (w0 >> 16) & 0x7Fu;
+                const uint32_t dst = w1 & 0x7Fu;
+                const uint32_t offset_vec = (w2 & 0xFFFFu) / 16u;
+                output << "  { vec4 f = fb" << fb << "[clamp(floatBitsToInt(R["
+                       << src << "]." << kChannel[(w0 >> 24) & 3u] << ") + "
+                       << offset_vec << ", 0, " << (kLatteFetchBlockVectors - 1)
+                       << ")];\n";
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const uint32_t sel = (w1 >> (9 + i * 3)) & 7u;
+                    if (sel < 4) {
+                        output << "    R[" << dst << "]." << kChannel[i]
+                               << " = f." << kChannel[sel] << ";\n";
+                    } else if (sel == 4) {
+                        output << "    R[" << dst << "]." << kChannel[i]
+                               << " = 0.0;\n";
+                    } else if (sel == 5) {
+                        output << "    R[" << dst << "]." << kChannel[i]
+                               << " = 1.0;\n";
+                    }
+                }
+                output << "  }\n";
+                continue;
+            }
             if (opcode != 0x0F && opcode != 0x10 && opcode != 0x11 &&
                 opcode != 0x13) {
                 throw std::runtime_error(
@@ -768,6 +822,7 @@ private:
     std::array<uint32_t, 2> kcache_{};
     std::array<uint32_t, 2> kcache_banks_{};
     std::vector<LatteUniformBlockRef> uniform_blocks_;
+    std::vector<uint32_t> fetch_blocks_;
     uint32_t group_index_{};
 };
 
@@ -824,6 +879,7 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     std::ostringstream vertex_body;
     vertex_emitter.emit(vertex_body);
     result.vertex_uniform_blocks = vertex_emitter.uniform_blocks();
+    result.vertex_fetch_blocks = vertex_emitter.fetch_blocks();
 
     std::ostringstream vertex;
     vertex << "#version 450\n";
@@ -839,7 +895,11 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     vertex << "layout(std140, set=1, binding=0) uniform VsRegs { "
               "vec4 c[256]; vec4 b["
            << std::max<size_t>(1, result.vertex_uniform_blocks.size())
-           << "]; };\n"
+           << "]; ";
+    for (size_t i = 0; i < result.vertex_fetch_blocks.size(); ++i) {
+        vertex << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
+    }
+    vertex << "};\n"
               "void main() {\n"
               "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
               "  vec4 AR=vec4(0.0);\n"
@@ -880,8 +940,8 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
         static_cast<void>(count);
     }
     vertex << vertex_body.str();
-    if (std::getenv("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
-        std::getenv("NWIIU_GPU_DEBUG_VERTEX") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_VERTEX") != nullptr) {
         vertex << "  const vec2 debugPositions[4] = vec2[4]("
                   "vec2(-1.0,-1.0),vec2(1.0,-1.0),"
                   "vec2(-1.0,1.0),vec2(1.0,1.0));\n"
@@ -895,6 +955,7 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     pixel_emitter.emit(pixel_body);
     result.ps_sampler_slots = pixel_emitter.samplers();
     result.fragment_uniform_blocks = pixel_emitter.uniform_blocks();
+    result.fragment_fetch_blocks = pixel_emitter.fetch_blocks();
 
     std::ostringstream fragment;
     fragment << "#version 450\n";
@@ -906,14 +967,18 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
                 "layout(std140, set=3, binding=0) uniform PsRegs { "
                 "vec4 c[256]; vec4 b["
              << std::max<size_t>(1, result.fragment_uniform_blocks.size())
-             << "]; };\n";
+             << "]; ";
+    for (size_t i = 0; i < result.fragment_fetch_blocks.size(); ++i) {
+        fragment << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
+    }
+    fragment << "};\n";
     for (size_t i = 0; i < result.ps_sampler_slots.size(); ++i) {
         fragment << "layout(set=2, binding=" << i
                  << ") uniform sampler2D tex" << result.ps_sampler_slots[i]
                  << ";\n";
     }
     fragment << "void main() {\n";
-    if (std::getenv("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
         !result.ps_sampler_slots.empty()) {
         fragment << "  outColor0 = texelFetch(tex"
                  << result.ps_sampler_slots.front() << ", ivec2(0), 0);\n";
@@ -926,8 +991,8 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
             fragment << "  R[" << location << "] = v" << location << ";\n";
         }
         fragment << pixel_body.str();
-        if (std::getenv("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
-            std::getenv("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
+            NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
             fragment << "  outColor0 = vec4(1.0,0.0,0.0,1.0);\n";
         }
     }

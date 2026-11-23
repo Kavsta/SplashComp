@@ -3,6 +3,7 @@
 #include "runtime/execution_image.h"
 
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -64,6 +65,16 @@ struct ExecutionSlice {
 };
 
 using NativeThunk = void (*)(CPUContext&, GuestMemory&);
+
+// Host-thread mode (NWIIU_HOST_THREADS): every HLE call runs inside this gate
+// so Cafe OS state (scheduler, sync objects, heaps, FS, GX2) is only touched
+// by one host thread at a time while recompiled guest code runs in parallel.
+class HleGate {
+public:
+    virtual ~HleGate() = default;
+    virtual void enter() = 0;
+    virtual void leave() = 0;
+};
 using HleHandler = std::function<HleAction(CPUContext&, GuestMemory&)>;
 
 class Executor {
@@ -75,8 +86,13 @@ public:
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
     }
-    uint64_t native_dispatch_count() const { return native_dispatch_count_; }
-    uint64_t native_fallback_count() const { return native_fallback_count_; }
+    uint64_t native_dispatch_count() const {
+        return native_dispatch_count_.load(std::memory_order_relaxed);
+    }
+    uint64_t native_fallback_count() const {
+        return native_fallback_count_.load(std::memory_order_relaxed);
+    }
+    void set_hle_gate(HleGate* gate) { hle_gate_ = gate; }
     void register_hle(uint32_t address, HleHandler handler);
     void set_trace_enabled(bool enabled) { trace_enabled_ = enabled; }
     void snapshot_trace(ExecutionStop& stop, uint32_t active_thread) const;
@@ -103,8 +119,9 @@ private:
     std::vector<std::unique_ptr<NativePage>> native_pages_;
     std::map<uint32_t, RegisteredNative> unaligned_native_thunks_;
     std::set<uint32_t> patched_addresses_;
-    uint64_t native_dispatch_count_{};
-    uint64_t native_fallback_count_{};
+    std::atomic<uint64_t> native_dispatch_count_{};
+    std::atomic<uint64_t> native_fallback_count_{};
+    HleGate* hle_gate_{};
     std::map<uint32_t, HleHandler> hle_handlers_;
     std::array<HleCallTrace, kHleTraceCapacity> hle_trace_{};
     size_t hle_trace_size_{};

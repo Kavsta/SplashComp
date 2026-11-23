@@ -1,4 +1,5 @@
 #include "runtime/cafe_coreinit.h"
+#include "runtime/env_cache.h"
 
 #include "runtime/cafe_runtime.h"
 #include "runtime/machine.h"
@@ -144,7 +145,7 @@ uint32_t CafeCoreinit::alignment_magnitude(int32_t alignment, uint32_t pc,
         return 4;
     }
     if (alignment == std::numeric_limits<int32_t>::min()) {
-        if (std::getenv("NWIIU_POOL_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "BAD_HEAP_ALIGNMENT pc=%08X heap=%08X value=%d\n",
                          pc, address, alignment);
@@ -155,7 +156,7 @@ uint32_t CafeCoreinit::alignment_magnitude(int32_t alignment, uint32_t pc,
     const uint32_t magnitude = static_cast<uint32_t>(
         alignment < 0 ? -alignment : alignment);
     if ((magnitude & (magnitude - 1)) != 0) {
-        if (std::getenv("NWIIU_POOL_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_POOL_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "BAD_HEAP_ALIGNMENT pc=%08X heap=%08X value=%d\n",
                          pc, address, alignment);
@@ -353,7 +354,12 @@ uint32_t CafeCoreinit::create_expanded_heap(uint32_t base, uint32_t size,
 
 uint32_t CafeCoreinit::destroy_expanded_heap(uint32_t handle, uint32_t pc) {
     const auto& heap = expanded_heap(handle, pc);
-    if (!heap.allocated.empty()) {
+    // Cemu MEMDestroyExpHeap (coreinit_MEM_ExpHeap.cpp:439) only
+    // validates the handle and unlinks the heap; blocks still allocated die
+    // with it (games tear down whole scene heaps this way).
+    // NWIIU_HEAP_STRICT_DESTROY=1 restores the old fault for debugging.
+    if (!heap.allocated.empty() &&
+        NWII_CACHED_GETENV("NWIIU_HEAP_STRICT_DESTROY") != nullptr) {
         fault("expanded heap has live allocations", handle,
               abi::kExpandedHeapSize, pc);
     }
@@ -480,7 +486,8 @@ uint32_t CafeCoreinit::destroy_unit_heap(uint32_t handle, uint32_t pc) {
         fault("invalid unit heap", handle, abi::kUnitHeapSize, pc);
     }
 
-    if (!found->second.allocated.empty()) {
+    if (!found->second.allocated.empty() &&
+        NWII_CACHED_GETENV("NWIIU_HEAP_STRICT_DESTROY") != nullptr) {
         fault("unit heap has live allocations", handle,
               abi::kUnitHeapSize, pc);
     }
@@ -1071,7 +1078,7 @@ uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
                                allocation_end - result, alignment < 0});
         mirror_expanded(heap, pc);
         if (result == 0x4DEACB80u &&
-            std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+            NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
             std::array<uint32_t, 8> payload{};
             for (size_t word = 0; word < payload.size(); ++word) {
                 payload[word] = memory_.read32(
@@ -1124,6 +1131,75 @@ void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
                         static_cast<ptrdiff_t>(index + 1));
     }
     mirror_expanded(heap, pc);
+}
+
+uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
+                                       uint32_t new_size, uint32_t pc) {
+    auto& heap = expanded_heap(handle, pc);
+    const auto found = heap.allocated.find(address);
+    if (found == heap.allocated.end()) {
+        fault("invalid expanded allocation", address, 4, pc);
+    }
+    auto& block = found->second;
+    new_size = (new_size + 3u) & ~3u;
+    if (new_size == 0) {
+        new_size = 4;
+    }
+    const uint32_t minimum_split =
+        heap.mirror_blocks ? abi::kExpandedBlockSize + 4 : 1;
+    const uint32_t current_end = block.raw_address + block.raw_size;
+    const uint32_t wanted_end = address + new_size;
+    if (wanted_end == current_end) {
+        return new_size;
+    }
+    if (wanted_end < current_end) {
+        if (current_end - wanted_end < minimum_split) {
+            return block.size;  // too small to split off
+        }
+        const FreeBlock released{wanted_end, current_end - wanted_end};
+        block.raw_size = wanted_end - block.raw_address;
+        block.size = new_size;
+        const auto position = std::lower_bound(
+            heap.free.begin(), heap.free.end(), released.address,
+            [](const FreeBlock& f, uint32_t v) { return f.address < v; });
+        const size_t index = static_cast<size_t>(position - heap.free.begin());
+        heap.free.insert(position, released);
+        if (index + 1 < heap.free.size() &&
+            heap.free[index].address + heap.free[index].size ==
+                heap.free[index + 1].address) {
+            heap.free[index].size += heap.free[index + 1].size;
+            heap.free.erase(heap.free.begin() +
+                            static_cast<ptrdiff_t>(index + 1));
+        }
+        mirror_expanded(heap, pc);
+        return new_size;
+    }
+    // Grow: needs a free block starting right after the allocation.
+    for (size_t index = 0; index < heap.free.size(); ++index) {
+        auto& f = heap.free[index];
+        if (f.address != current_end) {
+            continue;
+        }
+        const uint32_t need = wanted_end - current_end;
+        if (f.size < need) {
+            return 0;
+        }
+        uint32_t take = need;
+        if (f.size - need < minimum_split) {
+            take = f.size;
+        }
+        block.raw_size += take;
+        block.size = block.raw_address + block.raw_size - address;
+        if (take == f.size) {
+            heap.free.erase(heap.free.begin() + static_cast<ptrdiff_t>(index));
+        } else {
+            f.address += take;
+            f.size -= take;
+        }
+        mirror_expanded(heap, pc);
+        return block.size;
+    }
+    return 0;
 }
 
 uint32_t CafeCoreinit::expanded_allocatable(uint32_t handle,
@@ -1206,7 +1282,7 @@ void CafeCoreinit::init_mutex(uint32_t address, uint32_t pc) {
 }
 void CafeCoreinit::init_fast_mutex(uint32_t address, uint32_t name,
                                    uint32_t pc) {
-    if (std::getenv("NWIIU_MUTEX_TRACE") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_MUTEX_TRACE") != nullptr) {
         static uint32_t traces = 0;
         if (traces++ < 256) {
             std::fprintf(stderr,
@@ -1256,7 +1332,7 @@ CafeCoreinit::FastMutexState& CafeCoreinit::fast_mutex(
         tag = abi::read_u32(memory_, address, abi::kMutexTagOffset, pc);
     }
     if (found == fast_mutexes_.end() || tag != abi::kOsFastMutexTag) {
-        if (std::getenv("NWIIU_MUTEX_TRACE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_MUTEX_TRACE") != nullptr) {
             std::fprintf(stderr,
                          "FASTMUTEX invalid address=%08X pc=%08X tag=%08X "
                          "known=%u\n",
@@ -1548,7 +1624,7 @@ HleAction CafeCoreinit::wait_event(CPUContext& cpu) {
     }
     const uint32_t current = machine_->current_thread_address();
     static uint32_t wait_trace_count = 0;
-    const bool trace_wait = std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+    const bool trace_wait = NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                             wait_trace_count++ < 160;
     if (trace_wait) {
         uint32_t r29_target = 0;
@@ -1717,7 +1793,7 @@ HleAction CafeCoreinit::signal_event(CPUContext& cpu, bool all) {
         state.timed_wait_deadlines.erase(timed);
         return true;
     });
-    if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
         address == 0x4DEA6418u) {
         uint32_t head = 0;
         uint32_t callback = 0;
@@ -1736,7 +1812,7 @@ HleAction CafeCoreinit::signal_event(CPUContext& cpu, bool all) {
                      machine_->current_thread_address(), cpu.pc, head,
                      callback, pending, state.waiters.size());
     }
-    if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
         !state.waiters.empty()) {
         std::fprintf(stderr,
                      "EVENT_SIGNAL address=%08X thread=%08X pc=%08X "
@@ -2107,13 +2183,26 @@ runtime.register_handler(
             const uint32_t size = cpu.gpr[4];
             const int32_t alignment = static_cast<int32_t>(cpu.gpr[5]);
             cpu.gpr[3] = allocate_expanded(heap, size, alignment, cpu.pc);
+            if (NWII_CACHED_GETENV("NWIIU_HEAP_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "HEAP alloc heap=%08X size=%08X align=%d -> %08X "
+                             "lr=%08X\n",
+                             heap, size, alignment, cpu.gpr[3], cpu.lr);
+            }
             if (cpu.gpr[3] == 0x4DEACB80u &&
-                std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
+                NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "COLOR_OBJECT_ALLOC_CALL lr=%08X heap=%08X "
                              "size=%08X alignment=%d result=%08X\n",
                              cpu.lr, heap, size, alignment, cpu.gpr[3]);
             }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "MEMResizeForMBlockExpHeap",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = resize_expanded(cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                                         cpu.pc);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -2242,8 +2331,13 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "MEMGetAllocatableSizeForExpHeapEx",
         [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t heap_arg = cpu.gpr[3];
             cpu.gpr[3] = expanded_allocatable(
                 cpu.gpr[3], static_cast<int32_t>(cpu.gpr[4]), cpu.pc);
+            if (NWII_CACHED_GETENV("NWIIU_HEAP_TRACE") != nullptr) {
+                std::fprintf(stderr, "HEAP allocatable heap=%08X align=%d -> %08X\n",
+                             heap_arg, static_cast<int32_t>(cpu.gpr[4]), cpu.gpr[3]);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -2698,7 +2792,7 @@ runtime.register_handler(
             memory.write32(aligned_stack - 8, 0, cpu.pc);
             memory.write32(stack_end, 0xDEADBABE, cpu.pc);
             static uint32_t create_trace_count = 0;
-            if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 create_trace_count++ < 128) {
                 std::fprintf(stderr,
                              "THREAD_CREATE thread=%08X entry=%08X argc=%08X "
@@ -2841,6 +2935,12 @@ runtime.register_handler(
                       cpu.pc);
             }
             cpu.pc = cpu.lr;
+            // Host-thread mode: when no other thread could take this core,
+            // a yield is a no-op; skip the slice exit and scheduler round.
+            if (machine_->host_thread_count() != 0 &&
+                !machine_->yield_would_switch()) {
+                return HleAction::return_to_lr;
+            }
             return HleAction::reschedule;
         });
     runtime.register_handler(
@@ -2865,6 +2965,62 @@ runtime.register_handler(
             }
             cpu.gpr[3] = memory.read8(thread + abi::kOsThreadStateOffset,
                                       cpu.pc) == abi::kThreadMoribund;
+            return HleAction::return_to_lr;
+        });
+    // OSJoinThread (Cemu coreinit_Thread): TRUE and *result = exit
+    // value once the thread is moribund; otherwise yield and retry the call.
+    runtime.register_handler(
+        "coreinit", "OSJoinThread",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t thread = cpu.gpr[3];
+            const uint32_t result = cpu.gpr[4];
+            memory.validate_range(thread, abi::kOsThreadSize, cpu.pc,
+                                  MemoryAccess::read);
+            if (memory.read8(thread + abi::kOsThreadStateOffset, cpu.pc) ==
+                abi::kThreadMoribund) {
+                if (result != 0) {
+                    memory.write32(result,
+                                   memory.read32(thread +
+                                                     abi::kOsThreadExitValueOffset,
+                                                 cpu.pc),
+                                   cpu.pc);
+                }
+                cpu.gpr[3] = 1;
+                return HleAction::return_to_lr;
+            }
+            if (machine_ == nullptr) {
+                fault("OSJoinThread requires Cafe scheduler", cpu.pc, 4,
+                      cpu.pc);
+            }
+            return HleAction::reschedule;  // pc stays: the join re-executes
+        });
+    // MEMAllocator over an expanded heap (Cemu coreinit_MEMAllocator:
+    // struct {func*, heap, align}). Custom guest allocator functions are not
+    // dispatched; the heap is always treated as an expanded heap.
+    runtime.register_handler(
+        "coreinit", "MEMInitAllocatorForExpHeap",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            memory.write32(cpu.gpr[3] + 0, 0, cpu.pc);
+            memory.write32(cpu.gpr[3] + 4, cpu.gpr[4], cpu.pc);
+            memory.write32(cpu.gpr[3] + 8, cpu.gpr[5], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "MEMAllocFromAllocator",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
+            const int32_t align = static_cast<int32_t>(
+                memory.read32(cpu.gpr[3] + 8, cpu.pc));
+            cpu.gpr[3] = allocate_expanded(heap, cpu.gpr[4], align, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "MEMFreeToAllocator",
+        [this](CPUContext& cpu, GuestMemory& memory) {
+            const uint32_t heap = memory.read32(cpu.gpr[3] + 4, cpu.pc);
+            if (cpu.gpr[4] != 0) {
+                free_expanded(heap, cpu.gpr[4], cpu.pc);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3259,7 +3415,7 @@ runtime.register_handler(
         "coreinit", "OSResetEvent",
         [this](CPUContext& cpu, GuestMemory&) {
             static_cast<void>(event(cpu.gpr[3], cpu.pc));
-            if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 cpu.gpr[3] == 0x4DEA643Cu) {
                 std::fprintf(stderr,
                              "EVENT_RESET address=%08X thread=%08X pc=%08X\n",
@@ -3349,7 +3505,7 @@ runtime.register_handler(
                 }
             }
             static uint32_t rendezvous_trace_count = 0;
-            if (std::getenv("NWIIU_EVENT_TRACE") != nullptr &&
+            if (NWII_CACHED_GETENV("NWIIU_EVENT_TRACE") != nullptr &&
                 rendezvous == 0x10165D44u &&
                 rendezvous_trace_count++ < 32) {
                 std::fprintf(stderr,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/ppc_semantics.h"
+#include "runtime/env_cache.h"
 
 #include <array>
 #include <algorithm>
@@ -817,7 +818,7 @@ inline void lbzu(CPUContext& cpu, GuestMemory& memory, uint32_t rt, uint32_t ra,
 inline void stw(CPUContext& cpu, GuestMemory& memory, uint32_t rs, uint32_t ra,
          int32_t displacement) {
     const uint32_t address = effective_address(cpu, ra, displacement);
-    if (std::getenv("NWIIU_MATRIX_TRACE") != nullptr &&
+    if (NWII_CACHED_GETENV("NWIIU_MATRIX_TRACE") != nullptr &&
         cpu.pc >= 0x02877A8Cu && cpu.pc <= 0x02877AA4u) {
         std::fprintf(stderr,
                      "MATRIX-STW pc=%08X r9=%08X r11=%08X rs=%u ra=%u\n",
@@ -996,12 +997,13 @@ inline void stwcx(CPUContext& cpu, GuestMemory& memory, uint32_t rs, uint32_t ra
     require_aligned(cpu, address, 4, MemoryAccess::write);
     // Matches the host's reservation semantics: a conflicting write between
     // lwarx and stwcx. must break the reservation, not just a lost address.
+    // The compare and the store are one host CAS, so the check stays sound
+    // when another host thread runs guest code (NWIIU_HOST_THREADS).
     const bool stored = cpu.reservation_valid &&
                         cpu.reservation_address == address &&
-                        memory.read32(address, cpu.pc) == cpu.reservation_value;
-    if (stored) {
-        memory.write32(address, cpu.gpr[rs], cpu.pc);
-    }
+                        memory.compare_exchange32(address,
+                                                  cpu.reservation_value,
+                                                  cpu.gpr[rs], cpu.pc);
     cpu.reservation_valid = false;
     cpu.cr[0] = static_cast<uint8_t>((stored ? 2 : 0) |
                                      ((cpu.xer & kXerSo) != 0 ? 1 : 0));
@@ -1806,7 +1808,12 @@ inline void bcctr(CPUContext& cpu, uint32_t bo, uint32_t bi, bool link) {
     conditional_branch(cpu, cpu.ctr & ~uint32_t{3}, bo, bi, link, false);
 }
 
-inline void isync(CPUContext& cpu) { cpu.pc += 4; }
+inline void isync(CPUContext& cpu) {
+    // Acquire side of guest lock sequences (lwarx/stwcx./isync): a host
+    // barrier keeps later loads behind the stwcx. CAS on weakly ordered arm64.
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    cpu.pc += 4;
+}
 
 inline void crxor(CPUContext& cpu, uint32_t bt, uint32_t ba, uint32_t bb) {
     const bool result = cr_bit(cpu, ba) != cr_bit(cpu, bb);

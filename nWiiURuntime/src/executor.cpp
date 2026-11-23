@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/env_cache.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -6,11 +7,15 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <csignal>
+#include <atomic>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <unordered_map>
 
 namespace nwii::runtime {
+std::atomic<bool> nwii_ring_dump_req{false};
 namespace {
 using nwiiu::analyzer::PpcInstruction;
 
@@ -35,7 +40,7 @@ ExecutionStop make_stop(StopCategory category, const char* reason,
 
 ExecutionStop make_guest_fault_stop(const GuestFault& fault,
                                     const CPUContext& cpu) {
-    if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+    if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
         std::fprintf(stderr, "FAULT_REGS pc=%08X", cpu.pc);
         for (size_t index = 0; index < cpu.gpr.size(); ++index) {
             std::fprintf(stderr, " r%zu=%08X", index, cpu.gpr[index]);
@@ -1158,7 +1163,7 @@ ExecutionSlice Executor::run_slice(
     uint32_t active_thread) {
     static std::unordered_map<uint32_t, uint64_t> opening_profile;
     const bool profile_opening =
-        std::getenv("NWIIU_OPEN_PROFILE") != nullptr;
+        NWII_CACHED_GETENV("NWIIU_OPEN_PROFILE") != nullptr;
     const auto terminal = [this, active_thread,
                            profile_opening](ExecutionStop stop) {
         snapshot_trace(stop, active_thread);
@@ -1177,6 +1182,19 @@ ExecutionSlice Executor::run_slice(
         }
         return ExecutionSlice{SliceCategory::terminal, std::move(stop)};
     };
+    // Counted locally and published once per slice: a shared counter bumped
+    // per block would bounce a cache line between host core threads.
+    struct CountFlush {
+        Executor& self;
+        uint64_t dispatches{};
+        uint64_t fallbacks{};
+        ~CountFlush() {
+            self.native_dispatch_count_.fetch_add(dispatches,
+                                                  std::memory_order_relaxed);
+            self.native_fallback_count_.fetch_add(fallbacks,
+                                                  std::memory_order_relaxed);
+        }
+    } counts{*this};
     while (true) {
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
@@ -1185,8 +1203,91 @@ ExecutionSlice Executor::run_slice(
         if (cpu.instruction_count >= absolute_instruction_endpoint) {
             return {SliceCategory::quantum, std::nullopt};
         }
+        // NWIIU_DISPATCH_RING=1 keeps the last 400 dispatches (pc, r1, lr)
+        // and prints them when a guest fault stops execution.
+        {
+            static const bool ring_on = NWII_CACHED_GETENV("NWIIU_DISPATCH_RING") != nullptr;
+            if (ring_on) {
+                struct E { uint32_t pc, r1, lr, r3, r23, r24, r25; uint32_t th; uint32_t r9, r28, r29, r31; };
+                extern std::atomic<bool> nwii_ring_dump_req;
+                std::atomic<bool>& dump_req = nwii_ring_dump_req;
+                static bool sig_init = false;
+                if (!sig_init) { sig_init = true; std::signal(SIGUSR1, [](int){ dump_req.store(true); }); }
+                static E ring[6000]; static uint32_t head = 0;
+                static bool dumped = false;
+                ring[head++ % 6000] = {cpu.pc, cpu.gpr[1], cpu.lr, cpu.gpr[3], cpu.gpr[23], cpu.gpr[24], cpu.gpr[25], active_thread, cpu.gpr[9], cpu.gpr[28], cpu.gpr[29], cpu.gpr[31]};
+                if (dump_req.exchange(false)) {
+                    std::fprintf(stderr, "SIGDUMP pc=%08X lr=%08X th=%u\n", cpu.pc, cpu.lr, active_thread);
+                    if (const char* dr = NWII_CACHED_GETENV("NWIIU_DUMP_RANGE")) {
+                        unsigned lo = 0, hi = 0;
+                        if (std::sscanf(dr, "%x-%x", &lo, &hi) == 2)
+                            for (uint32_t a = lo; a < hi; a += 16) {
+                                std::fprintf(stderr, "DUMP %08X:", a);
+                                for (uint32_t k = 0; k < 16; ++k) std::fprintf(stderr, " %02X", image_.memory.read8(a + k, 0));
+                                std::fputc(10, stderr);
+                            }
+                    }
+                    uint32_t n = cpu.gpr[29] ? image_.memory.read32(cpu.gpr[29], cpu.pc) : 0;
+                    for (int k = 0; k < 40 && n; ++k) { std::fprintf(stderr, "LIST node=%08X next=%08X ent=%08X\n", n, image_.memory.read32(n + 4, cpu.pc), image_.memory.read32(n + 8, cpu.pc)); n = image_.memory.read32(n + 4, cpu.pc); }
+                    for (uint32_t i = 0; i < 6000; ++i) { const E& e = ring[(head + i) % 6000]; std::fprintf(stderr, "SRING pc=%08X r1=%08X lr=%08X r3=%08X r9=%08X r28=%08X r29=%08X r31=%08X th=%u\n", e.pc, e.r1, e.lr, e.r3, e.r9, e.r28, e.r29, e.r31, e.th); }
+                }
+                if (cpu.pc == 0 && !dumped) {
+                    dumped = true;
+                    if (const char* dr = NWII_CACHED_GETENV("NWIIU_DUMP_RANGE")) {
+                        unsigned lo = 0, hi = 0;
+                        if (std::sscanf(dr, "%x-%x", &lo, &hi) == 2) {
+                            for (uint32_t a = lo; a < hi; a += 16) {
+                                std::fprintf(stderr, "DUMP %08X:", a);
+                                for (uint32_t k = 0; k < 16; ++k)
+                                    std::fprintf(stderr, " %02X", image_.memory.read8(a + k, 0));
+                                std::fputc('\n', stderr);
+                            }
+                        }
+                    }
+                    for (uint32_t i = 0; i < 6000; ++i) {
+                        const E& e = ring[(head + i) % 6000];
+                        std::fprintf(stderr, "RING pc=%08X r1=%08X lr=%08X r3=%08X r23=%08X r24=%08X r25=%08X th=%u\n", e.pc, e.r1, e.lr, e.r3, e.r23, e.r24, e.r25, e.th);
+                    }
+                }
+            }
+        }
+        // NWIIU_WATCH_RANGE=lo-hi (hex) reports every change to the
+        // words in the range with the PC of the dispatch that caused it.
+        {
+            static uint32_t w_lo = 0, w_hi = 0;
+            static bool w_init = false;
+            static uint32_t w_prev[256];
+            static uint32_t w_prev_pc = 0, w_count = 0;
+            if (!w_init) {
+                w_init = true;
+                if (const char* e = NWII_CACHED_GETENV("NWIIU_WATCH_RANGE")) {
+                    unsigned lo = 0, hi = 0;
+                    if (std::sscanf(e, "%x-%x", &lo, &hi) == 2 && hi > lo &&
+                        (hi - lo) / 4 <= 256) {
+                        w_lo = lo; w_hi = hi;
+                        for (uint32_t a = lo; a < hi; a += 4)
+                            w_prev[(a - lo) / 4] = image_.memory.read32(a, 0);
+                    }
+                }
+            }
+            if (w_hi != 0) {
+                for (uint32_t a = w_lo; a < w_hi; a += 4) {
+                    const uint32_t v = image_.memory.read32(a, cpu.pc);
+                    if (v != w_prev[(a - w_lo) / 4]) {
+                        if (w_count++ < 4000) {
+                            std::fprintf(stderr,
+                                "WATCH addr=%08X %08X->%08X prev_entry_pc=%08X pc=%08X lr=%08X r1=%08X insn=%llu\n",
+                                a, w_prev[(a - w_lo) / 4], v, w_prev_pc, cpu.pc, cpu.lr, cpu.gpr[1],
+                                static_cast<unsigned long long>(cpu.instruction_count));
+                        }
+                        w_prev[(a - w_lo) / 4] = v;
+                    }
+                }
+                w_prev_pc = cpu.pc;
+            }
+        }
         static std::unordered_map<uint32_t, uint64_t> logo_phase_calls;
-        if (std::getenv("NWIIU_OPEN_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_OPEN_TRACE") != nullptr &&
             (cpu.pc == 0x025AC1D4 || cpu.pc == 0x025AC3B8 ||
              cpu.pc == 0x025AC494 || cpu.pc == 0x025AC5E0)) {
             const uint64_t calls = ++logo_phase_calls[cpu.pc];
@@ -1201,7 +1302,7 @@ ExecutionSlice Executor::run_slice(
             }
         }
         static uint64_t logo_phase_returns = 0;
-        if (std::getenv("NWIIU_OPEN_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_OPEN_TRACE") != nullptr &&
             cpu.pc == 0x02019FAC) {
             const uint64_t calls = logo_phase_returns++;
             if (calls < 10 || calls % 4096 == 0) {
@@ -1242,14 +1343,14 @@ ExecutionSlice Executor::run_slice(
         if (native != nullptr &&
             native->instruction_count <=
                 absolute_instruction_endpoint - cpu.instruction_count) {
-            ++native_dispatch_count_;
+            ++counts.dispatches;
             cpu.current_instruction.reset();
             cpu.native_instruction_endpoint = absolute_instruction_endpoint;
             cpu.native_executor = this;
             try {
                 native->thunk(cpu, image_.memory);
             } catch (const GuestFault& fault) {
-                if (std::getenv("NWIIU_STOP_CONTEXT") != nullptr) {
+                if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
                     for (const uint32_t base : {cpu.gpr[10], cpu.gpr[12]}) {
                         std::fprintf(stderr, "FAULT_MEMORY base=%08X", base);
                         const uint32_t start = base & ~uint32_t{0x1F};
@@ -1306,7 +1407,7 @@ ExecutionSlice Executor::run_slice(
             continue;
         }
         if (native != nullptr) {
-            ++native_fallback_count_;
+            ++counts.fallbacks;
         }
 
         const auto import = image_.imports.find(cpu.pc);
@@ -1322,6 +1423,44 @@ ExecutionSlice Executor::run_slice(
                 return terminal(std::move(stop));
             }
             cpu.current_instruction.reset();
+            struct GateScope {
+                HleGate* gate;
+                explicit GateScope(HleGate* g) : gate(g) {
+                    if (gate != nullptr) {
+                        gate->enter();
+                    }
+                }
+                ~GateScope() {
+                    if (gate != nullptr) {
+                        gate->leave();
+                    }
+                }
+            } gate_scope{hle_gate_};
+            // NWIIU_IMPORT_TRACE=1 logs the first call of every import
+            // (thread, lr) and a per-import call count table at exit.
+            {
+                static const bool import_trace =
+                    NWII_CACHED_GETENV("NWIIU_IMPORT_TRACE") != nullptr;
+                if (import_trace) {
+                    struct Counts {
+                        std::unordered_map<std::string, uint64_t> map;
+                        ~Counts() {
+                            for (const auto& e : map)
+                                std::fprintf(stderr, "IMPCOUNT %s %llu\n",
+                                             e.first.c_str(),
+                                             static_cast<unsigned long long>(e.second));
+                        }
+                    };
+                    static Counts counts;
+                    const std::string key =
+                        import->second.module + "::" + import->second.symbol;
+                    if (counts.map[key]++ == 0) {
+                        std::fprintf(stderr, "IMPFIRST %s thread=%u lr=%08X insn=%llu\n",
+                                     key.c_str(), active_thread, cpu.lr,
+                                     static_cast<unsigned long long>(cpu.instruction_count));
+                    }
+                }
+            }
             const size_t trace_slot =
                 trace_enter(cpu.pc, active_thread, import->second);
             HleAction action;

@@ -297,13 +297,25 @@ void test_vpad_read_reports_disconnected_controller() {
     cpu.gpr[5] = 16;
     cpu.gpr[6] = kData + 0x100;
 
-    const auto stop = executor.run(cpu, 1);
+    // Cemu vpad.cpp: channel 0 always reports one (idle) sample with error 0;
+    // other channels report VPAD_READ_ERR_NO_CONTROLLER (-2) and no samples.
+    auto stop = executor.run(cpu, 1);
     test::require(stop.category == StopCategory::instruction_budget &&
-                      cpu.pc == kReturn && cpu.gpr[3] == 0 &&
+                      cpu.pc == kReturn && cpu.gpr[3] == 1 &&
                       image.memory.read32(kData, 0) == 0 &&
                       image.memory.read32(kData + 0xA8, 0) == 0 &&
+                      image.memory.read32(kData + 0x100, 0) == 0,
+                  "VPADRead channel 0 clears one sample (pad 0 connected)");
+    cpu.pc = kVpadRead;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = 1;
+    cpu.gpr[4] = kData;
+    cpu.gpr[5] = 16;
+    cpu.gpr[6] = kData + 0x100;
+    stop = executor.run(cpu, 2);
+    test::require(cpu.gpr[3] == 0 &&
                       image.memory.read32(kData + 0x100, 0) == 0xFFFFFFFE,
-                  "VPADRead clears one sample and reports no controller");
+                  "VPADRead channel 1 reports no controller");
 }
 
 void test_vpad_read_reports_host_button_transitions() {
