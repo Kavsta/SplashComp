@@ -43,11 +43,11 @@ inline Gx2SamplerDesc decode_gx2_sampler(uint32_t w0, uint32_t w1,
     d.max_aniso = static_cast<uint8_t>((w0 >> 19) & 7u);
     d.border_type = static_cast<uint8_t>((w0 >> 22) & 3u);
     d.depth_compare = static_cast<uint8_t>((w0 >> 26) & 7u);
-    d.min_lod = static_cast<float>(w1 & 0x3FFu) / 16.0f;
-    d.max_lod = static_cast<float>((w1 >> 10) & 0x3FFu) / 16.0f;
+    d.min_lod = static_cast<float>(w1 & 0x3FFu) / 64.0f;
+    d.max_lod = static_cast<float>((w1 >> 10) & 0x3FFu) / 64.0f;
     int32_t bias = static_cast<int32_t>((w1 >> 20) & 0xFFFu);
     if (bias & 0x800) bias -= 0x1000;
-    d.lod_bias = static_cast<float>(bias) / 16.0f;
+    d.lod_bias = static_cast<float>(bias) / 64.0f;
     return d;
 }
 

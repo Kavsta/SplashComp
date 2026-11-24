@@ -75,8 +75,8 @@ void test_sampler_decode() {
     // aniso=3, border=1, compare=3
     const uint32_t w0 = 2u | 1u << 3 | 1u << 9 | 0u << 12 | 2u << 17 |
                         3u << 19 | 1u << 22 | 3u << 26;
-    // min_lod 1.0 (16), max_lod 8.0 (128), bias -0.5 (-8 -> 0xFF8)
-    const uint32_t w1 = 16u | 128u << 10 | 0xFF8u << 20;
+    // 6-bit fraction (Cemu): min_lod 1.0 (64), max_lod 8.0 (512), bias -0.5 (-32 -> 0xFE0)
+    const uint32_t w1 = 64u | 512u << 10 | 0xFE0u << 20;
     const auto d = decode_gx2_sampler(w0, w1, 0);
     test::require(d.clamp_x == SamplerClamp::clamp_last &&
                       d.clamp_y == SamplerClamp::mirror &&
