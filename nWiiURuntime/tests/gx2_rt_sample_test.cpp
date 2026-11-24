@@ -1,0 +1,87 @@
+#include "runtime/gx2_rt_sample.h"
+#include "test_support.h"
+
+namespace {
+using nwii::runtime::Gx2RtKey;
+using nwii::runtime::rt_direct_sample_enabled;
+using nwii::runtime::rt_same_backing;
+using nwii::runtime::rt_sample_path;
+using nwii::runtime::RtSamplePath;
+
+// synthetic surfaces: image, width, height, format, size, mode, swizzle, pitch
+constexpr Gx2RtKey kScene{0xF4000800, 1280, 720, 0x816, 0x3A0000, 4, 0, 1280};
+constexpr Gx2RtKey kBloom{0xF5000000, 640, 360, 0x816, 0xE8000, 4, 0, 640};
+
+void test_legacy_path_is_kept_when_the_gate_is_off() {
+    test::require(rt_sample_path(false, kScene, nullptr) ==
+                      RtSamplePath::cpu_snapshot,
+                  "gate off without output keeps the CPU snapshot");
+    test::require(rt_sample_path(false, kScene, &kScene) ==
+                      RtSamplePath::cpu_snapshot,
+                  "gate off with feedback keeps the CPU snapshot");
+    test::require(rt_sample_path(false, kScene, &kBloom) ==
+                      RtSamplePath::cpu_snapshot,
+                  "gate off with another output keeps the CPU snapshot");
+}
+
+void test_other_target_is_bound_directly() {
+    test::require(rt_sample_path(true, kScene, &kBloom) ==
+                      RtSamplePath::bind_target,
+                  "sampling scene while rendering bloom binds the target");
+    test::require(rt_sample_path(true, kScene, nullptr) ==
+                      RtSamplePath::bind_target,
+                  "no colour output binds the target");
+}
+
+void test_feedback_takes_a_gpu_copy() {
+    // post-processing that reads the buffer it writes: never bind one host
+    // texture as attachment and sampler in the same pass
+    test::require(rt_sample_path(true, kScene, &kScene) ==
+                      RtSamplePath::gpu_snapshot,
+                  "sampling the output target copies on the GPU");
+    Gx2RtKey same_image_other_format = kScene;
+    std::get<3>(same_image_other_format) = 0x41A;
+    test::require(rt_sample_path(true, kScene, &same_image_other_format) ==
+                      RtSamplePath::bind_target,
+                  "a different surface key is a different host texture");
+}
+
+void test_view_with_reduced_dimensions_shares_the_backing_image() {
+    Gx2RtKey view = kScene;
+    std::get<1>(view) = 640;
+    std::get<2>(view) = 360;
+    test::require(rt_same_backing(kScene, view),
+                  "reduced logical size on the same allocation aliases");
+    test::require(rt_same_backing(kScene, kScene), "a key aliases itself");
+    for (const size_t field : {0u, 3u, 4u, 5u, 6u, 7u}) {
+        Gx2RtKey other = view;
+        const auto bump = [](uint32_t& value) { value += 1; };
+        switch (field) {
+        case 0: bump(std::get<0>(other)); break;
+        case 3: bump(std::get<3>(other)); break;
+        case 4: bump(std::get<4>(other)); break;
+        case 5: bump(std::get<5>(other)); break;
+        case 6: bump(std::get<6>(other)); break;
+        default: bump(std::get<7>(other)); break;
+        }
+        test::require(!rt_same_backing(kScene, other),
+                      "image/format/size/mode/swizzle/pitch must all match");
+    }
+}
+
+void test_env_gate_defaults_to_off() {
+    test::require(!rt_direct_sample_enabled(nullptr), "unset is off");
+    test::require(!rt_direct_sample_enabled(""), "empty is off");
+    test::require(!rt_direct_sample_enabled("0"), "0 is off");
+    test::require(rt_direct_sample_enabled("1"), "1 is on");
+}
+}  // namespace
+
+int main() {
+    test_legacy_path_is_kept_when_the_gate_is_off();
+    test_other_target_is_bound_directly();
+    test_feedback_takes_a_gpu_copy();
+    test_view_with_reduced_dimensions_shares_the_backing_image();
+    test_env_gate_defaults_to_off();
+    return 0;
+}

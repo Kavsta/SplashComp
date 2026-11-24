@@ -5,6 +5,10 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
+#include "runtime/gx2_rt_sample.h"
+#include "runtime/gx2_surface_cache.h"
+#include "runtime/gx2_surface_copy.h"
+#include "runtime/gx2_surface_readback.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
@@ -91,6 +95,7 @@ public:
         gpu_ = std::make_unique<WwhdGpu>();
         cafe_.set_vpad_buttons(0);
         gx2_.attach_event_callback(this, render_event);
+        install_surface_hook();
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
         // a command ring on the guest thread; this (SDL main) thread renders.
         if (const char* async = NWII_CACHED_GETENV("NWIIU_ASYNC_RENDER");
@@ -1311,14 +1316,80 @@ private:
         return pixels;
     }
 
-    WwhdGpu::Texture gpu_sampled_texture(uint32_t descriptor) {
+    // Samples a live GPU render target without leaving the GPU
+    // (NWIIU_RT_DIRECT_SAMPLE=1): the target itself is bound, or a GPU copy
+    // of it when it is also the colour output of this draw. Returns a null
+    // texture when the legacy CPU snapshot must be used.
+    WwhdGpu::Texture gpu_direct_target_sample(
+        const TargetKey& sampled_key, const TargetKey& live_key,
+        WwhdGpu::Texture live, const TargetKey* output_key,
+        const Surface& value) {
+        switch (rt_sample_path(rt_direct_sample_, live_key, output_key)) {
+        case RtSamplePath::cpu_snapshot:
+            flightrec::rec_verbose(flightrec::EvTexture, value.image,
+                                   uint64_t{live.width} << 32 | live.height,
+                                   value.format, 5);
+            return {};
+        case RtSamplePath::bind_target:
+            flightrec::rec_verbose(flightrec::EvTexture, value.image,
+                                   uint64_t{live.width} << 32 | live.height,
+                                   value.format, 3);
+            return live;
+        case RtSamplePath::gpu_snapshot: break;
+        }
+        flightrec::rec_verbose(flightrec::EvTexture, value.image,
+                               uint64_t{live.width} << 32 | live.height,
+                               value.format, 4);
+        auto snapshot = gpu_sample_copies_.find(sampled_key);
+        if (snapshot != gpu_sample_copies_.end() &&
+            (snapshot->second.width != live.width ||
+             snapshot->second.height != live.height)) {
+            gpu_->release(snapshot->second);
+            gpu_sample_copies_.erase(snapshot);
+            snapshot = gpu_sample_copies_.end();
+        }
+        if (snapshot == gpu_sample_copies_.end()) {
+            snapshot = gpu_sample_copies_
+                           .emplace(sampled_key,
+                                    gpu_->create_texture(live.width,
+                                                         live.height, {}))
+                           .first;
+        }
+        gpu_->copy(live, snapshot->second);
+        return snapshot->second;
+    }
+
+    WwhdGpu::Texture gpu_sampled_texture(
+        uint32_t descriptor, const TargetKey* output_key = nullptr) {
         if (descriptor == 0) {
             return {};
         }
         const auto value = surface(descriptor);
         const auto target_key_value = target_key(value);
+        // NWIIU_SURFACE_CACHE=1: the cache decides which GPU-resident
+        // surface backs this sample (exact key, else same backing image);
+        // the map walk below is the legacy equivalent.
+        std::optional<TargetKey> cached_source;
+        if (surface_cache_on_) {
+            cached_source = surface_cache_.gpu_source(target_key_value);
+            if (cached_source) {
+                surface_cache_.touch(*cached_source).roles |= kRoleSampled;
+            }
+        }
+        if (gpu_copy_on_) {
+            if (const auto found = surface_cache_.gpu_source(target_key_value)) {
+                flush_gpu_clear(*found);
+            }
+        }
         if (const auto target = gpu_targets_.find(target_key_value);
-            target != gpu_targets_.end()) {
+            target != gpu_targets_.end() &&
+            (!surface_cache_on_ || cached_source == target_key_value)) {
+            if (const auto direct = gpu_direct_target_sample(
+                    target_key_value, target->first, target->second,
+                    output_key, value);
+                direct.handle != nullptr) {
+                return direct;
+            }
             // ponytail: CPU snapshot avoids render-target sampling hazards;
             // replace with a GPU copy when this path is performance-critical.
             const auto pixels = gpu_->download(target->second);
@@ -1339,18 +1410,22 @@ private:
                 .first->second;
         }
         for (const auto& [candidate_key, candidate] : gpu_targets_) {
-            if (std::get<0>(candidate_key) != value.image ||
-                std::get<3>(candidate_key) != value.format ||
-                std::get<4>(candidate_key) != value.image_size ||
-                std::get<5>(candidate_key) != value.mode ||
-                std::get<6>(candidate_key) != value.swizzle ||
-                std::get<7>(candidate_key) != value.pitch) {
+            if (surface_cache_on_
+                    ? !(cached_source && *cached_source == candidate_key &&
+                        rt_same_backing(candidate_key, target_key_value))
+                    : !rt_same_backing(candidate_key, target_key_value)) {
                 continue;
             }
             // A GX2 texture view can describe the same backing image with
             // reduced logical dimensions while preserving its full pitch and
             // allocation size. Sample the live GPU target instead of stale
             // guest memory, retaining the dimensions of the backing image.
+            if (const auto direct = gpu_direct_target_sample(
+                    target_key_value, candidate_key, candidate, output_key,
+                    value);
+                direct.handle != nullptr) {
+                return direct;
+            }
             const auto pixels = gpu_->download(candidate);
             if (auto snapshot = gpu_sample_copies_.find(target_key_value);
                 snapshot != gpu_sample_copies_.end()) {
@@ -1938,6 +2013,8 @@ private:
         for (const int index : triangles) {
             indices.push_back(static_cast<uint32_t>(index));
         }
+        const TargetKey output_key =
+            target_key(surface(state.color_buffers[0].args[0]));
         std::vector<WwhdGpu::Texture> vertex_sampled;
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
@@ -1947,7 +2024,7 @@ private:
             }
             try {
                 vertex_sampled.push_back(gpu_sampled_texture(
-                    state.vertex_texture_addresses[slot]));
+                    state.vertex_texture_addresses[slot], &output_key));
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     std::fprintf(stderr,
@@ -1967,7 +2044,7 @@ private:
             }
             try {
                 sampled.push_back(gpu_sampled_texture(
-                    state.pixel_texture_addresses[slot]));
+                    state.pixel_texture_addresses[slot], &output_key));
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     const auto value =
@@ -2140,6 +2217,9 @@ private:
         }
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
+        surface_cache_.on_gpu_write(
+            target_key(surface(state.color_buffers[0].args[0])), swap_count_,
+            kRoleColor);
         if (const auto clear = pending_clears_.find(software_target);
             clear != pending_clears_.end()) {
             gpu_->clear(output, clear->second);
@@ -2349,6 +2429,160 @@ private:
         return true;
     }
 
+    // pmsurf: surface operations the runtime offers before touching guest
+    // memory (gx2_runtime.h Gx2SurfaceHook). Runs on the thread that owns
+    // the GPU (sync / host-thread dispatch); never installed work in async
+    // mode (the runtime checks).
+    void install_surface_hook() {
+        gx2_.set_surface_hook(
+            [this](const Gx2SurfaceOp& op) { return surface_hook(op); });
+    }
+
+    bool surface_hook(const Gx2SurfaceOp& op) {
+        switch (op.kind) {
+        case Gx2SurfaceOp::Kind::invalidate:
+            readback_for_invalidate(op.mode, op.a, op.b);
+            return false;
+        case Gx2SurfaceOp::Kind::copy: return gpu_copy_surface(op);
+        case Gx2SurfaceOp::Kind::clear: return gpu_clear_skips_fill(op.a);
+        }
+        return false;
+    }
+
+    // GX2ClearColor / ClearBuffersEx on a GPU-resident surface: the clear is
+    // already a deferred GPU clear (clear()), so the guest RAM fill (5 % of
+    // the main thread) is skipped.
+    bool gpu_clear_skips_fill(uint32_t descriptor) {
+        if (!gpu_copy_on_ || descriptor == 0) {
+            return false;
+        }
+        const auto* state = surface_cache_.find(target_key(surface(descriptor)));
+        return clear_skips_ram_fill(gpu_copy_on_,
+                                    state != nullptr && state->gpu_valid);
+    }
+
+    // GX2CopySurface with a GPU-resident source: copy GPU texture to GPU
+    // texture, create / refresh the destination entry, skip the RAM copy.
+    bool gpu_copy_surface(const Gx2SurfaceOp& op) {
+        if (!gpu_copy_on_ || op.a == 0 || op.b == 0) {
+            return false;
+        }
+        const auto source = surface(op.a);
+        const auto destination = surface(op.b);
+        const auto source_key = target_key(source);
+        const auto destination_key = target_key(destination);
+        const auto gpu_source = surface_cache_.gpu_source(source_key);
+        CopyRequest request;
+        request.enabled = gpu_copy_on_;
+        request.source_gpu_valid = gpu_source.has_value();
+        request.source_format = source.format;
+        request.destination_format = destination.format;
+        request.source_width = source.width;
+        request.source_height = source.height;
+        request.destination_width = destination.width;
+        request.destination_height = destination.height;
+        request.source_aa = mem_.read32(op.a + 0x18, 0);
+        request.destination_aa = mem_.read32(op.b + 0x18, 0);
+        request.sub_resource_args = op.sub_resource_args;
+        if (route_copy(request) != CopyRoute::gpu_copy) {
+            return false;
+        }
+        const auto source_texture = gpu_targets_.find(*gpu_source);
+        if (source_texture == gpu_targets_.end()) {
+            return false;
+        }
+        flush_gpu_clear(*gpu_source);
+        auto destination_texture = gpu_targets_.find(destination_key);
+        if (destination_texture == gpu_targets_.end()) {
+            destination_texture =
+                gpu_targets_
+                    .emplace(destination_key,
+                             gpu_->create_target(destination.width,
+                                                 destination.height))
+                    .first;
+        }
+        // The copy overwrites everything a deferred clear would have cleared.
+        if (const auto software = targets_.find(destination_key);
+            software != targets_.end()) {
+            pending_clears_.erase(software->second.texture);
+        }
+        gpu_->copy(source_texture->second, destination_texture->second);
+        surface_cache_.on_gpu_write(destination_key, swap_count_,
+                                    kRoleSampled);
+        flightrec::rec_verbose(flightrec::EvTexture, destination.image,
+                               uint64_t{destination.width} << 32 |
+                                   destination.height,
+                               destination.format, 7);
+        return true;
+    }
+
+    // NWIIU_RT_READBACK=invalidate|always: write GPU-resident surfaces back
+    // to guest RAM when the guest signals a CPU read. Default (never) writes
+    // nothing, like Cemu.
+    void readback_for_invalidate(uint32_t mode, uint32_t buffer,
+                                 uint32_t size) {
+        if (readback_policy_ == ReadbackPolicy::never) {
+            return;
+        }
+        for (const auto& key :
+             readback_set(surface_cache_, readback_policy_, mode, buffer,
+                          size)) {
+            const auto target = gpu_targets_.find(key);
+            if (target == gpu_targets_.end()) {
+                continue;
+            }
+            const uint32_t format = std::get<3>(key);
+            if (readback_bytes_per_element(format) == 0) {
+                static int logged = 0;
+                if (logged++ < 4) {
+                    std::fprintf(stderr,
+                                 "RT-READBACK skipped: unsupported format %08X image=%08X\n",
+                                 format, std::get<0>(key));
+                }
+                continue;
+            }
+            flush_gpu_clear(key);
+            const auto pixels = gpu_->download(target->second);
+            std::vector<uint8_t> image(std::get<4>(key), 0);
+            const uint32_t pitch = std::get<7>(key);
+            const uint32_t mode_bits = std::get<5>(key);
+            const uint32_t swizzle = std::get<6>(key);
+            // start from the current guest bytes so padding is preserved
+            image_.memory.read_bytes(std::get<0>(key), image, 0);
+            if (!encode_surface_pixels(
+                    pixels.data(), target->second.width, target->second.height,
+                    format, image,
+                    [&](uint32_t x, uint32_t y, uint32_t bpe) {
+                        return tiled_offset(x, y, pitch, mode_bits, swizzle,
+                                            bpe);
+                    })) {
+                continue;
+            }
+            image_.memory.write_bytes(std::get<0>(key), image, 0);
+            surface_cache_.on_readback(key);
+            flightrec::rec_verbose(flightrec::EvTexture, std::get<0>(key),
+                                   uint64_t{std::get<1>(key)} << 32 |
+                                       std::get<2>(key),
+                                   format, 6);
+        }
+    }
+
+    // A fast clear is deferred until the next draw on the target; anything
+    // that reads the GPU texture first must apply it (RAM is not filled for
+    // GPU-resident surfaces, plan step 4/5).
+    void flush_gpu_clear(const TargetKey& key) {
+        const auto software = targets_.find(key);
+        const auto gpu = gpu_targets_.find(key);
+        if (software == targets_.end() || gpu == gpu_targets_.end()) {
+            return;
+        }
+        if (const auto clear = pending_clears_.find(software->second.texture);
+            clear != pending_clears_.end()) {
+            gpu_->clear(gpu->second, clear->second);
+            pending_clears_.erase(clear);
+        }
+    }
+
     void clear(const Gx2State& state) {
         auto& output = target(state.last_color_clear.args[0]);
         // GX2 fast clears only touch CMASK metadata; the color data stays
@@ -2388,6 +2622,7 @@ private:
             fail("SDL GPU target download");
         }
         gpu_->release(found->second);
+        surface_cache_.erase(found->first);
         gpu_targets_.erase(found);
     }
 
@@ -2646,6 +2881,9 @@ private:
             return;
         }
         const auto value = surface(descriptor);
+        if (gpu_copy_on_) {
+            flush_gpu_clear(target_key(value));
+        }
         if (const auto gpu_source = gpu_targets_.find(target_key(value));
             gpu_source != gpu_targets_.end()) {
             auto& destination = scan_targets_[scan_target];
@@ -2724,6 +2962,9 @@ private:
                                              SDL_BLENDMODE_NONE)) {
                     fail("SDL GPU scan view");
                 }
+            }
+            if (gpu_copy_on_) {
+                flush_gpu_clear(candidate_key);
             }
             const auto pixels = gpu_->download(candidate);
             destination.pixels = pixels;
@@ -3794,11 +4035,27 @@ private:
     std::map<TextureKey, uint32_t> movie_tex_serials_;  // last tagged serial uploaded
     std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
     const AsyncCommand* current_async_{};
+    // NWIIU_RT_DIRECT_SAMPLE=1: sample live render targets on the GPU
+    // (gx2_rt_sample.h). Default off until validated on more scenes/titles.
+    bool rt_direct_sample_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_RT_DIRECT_SAMPLE"))};
     // NWIIU_TEX_REVALIDATE=0 opts out (perf A/B).
     bool texture_revalidate_{[] {
         const char* value = NWII_CACHED_GETENV("NWIIU_TEX_REVALIDATE");
         return value == nullptr || std::string_view(value) != "0";
     }()};
+    // NWIIU_SURFACE_CACHE=1 (default off): surface state machine
+    // (gx2_surface_cache.h) decides which GPU surface backs a sample.
+    SurfaceCache surface_cache_;
+    // NWIIU_GPU_COPY=1: GX2CopySurface / clears of GPU-resident surfaces stay
+    // on the GPU (gx2_surface_copy.h). Needs the surface cache bookkeeping,
+    // which is always maintained.
+    bool gpu_copy_on_{gpu_copy_enabled(NWII_CACHED_GETENV("NWIIU_GPU_COPY"))};
+    // NWIIU_RT_READBACK=never|invalidate|always (default never).
+    ReadbackPolicy readback_policy_{
+        parse_readback_policy(NWII_CACHED_GETENV("NWIIU_RT_READBACK"))};
+    bool surface_cache_on_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_SURFACE_CACHE"))};
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;

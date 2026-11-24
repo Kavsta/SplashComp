@@ -34,7 +34,7 @@ enum Ev : uint16_t {
     EvDlRecord,    // a0 display list address, a1 used bytes, a2 capacity
     EvDlReplayBegin,  // a0 display list address, a1 size
     EvDlReplayEnd,    // a0 display list address, a1 commands replayed
-    EvTexture,     // a0 image address, a1 w<<32|h, a2 format, a3 kind (1 upload, 2 refresh)
+    EvTexture,     // a0 image address, a1 w<<32|h, a2 format, a3 kind (1 upload, 2 refresh; verbose: render target sampled 3 bound, 4 GPU copy, 5 CPU download)
     EvFallback,    // a0 reason hash, a1 draw count
     EvTrigger,     // a0 dump number
     EvNote,        // free form
