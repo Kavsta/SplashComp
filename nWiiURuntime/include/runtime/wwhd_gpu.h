@@ -7,6 +7,7 @@
 #include "runtime/gpu_submit.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
+#include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 
 #include <SDL3/SDL.h>
@@ -223,6 +224,7 @@ public:
     }
 
     ~WwhdGpu() {
+        shader_async::shutdown_global();  // workers touch pipelines_/device_
         try {
             flush();
         } catch (...) {
@@ -415,6 +417,10 @@ public:
             return;
         }
         auto* pipeline = graphics_pipeline(key, translated, streams, {}, 0);
+        if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            timing_note(t0, false);
+            return;
+        }
         Rec rec = begin_rec(pipeline, target, streams, vertex_sampled, sampled);
         const auto index_bytes = std::span<const uint8_t>{
             reinterpret_cast<const uint8_t*>(indices.data()),
@@ -455,6 +461,10 @@ public:
             throw std::runtime_error("short GX2 rect vertex uniform table");
         }
         auto* pipeline = graphics_pipeline(key, translated, streams, {}, 0);
+        if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            timing_note(t0, false);
+            return;
+        }
         Rec rec = begin_rec(pipeline, target, streams, vertex_sampled, sampled);
         constexpr std::array<uint32_t, 6> quad_indices{0, 1, 2, 1, 2, 3};
         rec.index_offset = stage(std::span<const uint8_t>{
@@ -631,6 +641,9 @@ public:
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0);
+        if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            return;
+        }
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -721,6 +734,9 @@ public:
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0);
+        if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            return;
+        }
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -1132,7 +1148,96 @@ private:
         return {buffer, transfer};
     }
 
+    // pmasync: with NWIIU_SHADER_ASYNC=1 a render-thread miss queues the build
+    // on the worker pool and returns nullptr (the caller skips the draw);
+    // nullptr is never returned when the gate is off or after the skip cap.
     SDL_GPUGraphicsPipeline* graphics_pipeline(
+        const std::tuple<uint32_t, uint32_t, uint32_t>& base_key,
+        const LatteTranslation& translated,
+        std::span<const VertexStream> streams,
+        std::span<const HostFormat> formats, uint64_t raster_key) {
+        if (!shader_async::enabled()) {
+            return build_pipeline(base_key, translated, streams, formats,
+                                  raster_key);
+        }
+        const uint64_t format_pack =
+            host_format_pack(formats.data(), formats.size());
+        const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key),
+                               std::get<2>(base_key), format_pack, raster_key};
+        const auto lookup = [&]() -> SDL_GPUGraphicsPipeline* {
+            std::lock_guard lock(pipelines_mutex_);
+            const auto found = pipelines_.find(pkey);
+            return found != pipelines_.end() ? found->second : nullptr;
+        };
+        if (auto* hit = lookup()) {
+            return hit;
+        }
+        if (shader_async::on_worker_flag()) {
+            return build_pipeline(base_key, translated, streams, formats,
+                                  raster_key);
+        }
+        auto& queue = shader_async::queue();
+        const shader_async::Key akey{
+            shader_async::kKindPipeline,
+            static_cast<uint64_t>(std::get<0>(base_key)) |
+                static_cast<uint64_t>(std::get<1>(base_key)) << 32,
+            std::get<2>(base_key), format_pack, raster_key};
+        if (!progress::t_replay_thread) {  // the render thread, not prewarm
+            std::vector<VertexStream> stream_copy;
+            stream_copy.reserve(streams.size());
+            for (const auto& s : streams) {
+                stream_copy.push_back({s.location, s.format, s.pitch, {}});
+            }
+            const std::vector<HostFormat> format_copy(formats.begin(),
+                                                      formats.end());
+            auto job = [this, base_key, translated_copy = translated,
+                        stream_copy = std::move(stream_copy), format_copy,
+                        raster_key] {
+                progress::t_replay_thread = true;  // not a render-thread stall
+                const uint64_t t0 = progress::now_ms();
+                build_pipeline(base_key, translated_copy, stream_copy,
+                               format_copy, raster_key);
+                const uint64_t ms = progress::now_ms() - t0;
+                if (ms > progress::kStallMs) {
+                    std::fprintf(stderr,
+                                 "SHADER-ASYNC pipeline %08x%08x blend=%08x "
+                                 "ms=%llu\n",
+                                 std::get<1>(base_key), std::get<0>(base_key),
+                                 std::get<2>(base_key),
+                                 static_cast<unsigned long long>(ms));
+                }
+            };
+            switch (queue.request(akey, std::move(job),
+                                  [&] { return lookup() != nullptr; })) {
+            case shader_async::Verdict::skip:
+                return nullptr;
+            case shader_async::Verdict::ready:
+                if (auto* hit = lookup()) {
+                    return hit;
+                }
+                break;
+            case shader_async::Verdict::inline_build:
+                break;
+            }
+        }
+        // Prewarm worker or skip-cap fallback: build here, and tell the queue
+        // so a draw that misses meanwhile skips instead of queueing a twin.
+        const bool external = queue.begin_external(akey);
+        struct Release {
+            shader_async::Queue& q;
+            const shader_async::Key& k;
+            bool on;
+            ~Release() {
+                if (on) {
+                    q.end_external(k);
+                }
+            }
+        } release{queue, akey, external};
+        return build_pipeline(base_key, translated, streams, formats,
+                              raster_key);
+    }
+
+    SDL_GPUGraphicsPipeline* build_pipeline(
         const std::tuple<uint32_t, uint32_t, uint32_t>& base_key,
         const LatteTranslation& translated,
         std::span<const VertexStream> streams,

@@ -16,6 +16,7 @@
 #include "runtime/gx2_texture_signature.h"
 #include "runtime/compile_card.h"
 #include "runtime/latte_shader.h"
+#include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/wwhd_gpu.h"
@@ -121,6 +122,7 @@ public:
     }
 
     ~WwhdRenderer() {
+        shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
             gx2_.set_async_render({}, {});
             std::lock_guard lock(async_mutex_);
@@ -1685,7 +1687,17 @@ private:
     }
 
 
-    LatteTranslation translate_shader(const Gx2State& state) {
+    // Guest shader program bytes copied out, so a translation can run on a
+    // worker thread without touching guest memory (pmasync).
+    struct OwnedShaderInput {
+        std::vector<uint32_t> vs_regs, ps_regs;
+        std::vector<uint8_t> vs, ps, fs;
+        LatteShaderInput view() const {
+            return LatteShaderInput{vs_regs, vs, ps_regs, ps, fs};
+        }
+    };
+
+    OwnedShaderInput read_shader_input(const Gx2State& state) {
         const auto words = [this](uint32_t address, uint32_t count) {
             std::vector<uint32_t> values(count);
             for (uint32_t i = 0; i < count; ++i) {
@@ -1703,16 +1715,25 @@ private:
             mem_.read_bytes(data, values, 0);
             return values;
         };
-        const auto vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
-        const auto ps_regs = words(state.pixel_shader_address, 0xA4 / 4);
-        const auto vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
-        const auto ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
-        const auto fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
-        const LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
+        OwnedShaderInput in;
+        in.vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
+        in.ps_regs = words(state.pixel_shader_address, 0xA4 / 4);
+        in.vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
+        in.ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
+        in.fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
+        return in;
+    }
+
+    static LatteTranslation translate_input(const LatteShaderInput& input) {
         if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
             return cache->translate(input);  // disk cache, else translate
         }
         return translate_latte(input);
+    }
+
+    LatteTranslation translate_shader(const Gx2State& state) {
+        const auto owned = read_shader_input(state);
+        return translate_input(owned.view());
     }
 
     // Startup prewarm: replay the pipeline journal on worker threads and hold
@@ -1836,6 +1857,77 @@ private:
             .first->second;
     }
 
+    // pmasync (NWIIU_SHADER_ASYNC=1): a memo miss queues the translation on
+    // the worker pool and returns nullptr (the caller skips the draw); the
+    // finished translation is adopted into the memo on a later call. Gate off
+    // = cached_shader() unchanged, never nullptr.
+    const LatteTranslation* cached_shader_or_null(const Gx2State& state) {
+        if (!shader_async::enabled()) {
+            return &cached_shader(state);
+        }
+        const uint64_t content = shader_content_hash(state);
+        current_shader_hash_ = content;
+        const auto key = std::tuple{
+            state.vertex_shader_address, state.pixel_shader_address,
+            state.fetch_shader_address, content};
+        if (const auto found = shader_translations_.find(key);
+            found != shader_translations_.end()) {
+            return &found->second;
+        }
+        const auto adopt = [&]() -> const LatteTranslation* {
+            std::lock_guard lock(ready_translations_mutex_);
+            const auto ready = ready_translations_.find(key);
+            if (ready == ready_translations_.end()) {
+                return nullptr;
+            }
+            const LatteTranslation* result;
+            if (shader_translations_.size() >= 512) {
+                uncached_shader_ = std::move(ready->second);
+                result = &uncached_shader_;
+            } else {
+                result = &shader_translations_
+                              .emplace(key, std::move(ready->second))
+                              .first->second;
+            }
+            ready_translations_.erase(ready);
+            return result;
+        };
+        if (const auto* hit = adopt()) {
+            return hit;
+        }
+        if (shader_translations_.size() >= 512) {
+            return &cached_shader(state);
+        }
+        const shader_async::Key akey{
+            shader_async::kKindTranslate,
+            static_cast<uint64_t>(state.vertex_shader_address) |
+                static_cast<uint64_t>(state.pixel_shader_address) << 32,
+            state.fetch_shader_address, content, 0};
+        auto owned = std::make_shared<OwnedShaderInput>(read_shader_input(state));
+        auto job = [this, key, owned] {
+            progress::t_replay_thread = true;  // not a render-thread stall
+            auto translated = translate_input(owned->view());
+            std::lock_guard lock(ready_translations_mutex_);
+            ready_translations_.emplace(key, std::move(translated));
+        };
+        const auto probe = [&] {
+            std::lock_guard lock(ready_translations_mutex_);
+            return ready_translations_.count(key) != 0;
+        };
+        switch (shader_async::queue().request(akey, std::move(job), probe)) {
+        case shader_async::Verdict::skip:
+            return nullptr;
+        case shader_async::Verdict::ready:
+            if (const auto* hit = adopt()) {
+                return hit;
+            }
+            break;
+        case shader_async::Verdict::inline_build:
+            break;
+        }
+        return &cached_shader(state);  // skip cap: translate in-line
+    }
+
     static std::pair<SDL_GPUVertexElementFormat, uint32_t>
     gpu_vertex_format(uint32_t format) {
         switch (format) {
@@ -1910,7 +2002,10 @@ private:
         }
         const LatteTranslation* translated_ptr{};
         try {
-            translated_ptr = &cached_shader(state);
+            translated_ptr = cached_shader_or_null(state);
+            if (translated_ptr == nullptr) {
+                return true;  // NWIIU_SHADER_ASYNC: translating, skip the draw
+            }
         } catch (const std::exception& error) {
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 state.draw_count <= 40) {
@@ -4386,6 +4481,10 @@ private:
         shader_translations_;
     uint64_t current_shader_hash_{};
     LatteTranslation uncached_shader_;
+    std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
+             LatteTranslation>
+        ready_translations_;
     std::array<Target, 5> scan_targets_{};
     Target feedback_target_;
     std::set<std::string> dumped_;
