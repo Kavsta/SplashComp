@@ -1,0 +1,117 @@
+#pragma once
+
+// Static shader scanner: walks a title's shader containers (NW4F *.bfsha[.lz]
+// for Color Splash), derives the exact translator inputs the runtime would
+// build (through the same pure pm4 decode/synthesis code and the same key
+// functions) and pre-fills the shader cache directory:
+//
+//   st/<stagekey>.nwst   pixel stages (100 %) and vertex stages for every vertex
+//                        signature known from harvested journal sources
+//   tr/, src/            full pair entries for (VS, PS, fetch) triples whose
+//                        fetch program is known (harvested from src blobs)
+//   scan/manifest.nwsm   deterministic text manifest
+//   scan/report.txt      counts + translator conformance (failures grouped)
+//
+// Profile gating: configs/<game>.toml `[shader_scan]`; no section = refuse.
+// Caches are local only (game-derived); never commit them.
+
+#include "runtime/latte_shader.h"
+#include "runtime/shader_cache.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace nwii::runtime::scan {
+
+struct Profile {
+    std::vector<std::string> containers;   // "nw4f_bfsha"
+    std::vector<std::string> roots;        // relative to the title root
+    std::vector<std::string> compression;  // "lz11_wrapped", "none"
+    std::string key_path = "pm4_dl";       // "pm4_dl" | "gx2_struct"
+    bool skip_streamout = true;
+    uint32_t max_vs_signatures_per_program = 8;
+};
+
+struct ProfileResult {
+    std::optional<Profile> profile;
+    std::string error;  // missing section / unknown value
+};
+
+// Parses the `[shader_scan]` section of a TOML text (minimal subset: strings,
+// string arrays, bools, integers, comments).
+ProfileResult parse_profile(std::string_view toml_text);
+ProfileResult load_profile(const std::filesystem::path& toml_file);
+// Checks container/key_path/compression names and their compatibility.
+std::string validate_profile(const Profile& p);
+
+struct Options {
+    std::filesystem::path title_root;
+    Profile profile;
+    std::filesystem::path cache_dir;
+    std::string stamp;                    // default: shcache::build_stamp()
+    unsigned threads = 1;
+    bool dry_run = false;
+    bool write_pairs = true;              // pair (tr/ + src/) entries from harvested fetches
+    std::filesystem::path signatures_from;  // cache dir whose src/ blobs give vertex inputs
+    std::filesystem::path verify_journal;   // cache dir whose src/ blobs are checked (K5)
+    shcache::StageTranslators stages;     // replaceable for tests
+    bool test_reverse_listing = false;    // test hook: reverse directory listing before sorting
+    uint64_t test_stop_after_stage_writes = 0;  // test hook: simulate a kill (0 = off)
+};
+
+struct Failure {
+    std::string where;    // e.g. "basic:PS#12"
+    std::string message;  // first line of the exception text
+};
+
+struct Report {
+    bool refused = false;     // profile/env refusal (exit 2)
+    std::string refusal;
+    size_t files_seen = 0;
+    size_t archives = 0, archives_failed = 0, archives_duplicate = 0;
+    size_t vs_stages = 0, ps_stages = 0, other_stages = 0;
+    size_t unique_vs = 0, unique_ps = 0, programs = 0;
+    size_t streamout_archives = 0, streamout_skipped = 0;
+    size_t ps_translated = 0, ps_cached = 0;
+    size_t vs_translated = 0, vs_cached = 0, vs_conformance = 0, vs_no_signature = 0;
+    size_t pair_written = 0, pair_cached = 0;
+    size_t stage_writes = 0;    // st/ files written by this run
+    size_t blobs_harvested = 0, blobs_failed = 0;
+    size_t verify_blobs = 0, verify_pair_hit = 0, verify_vs_hit = 0, verify_ps_hit = 0;
+    bool interrupted = false;  // test hook fired
+    std::vector<Failure> failures;
+    std::map<std::string, size_t> failure_groups;  // normalised message -> count
+    std::map<std::string, std::string> failure_sample;  // normalised -> first raw message
+    std::vector<std::string> archive_errors;      // "<path>: <error>"
+    std::string text() const;                     // human readable report
+};
+
+// Failure grouping key: first line, hex/decimal numbers replaced by '#',
+// capped at 100 characters.
+std::string normalise_failure(std::string_view message);
+
+// Manifest: deterministic text, round-trippable.
+struct ManifestEntry {
+    std::string kind;     // "VS" | "PS" | "PAIR"
+    std::string archive;  // first archive (sorted) containing the stage
+    uint32_t index = 0;   // stage index in that archive
+    std::string key;      // stage/pair key hex or "-"
+    std::string status;   // ok | cached | failed | skipped_streamout | no_signature | conformance
+    uint32_t sources = 1; // number of archives containing the stage
+    bool operator==(const ManifestEntry&) const = default;
+};
+std::string write_manifest(const std::vector<ManifestEntry>& entries);
+std::optional<std::vector<ManifestEntry>> parse_manifest(std::string_view text);
+
+// Runs the scan. Never throws for content problems (they are reported).
+Report run_scan(const Options& options, std::vector<ManifestEntry>* manifest = nullptr);
+
+// Debug-env check shared with the CLI: names of set NWIIU_GPU_DEBUG_* vars.
+std::vector<std::string> debug_env_set();
+
+}  // namespace nwii::runtime::scan

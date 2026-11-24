@@ -1,0 +1,657 @@
+// Static shader scanner: determinism (D), profile gating (G), report and
+// robustness (R), harvest/verify (H). Synthetic archives only.
+#include "runtime/nw4f_bfsha.h"
+#include "runtime/pm4_shader.h"
+#include "runtime/shader_cache.h"
+#include "runtime/shader_scan.h"
+#include "support/fsha_builder.h"
+#include "support/latte_fixtures.h"
+#include "test_support.h"
+
+#include <atomic>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <map>
+#include <sys/wait.h>
+
+namespace {
+using namespace nwii::runtime;
+using namespace nwii::runtime::scan;
+namespace fx = latte_fx;
+
+int g_checks = 0;
+void check(bool ok, const char* msg) {
+    ++g_checks;
+    test::require(ok, msg);
+}
+std::string g_tool;
+
+void write_bytes(const std::filesystem::path& p, const std::vector<uint8_t>& b) {
+    std::filesystem::create_directories(p.parent_path());
+    std::ofstream(p, std::ios::binary | std::ios::trunc)
+        .write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
+}
+
+Profile profile() {
+    Profile p;
+    p.containers = {"nw4f_bfsha"};
+    p.roots = {"content/shaders"};
+    p.compression = {"lz11_wrapped", "none"};
+    return p;
+}
+
+uint32_t units(const std::vector<uint8_t>& p) { return static_cast<uint32_t>(p.size() / 8); }
+
+// stage helpers with real, translatable programs
+fsha::StageSpec vs_stage(uint32_t variant = 0, uint32_t semantic = 0) {
+    const auto p = fx::vertex_program(variant);
+    return {2, fsha::vs_dl(units(p), {semantic}), p};
+}
+fsha::StageSpec ps_stage(bool sample = false, uint32_t export_word = 0x14000002) {
+    const auto p = sample ? fx::sample_program() : fx::pixel_program();
+    return {5, fsha::ps_dl(units(p), export_word), p};
+}
+
+// archive A: 2 VS, 2 PS, 3 programs (one shared VS)
+fsha::Spec archive_a() {
+    fsha::Spec s;
+    s.name = "alpha";
+    s.stages = {vs_stage(0), vs_stage(3), ps_stage(false), ps_stage(true)};
+    s.programs = {{0, 2}, {0, 3}, {1, 2}};
+    return s;
+}
+// archive B: shares PS with A, one new VS
+fsha::Spec archive_b() {
+    fsha::Spec s;
+    s.name = "beta";
+    s.stages = {vs_stage(5), ps_stage(false)};
+    s.programs = {{0, 1}};
+    return s;
+}
+
+void make_title(const std::filesystem::path& root, bool compressed = true) {
+    const auto put = [&](const char* name, const fsha::Spec& spec) {
+        const auto raw = fsha::build(spec);
+        write_bytes(root / "content/shaders" / (std::string(name) + (compressed ? ".bfsha.lz" : ".bfsha")),
+                    compressed ? fsha::lz11_wrap(raw) : raw);
+    };
+    put("alpha", archive_a());
+    put("beta", archive_b());
+}
+
+Options options(const std::filesystem::path& title, const std::filesystem::path& cache) {
+    Options o;
+    o.title_root = title;
+    o.cache_dir = cache;
+    o.profile = profile();
+    o.stamp = "scanstamp";
+    return o;
+}
+
+std::map<std::string, std::string> tree(const std::filesystem::path& dir, const char* sub) {
+    std::map<std::string, std::string> files;
+    if (!std::filesystem::exists(dir / sub)) return files;
+    for (const auto& e : std::filesystem::recursive_directory_iterator(dir / sub)) {
+        if (!e.is_regular_file()) continue;
+        std::ifstream in(e.path(), std::ios::binary);
+        files[e.path().filename().string()] = std::string(std::istreambuf_iterator<char>(in), {});
+    }
+    return files;
+}
+
+std::string slurp(const std::filesystem::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+}
+
+// ----------------------------------------------------------------- counting
+
+void A1_counts_and_dedupe() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(!rep.refused && rep.failures.empty(), "A1 scan succeeds");
+    check(rep.files_seen == 2 && rep.archives == 2 && rep.archives_failed == 0, "A1 two archives parsed");
+    check(rep.vs_stages == 3 && rep.ps_stages == 3, "A1 raw stage counts 3 VS + 3 PS");
+    std::fprintf(stderr, "A1 unique_vs=%zu unique_ps=%zu\n", rep.unique_vs, rep.unique_ps);
+    check(rep.unique_vs == 3 && rep.unique_ps == 2, "A1 stages deduped by content (PS shared)");
+    check(rep.programs == 4, "A1 four programs");
+    check(rep.ps_translated == 2 && rep.stage_writes >= 2, "A1 both PS stages translated and stored");
+    check(rep.vs_no_signature == 3 && rep.vs_conformance == 3,
+          "A1 VS without a known signature are conformance-checked only");
+    check(tree(tmp.path() / "c", "st").size() == 2, "A1 only the two PS stages are stored");
+    check(std::filesystem::exists(tmp.path() / "c/scan/manifest.nwsm") &&
+              std::filesystem::exists(tmp.path() / "c/scan/report.txt"),
+          "A1 manifest and report written");
+}
+
+void A2_uncompressed_archives() {
+    test::TempDir tmp;
+    make_title(tmp.path(), false);
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.archives == 2 && rep.unique_ps == 2, "A2 raw .bfsha files are scanned too");
+    auto o = options(tmp.path(), tmp.path() / "d");
+    o.profile.compression = {"lz11_wrapped"};
+    check(run_scan(o).archives == 0, "A2 compression list gates raw files");
+}
+
+// ------------------------------------------------------------- determinism
+
+void D1_two_scans_identical() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    run_scan(options(tmp.path(), tmp.path() / "c1"));
+    run_scan(options(tmp.path(), tmp.path() / "c2"));
+    check(tree(tmp.path() / "c1", "st") == tree(tmp.path() / "c2", "st") && !tree(tmp.path() / "c1", "st").empty(),
+          "D1 identical st/ file set and bytes");
+    check(slurp(tmp.path() / "c1/scan/manifest.nwsm") == slurp(tmp.path() / "c2/scan/manifest.nwsm") &&
+              slurp(tmp.path() / "c1/scan/report.txt") == slurp(tmp.path() / "c2/scan/report.txt"),
+          "D1 identical manifest and report");
+}
+
+void D2_thread_counts() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    std::map<std::string, std::string> ref;
+    std::string ref_manifest;
+    for (unsigned threads : {1u, 2u, 8u}) {
+        const auto cache = tmp.path() / ("t" + std::to_string(threads));
+        auto o = options(tmp.path(), cache);
+        o.threads = threads;
+        run_scan(o);
+        const auto files = tree(cache, "st");
+        const auto manifest = slurp(cache / "scan/manifest.nwsm");
+        if (threads == 1) {
+            ref = files;
+            ref_manifest = manifest;
+        }
+        check(files == ref && manifest == ref_manifest, "D2 output independent of the thread count");
+    }
+}
+
+void D3_listing_order() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    run_scan(options(tmp.path(), tmp.path() / "a"));
+    auto o = options(tmp.path(), tmp.path() / "b");
+    o.test_reverse_listing = true;
+    run_scan(o);
+    check(slurp(tmp.path() / "a/scan/manifest.nwsm") == slurp(tmp.path() / "b/scan/manifest.nwsm") &&
+              tree(tmp.path() / "a", "st") == tree(tmp.path() / "b", "st"),
+          "D3 directory listing order does not matter");
+}
+
+void D4_duplicate_archive() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto raw = fsha::lz11_wrap(fsha::build(archive_a()));
+    write_bytes(tmp.path() / "content/shaders/copy/alpha_copy.bfsha.lz", raw);  // same content, new path
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.files_seen == 3 && rep.archives == 2 && rep.archives_duplicate == 1,
+          "D4 same content under two paths counted once");
+    check(rep.ps_translated == 2, "D4 stages written once");
+    std::vector<ManifestEntry> m;
+    run_scan(options(tmp.path(), tmp.path() / "c2"), &m);
+    bool two_sources = false;
+    for (const auto& e : m) two_sources |= e.kind == "PS" && e.sources == 2;
+    check(two_sources, "D4 manifest lists both sources of the duplicated stage");
+}
+
+void D5_rerun_writes_nothing() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto cache = tmp.path() / "c";
+    run_scan(options(tmp.path(), cache));
+    const auto before = tree(cache, "st");
+    const auto rep = run_scan(options(tmp.path(), cache));
+    check(rep.stage_writes == 0 && rep.ps_translated == 0 && rep.ps_cached == 2,
+          "D5 rerun over a filled cache: zero writes, all hits");
+    check(tree(cache, "st") == before, "D5 st/ unchanged");
+}
+
+void D6_interrupted_scan_resumes() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto cache = tmp.path() / "c";
+    auto o = options(tmp.path(), cache);
+    o.test_stop_after_stage_writes = 1;
+    const auto rep = run_scan(o);
+    check(rep.interrupted && rep.stage_writes == 1, "D6 simulated kill after one write");
+    size_t tmps = 0;
+    for (const auto& [name, _] : tree(cache, "st")) tmps += name.find(".tmp") != std::string::npos;
+    check(tmps == 0, "D6 no partial files");
+    const auto rep2 = run_scan(options(tmp.path(), cache));
+    check(!rep2.interrupted && tree(cache, "st").size() == 2, "D6 rerun completes the cache");
+    run_scan(options(tmp.path(), tmp.path() / "full"));
+    check(tree(cache, "st") == tree(tmp.path() / "full", "st"), "D6 resumed cache equals an uninterrupted scan");
+}
+
+void D7_manifest_round_trip() {
+    std::vector<ManifestEntry> m{{"PS", "alpha", 3, "00ff", "ok", 2}, {"VS", "beta", 0, "-", "skipped_streamout", 1},
+                                 {"PAIR", "a b", 7, "abcd", "cached", 1}};
+    const auto text = write_manifest(m);
+    check(parse_manifest(text) == m, "D7 manifest round trip");
+    check(!parse_manifest("garbage\n").has_value(), "D7 bad header rejected");
+    check(!parse_manifest("NWSM1\nPS\tonly\tthree\n").has_value(), "D7 bad row rejected");
+    check(!parse_manifest("NWSM1\nPS\ta\tx\tk\tok\t1\n").has_value(), "D7 bad number rejected");
+    check(parse_manifest("NWSM1\n")->empty(), "D7 empty manifest");
+    test::TempDir tmp;
+    make_title(tmp.path());
+    std::vector<ManifestEntry> got;
+    run_scan(options(tmp.path(), tmp.path() / "c"), &got);
+    check(parse_manifest(slurp(tmp.path() / "c/scan/manifest.nwsm")) == got, "D7 written manifest parses back");
+}
+
+void D8_dry_run_writes_nothing() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.dry_run = true;
+    const auto rep = run_scan(o);
+    check(rep.archives == 2 && rep.unique_ps == 2 && rep.vs_stages == 3, "D8 dry run still counts");
+    check(!std::filesystem::exists(tmp.path() / "c"), "D8 dry run creates no cache dir");
+}
+
+// ------------------------------------------------------------------ gating
+
+void G1_profile_gating() {
+    const auto none = parse_profile("project_name = \"x\"\n[target]\nsha256 = \"\"\n");
+    check(!none.profile && none.error.find("[shader_scan]") != std::string::npos,
+          "G1 missing [shader_scan] section names the section");
+    test::TempDir tmp;
+    {
+        std::ofstream(tmp.path() / "p.toml") << "project_name = \"x\"\n";
+    }
+    if (!g_tool.empty()) {
+        const std::string base = "\"" + g_tool + "\" --title-root \"" + tmp.path().string() +
+                                 "\" --cache \"" + (tmp.path() / "c").string() + "\" --profile ";
+        const int rc = std::system((base + "\"" + (tmp.path() / "p.toml").string() + "\" 2>/dev/null").c_str());
+        check(WIFEXITED(rc) && WEXITSTATUS(rc) == 2, "G1 CLI exits 2 for a profile without the section");
+        {
+            std::ofstream(tmp.path() / "ok.toml") << "[shader_scan]\ncontainers = [\"nw4f_bfsha\"]\nroots = [\"content/shaders\"]\n";
+        }
+        const int ok = std::system((base + "\"" + (tmp.path() / "ok.toml").string() + "\" --dry-run >/dev/null 2>&1").c_str());
+        check(WIFEXITED(ok) && WEXITSTATUS(ok) == 0, "G1 CLI dry run with a valid profile exits 0");
+        const int usage = std::system(("\"" + g_tool + "\" --bogus 2>/dev/null").c_str());
+        check(WIFEXITED(usage) && WEXITSTATUS(usage) == 3, "G1 CLI usage error exits 3");
+    }
+}
+
+void G2_unknown_container() {
+    auto p = profile();
+    p.containers = {"nw4f_bfsh"};
+    check(validate_profile(p).find("unknown container") != std::string::npos, "G2 unknown container kind");
+    p.containers = {"gfd"};
+    check(validate_profile(p).find("not implemented") != std::string::npos, "G2 gfd recognised but not implemented");
+    p = profile();
+    p.compression = {"yaz0"};
+    check(validate_profile(p).find("unknown compression") != std::string::npos, "G2 unknown compression");
+    p = profile();
+    p.containers.clear();
+    check(!validate_profile(p).empty(), "G2 empty container list");
+    test::TempDir tmp;
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.profile.containers = {"zzz"};
+    const auto rep = run_scan(o);
+    check(rep.refused && !std::filesystem::exists(tmp.path() / "c"), "G2 run_scan refuses and writes nothing");
+}
+
+void G3_container_filtering() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    write_bytes(tmp.path() / "content/shaders/foo.gsh", std::vector<uint8_t>(64, 1));
+    write_bytes(tmp.path() / "content/shaders/readme.txt", std::vector<uint8_t>(8, 2));
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.files_seen == 2 && rep.archives == 2 && rep.archives_failed == 0,
+          "G3 nw4f_bfsha ignores .gsh and other files in the root");
+    auto o = options(tmp.path(), tmp.path() / "d");
+    o.profile.roots = {"content/elsewhere"};
+    check(run_scan(o).files_seen == 0, "G3 roots limit the walk");
+}
+
+void G4_key_path() {
+    auto p = profile();
+    p.key_path = "gx2_struct";
+    check(validate_profile(p).find("does not match") != std::string::npos,
+          "G4 gx2_struct with a display-list container is refused");
+    p.key_path = "pm4_dl";
+    check(validate_profile(p).empty(), "G4 pm4_dl accepted");
+    p.key_path = "wat";
+    check(validate_profile(p).find("unknown key_path") != std::string::npos, "G4 unknown key_path");
+}
+
+void G5_profile_parser() {
+    const auto r = parse_profile(
+        "project_name = \"p\"\n[hle_hooks]\nfoo = 1\n[shader_scan]\n# comment\n"
+        "containers = [\"nw4f_bfsha\"]   # trailing\nroots = [\"content/shaders\", \"x/y\"]\n"
+        "compression = [\"lz11_wrapped\"]\nkey_path = \"pm4_dl\"\nskip_streamout = false\n"
+        "max_vs_signatures_per_program = 3\n[other]\nroots = [\"ignored\"]\n");
+    check(r.profile.has_value(), "G5 profile parses");
+    check(r.profile->containers.size() == 1 && r.profile->roots.size() == 2 && r.profile->roots[1] == "x/y" &&
+              !r.profile->skip_streamout && r.profile->max_vs_signatures_per_program == 3 &&
+              r.profile->key_path == "pm4_dl" && r.profile->compression[0] == "lz11_wrapped",
+          "G5 values read, other sections ignored");
+    check(!parse_profile("[shader_scan]\nbogus = 1\n").profile, "G5 unknown key rejected");
+    check(!parse_profile("[shader_scan]\nskip_streamout = maybe\n").profile, "G5 bad bool rejected");
+    check(!parse_profile("[shader_scan]\nroots = nope\n").profile, "G5 bad array rejected");
+    check(!parse_profile("[shader_scan]\nmax_vs_signatures_per_program = x\n").profile, "G5 bad integer rejected");
+    check(parse_profile("[shader_scan]\n").profile.has_value(), "G5 empty section is present (validation refuses later)");
+    check(!load_profile("/nonexistent/profile.toml").profile, "G5 unreadable profile file");
+}
+
+void G6_streamout() {
+    test::TempDir tmp;
+    fsha::Spec so;
+    so.name = "streamout";
+    so.stages = {vs_stage(0), vs_stage(2)};
+    so.programs = {{0, -1}, {1, -1}};
+    write_bytes(tmp.path() / "content/shaders/streamout.bfsha.lz", fsha::lz11_wrap(fsha::build(so)));
+    std::vector<ManifestEntry> m;
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"), &m);
+    check(rep.streamout_archives == 1 && rep.streamout_skipped == 2 && rep.vs_conformance == 0,
+          "G6 skip_streamout skips VS-only programs and counts them");
+    size_t skipped = 0;
+    for (const auto& e : m) skipped += e.status == "skipped_streamout";
+    check(skipped == 2, "G6 skipped programs listed in the manifest");
+    auto o = options(tmp.path(), tmp.path() / "d");
+    o.profile.skip_streamout = false;
+    const auto rep2 = run_scan(o);
+    check(rep2.vs_conformance == 2 && rep2.failures.empty(), "G6 skip_streamout=false attempts them");
+    // an unsupported stream-out program is reported, not fatal
+    fsha::Spec bad = so;
+    bad.stages[1].program = fsha::program(6, 3);  // garbage CF words
+    write_bytes(tmp.path() / "content/shaders/streamout.bfsha.lz", fsha::lz11_wrap(fsha::build(bad)));
+    auto o3 = options(tmp.path(), tmp.path() / "e");
+    o3.profile.skip_streamout = false;
+    const auto rep3 = run_scan(o3);
+    check(!rep3.refused && rep3.failures.size() == 1 && rep3.vs_conformance == 1,
+          "G6 unsupported stream-out VS reported without crashing");
+}
+
+// ------------------------------------------------------- report / robustness
+
+void R1_failure_does_not_stop_the_scan() {
+    test::TempDir tmp;
+    auto a = archive_a();
+    a.stages[3].program = fsha::program(4, 9);  // PS with a garbage program
+    write_bytes(tmp.path() / "content/shaders/alpha.bfsha.lz", fsha::lz11_wrap(fsha::build(a)));
+    write_bytes(tmp.path() / "content/shaders/beta.bfsha.lz", fsha::lz11_wrap(fsha::build(archive_b())));
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(!rep.refused && rep.failures.size() == 1, "R1 one failing program recorded");
+    check(rep.failures[0].where == "alpha:PS#3" && !rep.failures[0].message.empty() &&
+              rep.failures[0].message.find('\n') == std::string::npos,
+          "R1 failure names the stage and keeps the first line of the message");
+    check(rep.ps_translated == 1, "R1 the healthy PS was still translated");
+    const auto text = slurp(tmp.path() / "c/scan/report.txt");
+    check(text.find("failures=1") != std::string::npos, "R1 report states failures=1");
+}
+
+void R2_failures_grouped() {
+    test::TempDir tmp;
+    fsha::Spec s;
+    s.name = "gamma";
+    for (uint8_t i = 0; i < 3; ++i) {
+        auto st = ps_stage();
+        st.program = fsha::program(4, static_cast<uint8_t>(20 + i));
+        st.dl = fsha::ps_dl(4, 0x14000002 + i);
+        s.stages.push_back(st);
+    }
+    s.stages.push_back(vs_stage());
+    for (int i = 0; i < 3; ++i) s.programs.push_back({3, i});
+    write_bytes(tmp.path() / "content/shaders/gamma.bfsha.lz", fsha::lz11_wrap(fsha::build(s)));
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.failures.size() == 3, "R2 three garbage PS fail");
+    size_t biggest = 0;
+    for (const auto& [group, count] : rep.failure_groups) biggest = std::max(biggest, count);
+    check(biggest >= 2 && rep.failure_groups.size() < rep.failures.size(),
+          "R2 failures differing only in numbers share a group");
+    check(normalise_failure("unsupported Latte pixel instruction at byte 0x30 raw=0x0000A000:0x1234\nsource") ==
+              "unsupported Latte pixel instruction at byte # raw=#:#",
+          "R2 normalisation strips numbers and the source dump");
+    check(normalise_failure("unsupported Latte vertex format 25") == "unsupported Latte vertex format #",
+          "R2 vertex format group");
+    check(normalise_failure(std::string(300, 'x')).size() == 100, "R2 group key capped");
+    check(normalise_failure("abc9 x1") == "abc9 x1", "R2 digits inside words stay");
+}
+
+void R3_bad_archive_reported() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    auto raw = fsha::build(archive_a());
+    raw[0] = 'X';
+    write_bytes(tmp.path() / "content/shaders/broken.bfsha.lz", fsha::lz11_wrap(raw));
+    write_bytes(tmp.path() / "content/shaders/notlz.bfsha.lz", std::vector<uint8_t>(40, 0x55));
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.archives_failed == 2 && rep.archive_errors.size() == 2 && rep.archives == 2,
+          "R3 broken archives reported, healthy ones still scanned");
+    check(rep.text().find("archive error: broken") != std::string::npos, "R3 report lists the archive error");
+}
+
+void R4_debug_env_refused() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    setenv("NWIIU_GPU_DEBUG_SOLID", "1", 1);
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    unsetenv("NWIIU_GPU_DEBUG_SOLID");
+    check(rep.refused && rep.refusal.find("NWIIU_GPU_DEBUG_SOLID") != std::string::npos &&
+              !std::filesystem::exists(tmp.path() / "c"),
+          "R4 debug env set: refuse and write nothing");
+    check(debug_env_set().empty(), "R4 env clean again");
+}
+
+void R6_register_size_larger_than_record() {
+    // real archives: some lists declare more program bytes than the record holds;
+    // the runtime reads them from the contiguous memory = the bytes after the record
+    test::TempDir tmp;
+    fsha::Spec s;
+    s.name = "tail";
+    auto v = vs_stage();
+    v.dl = fsha::vs_dl(units(v.program) + 4);  // 32 bytes more than the record
+    v.program.insert(v.program.end(), 32, 0);  // keep the file bytes after it plausible
+    v.program.resize(48);                       // record size stays 48
+    s.stages = {v, ps_stage()};
+    s.programs = {{0, 1}};
+    // put the program bytes the list asks for right after the record's 48
+    auto raw = fsha::build(s);
+    write_bytes(tmp.path() / "content/shaders/tail.bfsha.lz", fsha::lz11_wrap(raw));
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.failures.empty() && rep.unique_vs == 1, "R6 register size beyond the record is read from the file bytes after it");
+}
+
+void R5_stage_without_registers() {
+    test::TempDir tmp;
+    fsha::Spec s;
+    s.name = "noreg";
+    auto vs = vs_stage();
+    vs.dl.clear();
+    fsha::set_regs(vs.dl, 0x1B1, {2});  // a list without SQ_PGM_START_VS
+    auto ps = ps_stage();
+    s.stages = {vs, ps};
+    s.programs = {{0, 1}};
+    write_bytes(tmp.path() / "content/shaders/noreg.bfsha.lz", fsha::lz11_wrap(fsha::build(s)));
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.failures.size() == 1 && rep.failures[0].message.find("no program registers") != std::string::npos,
+          "R5 stage list without program registers is reported");
+    auto mism = fsha::Spec{};
+    mism.name = "mism";
+    auto v2 = vs_stage();
+    v2.dl = fsha::vs_dl(4000);  // registers claim 32000 bytes, record has 48, tail cap 8 KB
+    mism.stages = {v2, ps_stage()};
+    mism.programs = {{0, 1}};
+    write_bytes(tmp.path() / "content/shaders/mism.bfsha.lz", fsha::lz11_wrap(fsha::build(mism)));
+    const auto rep2 = run_scan(options(tmp.path(), tmp.path() / "d"));
+    bool found = false;
+    for (const auto& f : rep2.failures) found |= f.message.find("program size mismatch") != std::string::npos;
+    check(found, "R5 register/record program size mismatch reported");
+}
+
+// ------------------------------------------------- harvest / verify (H)
+
+shcache::ShaderSource blob_for(const fsha::Spec& spec, int vs, int ps,
+                               const std::vector<uint8_t>& fetch) {
+    const auto parsed = *nw4f::parse_bfsha(fsha::build(spec)).archive;
+    const auto v = *pm4::synth_vertex(pm4::decode_list(parsed.stages[vs].dl_words));
+    const auto p = *pm4::synth_pixel(pm4::decode_list(parsed.stages[ps].dl_words));
+    shcache::ShaderSource s;
+    s.vs_regs.assign(pm4::vs_regs(v).begin(), pm4::vs_regs(v).end());
+    s.ps_regs.assign(pm4::ps_regs(p).begin(), pm4::ps_regs(p).end());
+    s.vs_program = parsed.stages[vs].program;
+    s.ps_program = parsed.stages[ps].program;
+    s.fetch_program = fetch;
+    return s;
+}
+
+void make_journal(const std::filesystem::path& dir, const std::vector<std::vector<uint8_t>>& fetches) {
+    shcache::ShaderDiskCache disk(dir);
+    for (const auto& f : fetches) {
+        const auto s = blob_for(archive_a(), 0, 2, f);
+        disk.store_source(shcache::content_key(s.input(), "scanstamp"), s);
+    }
+}
+
+void H1_harvested_signatures_fill_vs_stages() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto journal = tmp.path() / "journal";
+    make_journal(journal, {fx::fetch_program({{.semantic = 0, .format = 30}}),
+                           fx::fetch_program({{.semantic = 0, .format = 31}})});
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.signatures_from = journal;
+    const auto rep = run_scan(o);
+    check(rep.blobs_harvested == 2 && rep.blobs_failed == 0, "H1 two blobs harvested");
+    check(rep.vs_translated == 2 && rep.vs_no_signature == 2,
+          "H1 the matching VS gets one stage per signature; the others stay conformance-only");
+    check(tree(tmp.path() / "c", "st").size() == 4, "H1 2 PS + 2 VS signature stages stored");
+    // pair entries for (VS0, PS) x 2 fetches (program 0: VS0+PS2 and VS0+PS3 -> 4 pairs)
+    check(rep.pair_written == 4 && rep.failures.empty(), "H1 pair entries for known fetch programs");
+}
+
+void H2_runtime_hits_scanner_output() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto journal = tmp.path() / "journal";
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    make_journal(journal, {fetch});
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.signatures_from = journal;
+    run_scan(o);
+    // the runtime builds this exact input for (VS0, PS2): a pair hit, no translation
+    const auto s = blob_for(archive_a(), 0, 2, fetch);
+    shcache::ShaderCache cache(tmp.path() / "c", "scanstamp");
+    const auto t = cache.translate(s.input());
+    check(cache.disk().stats().hits == 1 && cache.disk().stats().misses == 0,
+          "H2 runtime pair lookup hits the scanner-written entry");
+    check(!t.vertex_spirv.empty(), "H2 translation usable");
+    // a different pair (VS1 + PS0) was not pre-filled: pair miss, but its PS stage hits
+    auto s2 = blob_for(archive_a(), 1, 2, fetch);
+    cache.translate(s2.input());
+    check(cache.disk().stage_stats().hits >= 1, "H2 pair miss still hits the scanned PS stage");
+}
+
+void H3_verify_journal() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto journal = tmp.path() / "journal";
+    make_journal(journal, {fx::fetch_program({{.semantic = 0, .format = 30}}),
+                           fx::fetch_program({{.semantic = 0, .format = 31}})});
+    // a foreign blob: program not in the archives
+    shcache::ShaderDiskCache disk(journal);
+    auto foreign = blob_for(archive_a(), 0, 2, fx::fetch_program());
+    foreign.vs_program = fx::vertex_program(99);
+    disk.store_source(shcache::content_key(foreign.input(), "scanstamp"), foreign);
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.verify_journal = journal;
+    const auto rep = run_scan(o);
+    check(rep.verify_blobs == 3 && rep.verify_pair_hit == 2 && rep.verify_vs_hit == 2 && rep.verify_ps_hit == 3,
+          "H3 verify counts: recorded blobs reproduce their pair key from scanned words");
+}
+
+void H4_signature_cap() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto journal = tmp.path() / "journal";
+    make_journal(journal, {fx::fetch_program({{.semantic = 0, .format = 22}}),
+                           fx::fetch_program({{.semantic = 0, .format = 30}}),
+                           fx::fetch_program({{.semantic = 0, .format = 31}})});
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.signatures_from = journal;
+    o.profile.max_vs_signatures_per_program = 2;
+    const auto rep = run_scan(o);
+    check(rep.vs_translated == 2, "H4 max_vs_signatures_per_program caps VS stages");
+    auto o2 = options(tmp.path(), tmp.path() / "d");
+    o2.signatures_from = journal;
+    run_scan(o2);
+    check(tree(tmp.path() / "d", "st").size() > tree(tmp.path() / "c", "st").size(), "H4 uncapped writes more");
+}
+
+void H5_unsupported_vertex_format_reported() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto journal = tmp.path() / "journal";
+    make_journal(journal, {fx::fetch_program({{.semantic = 0, .format = 63}})});  // unsupported format
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.signatures_from = journal;
+    const auto rep = run_scan(o);
+    bool found = false;
+    for (const auto& [g, n] : rep.failure_groups) found |= g.find("unsupported Latte vertex format") != std::string::npos;
+    check(found && !rep.refused, "H5 unsupported vertex format from a journal fetch shader is reported");
+}
+
+void H6_stub_translators_are_used() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    static std::atomic<int> vs_calls, ps_calls;
+    vs_calls = ps_calls = 0;
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.stages.pixel = [](std::span<const uint8_t> p) {
+        ++ps_calls;
+        LatteStage s;
+        s.spirv = {0x07230203u, static_cast<uint32_t>(p.size())};
+        return s;
+    };
+    o.stages.vertex = [](std::span<const uint8_t>, std::span<const uint32_t>, std::span<const LatteVertexInput>) {
+        ++vs_calls;
+        LatteStage s;
+        s.spirv = {0x07230203u, 1};
+        return s;
+    };
+    const auto rep = run_scan(o);
+    check(ps_calls == 2 && vs_calls == 3 && rep.failures.empty(), "H6 injected stage translators drive the scan");
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc > 1) g_tool = argv[1];
+    A1_counts_and_dedupe();
+    A2_uncompressed_archives();
+    D1_two_scans_identical();
+    D2_thread_counts();
+    D3_listing_order();
+    D4_duplicate_archive();
+    D5_rerun_writes_nothing();
+    D6_interrupted_scan_resumes();
+    D7_manifest_round_trip();
+    D8_dry_run_writes_nothing();
+    G1_profile_gating();
+    G2_unknown_container();
+    G3_container_filtering();
+    G4_key_path();
+    G5_profile_parser();
+    G6_streamout();
+    R1_failure_does_not_stop_the_scan();
+    R2_failures_grouped();
+    R3_bad_archive_reported();
+    R4_debug_env_refused();
+    R5_stage_without_registers();
+    R6_register_size_larger_than_record();
+    H1_harvested_signatures_fill_vs_stages();
+    H2_runtime_hits_scanner_output();
+    H3_verify_journal();
+    H4_signature_cap();
+    H5_unsupported_vertex_format_reported();
+    H6_stub_translators_are_used();
+    std::printf("shader_scan_test: %d checks passed\n", g_checks);
+    return 0;
+}

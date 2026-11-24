@@ -7,6 +7,7 @@
 #include "runtime/execution_image.h"
 #include "runtime/latte_surface.h"
 #include "runtime/memory.h"
+#include "runtime/pm4_shader.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
@@ -2154,76 +2155,23 @@ runtime.register_handler(
         static const bool trace = NWII_CACHED_GETENV("NWIIU_DL_NAMES") != nullptr;
         const uint32_t list = cpu.gpr[3];
         const uint32_t bytes = cpu.gpr[4] & ~3u;
-        std::map<uint32_t, uint32_t> ctx;  // context reg offset (reg-0xA000)
-        // IT_SET_RESOURCE uniform-block descriptors (Cemu
-        // _GX2SubmitUniformBlock: 7 dwords per block at
-        // mmSQ_{PS,VTX}_UNIFORM_BLOCK_START + index * 7 relative to the
-        // resource base: physical address, size - 1, 0, 1, 0, 0, 0xC0000000).
-        struct UniformBlockPacket {
-            bool pixel;
-            uint32_t index, address, size;
-        };
-        std::vector<UniformBlockPacket> uniform_blocks;
-        uint32_t pos = 0;
-        bool bad = false;
-        while (pos + 4 <= bytes) {
-            const uint32_t w = memory_.read32(list + pos, cpu.pc);
-            const uint32_t type = w >> 30;
-            if (type == 2) {  // type-2 filler
-                pos += 4;
-                continue;
+        std::vector<uint32_t> list_words(bytes / 4);
+        for (uint32_t i = 0; i < list_words.size(); ++i) {
+            list_words[i] = memory_.read32(list + i * 4, cpu.pc);
+        }
+        // Shared pure decode (also used by the offline shader scanner).
+        const pm4::DecodedList decoded = pm4::decode_list(list_words);
+        const auto& ctx = decoded.ctx;
+        const auto& uniform_blocks = decoded.uniform_blocks;
+        const bool bad = decoded.bad;
+        if (trace) {
+            for (const auto& block : uniform_blocks) {
+                std::fprintf(stderr,
+                             "PM4-UBLOCK list=%08X %s index=%u "
+                             "address=%08X size=%u\n",
+                             list, block.pixel ? "PS" : "VS", block.index,
+                             block.address, block.size);
             }
-            const uint32_t cnt = ((w >> 16) & 0x3FFF) + 1;
-            if (type == 0) {
-                pos += 4 + cnt * 4;
-                continue;
-            }
-            if (type != 3 || pos + 4 + cnt * 4 > bytes) {
-                bad = true;
-                break;
-            }
-            const uint32_t op = (w >> 8) & 0xFF;
-            if (op == 0x69 && cnt >= 2) {  // IT_SET_CONTEXT_REG
-                const uint32_t reg =
-                    memory_.read32(list + pos + 4, cpu.pc);
-                for (uint32_t i = 1; i < cnt; ++i) {
-                    ctx[reg + i - 1] =
-                        memory_.read32(list + pos + 4 + i * 4, cpu.pc);
-                }
-            } else if (op == 0x6D && cnt >= 8) {  // IT_SET_RESOURCE
-                constexpr uint32_t kPsBlocks = 0x250, kVsBlocks = 0x7E0;
-                const uint32_t first = memory_.read32(list + pos + 4, cpu.pc);
-                for (uint32_t group = 0; (group + 1) * 7 + 1 <= cnt; ++group) {
-                    const uint32_t reg = first + group * 7;
-                    const bool ps =
-                        reg >= kPsBlocks && reg < kPsBlocks + 7 * 16;
-                    const bool vs =
-                        reg >= kVsBlocks && reg < kVsBlocks + 7 * 16;
-                    if (!ps && !vs) {
-                        continue;
-                    }
-                    const uint32_t base = ps ? kPsBlocks : kVsBlocks;
-                    if ((reg - base) % 7 != 0) {
-                        continue;
-                    }
-                    const uint32_t at = list + pos + 8 + group * 28;
-                    UniformBlockPacket block{ps, (reg - base) / 7,
-                                             memory_.read32(at, cpu.pc),
-                                             memory_.read32(at + 4, cpu.pc) + 1};
-                    if (trace) {
-                        std::fprintf(stderr,
-                                     "PM4-UBLOCK list=%08X %s index=%u "
-                                     "address=%08X size=%u\n",
-                                     list, ps ? "PS" : "VS", block.index,
-                                     block.address, block.size);
-                    }
-                    uniform_blocks.push_back(block);
-                }
-            } else if (trace && op != 0x10) {
-                std::fprintf(stderr, "PM4 list=%08X pos=%X op=%02X cnt=%u\n",
-                             list, pos, op, cnt);
-            }
-            pos += 4 + cnt * 4;
         }
         bool issued_blocks = false;
         for (const auto& block : uniform_blocks) {
@@ -2262,10 +2210,8 @@ runtime.register_handler(
         }
         {
             // blend / color-control / target-mask registers.
-            uint32_t valid = 0;
-            if (ctx.count(0x1E0)) valid |= 1u;
-            if (ctx.count(0x202)) valid |= 2u;
-            if (ctx.count(0x08E)) valid |= 4u;
+            const pm4::BlendRegs blend = pm4::blend_regs(decoded);
+            const uint32_t valid = blend.valid;
             if (valid != 0) {
                 for (size_t index = 0; index < display_list_handler_names_.size();
                      ++index) {
@@ -2274,9 +2220,9 @@ runtime.register_handler(
                         continue;
                     }
                     CPUContext issue = cpu;
-                    issue.gpr[3] = ctx.count(0x1E0) ? ctx[0x1E0] : 0;
-                    issue.gpr[4] = ctx.count(0x202) ? ctx[0x202] : 0;
-                    issue.gpr[5] = ctx.count(0x08E) ? ctx[0x08E] : 0;
+                    issue.gpr[3] = blend.color_control;
+                    issue.gpr[4] = blend.blend_control;
+                    issue.gpr[5] = blend.target_mask;
                     issue.gpr[6] = valid;
                     if (!record_display_list_command(
                             static_cast<uint32_t>(index + 1), issue)) {
@@ -2286,17 +2232,6 @@ runtime.register_handler(
                 }
             }
         }
-        const auto reg = [&](uint32_t r) -> uint32_t {
-            const auto f = ctx.find(r);
-            return f == ctx.end() ? 0 : f->second;
-        };
-        const auto run = [&](uint32_t first, uint32_t limit) -> uint32_t {
-            uint32_t n = 0;  // number of consecutive regs set from `first`
-            while (n < limit && ctx.count(first + n)) {
-                ++n;
-            }
-            return n;
-        };
         // Private guest region for the synthesised objects.
         constexpr uint32_t kBase = 0x60000000, kSize = 0x1000000;
         static uint32_t next = 0;
@@ -2312,7 +2247,7 @@ runtime.register_handler(
         const auto synth = [&](std::vector<uint32_t> words, uint32_t size_word,
                                uint32_t ptr_word) {
             const uint32_t prog = words[ptr_word];
-            const uint32_t size = std::min<uint32_t>(words[size_word], 0x10000);
+            const uint32_t size = std::min<uint32_t>(words[size_word], pm4::kMaxProgramBytes);
             std::vector<uint8_t> code(size);
             if (size != 0) {
                 memory_.read_bytes(prog, code, cpu.pc);
@@ -2367,58 +2302,26 @@ runtime.register_handler(
             return false;
         };
         bool any = false;
-        if (ctx.count(0x216)) {  // SQ_PGM_START_VS block
-            std::vector<uint32_t> w(0x134 / 4, 0);
-            w[0] = reg(0x216 + 4);
-            w[1] = reg(0x2A1);
-            w[2] = reg(0x1B1);
-            const uint32_t n_out = run(0x185, 10);
-            w[3] = n_out;
-            for (uint32_t i = 0; i < n_out; ++i) {
-                w[4 + i] = reg(0x185 + i);
-            }
-            w[0x38 / 4] = reg(0x207);
-            const uint32_t n_sem = run(0xE0, 32);
-            w[0x40 / 4] = n_sem;
-            for (uint32_t i = 0; i < n_sem; ++i) {
-                w[0x44 / 4 + i] = reg(0xE0 + i);
-            }
-            w[0xD0 / 4] = reg(0x217) << 3;
-            w[0xD4 / 4] = reg(0x216) << 8;
-            any |= issue_shader("GX2SetVertexShader", synth(w, 0xD0 / 4, 0xD4 / 4));
+        if (auto vs = pm4::synth_vertex(decoded)) {  // SQ_PGM_START_VS block
+            any |= issue_shader("GX2SetVertexShader",
+                                synth(vs->words, vs->size_word, vs->ptr_word));
         }
-        if (ctx.count(0x210)) {  // SQ_PGM_START_PS block
-            std::vector<uint32_t> w(0xE8 / 4, 0);
-            w[0] = reg(0x210 + 4);
-            w[2] = reg(0x1B3);
-            w[3] = reg(0x1B4);
-            const uint32_t n_in = run(0x191, 32);
-            w[4] = n_in;
-            for (uint32_t i = 0; i < n_in; ++i) {
-                w[5 + i] = reg(0x191 + i);
-            }
-            w[37] = reg(0x8F);
-            w[38] = reg(0x1E8);
-            w[39] = reg(0x203);
-            w[40] = reg(0x1B6);
-            w[0xA4 / 4] = reg(0x211) << 3;
-            w[0xA8 / 4] = reg(0x210) << 8;
+        if (auto ps = pm4::synth_pixel(decoded)) {  // SQ_PGM_START_PS block
+            const auto& w = ps->words;
             if (trace) {
                 std::fprintf(stderr, "PM4-PS list=%08X prog=%08X size=%X res0=%X ps_in=%X/%X nin=%u prog:",
-                             list, w[0xA8 / 4], w[0xA4 / 4], w[0], w[2], w[3], n_in);
+                             list, w[0xA8 / 4], w[0xA4 / 4], w[0], w[2], w[3], w[4]);
                 for (uint32_t o = 0; o < std::min<uint32_t>(w[0xA4 / 4], 0x200); o += 4) {
                     std::fprintf(stderr, " %08X", memory_.read32(w[0xA8 / 4] + o, cpu.pc));
                 }
                 std::fputc('\n', stderr);
             }
-            any |= issue_shader("GX2SetPixelShader", synth(w, 0xA4 / 4, 0xA8 / 4));
+            any |= issue_shader("GX2SetPixelShader",
+                                synth(ps->words, ps->size_word, ps->ptr_word));
         }
-        if (ctx.count(0x225)) {  // SQ_PGM_START_FS block
-            std::vector<uint32_t> w(0x20 / 4, 0);
-            w[1] = reg(0x225 + 4);
-            w[2] = reg(0x226) << 3;
-            w[3] = reg(0x225) << 8;
-            any |= issue_shader("GX2SetFetchShader", synth(w, 2, 3));
+        if (auto fs = pm4::synth_fetch(decoded)) {  // SQ_PGM_START_FS block
+            any |= issue_shader("GX2SetFetchShader",
+                                synth(fs->words, fs->size_word, fs->ptr_word));
         }
         if (trace) {
             std::fprintf(stderr, "PM4-DL list=%08X bytes=%u regs=%zu bad=%d\n",

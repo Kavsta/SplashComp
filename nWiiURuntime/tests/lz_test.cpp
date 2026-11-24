@@ -1,0 +1,222 @@
+// LZ10 / LZ11 decompression on hand-encoded synthetic streams (no game data).
+#include "runtime/lz.h"
+#include "test_support.h"
+
+#include <cstdio>
+#include <vector>
+
+namespace {
+using namespace nwii::runtime::lz;
+
+struct Op {
+    bool literal;
+    uint8_t byte;
+    uint32_t length, disp;
+};
+Op lit(uint8_t b) { return {true, b, 0, 0}; }
+Op ref(uint32_t length, uint32_t disp) { return {false, 0, length, disp}; }
+
+std::vector<uint8_t> encode(const std::vector<Op>& ops, uint32_t size, uint8_t version,
+                            bool extended_size = false) {
+    std::vector<uint8_t> out{version};
+    if (extended_size) {
+        out.insert(out.end(), {0, 0, 0});
+        for (int i = 0; i < 4; ++i) out.push_back(static_cast<uint8_t>(size >> (8 * i)));
+    } else {
+        for (int i = 0; i < 3; ++i) out.push_back(static_cast<uint8_t>(size >> (8 * i)));
+    }
+    for (size_t i = 0; i < ops.size(); i += 8) {
+        const size_t group = std::min<size_t>(8, ops.size() - i);
+        uint8_t flags = 0;
+        std::vector<uint8_t> body;
+        for (size_t k = 0; k < group; ++k) {
+            const Op& op = ops[i + k];
+            if (op.literal) {
+                body.push_back(op.byte);
+                continue;
+            }
+            flags |= static_cast<uint8_t>(0x80 >> k);
+            const uint32_t d = op.disp - 1;
+            if (version == 0x10) {
+                const uint32_t l = op.length - 3;
+                body.push_back(static_cast<uint8_t>((l << 4) | (d >> 8)));
+                body.push_back(static_cast<uint8_t>(d));
+            } else if (op.length <= 0x10) {
+                body.push_back(static_cast<uint8_t>(((op.length - 1) << 4) | (d >> 8)));
+                body.push_back(static_cast<uint8_t>(d));
+            } else if (op.length <= 0x110) {
+                const uint32_t v = op.length - 0x11;
+                body.push_back(static_cast<uint8_t>(v >> 4));
+                body.push_back(static_cast<uint8_t>(((v & 0xF) << 4) | (d >> 8)));
+                body.push_back(static_cast<uint8_t>(d));
+            } else {
+                const uint32_t v = op.length - 0x111;
+                body.push_back(static_cast<uint8_t>(0x10 | (v >> 12)));
+                body.push_back(static_cast<uint8_t>(v >> 4));
+                body.push_back(static_cast<uint8_t>(((v & 0xF) << 4) | (d >> 8)));
+                body.push_back(static_cast<uint8_t>(d));
+            }
+        }
+        out.push_back(flags);
+        out.insert(out.end(), body.begin(), body.end());
+    }
+    return out;
+}
+
+std::vector<Op> literals(const std::vector<uint8_t>& bytes) {
+    std::vector<Op> ops;
+    for (const auto b : bytes) ops.push_back(lit(b));
+    return ops;
+}
+
+int g_checks = 0;
+void check(bool ok, const char* msg) {
+    ++g_checks;
+    test::require(ok, msg);
+}
+
+void L1_literals_only() {
+    const std::vector<uint8_t> data{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11};
+    const auto r = lz11_decompress(encode(literals(data), 11, 0x11));
+    check(r && *r == data, "L1 literal-only LZ11 stream");
+}
+
+void L2_short_backref() {
+    for (uint32_t len : {3u, 4u, 9u, 16u}) {
+        std::vector<Op> ops = literals({'a', 'b', 'c'});
+        ops.push_back(ref(len, 3));
+        std::vector<uint8_t> want{'a', 'b', 'c'};
+        for (uint32_t i = 0; i < len; ++i) want.push_back(want[want.size() - 3]);
+        const auto r = lz11_decompress(encode(ops, static_cast<uint32_t>(want.size()), 0x11));
+        check(r && *r == want, "L2 short back-reference (3..16)");
+    }
+}
+
+void L3_medium_backref() {
+    for (uint32_t len : {0x11u, 0x42u, 0x110u}) {
+        std::vector<Op> ops = literals({1, 2, 3, 4});
+        ops.push_back(ref(len, 4));
+        std::vector<uint8_t> want{1, 2, 3, 4};
+        for (uint32_t i = 0; i < len; ++i) want.push_back(want[want.size() - 4]);
+        const auto r = lz11_decompress(encode(ops, static_cast<uint32_t>(want.size()), 0x11));
+        check(r && *r == want, "L3 0x11..0x110 length form");
+    }
+}
+
+void L4_long_backref() {
+    for (uint32_t len : {0x111u, 0x500u, 0x10110u}) {
+        std::vector<Op> ops = literals({9, 8});
+        ops.push_back(ref(len, 2));
+        std::vector<uint8_t> want{9, 8};
+        for (uint32_t i = 0; i < len; ++i) want.push_back(want[want.size() - 2]);
+        const auto r = lz11_decompress(encode(ops, static_cast<uint32_t>(want.size()), 0x11));
+        check(r && *r == want, "L4 0x111+ length form");
+    }
+}
+
+void L5_overlapping_copy() {
+    std::vector<Op> ops = literals({7});
+    ops.push_back(ref(100, 1));  // distance 1: run of the last byte
+    const auto r = lz11_decompress(encode(ops, 101, 0x11));
+    check(r && r->size() == 101 && (*r)[100] == 7 && (*r)[50] == 7, "L5 overlapping copy (disp 1)");
+}
+
+void L6_extended_size() {
+    const std::vector<uint8_t> data{5, 6, 7};
+    const auto r = lz11_decompress(encode(literals(data), 3, 0x11, true));
+    check(r && *r == data, "L6 size 0 -> 32-bit extended size");
+    const std::vector<uint8_t> trunc{0x11, 0, 0, 0, 1};
+    check(!lz11_decompress(trunc), "L6b extended size header truncated");
+}
+
+void L7_truncated_everywhere() {
+    std::vector<Op> ops = literals({1, 2, 3, 4, 5, 6, 7, 8});
+    ops.push_back(ref(20, 4));
+    ops.push_back(ref(0x200, 8));
+    std::vector<uint8_t> want{1, 2, 3, 4, 5, 6, 7, 8};
+    for (uint32_t i = 0; i < 20; ++i) want.push_back(want[want.size() - 4]);
+    for (uint32_t i = 0; i < 0x200; ++i) want.push_back(want[want.size() - 8]);
+    const auto full = encode(ops, static_cast<uint32_t>(want.size()), 0x11);
+    check(lz11_decompress(full) == want, "L7 full stream decodes");
+    for (size_t cut = 0; cut < full.size(); ++cut) {
+        const auto r = lz11_decompress(std::span<const uint8_t>(full).first(cut));
+        check(!r, "L7 truncation at every byte offset rejected");
+    }
+}
+
+void L8_backref_before_start() {
+    std::vector<Op> ops = literals({1, 2});
+    ops.push_back(ref(3, 5));  // only 2 bytes of history
+    check(!lz11_decompress(encode(ops, 5, 0x11)), "L8 back-reference before output start");
+}
+
+void L9_size_cap() {
+    const auto s = encode(literals({1}), 1, 0x11);
+    check(!lz11_decompress(s, 0), "L9 declared size above the cap");
+    std::vector<uint8_t> big{0x11, 0xFF, 0xFF, 0xFF};
+    check(!lz11_decompress(big, 1 << 20), "L9b 16 MB declared, 1 MB cap");
+    // 4 GB extended size must not allocate
+    std::vector<uint8_t> huge{0x11, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF};
+    check(!lz11_decompress(huge), "L9c 4 GB extended size rejected");
+}
+
+void L10_wrapped_probe() {
+    const std::vector<uint8_t> data{10, 20, 30, 40, 50};
+    const auto stream = encode(literals(data), 5, 0x11);
+    std::vector<uint8_t> wrapped(12, 0xAB);  // 12-byte outer header
+    wrapped.insert(wrapped.end(), stream.begin(), stream.end());
+    check(decompress_wrapped(wrapped) == data, "L10 wrapped header: stream at 0xC");
+    check(decompress_wrapped(stream) == data, "L10 unwrapped file: stream at 0");
+    for (size_t off : {size_t{4}, size_t{8}}) {
+        std::vector<uint8_t> w(off, 0xCD);
+        w.insert(w.end(), stream.begin(), stream.end());
+        check(decompress_wrapped(w) == data, "L10 stream at 4 / 8");
+    }
+    std::vector<uint8_t> noise(64);
+    for (size_t i = 0; i < noise.size(); ++i) noise[i] = static_cast<uint8_t>(i * 37 + 5);
+    check(!decompress_wrapped(noise), "L10 random bytes rejected");
+    check(!decompress_wrapped({}), "L10 empty input rejected");
+}
+
+void L11_lz10() {
+    std::vector<Op> ops = literals({1, 2, 3});
+    ops.push_back(ref(3, 3));
+    ops.push_back(ref(18, 2));
+    std::vector<uint8_t> want{1, 2, 3};
+    for (uint32_t i = 0; i < 3; ++i) want.push_back(want[want.size() - 3]);
+    for (uint32_t i = 0; i < 18; ++i) want.push_back(want[want.size() - 2]);
+    const auto s = encode(ops, static_cast<uint32_t>(want.size()), 0x10);
+    check(lz10_decompress(s) == want, "L11 LZ10 basic round trip");
+    check(!lz11_decompress(s), "L11 LZ10 stream is not accepted as LZ11");
+    check(decompress_wrapped(s) == want, "L11 wrapped probe handles LZ10");
+}
+
+void L12_overrun_and_garbage() {
+    // a copy that runs past the declared size is damage
+    std::vector<Op> ops = literals({1, 2});
+    ops.push_back(ref(10, 2));
+    check(!lz11_decompress(encode(ops, 5, 0x11)), "L12 copy past the declared size");
+    check(!lz11_decompress(std::vector<uint8_t>{0x11}), "L12 header-only stream");
+    check(!lz11_decompress(std::vector<uint8_t>{0x12, 0, 0, 0}), "L12 wrong type byte");
+    check(lz11_decompress(encode({}, 0, 0x11, true)).value_or(std::vector<uint8_t>{1}).empty(),
+          "L12 zero-size output");
+}
+
+}  // namespace
+
+int main() {
+    L1_literals_only();
+    L2_short_backref();
+    L3_medium_backref();
+    L4_long_backref();
+    L5_overlapping_copy();
+    L6_extended_size();
+    L7_truncated_everywhere();
+    L8_backref_before_start();
+    L9_size_cap();
+    L10_wrapped_probe();
+    L11_lz10();
+    L12_overrun_and_garbage();
+    std::printf("lz_test: %d checks passed\n", g_checks);
+    return 0;
+}

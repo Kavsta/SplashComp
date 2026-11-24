@@ -23,6 +23,7 @@ namespace {
 
 constexpr uint32_t kTrMagic = 0x43535754u;   // "TWSC"
 constexpr uint32_t kSrcMagic = 0x43535357u;  // "WSSC"
+constexpr uint32_t kStMagic = 0x54535357u;   // "WSST"
 constexpr uint32_t kJrMagic = 0x524A574Eu;   // "NWJR"
 constexpr size_t kMaxVector = 1u << 26;      // sanity bound for a stored vector
 
@@ -284,6 +285,124 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     return ShaderKey{a, b};
 }
 
+namespace {
+// Same two-lane FNV scheme as content_key (kept separate so the pair key stays
+// byte-stable).
+class KeyHasher {
+public:
+    void feed(const void* data, size_t size) {
+        a_ = fnv64(data, size, a_);
+        const auto* p = static_cast<const uint8_t*>(data);
+        for (size_t i = 0; i < size; ++i) {
+            b_ ^= p[i];
+            b_ *= 0x9E3779B185EBCA87ull;
+            b_ ^= b_ >> 29;
+        }
+    }
+    void field(const void* data, size_t size) {
+        const uint64_t n = size;
+        feed(&n, sizeof n);
+        feed(data, size);
+    }
+    void u32(uint32_t v) { feed(&v, sizeof v); }
+    void header(std::string_view stamp, const char* stage) {
+        u32(kFormatVersion);
+        field(stamp.data(), stamp.size());
+        for (const char* name : {"NWIIU_GPU_DEBUG_SOLID", "NWIIU_GPU_DEBUG_VERTEX",
+                                 "NWIIU_GPU_DEBUG_FRAGMENT", "NWIIU_GPU_DEBUG_SAMPLE"}) {
+            const char* v = std::getenv(name);
+            field(v != nullptr ? v : "", v != nullptr ? std::strlen(v) + 1 : 0);
+        }
+        field(stage, std::strlen(stage));
+    }
+    ShaderKey key() const { return ShaderKey{a_, b_}; }
+
+private:
+    uint64_t a_ = 14695981039346656037ull;
+    uint64_t b_ = 0x84222325CBF29CE4ull;
+};
+}  // namespace
+
+std::vector<VertexSigEntry> vertex_signature(std::span<const LatteVertexInput> inputs) {
+    std::vector<VertexSigEntry> sig;
+    sig.reserve(inputs.size());
+    for (const auto& i : inputs) {
+        sig.push_back({i.semantic, latte_format_components(i.data_format), i.dst_sel});
+    }
+    return sig;
+}
+
+ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view stamp) {
+    KeyHasher h;
+    h.header(stamp, "PS");
+    h.field(ps_program.data(), ps_program.size_bytes());
+    return h.key();
+}
+
+ShaderKey vs_stage_key(std::span<const uint8_t> vs_program,
+                       std::span<const uint32_t> vs_regs,
+                       std::span<const VertexSigEntry> signature,
+                       std::string_view stamp) {
+    KeyHasher h;
+    h.header(stamp, "VS");
+    h.field(vs_program.data(), vs_program.size_bytes());
+    // the semantic table exactly as the translator reads it
+    if (vs_regs.size() > 17) {
+        const uint32_t n = static_cast<uint32_t>(
+            std::min<size_t>({vs_regs[16], 32, vs_regs.size() - 17}));
+        h.u32(n);
+        for (uint32_t i = 0; i < n; ++i) {
+            h.u32(vs_regs[17 + i] & 0xFFu);
+        }
+    } else {
+        h.u32(0xFFFFFFFFu);  // no table: semantic + 1 mapping
+    }
+    h.u32(static_cast<uint32_t>(signature.size()));
+    for (const auto& e : signature) {
+        h.u32(e.semantic);
+        h.u32(e.components);
+        for (uint32_t d : e.dst_sel) {
+            h.u32(d);
+        }
+    }
+    return h.key();
+}
+
+std::vector<uint8_t> serialize_stage(const LatteStage& st) {
+    Writer w;
+    w.vec(st.spirv);
+    w.vec(st.sampler_slots);
+    w.put<uint32_t>(static_cast<uint32_t>(st.uniform_blocks.size()));
+    for (const auto& b : st.uniform_blocks) {
+        w.put<uint32_t>(b.block);
+        w.put<uint32_t>(b.vector);
+    }
+    w.vec(st.fetch_blocks);
+    return std::move(w.out);
+}
+
+bool deserialize_stage(std::span<const uint8_t> bytes, LatteStage& st) {
+    Reader r(bytes);
+    LatteStage out;
+    r.vec(out.spirv);
+    r.vec(out.sampler_slots);
+    const uint32_t count = r.get<uint32_t>();
+    if (!r.ok() || count > 4096) {
+        return false;
+    }
+    out.uniform_blocks.resize(count);
+    for (auto& b : out.uniform_blocks) {
+        b.block = r.get<uint32_t>();
+        b.vector = r.get<uint32_t>();
+    }
+    r.vec(out.fetch_blocks);
+    if (!r.at_end() || out.spirv.empty() || out.spirv[0] != 0x07230203u) {
+        return false;
+    }
+    st = std::move(out);
+    return true;
+}
+
 std::vector<uint8_t> serialize_translation(const LatteTranslation& t) {
     Writer w;
     w.vec(t.vertex_spirv);
@@ -430,6 +549,48 @@ bool ShaderDiskCache::store(const ShaderKey& key, const LatteTranslation& t) {
         ++stats_.stores;
     }
     return ok;
+}
+
+ShaderDiskCache::Load ShaderDiskCache::load_stage(const ShaderKey& key,
+                                                  LatteStage& out) {
+    const auto file = path("st", key, ".nwst");
+    std::vector<uint8_t> bytes;
+    Load result = Load::miss;
+    if (std::filesystem::exists(file)) {
+        std::span<const uint8_t> payload;
+        if (read_file(file, bytes) && unwrap(kStMagic, key, bytes, payload) &&
+            deserialize_stage(payload, out)) {
+            result = Load::hit;
+        } else {
+            result = Load::corrupt;
+            std::error_code ec;
+            std::filesystem::remove(file, ec);
+        }
+    }
+    std::lock_guard lock(mutex_);
+    (result == Load::hit ? stage_stats_.hits
+                         : result == Load::corrupt ? stage_stats_.corrupt
+                                                   : stage_stats_.misses)++;
+    return result;
+}
+
+bool ShaderDiskCache::store_stage(const ShaderKey& key, const LatteStage& s) {
+    const bool ok = write_file_atomic(path("st", key, ".nwst"),
+                                      wrap(kStMagic, key, serialize_stage(s)));
+    if (ok) {
+        std::lock_guard lock(mutex_);
+        ++stage_stats_.stores;
+    }
+    return ok;
+}
+
+bool ShaderDiskCache::has_stage(const ShaderKey& key) const {
+    return std::filesystem::exists(path("st", key, ".nwst"));
+}
+
+CacheStats ShaderDiskCache::stage_stats() const {
+    std::lock_guard lock(mutex_);
+    return stage_stats_;
 }
 
 bool ShaderDiskCache::has_source(const ShaderKey& key) const {
@@ -594,7 +755,8 @@ ShaderCache::ShaderCache(std::filesystem::path dir, std::string stamp,
       journal_(dir / "pipelines.nwj"),
       stamp_(std::move(stamp)),
       translator_(translator != nullptr ? translator : &translate_latte),
-      read_only_(read_only) {}
+      read_only_(read_only),
+      use_stages_(translator == nullptr) {}
 
 std::filesystem::path ShaderCache::default_dir() {
     if (const char* d = std::getenv("NWIIU_SHADER_CACHE_DIR"); d && d[0]) {
@@ -629,6 +791,48 @@ ShaderCache* ShaderCache::instance() {
     return cache;
 }
 
+LatteTranslation ShaderCache::build(const LatteShaderInput& input,
+                                    const ShaderKey& key, int* stage_hits) {
+    if (!use_stages_) {
+        if (stage_hits != nullptr) {
+            *stage_hits = -1;
+        }
+        return translator_(input);
+    }
+    auto inputs = stages_.inputs(input.fetch_program, input.vs_regs);
+    const auto sig = vertex_signature(inputs);
+    const ShaderKey vkey = vs_stage_key(input.vs_program, input.vs_regs, sig, stamp_);
+    const ShaderKey pkey = ps_stage_key(input.ps_program, stamp_);
+    LatteStage vs, ps;
+    const bool vhit = disk_.load_stage(vkey, vs) == ShaderDiskCache::Load::hit;
+    const bool phit = disk_.load_stage(pkey, ps) == ShaderDiskCache::Load::hit;
+    if (stage_hits != nullptr) {
+        *stage_hits = (vhit ? 1 : 0) + (phit ? 1 : 0);
+    }
+    if (!vhit || !phit) {
+        progress::LiveScope live;  // counted only when a stage is translated
+        if (!vhit) {
+            vs = stages_.vertex(input.vs_program, input.vs_regs, inputs);
+            if (!read_only_) {
+                disk_.store_stage(vkey, vs);
+            }
+        }
+        if (!phit) {
+            ps = stages_.pixel(input.ps_program);
+            if (!read_only_) {
+                disk_.store_stage(pkey, ps);
+            }
+        }
+        if (live.elapsed_ms() > progress::kStallMs && !progress::t_replay_thread) {
+            std::fprintf(stderr,
+                         "SHADER-LIVE translate %s stage_hits=%d ms=%llu\n",
+                         key.hex().c_str(), (vhit ? 1 : 0) + (phit ? 1 : 0),
+                         static_cast<unsigned long long>(live.elapsed_ms()));
+        }
+    }
+    return assemble_latte(std::move(vs), std::move(ps), std::move(inputs));
+}
+
 LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
     const ShaderKey key = content_key(input, stamp_);
     LatteTranslation t;
@@ -639,12 +843,14 @@ LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
         }
         return t;
     }
-    {
+    if (use_stages_) {
+        t = build(input, key);
+    } else {
         progress::LiveScope live;  // counted only off the prewarm threads
         t = translator_(input);
         if (live.elapsed_ms() > progress::kStallMs &&
             !progress::t_replay_thread) {
-            std::fprintf(stderr, "SHADER-LIVE translate %s ms=%llu\n",
+            std::fprintf(stderr, "SHADER-LIVE translate %s stage_hits=0 ms=%llu\n",
                          key.hex().c_str(),
                          static_cast<unsigned long long>(live.elapsed_ms()));
         }
@@ -704,7 +910,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     if (!have) {
                         ShaderSource src;
                         if (disk_.load_source(r.key, src)) {
-                            t = translator_(src.input());
+                            t = this->build(src.input(), r.key);
                             t.cache_key = {r.key.lo, r.key.hi};
                             if (!read_only_) {
                                 disk_.store(r.key, t);

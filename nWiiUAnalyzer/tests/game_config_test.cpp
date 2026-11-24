@@ -144,6 +144,11 @@ void test_malformed_input_names_the_line() {
     test::require_throws(
         [] { parse_game_config("project_name = \"x\"\nbogus = 1\n"); },
         "unknown key", "unknown root keys are rejected");
+    {
+        const auto cfg = parse_game_config(
+            "project_name = \"x\"\n[shader_scan]\ncontainers = [\"nw4f_bfsha\"]\nkey_path = \"pm4_dl\"\n");
+        test::require(cfg.project_name == "x", "[shader_scan] table is accepted (read by the scanner)");
+    }
     test::require_throws(
         [] { parse_game_config("[nope]\n"); }, "unknown table",
         "unknown tables are rejected");
