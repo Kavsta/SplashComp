@@ -34,6 +34,7 @@ enum class HostFormat : uint8_t {
     rgb10a2,
     bc1, bc1_srgb, bc2, bc2_srgb, bc3, bc3_srgb, bc4, bc5,
     rgba8_snorm,  // pmvisual: BC5_SNORM normal maps decoded to int8 RGBA
+    r8_snorm, rg8_snorm,  // pmvisual: 0x201 / 0x207 render targets
 };
 
 struct Gx2FormatInfo {
@@ -50,6 +51,7 @@ inline std::optional<Gx2FormatInfo> gx2_color_format_info(uint32_t format) {
     const uint32_t hw = format & 0xFFu;
     const uint32_t number = format & 0xF00u;
     const bool unorm = number == 0x000u;
+    const bool snorm = number == 0x200u;
     const bool srgb = number == 0x400u;
     const bool flt = number == 0x800u;
     if (hw == 0x11u || hw == 0x13u || hw == 0x1Cu ||
@@ -74,6 +76,13 @@ inline std::optional<Gx2FormatInfo> gx2_color_format_info(uint32_t format) {
         case 0x33: return make(HostFormat::bc3, 16, false, false, true);
         case 0x34: return make(HostFormat::bc4, 8, false, false, true);
         case 0x35: return make(HostFormat::bc5, 16, false, false, true);
+        default: break;
+        }
+    } else if (snorm) {
+        switch (hw) {
+        case 0x01: return make(HostFormat::r8_snorm, 1);
+        case 0x07: return make(HostFormat::rg8_snorm, 2);
+        case 0x1A: return make(HostFormat::rgba8_snorm, 4);
         default: break;
         }
     } else if (srgb) {
@@ -147,10 +156,11 @@ inline void texel_to_rgba8(HostFormat f, const uint8_t* in, uint8_t* out) {
         return static_cast<uint16_t>(in[i * 2] | (in[i * 2 + 1] << 8));
     };
     switch (f) {
-    case HostFormat::rgba8: case HostFormat::rgba8_srgb:
+    case HostFormat::rgba8: case HostFormat::rgba8_srgb: case HostFormat::rgba8_snorm:
         std::memcpy(out, in, 4); break;
-    case HostFormat::r8: out[0] = in[0]; break;
-    case HostFormat::rg8: out[0] = in[0]; out[1] = in[1]; break;
+    case HostFormat::r8: case HostFormat::r8_snorm: out[0] = in[0]; break;
+    case HostFormat::rg8: case HostFormat::rg8_snorm:
+        out[0] = in[0]; out[1] = in[1]; break;
     case HostFormat::r16: out[0] = static_cast<uint8_t>(u16(0) >> 8); break;
     case HostFormat::rg16:
         out[0] = static_cast<uint8_t>(u16(0) >> 8);

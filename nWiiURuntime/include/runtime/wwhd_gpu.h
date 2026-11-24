@@ -51,6 +51,8 @@ public:
         case HostFormat::rgba8_snorm: return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_SNORM;
         case HostFormat::r8: return SDL_GPU_TEXTUREFORMAT_R8_UNORM;
         case HostFormat::rg8: return SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
+        case HostFormat::r8_snorm: return SDL_GPU_TEXTUREFORMAT_R8_SNORM;
+        case HostFormat::rg8_snorm: return SDL_GPU_TEXTUREFORMAT_R8G8_SNORM;
         case HostFormat::r16: return SDL_GPU_TEXTUREFORMAT_R16_UNORM;
         case HostFormat::rg16: return SDL_GPU_TEXTUREFORMAT_R16G16_UNORM;
         case HostFormat::rgba16: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM;
@@ -68,7 +70,9 @@ public:
     static uint8_t texel_bytes(HostFormat f) {
         switch (f) {
         case HostFormat::r8: return 1;
-        case HostFormat::rg8: case HostFormat::r16: case HostFormat::r16f: return 2;
+        case HostFormat::rg8: case HostFormat::rg8_snorm: case HostFormat::r16:
+        case HostFormat::r16f: return 2;
+        case HostFormat::r8_snorm: return 1;
         case HostFormat::rg16: case HostFormat::rg16f: case HostFormat::r32f:
         case HostFormat::r11g11b10f: case HostFormat::rgb10a2: return 4;
         case HostFormat::rgba16: case HostFormat::rgba16f:

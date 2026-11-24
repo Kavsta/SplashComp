@@ -22,6 +22,9 @@ void test_format_table() {
     check(0x01, HostFormat::r8, 1, "0x01 r8");
     check(0x07, HostFormat::rg8, 2, "0x07 rg8");
     check(0x19, HostFormat::rgb10a2, 4, "0x19 rgb10a2");
+    check(0x201, HostFormat::r8_snorm, 1, "0x201 r8 snorm");
+    check(0x207, HostFormat::rg8_snorm, 2, "0x207 rg8 snorm (RT-FORMAT unknown 207)");
+    check(0x21A, HostFormat::rgba8_snorm, 4, "0x21A rgba8 snorm");
     check(0x31, HostFormat::bc1, 8, "bc1");
     check(0x433, HostFormat::bc3_srgb, 16, "bc3 srgb");
     check(0x35, HostFormat::bc5, 16, "bc5");
