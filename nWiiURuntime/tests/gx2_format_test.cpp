@@ -97,7 +97,7 @@ void test_sampler_decode() {
 }
 
 void test_lod_clamp_and_key() {
-    auto d = decode_gx2_sampler(2u << 17, 0 | 160u << 10, 0);
+    auto d = decode_gx2_sampler(2u << 17, 0 | 320u << 10, 0);
     auto single = d;
     clamp_lod_to_levels(single, 1);
     test::require(single.mip_filter == 0 && single.max_lod == 0.0f,
