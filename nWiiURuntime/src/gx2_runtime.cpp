@@ -1964,6 +1964,20 @@ runtime.register_handler(
         "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory&) {
             ++state_.swap_count;
             ++state_.flip_count;
+            // NWIIU_DRAW_STATS=1: per-100-swap draw / display-list summary.
+            if (state_.swap_count % 100 == 0 &&
+                NWII_CACHED_GETENV("NWIIU_DRAW_STATS") != nullptr) {
+                std::fprintf(
+                    stderr,
+                    "DRAW-STATS swap=%llu draws=%llu (+%llu) dl_calls=+%llu\n",
+                    static_cast<unsigned long long>(state_.swap_count),
+                    static_cast<unsigned long long>(state_.draw_count),
+                    static_cast<unsigned long long>(state_.draw_count -
+                                                    stat_last_draws_),
+                    static_cast<unsigned long long>(stat_display_list_calls_));
+                stat_last_draws_ = state_.draw_count;
+                stat_display_list_calls_ = 0;
+            }
             state_.last_flip =
                 machine_ == nullptr
                     ? state_.swap_count
@@ -2329,6 +2343,7 @@ runtime.register_handler(
             CPUContext issue = cpu;
             apply_patched_shader_list(issue);
         }
+        ++stat_display_list_calls_;
         replay_display_list(cpu.gpr[3], cpu.gpr[4], cpu.pc);
         return HleAction::return_to_lr;
     };
@@ -2387,7 +2402,8 @@ runtime.register_handler(
             display_list.capacity = cpu.gpr[4];
             display_list.size = 0;
             display_list.profiling = cpu.gpr[5] != 0;
-            if (cpu.gpr[4] == 0x1000u) {
+            if (cpu.gpr[4] == 0x1000u &&
+                NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "DL_BEGIN address=%08X capacity=%08X "
                              "core=%u pc=%08X lr=%08X\n",
@@ -2441,7 +2457,8 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             auto& display_list = current_display_list();
             const uint32_t size = display_list.size;
-            if (display_list.capacity == 0x1000u) {
+            if (display_list.capacity == 0x1000u &&
+                NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "DL_END address=%08X capacity=%08X used=%08X "
                              "core=%u pc=%08X lr=%08X\n",
@@ -2699,7 +2716,8 @@ runtime.register_handler(
         });
     for (const char* symbol :
          {"GX2ExpandAAColorBuffer", "GX2ExpandColorBuffer",
-          "GX2ExpandDepthBuffer"}) {
+          "GX2ExpandDepthBuffer",
+          "GX2InitHiStencilInfoRegs"}) {
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {
