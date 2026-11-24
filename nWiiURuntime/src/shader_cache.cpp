@@ -685,10 +685,12 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> built{0}, skipped{0}, failed{0};
     const auto worker = [&] {
+        const bool was_replay = progress::t_replay_thread;
         progress::t_replay_thread = true;
         for (;;) {
             const size_t i = next.fetch_add(1);
             if (i >= records.size()) {
+                progress::t_replay_thread = was_replay;
                 return;
             }
             const auto& r = records[i];
