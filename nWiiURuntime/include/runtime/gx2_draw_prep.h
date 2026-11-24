@@ -599,12 +599,19 @@ private:
 // ------------------------------------------------------- invalidate log
 // Consumes a ring of GX2Invalidate records (`Record{mode, buffer, size}`;
 // `seq` counts all calls ever made, the ring keeps the last N) exactly once.
-// `on_range(mode, begin, end)` is called per record; `on_all(mode_mask)` when
-// records were lost to ring overflow or a record has no usable range
-// (size 0 / 0xFFFFFFFF = whole address space).
-template <class Ring, class OnRange, class OnAll>
+// `on_range(mode, begin, end)` is called per ranged record; `on_all(mode)` when
+// records were lost to ring overflow. Unbounded records (size 0 or
+// 0xFFFFFFFF, e.g. Color Splash's GX2Invalidate(0xF, 0, -1) before every
+// draw group) are NOT applied: they carry no range, honouring them would wipe
+// the memo/cache per draw, and both are already re-verified by content once
+// per swap. `on_unbounded(mode)` just counts them. A guest that rewrites a
+// vertex buffer or shader inside a swap and only signals it with an unbounded
+// invalidate is therefore stale until the next swap (gates stay off by
+// default for that reason).
+template <class Ring, class OnRange, class OnAll, class OnUnbounded>
 void drain_invalidates(uint64_t& seen, uint64_t seq, const Ring& ring,
-                       OnRange&& on_range, OnAll&& on_all) {
+                       OnRange&& on_range, OnAll&& on_all,
+                       OnUnbounded&& on_unbounded) {
     if (seen == seq) {
         return;
     }
@@ -616,7 +623,7 @@ void drain_invalidates(uint64_t& seen, uint64_t seq, const Ring& ring,
     for (; seen < seq; ++seen) {
         const auto& r = ring[seen % ring.size()];
         if (r.size == 0 || r.size == 0xFFFFFFFFu) {
-            on_all(r.mode);
+            on_unbounded(r.mode);
         } else {
             on_range(r.mode, r.buffer, r.buffer + r.size);
         }

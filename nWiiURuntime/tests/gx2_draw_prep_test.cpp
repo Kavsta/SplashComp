@@ -515,13 +515,13 @@ void test_cache_byte_cap_evicts_least_recently_used_first() {
 void test_invalidate_log_drain() {
     std::array<Rec, 4> ring{};
     uint64_t seen = 0, seq = 0;
-    int ranges = 0, alls = 0;
+    int ranges = 0, alls = 0, unbounded = 0;
     uint32_t last_begin = 0, last_end = 0;
     const auto drain = [&] {
         drain_invalidates(
             seen, seq, ring,
             [&](uint32_t, uint32_t b, uint32_t e) { ++ranges; last_begin = b; last_end = e; },
-            [&](uint32_t) { ++alls; });
+            [&](uint32_t) { ++alls; }, [&](uint32_t) { ++unbounded; });
     };
     const auto push = [&](Rec r) { ring[seq % ring.size()] = r; ++seq; };
     push({8, 0x1000, 0x100});
@@ -534,11 +534,12 @@ void test_invalidate_log_drain() {
     push({1, 0, 0xFFFFFFFFu});
     push({8, 0x3000, 0});
     drain();
-    test::require(alls == 2, "no-range records invalidate everything");
+    test::require(alls == 0 && unbounded == 2 && ranges == 2,
+                  "unbounded records (size 0 / -1) are counted, not applied");
     for (int i = 0; i < 6; ++i) push({1, 0x10u * i, 4});  // overflows the ring of 4
     ranges = 0;
     drain();
-    test::require(alls == 3 && ranges == 0, "lost records invalidate everything");
+    test::require(alls == 1 && ranges == 0, "lost records invalidate everything");
     push({1, 0x40, 4});
     drain();
     test::require(ranges == 1, "back to ranged after the overflow");
