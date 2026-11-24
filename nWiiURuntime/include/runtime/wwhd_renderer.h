@@ -4,6 +4,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_uniform_read.h"
 #include "runtime/latte_shader.h"
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
@@ -1371,6 +1372,7 @@ private:
         std::span<const LatteUniformBlockRef> refs,
         std::span<const uint32_t> fetch_blocks = {},
         const char* stage = "shader") {
+        static_cast<void>(stage);
         std::vector<uint32_t> values(registers.begin(), registers.end());
         const auto append_fetch_blocks = [&] {
             for (const uint32_t block : fetch_blocks) {
@@ -1393,26 +1395,14 @@ private:
         }
         values.reserve(values.size() + refs.size() * 4);
         for (const auto ref : refs) {
-            if (ref.block >= blocks.size() || !blocks[ref.block].valid ||
-                blocks[ref.block].size < 16 ||
-                ref.vector > (blocks[ref.block].size - 16) / 16) {
-                throw std::runtime_error(
-                    std::string{stage} + " GX2 uniform block=" +
-                    std::to_string(ref.block) +
-                    " vector=" + std::to_string(ref.vector) +
-                    " valid=" + std::to_string(
-                        ref.block < blocks.size() && blocks[ref.block].valid) +
-                    " address=" + std::to_string(
-                        ref.block < blocks.size() ? blocks[ref.block].address : 0) +
-                    " bound_size=" + std::to_string(
-                        ref.block < blocks.size() ? blocks[ref.block].size : 0));
-            }
-            const uint32_t address =
-                blocks[ref.block].address + ref.vector * 16;
-            for (uint32_t component = 0; component < 4; ++component) {
-                values.push_back(SDL_Swap32(
-                    mem_.read32(address + component * 4, 0)));
-            }
+            // unbound / out-of-range uniform blocks read as zero (hardware and
+            // Cemu behaviour); never a reason to fall back off the GPU path.
+            const auto vec = read_uniform_vector(
+                blocks, ref, [this](uint32_t address) {
+                    return static_cast<uint32_t>(
+                        SDL_Swap32(mem_.read32(address, 0)));
+                });
+            values.insert(values.end(), vec.begin(), vec.end());
         }
         append_fetch_blocks();
         return values;

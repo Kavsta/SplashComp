@@ -103,6 +103,11 @@ target_link_libraries(cafe_olv_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_olv_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_olv_test COMMAND cafe_olv_test)
 
+add_executable(gx2_uniform_read_test tests/gx2_uniform_read_test.cpp)
+target_link_libraries(gx2_uniform_read_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_uniform_read_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_uniform_read_test COMMAND gx2_uniform_read_test)
+
 add_executable(boot_trace_test tests/boot_trace_test.cpp)
 target_link_libraries(boot_trace_test PRIVATE nwiiu_runtime)
 target_include_directories(boot_trace_test PRIVATE ../nWiiUAnalyzer/tests)
