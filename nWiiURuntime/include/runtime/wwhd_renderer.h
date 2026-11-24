@@ -2813,38 +2813,18 @@ private:
     void async_capture(Gx2Event event, const Gx2State& state,
                        RenderSnapshot& snap) {
         auto& memory = image_.memory;
-        std::array<uint32_t, 11> render_target_images{};
-        size_t render_target_count = 0;
         const auto descriptor = [&](uint32_t address) {
             if (address != 0) {
                 snap.add(address, 0x9C);
             }
         };
-        const auto track_render_target = [&](uint32_t address) {
-            if (address == 0) {
-                return;
-            }
-            try {
-                const auto value = surface_live(address);
-                if (value.image != 0 && render_target_count <
-                                            render_target_images.size()) {
-                    render_target_images[render_target_count++] =
-                        value.image;
-                }
-            } catch (...) {
-            }
-        };
         // The renderer uses these descriptors without testing `valid`.
         for (const auto& buffer : state.color_buffers) {
             descriptor(buffer.args[0]);
-            track_render_target(buffer.args[0]);
         }
         descriptor(state.depth_buffer_address);
-        track_render_target(state.depth_buffer_address);
         descriptor(state.last_color_clear.args[0]);
-        track_render_target(state.last_color_clear.args[0]);
         descriptor(state.last_scan_copy.args[0]);
-        track_render_target(state.last_scan_copy.args[0]);
         if (event != Gx2Event::draw) {
             return;
         }
@@ -2897,17 +2877,10 @@ private:
             if (value.image == 0) {
                 continue;
             }
-            // Keep ordinary texture snapshots first-use-only, but refresh a
-            // surface that has also been used as a render target. It may be
-            // read by the software fallback after the GPU path first cached
-            // the same descriptor.
-            const bool first_use =
-                async_known_textures_.insert(texture_key(value)).second;
-            if (first_use ||
-                std::find(render_target_images.begin(),
-                          render_target_images.begin() + render_target_count,
-                          value.image) !=
-                    render_target_images.begin() + render_target_count) {
+            // Texture images are copied only the first time the renderer may
+            // decode them (its caches are keyed by the descriptor fields and
+            // dropped by the same GX2Invalidate ranges, mirrored at swap).
+            if (async_known_textures_.insert(texture_key(value)).second) {
                 const uint64_t size =
                     value.image_size != 0
                         ? value.image_size
