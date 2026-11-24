@@ -485,8 +485,6 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             }
             std::vector<uint8_t> program(st.program);
             program.insert(program.end(), st.tail.begin(), st.tail.end());
-            if (std::getenv("NWIIU_SCAN_SIZEDBG") && st.program.size() != size)
-                std::fprintf(stderr, "sizedbg %s reg=%u record=%zu tail=%zu\n", where.c_str(), size, st.program.size(), st.tail.size());
             program.resize(size);
             // same extension the runtime applies (SQ_PGM_SIZE can omit trailing fetch clauses)
             const uint32_t extent = static_cast<uint32_t>(
