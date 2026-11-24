@@ -2,6 +2,7 @@
 
 #include "test_support.h"
 
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
@@ -176,6 +177,23 @@ void test_load_reads_a_file_and_records_its_path() {
         [&] { nwiiu::analyzer::load_game_config(temp.path() / "missing"); },
         "cannot open config", "a missing profile is reported");
 }
+
+// The checked-in Color Splash profile (MACOS_BUILD.txt passes it to
+// nwiiu-recompile) must keep parsing and keep its identity fields.
+void test_checked_in_color_splash_profile_loads() {
+    const auto path =
+        std::filesystem::path(NWIIU_CONFIGS_DIR) / "color-splash.toml";
+    const GameConfig config = nwiiu::analyzer::load_game_config(path);
+    test::require(config.project_name == "Paper Mario: Color Splash",
+                  "color splash project name");
+    test::require(config.target_prefix() == "paper-mario-color-splash",
+                  "color splash target prefix matches the CMake prefix");
+    test::require(config.target.title_id == "000500001F600B00",
+                  "color splash title id");
+    test::require(!config.target.verifies_hash(),
+                  "color splash profile is permissive about the dump hash");
+    test::require(config.hle_hooks.empty(), "color splash has no native hooks");
+}
 } // namespace
 
 int main() {
@@ -188,4 +206,5 @@ int main() {
     test_a_ghidra_exported_profile_loads();
     test_malformed_input_names_the_line();
     test_load_reads_a_file_and_records_its_path();
+    test_checked_in_color_splash_profile_loads();
 }

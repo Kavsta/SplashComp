@@ -63,6 +63,7 @@ log.txt
 # they have to be committed.
 *.toml
 !configs/
+!configs/*.toml
 *.csv
 *.ini
 *.log

@@ -1,0 +1,19 @@
+# Paper Mario: Color Splash (Wii U) game profile.
+#
+# Minimal profile: the title id pins the target but no SHA-256 or entry point is
+# enforced yet, so any dump of the game loads. Game-specific behaviour belongs
+# here or in the runtime environment below, not hard-coded in the runtime.
+project_name  = "Paper Mario: Color Splash"
+target_prefix = "paper-mario-color-splash"
+
+[target]
+sha256   = ""
+title_id = "000500001F600B00"
+
+[hle_hooks]
+
+# Runtime environment used for Color Splash (the runtime has no per-profile
+# environment support yet, so export these when launching):
+#   NWIIU_DL_PATCH_SHADERS=1   patch display-list shaders (required to render)
+#   NWIIU_IDLE_SKIP=1          skip idle sleeps in virtual time
+#   NWIIU_ASYNC_RENDER=1       optional, async GX2 renderer (default off)
