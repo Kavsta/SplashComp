@@ -42,6 +42,17 @@ inline std::atomic<int>& level_storage() {
 inline int level() { return level_storage().load(std::memory_order_relaxed); }
 inline bool enabled() { return level() >= 1; }
 inline bool direct_enabled() { return level() >= 2; }
+// Keep writing the full planes into the guest buffer under the tags (a failed
+// identification then costs 8 pixels instead of a garbage picture).
+inline std::atomic<int>& full_write_storage() {
+    static std::atomic<int> value{[] {
+        const char* env = std::getenv("NWIIU_NATIVE_MOVIE_FULLWRITE");
+        return env != nullptr && env[0] == '1' ? 1 : 0;
+    }()};
+    return value;
+}
+inline bool keep_full_write() { return full_write_storage().load(std::memory_order_relaxed) != 0; }
+inline void set_full_write_for_test(bool value) { full_write_storage().store(value ? 1 : 0); }
 // Tests only: override the env (0, 1 or 2).
 inline void set_enabled_for_test(int value) {
     level_storage().store(value, std::memory_order_relaxed);

@@ -3,6 +3,7 @@
 // encodes itself with VideoToolbox. No game data is involved.
 #include "runtime/cafe_abi.h"
 #include "runtime/machine.h"
+#include "runtime/native_movie.h"
 #include "test_support.h"
 
 #include <array>
@@ -299,6 +300,78 @@ void test_decode_delivers_frame_through_callback() {
                       near(mem.read8(chroma + 3 * pitch + 7, 0), 200),
                   "chroma plane holds interleaved Cb/Cr");
 }
+
+// Runs Init..End on a fresh machine; returns the callback argument block
+// (192 bytes at the first dedicated slot) after `frames` Execute calls.
+std::vector<uint8_t> run_session(const Clip& clip, uint32_t frames,
+                                 std::vector<uint8_t>* first_output) {
+    auto image = make_image();
+    Machine machine(image);
+    auto& mem = image.memory;
+    call(machine, kInitParam, {kWorkSize, kWork});
+    call(machine, kSetFptr, {kWork, kCallback});
+    mem.write32(kUser + 0x800, kUser, 0);
+    call(machine, kSetUser, {kWork, kUser + 0x800});
+    call(machine, kSetPerFrame, {kWork, 1});
+    call(machine, kOpen, {kWork});
+    call(machine, kBegin, {kWork});
+    mem.write_bytes(kStream, clip.annexb, 0);
+    for (uint32_t i = 0; i < frames; ++i) {
+        call(machine, kSetBitstream,
+             {kWork, kStream, static_cast<uint32_t>(clip.annexb.size()), 0},
+             0.5 + i);
+        call(machine, kExecute, {kWork, kOutput});
+    }
+    call(machine, kEnd, {kWork});
+    if (first_output != nullptr) {
+        first_output->resize(16);
+        mem.read_bytes(kOutput, *first_output, 0);
+    }
+    std::vector<uint8_t> block(192);
+    mem.read_bytes(kWork + 256, block, 0);
+    return block;
+}
+
+void test_native_movie_tags_and_fallback() {
+    namespace nm = nwii::runtime::native_movie;
+    const Clip clip = encode_clip();
+    nm::set_enabled_for_test(0);
+    std::vector<uint8_t> off_out;
+    const auto off_block = run_session(clip, 1, &off_out);
+    test::require(!nm::decode_tag(off_out).has_value(),
+                  "option off: guest buffer holds video, no tag");
+
+    nm::set_enabled_for_test(1);
+    nm::set_full_write_for_test(false);
+    std::vector<uint8_t> on_out;
+    const auto on_block = run_session(clip, 1, &on_out);
+    const auto tag = nm::decode_tag(on_out);
+    test::require(tag.has_value() && tag->plane == 0, "luma plane tag written");
+    const auto frame = nm::store().find(tag->serial);
+    test::require(frame != nullptr && frame->width == clip.width &&
+                      frame->height == clip.height && frame->timestamp == 0.5 &&
+                      frame->output == kOutput,
+                  "store holds the frame with size, timestamp and buffer");
+    test::require(on_block == off_block,
+                  "callback argument block identical to the option-off run");
+
+    // Full-write variant keeps video bytes after the 8 tag bytes.
+    nm::set_full_write_for_test(true);
+    std::vector<uint8_t> full_out;
+    run_session(clip, 1, &full_out);
+    test::require(nm::decode_tag(full_out).has_value() &&
+                      std::vector<uint8_t>(full_out.begin() + 8, full_out.end()) !=
+                          std::vector<uint8_t>(8, 0),
+                  "full-write keeps video bytes behind the tag");
+    nm::set_full_write_for_test(false);
+
+    // 30 published frames with no identification: later frames are full.
+    std::vector<uint8_t> late_out;
+    run_session(clip, nm::Store::kFallbackFrames + 2, &late_out);
+    test::require(!nm::decode_tag(late_out).has_value(),
+                  "after the fallback the frame is written in full, untagged");
+    nm::set_enabled_for_test(0);
+}
 #endif
 
 void test_parameter_and_stream_errors() {
@@ -338,6 +411,7 @@ int main() {
     test_parameter_and_stream_errors();
 #if defined(__APPLE__)
     test_decode_delivers_frame_through_callback();
+    test_native_movie_tags_and_fallback();
 #endif
     return 0;
 }
