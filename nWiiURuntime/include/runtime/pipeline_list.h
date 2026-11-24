@@ -57,8 +57,9 @@ bool allowed(const PipelineRecord& r, const Gates& g);
 std::vector<PipelineRecord> filter(std::vector<PipelineRecord> records,
                                    const Gates& g);
 
-// First occurrence wins; identity = shcache::same_pipeline. A later duplicate
-// that knows the ids fills them into the earlier one.
+// First occurrence wins; identity = pipeline hash, blend, streams, format pack,
+// raster word (NOT the stamp-bound translation key). A later duplicate that
+// knows the ids fills them into the earlier one.
 std::vector<PipelineRecord> merge(
     const std::vector<std::vector<PipelineRecord>>& sources);
 

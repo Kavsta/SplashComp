@@ -79,12 +79,12 @@ int main(int argc, char** argv) {
             std::printf("signatures=%zu -> %s\n", uniq.size(), out.c_str());
             return 0;
         }
-        std::vector<std::vector<shcache::PipelineRecord>> sources;
+        std::vector<std::vector<shcache::PipelineRecord>> sources, from_lists;
         for (const auto& l : lists) {
             std::vector<shcache::PipelineRecord> recs;
             const auto why = plist::read_list(l, recs);
             if (!why.empty()) { std::fprintf(stderr, "%s: %s (skipped)\n", l.c_str(), why.c_str()); continue; }
-            sources.push_back(std::move(recs));
+            from_lists.push_back(std::move(recs));
         }
         size_t raw = 0;
         for (const auto& in : inputs) {
@@ -99,6 +99,8 @@ int main(int argc, char** argv) {
             raw += recs.size();
             sources.push_back(std::move(recs));
         }
+        // local cache dirs first: their translation keys resolve on this box
+        for (auto& l : from_lists) sources.push_back(std::move(l));
         const auto merged = plist::merge(sources);
         const auto kept = plist::filter(merged, gates);
         size_t with_ids = 0, raster = 0, fmt = 0;

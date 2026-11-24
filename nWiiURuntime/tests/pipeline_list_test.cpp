@@ -79,10 +79,11 @@ void test_merge_dedup() {
     auto r1 = rec(1, 0x80000000u, 0, (1ull << 63) | 1);          // raster variant
     auto f1 = rec(1, 0x80000000u, 0x41, 0);                      // format variant
     auto b1 = rec(1, 0x00000000u);                               // blend variant
-    auto k1 = rec(1, 0x80000000u, 0, 0, 2);                      // other translation key
+    auto k1 = rec(1, 0x80000000u, 0, 0, 2);                      // same pipeline, other translator stamp
     const auto merged = plist::merge({{a1, a2}, {a1_ids, r1}, {f1, b1, k1, a2}});
-    test::require(merged.size() == 6, "six distinct pipelines");
-    test::require(merged[0].key == a1.key && merged[1].pipeline_hash == 2, "first occurrence order kept");
+    test::require(merged.size() == 5, "five distinct pipelines (a translation key alone is not a new one)");
+    test::require(merged[0].key == a1.key, "the first translation key is kept");
+    test::require(merged[1].pipeline_hash == 2, "first occurrence order kept");
     test::require(merged[0].vs_id == ShaderKey{5, 6} && merged[0].ps_id == ShaderKey{7, 8},
                   "later duplicate fills the ids");
     test::require(plist::merge({}).empty() && plist::merge({{}, {}}).empty(), "empty merge");

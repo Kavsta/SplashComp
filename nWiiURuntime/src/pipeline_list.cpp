@@ -146,10 +146,15 @@ std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>
     std::map<std::vector<uint8_t>, size_t> index;
     for (const auto& list : sources) {
         for (const auto& r : list) {
-            // identity bytes = the extended payload without the ids
+            // identity = the extended payload without the ids and without the
+            // translation key: the pipeline hash is a content hash of the
+            // shader words (translator-stamp free), while the key changes with
+            // every translator edit, so the same pipeline seen by two builds
+            // is one entry (the first key is kept; the ids resolve the rest).
             PipelineRecord id = r;
             id.vs_id = {};
             id.ps_id = {};
+            id.key = {};
             const auto bytes = shcache::serialize_record_ext(id);
             const auto [it, inserted] = index.emplace(bytes, out.size());
             if (inserted) {
