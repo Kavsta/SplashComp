@@ -1796,16 +1796,15 @@ private:
     // (cheap fingerprint check per draw; GX2Invalidate shader mode clears).
     uint64_t shader_content_hash(const Gx2State& state) {
         if (shader_memo_on_) {
-            if (state.shader_invalidates != shader_memo_seen_invalidates_) {
-                shader_memo_seen_invalidates_ = state.shader_invalidates;
-                shader_memo_.invalidate_all();
-            }
-            return shader_memo_.resolve(
+            const auto t0 = prep_clock();
+            const uint64_t hash = shader_memo_.resolve(
                 mem_,
                 drawprep::ShaderTriple{state.vertex_shader_address,
                                        state.pixel_shader_address,
                                        state.fetch_shader_address},
                 swap_count_);
+            prep_ns_shader_ += prep_since(t0);
+            return hash;
         }
         uint64_t h = 1469598103934665603ull;
         const auto mix = [&h](uint32_t v) {
@@ -1851,7 +1850,9 @@ private:
             stderr,
             "PREP-STATS swap=%llu draws=%llu fallback=%llu verts_decoded=%llu "
             "verts_legacy=%llu cache_hit=%llu cache_miss=%llu cache_stale=%llu "
-            "cache_entries=%zu cache_bytes=%zu memo_hit=%llu memo_rehash=%llu\n",
+            "cache_entries=%zu cache_bytes=%zu memo_hit=%llu memo_rehash=%llu "
+            "memo_inval=%llu cache_inval=%llu cache_evict=%llu "
+            "ms_shader_hash=%.1f ms_stream_prep=%.1f\n",
             static_cast<unsigned long long>(swap_count_),
             static_cast<unsigned long long>(prep_draws_),
             static_cast<unsigned long long>(prep_fallback_draws_),
@@ -1861,10 +1862,42 @@ private:
             static_cast<unsigned long long>(c.misses),
             static_cast<unsigned long long>(c.stale), stream_cache_.size(),
             stream_cache_.bytes(), static_cast<unsigned long long>(m.hits),
-            static_cast<unsigned long long>(m.rehashes));
+            static_cast<unsigned long long>(m.rehashes),
+            static_cast<unsigned long long>(m.invalidated),
+            static_cast<unsigned long long>(c.invalidated),
+            static_cast<unsigned long long>(c.evicted),
+            prep_ns_shader_ / 1e6, prep_ns_streams_ / 1e6);
+    }
+
+    // GX2Invalidate calls since the last draw -> memo / cache invalidation by
+    // range (shader bit -> memo, attribute bit -> stream cache).
+    void prep_drain_invalidates(const Gx2State& state) {
+        if (!shader_memo_on_ && !vtx_cache_on_) {
+            return;
+        }
+        drawprep::drain_invalidates(
+            prep_seen_invalidates_, state.invalidate_seq,
+            state.invalidate_ring,
+            [&](uint32_t mode, uint32_t begin, uint32_t end) {
+                if ((mode & 0x8u) != 0) {
+                    shader_memo_.invalidate_range(begin, end);
+                }
+                if ((mode & 0x1u) != 0) {
+                    stream_cache_.invalidate_range(begin, end);
+                }
+            },
+            [&](uint32_t mode) {
+                if ((mode & 0x8u) != 0) {
+                    shader_memo_.invalidate_all();
+                }
+                if ((mode & 0x1u) != 0) {
+                    stream_cache_.invalidate_all();
+                }
+            });
     }
 
     const LatteTranslation& cached_shader(const Gx2State& state) {
+        prep_drain_invalidates(state);
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
         const auto key = std::tuple{
@@ -2015,7 +2048,7 @@ private:
                          index_range.max_index - index_range.min_index <
                              drawprep::max_range_vertices;
         }
-        if (range_mode || vtx_cache_on_) {
+        if (range_mode || vtx_cache_on_ || shader_memo_on_) {
             prep_stats_tick(state);
         }
         if (!range_mode) {
@@ -2084,6 +2117,12 @@ private:
             WwhdGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
             if (range_mode || vtx_cache_on_) {
+                const auto prep_t0 = prep_clock();
+                struct PrepTimer {
+                    WwhdRenderer* self;
+                    std::chrono::steady_clock::time_point t0;
+                    ~PrepTimer() { self->prep_ns_streams_ += self->prep_since(t0); }
+                } prep_timer{this, prep_t0};
                 // VTX_CACHE alone: whole bound buffer through the fast kernels
                 // (legacy extent), cached by raw-byte signature.
                 const uint32_t range_count =
@@ -2105,12 +2144,6 @@ private:
                                               out.data());
                 };
                 if (vtx_cache_on_) {
-                    if (state.attribute_invalidates !=
-                        stream_cache_seen_invalidates_) {
-                        stream_cache_seen_invalidates_ =
-                            state.attribute_invalidates;
-                        stream_cache_.invalidate_all();
-                    }
                     const drawprep::StreamKey key{
                         source.address, source.stride, input.offset,
                         input.data_format, input.endian, input.num_format,
@@ -4525,9 +4558,22 @@ private:
     bool vtx_range_on_{prep_gate("NWIIU_VTX_RANGE")};
     bool vtx_cache_on_{prep_gate("NWIIU_VTX_CACHE")};
     drawprep::ShaderMemo shader_memo_;
-    uint64_t shader_memo_seen_invalidates_{};
     drawprep::StreamCache stream_cache_;
-    uint64_t stream_cache_seen_invalidates_{};
+    uint64_t prep_seen_invalidates_{};
+    bool prep_stats_on_{std::getenv("NWIIU_PREP_STATS") != nullptr};
+    uint64_t prep_ns_shader_{}, prep_ns_streams_{};
+    std::chrono::steady_clock::time_point prep_clock() const {
+        return prep_stats_on_ ? std::chrono::steady_clock::now()
+                              : std::chrono::steady_clock::time_point{};
+    }
+    uint64_t prep_since(std::chrono::steady_clock::time_point t0) const {
+        return prep_stats_on_
+                   ? static_cast<uint64_t>(
+                         std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count())
+                   : 0;
+    }
     std::vector<uint32_t> prep_source_indices_;
     std::vector<uint32_t> prep_triangles_;
     uint64_t prep_stats_swap_{};

@@ -3008,12 +3008,10 @@ runtime.register_handler(
             state_.last_invalidate = {
                 true, state_.last_invalidate.count + 1, mode, buffer, size,
                 aligned};
-            if ((mode & 0x8u) != 0) {
-                ++state_.shader_invalidates;
-            }
-            if ((mode & 0x1u) != 0) {
-                ++state_.attribute_invalidates;
-            }
+            state_.invalidate_ring[state_.invalidate_seq %
+                                   state_.invalidate_ring.size()] = {
+                mode, buffer, size};
+            ++state_.invalidate_seq;
             // Let the renderer evict cached texture uploads covering this
             // range; CPU-rendered layers (fonts, 2D UI) are re-uploaded on
             // the next sample after the guest rewrites them.

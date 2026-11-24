@@ -1,6 +1,7 @@
 #include "runtime/gx2_draw_prep.h"
 #include "test_support.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -462,6 +463,86 @@ void test_shader_memo() {
     const ShaderTriple t2{0x1000, 0x2000, 0x3000};
     (void)t2;
 }
+
+struct Rec { uint32_t mode, buffer, size; };
+
+void test_cache_invalidate_range_and_working_set() {
+    StreamCache cache;
+    const auto key = [](uint32_t address, uint32_t first, uint32_t count) {
+        return StreamKey{address, 16, 0, 34, 2, 0, 0, first, count, 100};
+    };
+    // 3000 distinct streams stay resident (the harbour working set is thousands)
+    for (uint32_t i = 0; i < 3000; ++i) {
+        cache.insert(key(0x10000 + i * 0x1000, 0, 4), std::vector<uint8_t>(64), i, 1);
+    }
+    test::require(cache.size() == 3000 && cache.stats().evicted == 0,
+                  "thousands of small streams all stay cached");
+    // a write into stream 5's bytes drops only that stream
+    cache.invalidate_range(0x10000 + 5 * 0x1000 + 20, 0x10000 + 5 * 0x1000 + 24);
+    test::require(cache.size() == 2999, "overlapping stream dropped");
+    // a write in the gap past the last element (4 vertices = 64 bytes) keeps it
+    cache.invalidate_range(0x10000 + 6 * 0x1000 + 64, 0x10000 + 6 * 0x1000 + 128);
+    test::require(cache.size() == 2999, "write past the decoded range keeps the stream");
+    // range [first,count) is respected: stream decoded from vertices 10..13
+    cache.insert(key(0x2000000, 10, 4), std::vector<uint8_t>(64), 0, 1);
+    cache.invalidate_range(0x2000000, 0x2000000 + 10 * 16);
+    test::require(cache.size() == 2999 + 1, "bytes before the decoded vertices do not matter");
+    cache.invalidate_range(0x2000000 + 10 * 16, 0x2000000 + 10 * 16 + 1);
+    test::require(cache.size() == 2999, "first decoded vertex does");
+}
+
+void test_cache_byte_cap_evicts_least_recently_used_first() {
+    StreamCache cache(1000, 1000);
+    const auto key = [](uint32_t a) { return StreamKey{a, 16, 0, 34, 2, 0, 0, 0, 4, 100}; };
+    for (uint32_t i = 0; i < 4; ++i) {
+        cache.insert(key(i * 0x100), std::vector<uint8_t>(200), i, 1);
+    }
+    // touch 0 and 1 in swap 2 -> 2 and 3 are the oldest
+    test::require(cache.find(key(0), 2, [] { return uint64_t{0}; }) != nullptr, "hit 0");
+    test::require(cache.find(key(0x100), 2, [] { return uint64_t{1}; }) != nullptr, "hit 1");
+    cache.insert(key(0x400), std::vector<uint8_t>(240), 4, 2);  // 800 + 240 > 1000
+    cache.insert(key(0x500), std::vector<uint8_t>(240), 5, 2);
+    test::require(cache.bytes() <= 1000, "byte cap holds");
+    test::require(cache.find(key(0), 2, [] { return uint64_t{0}; }) != nullptr &&
+                      cache.find(key(0x100), 2, [] { return uint64_t{1}; }) != nullptr &&
+                      cache.find(key(0x400), 2, [] { return uint64_t{4}; }) != nullptr,
+                  "recently used survive");
+    test::require(cache.find(key(0x200), 2, [] { return uint64_t{2}; }) == nullptr &&
+                      cache.find(key(0x300), 2, [] { return uint64_t{3}; }) == nullptr,
+                  "oldest evicted first");
+}
+
+void test_invalidate_log_drain() {
+    std::array<Rec, 4> ring{};
+    uint64_t seen = 0, seq = 0;
+    int ranges = 0, alls = 0;
+    uint32_t last_begin = 0, last_end = 0;
+    const auto drain = [&] {
+        drain_invalidates(
+            seen, seq, ring,
+            [&](uint32_t, uint32_t b, uint32_t e) { ++ranges; last_begin = b; last_end = e; },
+            [&](uint32_t) { ++alls; });
+    };
+    const auto push = [&](Rec r) { ring[seq % ring.size()] = r; ++seq; };
+    push({8, 0x1000, 0x100});
+    push({1, 0x2000, 0x40});
+    drain();
+    test::require(ranges == 2 && alls == 0 && last_begin == 0x2000 && last_end == 0x2040,
+                  "each pending record delivered once, in order");
+    drain();
+    test::require(ranges == 2, "nothing delivered twice");
+    push({1, 0, 0xFFFFFFFFu});
+    push({8, 0x3000, 0});
+    drain();
+    test::require(alls == 2, "no-range records invalidate everything");
+    for (int i = 0; i < 6; ++i) push({1, 0x10u * i, 4});  // overflows the ring of 4
+    ranges = 0;
+    drain();
+    test::require(alls == 3 && ranges == 0, "lost records invalidate everything");
+    push({1, 0x40, 4});
+    drain();
+    test::require(ranges == 1, "back to ranged after the overflow");
+}
 }  // namespace
 
 int main() {
@@ -475,5 +556,8 @@ int main() {
     test_read_ranges();
     test_stream_cache();
     test_shader_memo();
+    test_cache_invalidate_range_and_working_set();
+    test_cache_byte_cap_evicts_least_recently_used_first();
+    test_invalidate_log_drain();
     return 0;
 }

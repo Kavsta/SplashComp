@@ -503,6 +503,40 @@ public:
 
     void insert(const StreamKey& key, std::vector<uint8_t> data, uint64_t signature,
                 uint64_t swap) {
+        insert_impl(key, std::move(data), signature, swap);
+    }
+
+    // Guest wrote [begin, end): drops every stream decoded from an overlapping
+    // byte range (GX2Invalidate attribute-buffer mode).
+    void invalidate_range(uint32_t begin, uint32_t end) {
+        for (auto it = map_.begin(); it != map_.end();) {
+            const ByteRange r = source_range(it->first);
+            if (r.begin < end && begin < r.end) {
+                bytes_ -= it->second.data.size();
+                it = map_.erase(it);
+                ++stats_.invalidated;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    static ByteRange source_range(const StreamKey& k) {
+        const uint32_t eb = element_bytes(k.data_format);
+        if (k.stride == 0) {
+            return {k.address + k.offset, k.address + k.offset + eb};
+        }
+        const uint32_t limit = std::min(k.first + k.count, k.available);
+        if (limit <= k.first) {
+            return {k.address, k.address};
+        }
+        return {k.address + k.offset + k.first * k.stride,
+                k.address + k.offset + (limit - 1) * k.stride + eb};
+    }
+
+private:
+    void insert_impl(const StreamKey& key, std::vector<uint8_t> data,
+                     uint64_t signature, uint64_t swap) {
         if (data.size() > max_bytes_ / 4) {
             return;  // never let one stream flush the cache
         }
@@ -523,6 +557,7 @@ public:
         }
     }
 
+public:
     void invalidate_all() {
         stats_.invalidated += map_.size();
         map_.clear();
@@ -560,6 +595,33 @@ private:
     std::map<StreamKey, Entry> map_;
     StreamCacheStats stats_;
 };
+
+// ------------------------------------------------------- invalidate log
+// Consumes a ring of GX2Invalidate records (`Record{mode, buffer, size}`;
+// `seq` counts all calls ever made, the ring keeps the last N) exactly once.
+// `on_range(mode, begin, end)` is called per record; `on_all(mode_mask)` when
+// records were lost to ring overflow or a record has no usable range
+// (size 0 / 0xFFFFFFFF = whole address space).
+template <class Ring, class OnRange, class OnAll>
+void drain_invalidates(uint64_t& seen, uint64_t seq, const Ring& ring,
+                       OnRange&& on_range, OnAll&& on_all) {
+    if (seen == seq) {
+        return;
+    }
+    if (seq - seen > ring.size()) {
+        seen = seq;
+        on_all(~0u);
+        return;
+    }
+    for (; seen < seq; ++seen) {
+        const auto& r = ring[seen % ring.size()];
+        if (r.size == 0 || r.size == 0xFFFFFFFFu) {
+            on_all(r.mode);
+        } else {
+            on_range(r.mode, r.buffer, r.buffer + r.size);
+        }
+    }
+}
 
 // ------------------------------------------------------------ shader memo
 struct ShaderTriple {

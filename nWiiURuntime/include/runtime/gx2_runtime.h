@@ -103,6 +103,13 @@ struct Gx2InvalidateState {
     bool operator==(const Gx2InvalidateState&) const = default;
 };
 
+struct Gx2InvalidateRecord {
+    uint32_t mode{};
+    uint32_t buffer{};
+    uint32_t size{};
+    bool operator==(const Gx2InvalidateRecord&) const = default;
+};
+
 struct Gx2State {
     bool initialized{};
     uint32_t main_core_id{0xFFFFFFFFu};
@@ -193,10 +200,10 @@ struct Gx2State {
     Gx2DrawState last_draw;
     std::array<uint32_t, 18> pixel_sampler_addresses{};
     Gx2InvalidateState last_invalidate;
-    // Cumulative GX2Invalidate calls whose mode had the SHADER (8) /
-    // ATTRIBUTE_BUFFER (1) bit; draw-prep memo/cache invalidation (pmr2b).
-    uint64_t shader_invalidates{};
-    uint64_t attribute_invalidates{};
+    // Ring of the most recent GX2Invalidate calls (mode != 0), `invalidate_seq`
+    // counts all of them; draw-prep memo/cache consume it (pmr2b).
+    uint64_t invalidate_seq{};
+    std::array<Gx2InvalidateRecord, 128> invalidate_ring{};
 
     bool operator==(const Gx2State&) const = default;
 };
