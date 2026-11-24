@@ -468,12 +468,14 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 continue;
             }
             const uint32_t size = std::min(obj->program_size(), pm4::kMaxProgramBytes);
-            if (size == 0 || size > st.program.size()) {
+            if (size == 0 || size > st.program.size() + st.tail.size()) {
                 note_failure(where, "program size mismatch (registers " + std::to_string(size) +
                                         ", record " + std::to_string(st.program.size()) + ")");
                 continue;
             }
-            std::vector<uint8_t> program(st.program.begin(), st.program.begin() + size);
+            std::vector<uint8_t> program(st.program);
+            program.insert(program.end(), st.tail.begin(), st.tail.end());
+            program.resize(size);
             StageId id{obj->words, program};
             id.words[obj->ptr_word] = 0;
             auto& index = vertex ? vs_index : ps_index;

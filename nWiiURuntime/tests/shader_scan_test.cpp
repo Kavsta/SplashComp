@@ -440,6 +440,25 @@ void R4_debug_env_refused() {
     check(debug_env_set().empty(), "R4 env clean again");
 }
 
+void R6_register_size_larger_than_record() {
+    // real archives: some lists declare more program bytes than the record holds;
+    // the runtime reads them from the contiguous memory = the bytes after the record
+    test::TempDir tmp;
+    fsha::Spec s;
+    s.name = "tail";
+    auto v = vs_stage();
+    v.dl = fsha::vs_dl(units(v.program) + 4);  // 32 bytes more than the record
+    v.program.insert(v.program.end(), 32, 0);  // keep the file bytes after it plausible
+    v.program.resize(48);                       // record size stays 48
+    s.stages = {v, ps_stage()};
+    s.programs = {{0, 1}};
+    // put the program bytes the list asks for right after the record's 48
+    auto raw = fsha::build(s);
+    write_bytes(tmp.path() / "content/shaders/tail.bfsha.lz", fsha::lz11_wrap(raw));
+    const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
+    check(rep.failures.empty() && rep.unique_vs == 1, "R6 register size beyond the record is read from the file bytes after it");
+}
+
 void R5_stage_without_registers() {
     test::TempDir tmp;
     fsha::Spec s;
@@ -457,7 +476,7 @@ void R5_stage_without_registers() {
     auto mism = fsha::Spec{};
     mism.name = "mism";
     auto v2 = vs_stage();
-    v2.dl = fsha::vs_dl(100);  // registers claim 800 bytes, record has 48
+    v2.dl = fsha::vs_dl(4000);  // registers claim 32000 bytes, record has 48, tail cap 8 KB
     mism.stages = {v2, ps_stage()};
     mism.programs = {{0, 1}};
     write_bytes(tmp.path() / "content/shaders/mism.bfsha.lz", fsha::lz11_wrap(fsha::build(mism)));
@@ -626,6 +645,7 @@ int main(int argc, char** argv) {
     R3_bad_archive_reported();
     R4_debug_env_refused();
     R5_stage_without_registers();
+    R6_register_size_larger_than_record();
     H1_harvested_signatures_fill_vs_stages();
     H2_runtime_hits_scanner_output();
     H3_verify_journal();

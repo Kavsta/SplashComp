@@ -135,6 +135,12 @@ ParseResult parse_bfsha(std::span<const uint8_t> file) {
         stage.dl_words = pm4::words_from_be_bytes(file.subspan(*dl, q - *dl));
         stage.program.assign(file.begin() + static_cast<std::ptrdiff_t>(*program),
                              file.begin() + static_cast<std::ptrdiff_t>(*program + size));
+        {
+            const size_t after = *program + size;
+            const size_t n = std::min(kProgramTail, file.size() - after);
+            stage.tail.assign(file.begin() + static_cast<std::ptrdiff_t>(after),
+                              file.begin() + static_cast<std::ptrdiff_t>(after + n));
+        }
         by_record[p] = archive.stages.size();
         archive.stages.push_back(std::move(stage));
     }

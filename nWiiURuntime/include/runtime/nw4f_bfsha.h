@@ -33,12 +33,18 @@ namespace nwii::runtime::nw4f {
 
 enum class StageKind : uint8_t { vertex, pixel, other };
 
+inline constexpr size_t kProgramTail = 0x2000;
+
 struct Stage {
     StageKind kind = StageKind::other;
     uint8_t tag = 0;
     uint32_t record_offset = 0;
     std::vector<uint32_t> dl_words;  // host-endian PM4 words (trailing padding dropped)
-    std::vector<uint8_t> program;    // raw GPU program bytes
+    std::vector<uint8_t> program;    // raw GPU program bytes (the record's size)
+    // File bytes following the record's program (up to kProgramTail): some stage
+    // display lists declare a larger SQ_PGM_SIZE than the record (the runtime
+    // reads that many bytes from the contiguous program memory).
+    std::vector<uint8_t> tail;
 };
 
 struct Program {

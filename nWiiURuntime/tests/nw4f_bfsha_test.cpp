@@ -228,6 +228,17 @@ void P15_stage_tags_and_second_byte() {
     check(nw4f::parse_bfsha(build(t)).archive->stages.size() == 1, "P15 second byte 2 rejected");
 }
 
+void P18_program_tail() {
+    const auto a = *nw4f::parse_bfsha(build(minimal())).archive;
+    check(a.stages[0].tail.size() == nw4f::kProgramTail || a.stages[0].tail.size() > 0,
+          "P18 bytes after the record's program are exposed as the tail");
+    Spec s;
+    s.stages.push_back({2, vs_dl(2), program(2, 1)});
+    s.programs = {{0, -1}};
+    const auto b = *nw4f::parse_bfsha(build(s)).archive;
+    check(b.stages[0].tail.empty(), "P18 program at the very end of the file has no tail");
+}
+
 void P16_lz_wrapped_roundtrip() {
     const auto raw = build(minimal());
     const auto wrapped = lz11_wrap(raw);
@@ -268,6 +279,7 @@ int main() {
     P15_stage_tags_and_second_byte();
     P16_lz_wrapped_roundtrip();
     P17_display_list_walk();
+    P18_program_tail();
     std::printf("nw4f_bfsha_test: %d checks passed\n", g_checks);
     return 0;
 }
