@@ -1,6 +1,7 @@
 // Static shader scanner: determinism (D), profile gating (G), report and
 // robustness (R), harvest/verify (H). Synthetic archives only.
 #include "runtime/nw4f_bfsha.h"
+#include "runtime/pipeline_list.h"
 #include "runtime/pm4_shader.h"
 #include "runtime/shader_cache.h"
 #include "runtime/shader_scan.h"
@@ -620,6 +621,84 @@ void H6_stub_translators_are_used() {
     check(ps_calls == 2 && vs_calls == 3 && rep.failures.empty(), "H6 injected stage translators drive the scan");
 }
 
+void P1_signature_file_and_stage_index() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto journal = tmp.path() / "journal";
+    make_journal(journal, {fx::fetch_program({{.semantic = 0, .format = 30}}),
+                           fx::fetch_program({{.semantic = 0, .format = 31}})});
+    const auto sigs = plist::signatures_from_cache(journal);
+    check(sigs.size() == 2, "P1 two signatures exported from the journal sources");
+    const auto sig_file = tmp.path() / "pm.nwsg";
+    check(plist::write_signatures(sig_file, sigs), "P1 signature file written");
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.signatures_file = sig_file;
+    const auto rep = run_scan(o);
+    check(rep.sig_records == 2 && rep.sig_matched == 2 && rep.failures.empty(), "P1 signature file matched by program hash");
+    check(rep.vs_translated == 2 && rep.blobs_harvested == 0, "P1 same VS stages as a src/ harvest, no blobs");
+    check(rep.pair_written == 0, "P1 no fetch programs, so no pair entries");
+    check(rep.index_entries == 4 && std::filesystem::exists(plist::StageIndex::path(tmp.path() / "c")),
+          "P1 stage index written (2 PS + 2 VS signature stages)");
+    plist::StageIndex idx;
+    check(idx.load(plist::StageIndex::path(tmp.path() / "c"), "scanstamp"), "P1 index loads with the scan stamp");
+    check(!idx.load(plist::StageIndex::path(tmp.path() / "c"), "otherstamp"), "P1 index refused for another stamp");
+    auto o2 = options(tmp.path(), tmp.path() / "d");
+    o2.signatures_file = sig_file;
+    o2.write_index = false;
+    run_scan(o2);
+    check(!std::filesystem::exists(plist::StageIndex::path(tmp.path() / "d")), "P1 --no-index writes none");
+    auto o3 = options(tmp.path(), tmp.path() / "e");
+    o3.signatures_file = tmp.path() / "missing.nwsg";
+    const auto rep3 = run_scan(o3);
+    check(!rep3.failures.empty() && rep3.sig_records == 0, "P1 missing signature file is reported, scan continues");
+}
+
+void P2_list_from_another_box_prewarms_from_scan_stages() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    // "box A": played, has the src blob; its record gets stamp-free ids.
+    const auto box_a = tmp.path() / "a";
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    make_journal(box_a, {fetch});
+    const auto blob = blob_for(archive_a(), 0, 2, fetch);
+    shcache::PipelineRecord rec;
+    rec.key = shcache::content_key(blob.input(), "scanstamp");
+    rec.pipeline_hash = 0x1122334455667788ull;
+    rec.blend_word = 0x80000000u;
+    rec.streams = {{0, 30, 8}};
+    rec.raster_key = (1ull << 63) | 7;
+    check(plist::fill_ids(box_a, rec), "P2 ids filled from the src blob");
+    check(!(rec.vs_id == shcache::ShaderKey{}) && !(rec.ps_id == shcache::ShaderKey{}), "P2 both ids set");
+    // only the list and the signature file travel (no src/, tr/ or st/)
+    check(plist::write_list(tmp.path() / "pm.nwpl", {rec}, {true, false}), "P2 list written");
+    check(plist::write_signatures(tmp.path() / "pm.nwsg", plist::signatures_from_cache(box_a)), "P2 signatures written");
+    // "box B": scans the title with the signature file only
+    const auto box_b = tmp.path() / "b";
+    auto o = options(tmp.path(), box_b);
+    o.signatures_file = tmp.path() / "pm.nwsg";
+    check(run_scan(o).failures.empty(), "P2 scan on box B");
+    check(!std::filesystem::exists(box_b / "src") && !std::filesystem::exists(box_b / "tr"),
+          "P2 box B has no src/ and no tr/ entries before the replay");
+    setenv("NWIIU_PREWARM_LIST", (tmp.path() / "pm.nwpl").c_str(), 1);
+    setenv("NWIIU_RASTER_STATE", "1", 1);
+    shcache::ShaderCache cache(box_b, "scanstamp");
+    std::vector<uint32_t> got_vs, got_ps;
+    const auto res = cache.prewarm([&](const shcache::PipelineRecord& r, const LatteTranslation& t) {
+        check(r.raster_key == ((1ull << 63) | 7) && r.pipeline_hash == 0x1122334455667788ull, "P2 build gets the full record");
+        got_vs = t.vertex_spirv;
+        got_ps = t.fragment_spirv;
+        return true;
+    }, 1);
+    unsetenv("NWIIU_PREWARM_LIST");
+    unsetenv("NWIIU_RASTER_STATE");
+    check(res.entries == 1 && res.built == 1 && res.staged == 1 && res.skipped == 0,
+          "P2 the pipeline is built from scan stages alone");
+    // identical SPIR-V to a direct translation of the played shader pair
+    shcache::ShaderCache direct(tmp.path() / "x", "scanstamp");
+    const auto want = direct.translate(blob.input());
+    check(got_vs == want.vertex_spirv && got_ps == want.fragment_spirv, "P2 assembled translation equals the live one");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -652,6 +731,8 @@ int main(int argc, char** argv) {
     H4_signature_cap();
     H5_unsupported_vertex_format_reported();
     H6_stub_translators_are_used();
+    P1_signature_file_and_stage_index();
+    P2_list_from_another_box_prewarms_from_scan_stages();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);
     return 0;
 }

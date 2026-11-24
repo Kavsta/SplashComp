@@ -21,7 +21,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/flightrec.cpp
-                                  src/shader_cache.cpp src/lz.cpp
+                                  src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -141,6 +141,11 @@ add_executable(shader_cache_test tests/shader_cache_test.cpp)
 target_link_libraries(shader_cache_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_cache_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_cache_test COMMAND shader_cache_test)
+
+add_executable(pipeline_list_test tests/pipeline_list_test.cpp)
+target_link_libraries(pipeline_list_test PRIVATE nwiiu_runtime)
+target_include_directories(pipeline_list_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME pipeline_list_test COMMAND pipeline_list_test)
 add_executable(gx2_rt_sample_test tests/gx2_rt_sample_test.cpp)
 target_link_libraries(gx2_rt_sample_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_rt_sample_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -249,3 +254,5 @@ endif()
 # Offline static shader scanner (no GPU needed).
 add_executable(nwiiu_shader_scan tools/shader_scan.cpp)
 target_link_libraries(nwiiu_shader_scan PRIVATE nwiiu_runtime)
+add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
+target_link_libraries(nwiiu_pipeline_merge PRIVATE nwiiu_runtime)

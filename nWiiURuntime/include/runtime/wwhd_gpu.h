@@ -202,7 +202,11 @@ public:
             static_cast<uint32_t>(record.pipeline_hash >> 32),
             record.blend_word};
         try {
-            graphics_pipeline(key, translated, streams, {}, 0);
+            // pmprep: extended records carry the colour-format pack and the
+            // raster word, so gate-on pipelines are rebuilt too.
+            const auto formats = unpack_host_format_pack(record.format_pack);
+            graphics_pipeline(key, translated, streams, formats,
+                              record.raster_key);
             return true;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "SHADER-PREWARM pipeline failed: %s\n",
@@ -1335,9 +1339,13 @@ private:
         }
         if (live_compile.elapsed_ms() > progress::kStallMs &&
             !progress::t_replay_thread) {
-            std::fprintf(stderr, "SHADER-LIVE pipeline %08x%08x blend=%08x ms=%llu\n",
+            std::fprintf(stderr,
+                         "SHADER-LIVE pipeline %08x%08x blend=%08x ms=%llu "
+                         "fmt=%016llx raster=%016llx\n",
                          std::get<1>(key), std::get<0>(key), std::get<2>(key),
-                         static_cast<unsigned long long>(live_compile.elapsed_ms()));
+                         static_cast<unsigned long long>(live_compile.elapsed_ms()),
+                         static_cast<unsigned long long>(format_pack),
+                         static_cast<unsigned long long>(raster_key));
         }
         if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
             std::vector<shcache::StreamDesc> descs;
@@ -1347,15 +1355,13 @@ private:
                                  static_cast<uint32_t>(stream.format),
                                  stream.pitch});
             }
-            // Raster-state pipelines are not journalled (the journal record
-            // has no raster word): prewarm only rebuilds the legacy ones.
-            if (raster_key == 0) {
-                cache->note_pipeline(
-                    translated,
-                    (static_cast<uint64_t>(std::get<1>(key)) << 32) |
-                        std::get<0>(key),
-                    std::get<2>(key), descs);
-            }
+            // pmprep: the extended journal carries format pack + raster word,
+            // so every pipeline is journalled (legacy ones as zero words).
+            cache->note_pipeline_ext(
+                translated,
+                (static_cast<uint64_t>(std::get<1>(key)) << 32) |
+                    std::get<0>(key),
+                std::get<2>(key), descs, format_pack, raster_key);
         }
         return result;
     }

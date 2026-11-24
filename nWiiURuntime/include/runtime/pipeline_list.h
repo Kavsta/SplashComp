@@ -1,0 +1,139 @@
+#pragma once
+
+// pmprep: the merged pipeline list and its helpers.
+//
+// A play session records every pipeline it builds into the cache dir's journals
+// (pipelines.nwj legacy, pipelines2.nwj extended with the colour-format pack and
+// the raster word). This file turns journals from any number of sessions/boxes
+// into ONE deduplicated list per gate configuration, so the startup prewarm can
+// build every pipeline we know of behind the progress card.
+//
+// What is in a list (keys and pipeline state only, never shader binaries):
+//   translation key, renderer pipeline hash, blend word, vertex stream layout,
+//   format pack, raster word, and the stamp-free vs/ps ids.
+// A list is resolved on the machine that has the matching cache: translation
+// (tr/), source blob (src/), or - when neither exists, e.g. the journal came
+// from another box - the scan's stage cache (st/) through the stage index
+// (<dir>/st_index.nwsi: stamp-free id -> stamped stage key), which
+// nwiiu_shader_scan writes next to st/.
+//
+//   NWIIU_PREWARM_LIST=<file>   (default off) prewarm also replays this list.
+//
+// Versioning: a list header carries kListVersion (file layout), kPipelineKeyVersion
+// (what a record means: bump it whenever the renderer's PipelineKey composition
+// or the record layout changes) and shcache::kFormatVersion. A list that does
+// not match all three is refused whole (the journals still replay).
+
+#include "runtime/shader_cache.h"
+
+#include <cstdint>
+#include <filesystem>
+#include <map>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace nwii::runtime::plist {
+
+using shcache::PipelineRecord;
+
+inline constexpr uint32_t kListVersion = 1;
+inline constexpr uint32_t kPipelineKeyVersion = 1;  // base+format_pack+raster_key
+inline constexpr uint32_t kSigVersion = 1;
+
+// Gate configuration a record is valid under.
+struct Gates {
+    bool raster = false;   // NWIIU_RASTER_STATE: records with a raster word
+    bool formats = false;  // NWIIU_RT_FORMATS: records with a format pack
+    bool operator==(const Gates&) const = default;
+    uint32_t bits() const { return (raster ? 1u : 0u) | (formats ? 2u : 0u); }
+    static Gates from_bits(uint32_t b) { return {(b & 1u) != 0, (b & 2u) != 0}; }
+};
+Gates gates_from_env();
+// "raster,formats" | "all" | "none" | "" (none). Unknown token -> nullopt.
+std::optional<Gates> parse_gates(std::string_view text);
+bool allowed(const PipelineRecord& r, const Gates& g);
+std::vector<PipelineRecord> filter(std::vector<PipelineRecord> records,
+                                   const Gates& g);
+
+// First occurrence wins; identity = shcache::same_pipeline. A later duplicate
+// that knows the ids fills them into the earlier one.
+std::vector<PipelineRecord> merge(
+    const std::vector<std::vector<PipelineRecord>>& sources);
+
+// --- list file ---
+struct ListInfo {
+    uint32_t list_version = 0, key_version = 0, format_version = 0;
+    uint32_t gate_bits = 0;
+    uint64_t count = 0;
+};
+std::vector<uint8_t> serialize_list(const std::vector<PipelineRecord>& records,
+                                    const Gates& built_for);
+// Empty string = ok; otherwise why the list was refused (version mismatch,
+// truncated, checksum). `out` is only filled on success.
+std::string parse_list(std::span<const uint8_t> bytes,
+                       std::vector<PipelineRecord>& out, ListInfo* info = nullptr);
+bool write_list(const std::filesystem::path& file,
+                const std::vector<PipelineRecord>& records, const Gates& g);
+std::string read_list(const std::filesystem::path& file,
+                      std::vector<PipelineRecord>& out, ListInfo* info = nullptr);
+
+// Records of a cache dir: pipelines.nwj + pipelines2.nwj. Legacy records get
+// their ids filled from the dir's src/ blobs when present.
+std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir);
+// Fill vs_id/ps_id of a record from its src blob (false when none/unreadable).
+bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r);
+
+// --- stage index: stamp-free id -> stamped stage key ---
+class StageIndex {
+public:
+    void set_ps(const shcache::ShaderKey& id, const shcache::ShaderKey& stage);
+    void set_vs(const shcache::ShaderKey& id, const shcache::ShaderKey& stage);
+    std::optional<shcache::ShaderKey> ps(const shcache::ShaderKey& id) const;
+    std::optional<shcache::ShaderKey> vs(const shcache::ShaderKey& id) const;
+    size_t size() const { return ps_.size() + vs_.size(); }
+    std::string serialize(std::string_view stamp) const;
+    // False (index left empty) for a different stamp / format / garbage.
+    bool parse(std::string_view text, std::string_view stamp);
+    bool load(const std::filesystem::path& file, std::string_view stamp);
+    bool save(const std::filesystem::path& file, std::string_view stamp) const;
+    static std::filesystem::path path(const std::filesystem::path& cache_dir) {
+        return cache_dir / "st_index.nwsi";
+    }
+
+private:
+    std::map<shcache::ShaderKey, shcache::ShaderKey> ps_, vs_;
+};
+
+// --- vertex signature file (no programs: program hash + fetch input layout) ---
+struct SigRecord {
+    shcache::ShaderKey vs_program;  // program_id of the vertex program
+    std::vector<LatteVertexInput> inputs;
+};
+// From a cache dir's src/ blobs, deduplicated and sorted.
+std::vector<SigRecord> signatures_from_cache(const std::filesystem::path& dir);
+std::vector<uint8_t> serialize_signatures(const std::vector<SigRecord>& s);
+std::string parse_signatures(std::span<const uint8_t> bytes, std::vector<SigRecord>& out);
+bool write_signatures(const std::filesystem::path& file, const std::vector<SigRecord>& s);
+std::string read_signatures(const std::filesystem::path& file, std::vector<SigRecord>& out);
+
+// --- coverage of SHADER-LIVE log lines ---
+struct LiveLine {
+    bool pipeline = false;       // else a translate line
+    uint64_t pipeline_hash = 0;  // pipeline
+    uint32_t blend = 0;
+    bool has_full = false;       // the line carried fmt= raster=
+    uint64_t format_pack = 0, raster_key = 0;
+    shcache::ShaderKey key;      // translate
+};
+std::vector<LiveLine> parse_live_lines(std::string_view log);
+struct Coverage {
+    size_t pipelines = 0, pipelines_covered = 0;          // by (hash, blend) [+ fmt/raster when logged]
+    size_t pipelines_exact = 0, pipelines_exact_covered = 0;  // lines that carried the full key
+    size_t translates = 0, translates_covered = 0;
+};
+Coverage coverage(const std::vector<LiveLine>& lines,
+                  const std::vector<PipelineRecord>& list);
+
+}  // namespace nwii::runtime::plist
