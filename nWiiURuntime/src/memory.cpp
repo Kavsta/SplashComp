@@ -113,38 +113,24 @@ void GuestMemory::map(uint32_t address, uint32_t size,
         throw std::runtime_error("initial data exceeds memory map");
     }
     const std::lock_guard map_lock(map_mutex_);
-    // Readers (check/validate_range) do not lock: keep the storage stable.
+    // check_mapping() holds this mutex when it reads the vector. Full pages
+    // use the atomic permission cache below and do not need the vector.
     if (mappings_.capacity() < 1024) {
         mappings_.reserve(1024);
     }
-    if (mappings_.size() == mappings_.capacity()) {
-        throw std::runtime_error("guest memory map table full");
-    }
-
     const auto next = std::lower_bound(
         mappings_.begin(), mappings_.end(), address,
         [](const Mapping& mapping, uint32_t value) {
             return mapping.address < value;
         });
     if (next != mappings_.end() && end > next->address) {
-std::fprintf(stderr,
-             "OVERLAP NEXT: requested [%08X, %llX), next [%08X, %llX)\n",
-             address, static_cast<unsigned long long>(end),
-             next->address,
-             static_cast<unsigned long long>(
-                 static_cast<uint64_t>(next->address) + next->size));
-throw std::runtime_error("overlapping memory map");
+        throw std::runtime_error("overlapping memory map");
     }
     if (next != mappings_.begin()) {
         const auto& previous = *(next - 1);
         const uint64_t previous_end =
             static_cast<uint64_t>(previous.address) + previous.size;
         if (previous_end > address) {
-std::fprintf(stderr,
-             "OVERLAP PREVIOUS: requested [%08X, %llX), previous [%08X, %llX)\n",
-             address, static_cast<unsigned long long>(end),
-             previous.address,
-             static_cast<unsigned long long>(previous_end));
             throw std::runtime_error("overlapping memory map");
         }
     }
@@ -157,7 +143,8 @@ std::fprintf(stderr,
         for (uint64_t pg = address >> 12; pg <= (end - 1) >> 12; ++pg) {
             const bool full = (pg << 12) >= address &&
                               ((pg + 1) << 12) <= end;
-            page_perm_[pg] = full ? bits : uint8_t{0x80};
+            page_perm_[pg].store(full ? bits : uint8_t{0x80},
+                                 std::memory_order_relaxed);
         }
     }
     for (std::size_t copied = 0; copied < initial.size();) {
@@ -170,6 +157,7 @@ std::fprintf(stderr,
 }
 
 uint64_t GuestMemory::mapped_bytes() const {
+    const std::lock_guard map_lock(map_mutex_);
     uint64_t total{};
     for (const auto& mapping : mappings_) {
         total += mapping.size;
@@ -187,7 +175,8 @@ void GuestMemory::check(uint32_t address, uint32_t width, uint32_t pc,
         return;
     }
     if (check_permissions && page_perm_ != nullptr) {
-        const uint8_t perm = page_perm_[address >> 12];
+        const uint8_t perm =
+            page_perm_[address >> 12].load(std::memory_order_relaxed);
         const uint8_t need = access == MemoryAccess::read    ? 1u
                              : access == MemoryAccess::write ? 2u
                                                              : 4u;
@@ -197,14 +186,8 @@ void GuestMemory::check(uint32_t address, uint32_t width, uint32_t pc,
             return;
         }
     }
-    try {
-        check_mapping(address, width, pc, access, check_permissions);
-    } catch (const GuestFault&) {
-        // map() may have been shifting mappings_ under a concurrent reader;
-        // a fault is terminal, so confirm it against a stable table first.
-        const std::lock_guard map_lock(map_mutex_);
-        check_mapping(address, width, pc, access, check_permissions);
-    }
+    const std::lock_guard map_lock(map_mutex_);
+    check_mapping(address, width, pc, access, check_permissions);
 }
 
 void GuestMemory::check_mapping(uint32_t address, uint32_t width, uint32_t pc,
@@ -358,13 +341,7 @@ GuestMemory::GuestMemory(GuestMemory&& other) noexcept
 GuestMemory& GuestMemory::operator=(GuestMemory&& other) noexcept {
     if (this != &other) {
         this->~GuestMemory();
-        callbacks_ = other.callbacks_;
-        flat_base_ = other.flat_base_;
-        mappings_ = std::move(other.mappings_);
-        page_table_ = std::move(other.page_table_);
-        page_perm_ = std::move(other.page_perm_);
-        resident_pages_ = other.resident_pages_.load();
-        other.resident_pages_ = 0;
+        ::new (static_cast<void*>(this)) GuestMemory(std::move(other));
     }
     return *this;
 }

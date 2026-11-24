@@ -7,8 +7,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
-#include <csignal>
 #include <atomic>
+#include <csignal>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1218,50 +1218,80 @@ ExecutionSlice Executor::run_slice(
         if (cpu.instruction_count >= absolute_instruction_endpoint) {
             return {SliceCategory::quantum, std::nullopt};
         }
-        // NWIIU_DISPATCH_RING=1 keeps the last 400 dispatches (pc, r1, lr)
+        // NWIIU_DISPATCH_RING=1 keeps the last 6000 dispatches
         // and prints them when a guest fault stops execution.
         {
-            static const bool ring_on = NWII_CACHED_GETENV("NWIIU_DISPATCH_RING") != nullptr;
+            static const bool ring_on =
+                NWII_CACHED_GETENV("NWIIU_DISPATCH_RING") != nullptr;
             if (ring_on) {
-                struct E { uint32_t pc, r1, lr, r3, r23, r24, r25; uint32_t th; uint32_t r9, r28, r29, r31; };
-                extern std::atomic<bool> nwii_ring_dump_req;
-                std::atomic<bool>& dump_req = nwii_ring_dump_req;
-                static bool sig_init = false;
-                if (!sig_init) { sig_init = true; std::signal(SIGUSR1, [](int){ dump_req.store(true); }); }
-                static E ring[6000]; static uint32_t head = 0;
-                static bool dumped = false;
-                ring[head++ % 6000] = {cpu.pc, cpu.gpr[1], cpu.lr, cpu.gpr[3], cpu.gpr[23], cpu.gpr[24], cpu.gpr[25], active_thread, cpu.gpr[9], cpu.gpr[28], cpu.gpr[29], cpu.gpr[31]};
-                if (dump_req.exchange(false)) {
+                struct Entry {
+                    uint32_t pc, r1, lr, r3, r23, r24, r25, thread;
+                    uint32_t r9, r28, r29, r31;
+                };
+                static const bool signal_installed = [] {
+                    return std::signal(SIGUSR1, [](int) {
+                               nwii_ring_dump_req.store(
+                                   true, std::memory_order_relaxed);
+                           }) != SIG_ERR;
+                }();
+                static_cast<void>(signal_installed);
+                static thread_local Entry ring[6000];
+                static thread_local uint32_t head = 0;
+                static thread_local bool dumped = false;
+                ring[head++ % 6000] = {cpu.pc,      cpu.gpr[1],  cpu.lr,
+                                       cpu.gpr[3],  cpu.gpr[23], cpu.gpr[24],
+                                       cpu.gpr[25], active_thread,
+                                       cpu.gpr[9],  cpu.gpr[28], cpu.gpr[29],
+                                       cpu.gpr[31]};
+                if (nwii_ring_dump_req.exchange(false,
+                                                std::memory_order_relaxed)) {
                     std::fprintf(stderr, "SIGDUMP pc=%08X lr=%08X th=%u\n", cpu.pc, cpu.lr, active_thread);
-                    if (const char* dr = NWII_CACHED_GETENV("NWIIU_DUMP_RANGE")) {
+                    if (const char* dr = std::getenv("NWIIU_DUMP_RANGE")) {
                         unsigned lo = 0, hi = 0;
-                        if (std::sscanf(dr, "%x-%x", &lo, &hi) == 2)
-                            for (uint32_t a = lo; a < hi; a += 16) {
-                                std::fprintf(stderr, "DUMP %08X:", a);
-                                for (uint32_t k = 0; k < 16; ++k) std::fprintf(stderr, " %02X", image_.memory.read8(a + k, 0));
+                        if (std::sscanf(dr, "%x-%x", &lo, &hi) == 2 && hi >= lo)
+                            for (uint64_t a = lo; a < hi; a += 16) {
+                                std::fprintf(stderr, "DUMP %08X:",
+                                             static_cast<uint32_t>(a));
+                                for (uint32_t k = 0; k < 16 && a + k < hi; ++k) std::fprintf(stderr, " %02X", image_.memory.read8(static_cast<uint32_t>(a + k), 0));
                                 std::fputc(10, stderr);
                             }
                     }
                     uint32_t n = cpu.gpr[29] ? image_.memory.read32(cpu.gpr[29], cpu.pc) : 0;
                     for (int k = 0; k < 40 && n; ++k) { std::fprintf(stderr, "LIST node=%08X next=%08X ent=%08X\n", n, image_.memory.read32(n + 4, cpu.pc), image_.memory.read32(n + 8, cpu.pc)); n = image_.memory.read32(n + 4, cpu.pc); }
-                    for (uint32_t i = 0; i < 6000; ++i) { const E& e = ring[(head + i) % 6000]; std::fprintf(stderr, "SRING pc=%08X r1=%08X lr=%08X r3=%08X r9=%08X r28=%08X r29=%08X r31=%08X th=%u\n", e.pc, e.r1, e.lr, e.r3, e.r9, e.r28, e.r29, e.r31, e.th); }
+                    for (uint32_t i = 0; i < 6000; ++i) {
+                        const Entry& entry = ring[(head + i) % 6000];
+                        std::fprintf(stderr,
+                                     "SRING pc=%08X r1=%08X lr=%08X "
+                                     "r3=%08X r9=%08X r28=%08X r29=%08X "
+                                     "r31=%08X th=%u\n",
+                                     entry.pc, entry.r1, entry.lr, entry.r3,
+                                     entry.r9, entry.r28, entry.r29,
+                                     entry.r31, entry.thread);
+                    }
                 }
                 if (cpu.pc == 0 && !dumped) {
                     dumped = true;
-                    if (const char* dr = NWII_CACHED_GETENV("NWIIU_DUMP_RANGE")) {
+                    if (const char* dr = std::getenv("NWIIU_DUMP_RANGE")) {
                         unsigned lo = 0, hi = 0;
-                        if (std::sscanf(dr, "%x-%x", &lo, &hi) == 2) {
-                            for (uint32_t a = lo; a < hi; a += 16) {
-                                std::fprintf(stderr, "DUMP %08X:", a);
-                                for (uint32_t k = 0; k < 16; ++k)
-                                    std::fprintf(stderr, " %02X", image_.memory.read8(a + k, 0));
+                        if (std::sscanf(dr, "%x-%x", &lo, &hi) == 2 && hi >= lo) {
+                            for (uint64_t a = lo; a < hi; a += 16) {
+                                std::fprintf(stderr, "DUMP %08X:",
+                                             static_cast<uint32_t>(a));
+                                for (uint32_t k = 0; k < 16 && a + k < hi; ++k)
+                                    std::fprintf(stderr, " %02X", image_.memory.read8(static_cast<uint32_t>(a + k), 0));
                                 std::fputc('\n', stderr);
                             }
                         }
                     }
                     for (uint32_t i = 0; i < 6000; ++i) {
-                        const E& e = ring[(head + i) % 6000];
-                        std::fprintf(stderr, "RING pc=%08X r1=%08X lr=%08X r3=%08X r23=%08X r24=%08X r25=%08X th=%u\n", e.pc, e.r1, e.lr, e.r3, e.r23, e.r24, e.r25, e.th);
+                        const Entry& entry = ring[(head + i) % 6000];
+                        std::fprintf(stderr,
+                                     "RING pc=%08X r1=%08X lr=%08X "
+                                     "r3=%08X r23=%08X r24=%08X r25=%08X "
+                                     "th=%u\n",
+                                     entry.pc, entry.r1, entry.lr, entry.r3,
+                                     entry.r23, entry.r24, entry.r25,
+                                     entry.thread);
                     }
                 }
             }
@@ -1269,13 +1299,13 @@ ExecutionSlice Executor::run_slice(
         // NWIIU_WATCH_RANGE=lo-hi (hex) reports every change to the
         // words in the range with the PC of the dispatch that caused it.
         {
-            static uint32_t w_lo = 0, w_hi = 0;
-            static bool w_init = false;
-            static uint32_t w_prev[256];
-            static uint32_t w_prev_pc = 0, w_count = 0;
+            static thread_local uint32_t w_lo = 0, w_hi = 0;
+            static thread_local bool w_init = false;
+            static thread_local uint32_t w_prev[256];
+            static thread_local uint32_t w_prev_pc = 0, w_count = 0;
             if (!w_init) {
                 w_init = true;
-                if (const char* e = NWII_CACHED_GETENV("NWIIU_WATCH_RANGE")) {
+                if (const char* e = std::getenv("NWIIU_WATCH_RANGE")) {
                     unsigned lo = 0, hi = 0;
                     if (std::sscanf(e, "%x-%x", &lo, &hi) == 2 && hi > lo &&
                         (hi - lo) / 4 <= 256) {
@@ -1301,7 +1331,8 @@ ExecutionSlice Executor::run_slice(
                 w_prev_pc = cpu.pc;
             }
         }
-        static std::unordered_map<uint32_t, uint64_t> logo_phase_calls;
+        static thread_local std::unordered_map<uint32_t, uint64_t>
+            logo_phase_calls;
         if (NWII_CACHED_GETENV("NWIIU_OPEN_TRACE") != nullptr &&
             (cpu.pc == 0x025AC1D4 || cpu.pc == 0x025AC3B8 ||
              cpu.pc == 0x025AC494 || cpu.pc == 0x025AC5E0)) {
@@ -1316,7 +1347,7 @@ ExecutionSlice Executor::run_slice(
                                                   cpu.pc));
             }
         }
-        static uint64_t logo_phase_returns = 0;
+        static thread_local uint64_t logo_phase_returns = 0;
         if (NWII_CACHED_GETENV("NWIIU_OPEN_TRACE") != nullptr &&
             cpu.pc == 0x02019FAC) {
             const uint64_t calls = logo_phase_returns++;

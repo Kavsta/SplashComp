@@ -221,11 +221,13 @@ private:
         new std::atomic<uint8_t*>[uint64_t{1} << 20]()};
     // one permission byte per 4 KiB page (bit0 R, bit1 W, bit2 X;
     // 0x80 = page only partly covered by a mapping, use the slow check).
-    // Lets check() accept the common access without the mapping search.
-    std::unique_ptr<uint8_t[]> page_perm_{new uint8_t[uint64_t{1} << 20]()};
+    // Atomic because map() may publish a page while another host thread checks
+    // permissions for a guest access.
+    std::unique_ptr<std::atomic<uint8_t>[]> page_perm_{
+        new std::atomic<uint8_t>[uint64_t{1} << 20]()};
     std::atomic<uint64_t> resident_pages_{};
-    // Serialises map(); readers of mappings_ stay lock-free because the
-    // vector's capacity is reserved up front and never reallocates.
+    // Serialises map() with slow-path range checks and mapped_bytes(). Full
+    // pages use the atomic permission cache above without taking this lock.
     mutable std::mutex map_mutex_;
 public:
     ~GuestMemory();

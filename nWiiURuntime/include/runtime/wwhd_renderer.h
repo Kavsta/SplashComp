@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
@@ -646,6 +647,62 @@ private:
         }
     }
 
+    static float decode_unsigned_float(uint32_t value,
+                                       uint32_t mantissa_bits) {
+        const uint32_t mantissa_mask = (1u << mantissa_bits) - 1u;
+        const uint32_t mantissa = value & mantissa_mask;
+        const uint32_t exponent = (value >> mantissa_bits) & 0x1Fu;
+        if (exponent == 0) {
+            return std::ldexp(static_cast<float>(mantissa),
+                              -14 - static_cast<int>(mantissa_bits));
+        }
+        if (exponent == 0x1Fu) {
+            return mantissa == 0 ? std::numeric_limits<float>::infinity()
+                                 : std::numeric_limits<float>::quiet_NaN();
+        }
+        const float significand =
+            1.0f + static_cast<float>(mantissa) /
+                       static_cast<float>(1u << mantissa_bits);
+        return std::ldexp(significand, static_cast<int>(exponent) - 15);
+    }
+
+    static uint8_t float_to_unorm8(float value) {
+        if (std::isnan(value)) {
+            return 0;
+        }
+        return static_cast<uint8_t>(
+            std::clamp(value, 0.0f, 1.0f) * 255.0f);
+    }
+
+    void decode_r11g11b10_float(const Surface& surface,
+                                std::vector<uint8_t>& pixels) const {
+        // GX2_SURFACE_FORMAT_FLOAT_R11_G11_B10 (0x816) packs unsigned R11,
+        // G11, and B10 floating-point channels into one 32-bit word.
+        for (uint32_t y = 0; y < surface.height; ++y) {
+            for (uint32_t x = 0; x < surface.width; ++x) {
+                const uint32_t source = tiled_offset(
+                    x, y, surface.pitch, surface.mode, surface.swizzle, 4);
+                if (source + 4 > surface.image_size) {
+                    throw std::runtime_error(
+                        "R11G11B10 pixel exceeds GX2 surface");
+                }
+                const uint32_t packed = mem_.read32(surface.image + source, 0);
+                const float red =
+                    decode_unsigned_float(packed & 0x7FFu, 6);
+                const float green =
+                    decode_unsigned_float((packed >> 11) & 0x7FFu, 6);
+                const float blue =
+                    decode_unsigned_float((packed >> 22) & 0x3FFu, 5);
+                const size_t destination =
+                    (static_cast<size_t>(y) * surface.width + x) * 4;
+                pixels[destination + 0] = float_to_unorm8(red);
+                pixels[destination + 1] = float_to_unorm8(green);
+                pixels[destination + 2] = float_to_unorm8(blue);
+                pixels[destination + 3] = 255;
+            }
+        }
+    }
+
     static void apply_component_map(uint32_t component_map,
                                     std::vector<uint8_t>& pixels) {
         const std::array<uint32_t, 4> selectors{
@@ -696,6 +753,9 @@ private:
             break;
         case 0x0E:
             decode_r32_float(value, pixels);
+            break;
+        case 0x16:
+            decode_r11g11b10_float(value, pixels);
             break;
         case 0x31:
             decode_bc1(value, pixels);
@@ -1101,6 +1161,7 @@ private:
         case 0x19:
         case 0x1A: decode_rgba8(value, pixels); break;
         case 0x0E: decode_r32_float(value, pixels); break;
+        case 0x16: decode_r11g11b10_float(value, pixels); break;
         case 0x31: decode_bc1(value, pixels); break;
         case 0x33: decode_bc3(value, pixels); break;
         case 0x34: decode_bc4(value, pixels); break;
@@ -2752,18 +2813,38 @@ private:
     void async_capture(Gx2Event event, const Gx2State& state,
                        RenderSnapshot& snap) {
         auto& memory = image_.memory;
+        std::array<uint32_t, 11> render_target_images{};
+        size_t render_target_count = 0;
         const auto descriptor = [&](uint32_t address) {
             if (address != 0) {
                 snap.add(address, 0x9C);
             }
         };
+        const auto track_render_target = [&](uint32_t address) {
+            if (address == 0) {
+                return;
+            }
+            try {
+                const auto value = surface_live(address);
+                if (value.image != 0 && render_target_count <
+                                            render_target_images.size()) {
+                    render_target_images[render_target_count++] =
+                        value.image;
+                }
+            } catch (...) {
+            }
+        };
         // The renderer uses these descriptors without testing `valid`.
         for (const auto& buffer : state.color_buffers) {
             descriptor(buffer.args[0]);
+            track_render_target(buffer.args[0]);
         }
         descriptor(state.depth_buffer_address);
+        track_render_target(state.depth_buffer_address);
         descriptor(state.last_color_clear.args[0]);
+        track_render_target(state.last_color_clear.args[0]);
         descriptor(state.last_scan_copy.args[0]);
+        track_render_target(state.last_scan_copy.args[0]);
         if (event != Gx2Event::draw) {
             return;
         }
@@ -2816,10 +2897,17 @@ private:
             if (value.image == 0) {
                 continue;
             }
-            // Texture images are copied only the first time the renderer may
-            // decode them (its caches are keyed by the descriptor fields and
-            // dropped by the same GX2Invalidate ranges, mirrored at swap).
-            if (async_known_textures_.insert(texture_key(value)).second) {
+            // Keep ordinary texture snapshots first-use-only, but refresh a
+            // surface that has also been used as a render target. It may be
+            // read by the software fallback after the GPU path first cached
+            // the same descriptor.
+            const bool first_use =
+                async_known_textures_.insert(texture_key(value)).second;
+            if (first_use ||
+                std::find(render_target_images.begin(),
+                          render_target_images.begin() + render_target_count,
+                          value.image) !=
+                    render_target_images.begin() + render_target_count) {
                 const uint64_t size =
                     value.image_size != 0
                         ? value.image_size

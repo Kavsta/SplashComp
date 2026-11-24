@@ -135,45 +135,59 @@ void clear_color_surface(GuestMemory& memory, uint32_t descriptor,
                          const std::array<uint32_t, 4>& color, uint32_t pc) {
     memory.validate_range(descriptor, kColorBufferSize, pc,
                           MemoryAccess::read);
-    const uint32_t format = read_be32(memory, descriptor + 0x14, pc) & 0x3Fu;
+    const uint32_t format = read_be32(memory, descriptor + 0x14, pc);
+    const uint32_t format_id = format & 0x3Fu;
     const uint32_t image_size = read_be32(memory, descriptor + 0x20, pc);
     const uint32_t image = read_be32(memory, descriptor + 0x24, pc);
-    if ((format != 0x16 && format != 0x19 && format != 0x1A) || image == 0 ||
-        image_size == 0) {
-        // GX2ClearColor on other formats (Cemu clears through the
-        // GPU for every colour format). Clearing is tile-mode independent as
-        // the whole image is filled with one element value. Zero colour is a
-        // zero fill for every format; R8/RG8 are packed explicitly.
-        const bool zero = color[0] == 0 && color[1] == 0 && color[2] == 0 &&
-                          color[3] == 0;
-        if (image != 0 && image_size != 0 && (zero || format == 0x01 || format == 0x07)) {
-            if (zero) {
-                memory.fill(image, image_size, std::array<uint8_t, 1>{0}, pc);
-            } else if (format == 0x01) {
-                memory.fill(image, image_size,
-                            std::array<uint8_t, 1>{unorm8(color[0])}, pc);
-            } else {
-                memory.fill(image, image_size,
-                            std::array<uint8_t, 2>{unorm8(color[0]), unorm8(color[1])}, pc);
-            }
-            return;
+    const bool is_float_r32 = format == 0x80Eu;
+    if (image == 0 || image_size == 0) {
+        return;
+    }
+    const bool zero = color[0] == 0 && color[1] == 0 && color[2] == 0 &&
+                      color[3] == 0;
+    if (zero) {
+        // A zero clear has the same all-zero byte representation across GX2
+        // formats, including the formats that this CPU fallback cannot pack.
+        memory.fill(image, image_size, std::array<uint8_t, 1>{0}, pc);
+    } else if (is_float_r32) {
+        // WUT GX2_SURFACE_FORMAT_FLOAT_R32 (0x80E) is a one-channel 32-bit
+        // float target. The clear value for its R channel is the first GX2
+        // color argument; store that guest word in big-endian byte order.
+        const std::array<uint8_t, 4> pixel{
+            static_cast<uint8_t>(color[0] >> 24),
+            static_cast<uint8_t>(color[0] >> 16),
+            static_cast<uint8_t>(color[0] >> 8),
+            static_cast<uint8_t>(color[0])};
+        memory.fill(image, image_size, pixel, pc);
+    } else if (format_id == 0x01) {
+        // GX2_SURFACE_FORMAT_UNORM_R8 stores only the red channel per pixel.
+        memory.fill(image, image_size,
+                    std::array<uint8_t, 1>{unorm8(color[0])}, pc);
+    } else if (format_id == 0x07) {
+        // GX2 two-channel 8-bit surfaces store the red and green values.
+        memory.fill(image, image_size,
+                    std::array<uint8_t, 2>{unorm8(color[0]),
+                                           unorm8(color[1])},
+                    pc);
+    } else if (format_id == 0x16 || format_id == 0x19 ||
+               format_id == 0x1A) {
+        std::array<uint8_t, 4> pixel{
+            unorm8(color[0]), unorm8(color[1]), unorm8(color[2]),
+            unorm8(color[3])};
+        if (format_id == 0x19) {
+            std::swap(pixel[0], pixel[2]);
         }
+        memory.fill(image, image_size, pixel, pc);
+    } else {
         static int logged = 0;
         if (logged++ < 8) {
             std::fprintf(stderr,
-                         "GX2ClearColor skipped: desc=%08X format=%02X "
+                         "GX2ClearColor skipped: desc=%08X format=%08X "
                          "image=%08X size=%08X\n",
                          descriptor, format, image, image_size);
         }
         return;
     }
-    std::array<uint8_t, 4> rgba{
-        unorm8(color[0]), unorm8(color[1]), unorm8(color[2]),
-        unorm8(color[3])};
-    if (format == 0x19) {
-        std::swap(rgba[0], rgba[2]);
-    }
-    memory.fill(image, image_size, rgba, pc);
 }
 template <std::size_t Count>
 void set_uniform_registers(GuestMemory& memory, const CPUContext& cpu,
