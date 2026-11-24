@@ -5,6 +5,7 @@
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/gx2_raster_state.h"
+#include "runtime/gpu_stream.h"
 #include "runtime/gpu_submit.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
@@ -321,6 +322,11 @@ public:
         if (!clear.pending() || depth.handle == nullptr) {
             return;
         }
+        if (gpu_batch_mode() == 2) {
+            stream_.add_clear_depth(depth.handle, clear);
+            maybe_full();
+            return;
+        }
         auto* command = command_buffer();
         const auto info = depth_target_info(depth, clear);
         auto* pass = SDL_BeginGPURenderPass(command, nullptr, 0, &info);
@@ -429,6 +435,13 @@ public:
     // to sample a render target that is also the draw's output without a
     // CPU round trip; the queue orders it before the following draw.
     void copy(Texture source, Texture destination) {
+        if (gpu_batch_mode() == 2) {
+            stream_.add_copy(source.handle, destination.handle,
+                             std::min(source.width, destination.width),
+                             std::min(source.height, destination.height));
+            maybe_full();
+            return;
+        }
         flush_if_used(source.handle);
         flush_if_used(destination.handle);
         auto* command = command_buffer();
@@ -480,6 +493,11 @@ public:
     }
 
     void clear(Texture target, const std::array<float, 4>& color) {
+        if (gpu_batch_mode() == 2) {
+            stream_.add_clear(target.handle, color);
+            maybe_full();
+            return;
+        }
         flush_if_used(target.handle);
         auto* command = command_buffer();
         const SDL_GPUColorTargetInfo info{
@@ -504,6 +522,13 @@ public:
               const DrawExtras& extras = {},
               const Raster* raster = nullptr) {
         const auto t0 = timing_now();
+        if (gpu_batch_mode() == 2) {
+            stream_draw(key, translated, target, streams, indices,
+                        vertex_uniforms, fragment_uniforms, vertex_sampled,
+                        sampled, extras, raster);
+            timing_note(t0, false);
+            return;
+        }
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
             draw_immediate(key, translated, target, streams, indices,
@@ -545,6 +570,13 @@ public:
         const DrawExtras& extras = {},
         const Raster* raster = nullptr) {
         const auto t0 = timing_now();
+        if (gpu_batch_mode() == 2) {
+            stream_draw_rects(key, translated, target, streams, rects,
+                              base_vertex_uniforms, fragment_uniforms,
+                              vertex_sampled, sampled, extras, raster);
+            timing_note(t0, false);
+            return;
+        }
         if (!gpu_batch_enabled() || !batchable(target, extras, raster)) {
             flush();  // keep order against already-recorded batched draws
             draw_rects_immediate(key, translated, target, streams, rects,
@@ -593,6 +625,10 @@ public:
     // recorded draw in one command buffer, one render pass per run of draws
     // with the same target.
     void flush() {
+        if (gpu_batch_mode() == 2) {
+            flush_stream();
+            return;
+        }
         if (recs_.empty()) {
             return;
         }
@@ -696,6 +732,330 @@ public:
         timing_note(t0, true);
     }
 
+    // ---- NWIIU_GPU_BATCH=2: recorded stream (gpu_stream.h) ----
+    static stream::DynState dyn_state(const Raster* raster) {
+        stream::DynState dyn;
+        if (raster != nullptr && (raster->key >> 63) != 0) {
+            dyn.viewport = raster->viewport;
+            dyn.scissor = raster->scissor;
+            dyn.stencil_ref = raster->stencil_ref;
+        }
+        return dyn;
+    }
+
+    stream::DrawRec stream_begin(SDL_GPUGraphicsPipeline* pipeline,
+                                 Texture target,
+                                 std::span<const VertexStream> streams,
+                                 std::span<const Texture> vertex_sampled,
+                                 std::span<const Texture> sampled,
+                                 const DrawExtras& extras,
+                                 const Raster* raster) {
+        stream::DrawRec rec;
+        rec.pipeline = pipeline;
+        rec.colors[rec.color_count++] = target.handle;
+        for (const auto& t : extras.mrt) {
+            if (rec.color_count < stream::kMaxColor) {
+                rec.colors[rec.color_count++] = t.handle;
+            }
+        }
+        if (raster != nullptr && raster->depth.handle != nullptr) {
+            rec.depth = raster->depth.handle;
+            rec.depth_clear = raster->clear;
+        }
+        rec.dyn = dyn_state(raster);
+        rec.width = target.width;
+        rec.height = target.height;
+        rec.vb_first = static_cast<uint32_t>(vb_pool_.size());
+        rec.vb_count = static_cast<uint32_t>(streams.size());
+        for (const auto& s : streams) {
+            vb_pool_.push_back(stage(s.data));
+        }
+        rec.vs_first = static_cast<uint32_t>(stream_.tex_pool().size());
+        rec.vs_count = static_cast<uint32_t>(vertex_sampled.size());
+        for (const auto& t : vertex_sampled) {
+            stream_.push_tex(t.handle, sampler_);
+        }
+        rec.ps_first = static_cast<uint32_t>(stream_.tex_pool().size());
+        rec.ps_count = static_cast<uint32_t>(sampled.size());
+        for (size_t i = 0; i < sampled.size(); ++i) {
+            auto* custom = i < extras.ps_samplers.size() ? extras.ps_samplers[i]
+                                                         : nullptr;
+            stream_.push_tex(sampled[i].handle,
+                             custom != nullptr ? custom : sampler_);
+        }
+        return rec;
+    }
+
+    void stream_draw(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+                     const LatteTranslation& translated, Texture target,
+                     std::span<const VertexStream> streams,
+                     std::span<const uint32_t> indices,
+                     std::span<const uint32_t> vertex_uniforms,
+                     std::span<const uint32_t> fragment_uniforms,
+                     std::span<const Texture> vertex_sampled,
+                     std::span<const Texture> sampled,
+                     const DrawExtras& extras, const Raster* raster) {
+        auto* pipeline = graphics_pipeline(key, translated, streams,
+                                           target_formats(target, extras),
+                                           raster ? raster->key : 0);
+        auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
+                                sampled, extras, raster);
+        rec.index_offset = stage(std::span<const uint8_t>{
+            reinterpret_cast<const uint8_t*>(indices.data()),
+            indices.size_bytes()});
+        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.sub_first = static_cast<uint32_t>(subs_.size());
+        subs_.push_back({stage_uniform(vertex_uniforms),
+                         static_cast<uint32_t>(indices.size())});
+        rec.sub_count = 1;
+        stream_.add_draw(rec);
+        maybe_full();
+    }
+
+    void stream_draw_rects(const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+                           const LatteTranslation& translated, Texture target,
+                           std::span<const VertexStream> streams,
+                           std::span<const RectQuad> rects,
+                           std::span<const uint32_t> base_vertex_uniforms,
+                           std::span<const uint32_t> fragment_uniforms,
+                           std::span<const Texture> vertex_sampled,
+                           std::span<const Texture> sampled,
+                           const DrawExtras& extras, const Raster* raster) {
+        if (base_vertex_uniforms.size() < 8 * 4) {
+            throw std::runtime_error("short GX2 rect vertex uniform table");
+        }
+        auto* pipeline = graphics_pipeline(key, translated, streams,
+                                           target_formats(target, extras),
+                                           raster ? raster->key : 0);
+        auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
+                                sampled, extras, raster);
+        constexpr std::array<uint32_t, 6> quad_indices{0, 1, 2, 1, 2, 3};
+        rec.index_offset = stage(std::span<const uint8_t>{
+            reinterpret_cast<const uint8_t*>(quad_indices.data()),
+            sizeof(quad_indices)});
+        rec.fragment_uniform = stage_uniform(fragment_uniforms);
+        rec.sub_first = static_cast<uint32_t>(subs_.size());
+        std::vector<uint32_t> vertex_uniforms(base_vertex_uniforms.begin(),
+                                              base_vertex_uniforms.end());
+        for (const auto& rect : rects) {
+            for (size_t vertex = 0; vertex < rect.size(); ++vertex) {
+                std::copy(rect[vertex].position.begin(),
+                          rect[vertex].position.end(),
+                          vertex_uniforms.begin() + vertex * 4);
+                std::copy(rect[vertex].varying.begin(),
+                          rect[vertex].varying.end(),
+                          vertex_uniforms.begin() + (4 + vertex) * 4);
+            }
+            subs_.push_back({stage_uniform(vertex_uniforms),
+                             static_cast<uint32_t>(quad_indices.size())});
+        }
+        rec.sub_count = static_cast<uint32_t>(rects.size());
+        stream_.add_draw(rec);
+        maybe_full();
+    }
+
+    void flush_stream() {
+        if (stream_.empty()) {
+            return;
+        }
+        const auto t0 = timing_now();
+        stream::PlanStats stats;
+        const auto plan = stream::build_plan(stream_, &stats);
+        auto* command = command_buffer();
+        const size_t bytes = arena_.used();
+        if (bytes != 0) {
+            ensure_batch_buffers(bytes);
+            auto* mapped = static_cast<uint8_t*>(
+                SDL_MapGPUTransferBuffer(device_, batch_transfer_, true));
+            if (mapped == nullptr) {
+                fail("SDL_MapGPUTransferBuffer batch");
+            }
+            std::memcpy(mapped, stage_.data(), bytes);
+            SDL_UnmapGPUTransferBuffer(device_, batch_transfer_);
+            auto* copy_pass = SDL_BeginGPUCopyPass(command);
+            const SDL_GPUTransferBufferLocation source{batch_transfer_, 0};
+            const SDL_GPUBufferRegion destination{
+                batch_buffer_, 0, static_cast<uint32_t>(bytes)};
+            SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
+            SDL_EndGPUCopyPass(copy_pass);
+        }
+        SDL_GPURenderPass* pass = nullptr;
+        stream::BindState bound;
+        std::vector<SDL_GPUBufferBinding> vb;
+        std::vector<SDL_GPUTextureSamplerBinding> vs, ps;
+        const auto color_info = [](SDL_GPUTexture* t, bool clear,
+                                   const std::array<float, 4>& c) {
+            return SDL_GPUColorTargetInfo{
+                t, 0, 0, {c[0], c[1], c[2], c[3]},
+                clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
+                SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
+        };
+        for (const auto& step : plan) {
+            switch (step.kind) {
+            case stream::StepKind::begin_pass: {
+                const auto& rec = stream_.draws()[step.draw];
+                std::array<SDL_GPUColorTargetInfo, 8> color{};
+                for (uint32_t i = 0; i < rec.color_count; ++i) {
+                    color[i] = color_info(
+                        const_cast<SDL_GPUTexture*>(
+                            static_cast<const SDL_GPUTexture*>(rec.colors[i])),
+                        (step.color_clear_mask >> i) & 1u,
+                        step.clear_colors[i]);
+                }
+                if (rec.depth != nullptr) {
+                    Texture depth;
+                    depth.handle = const_cast<SDL_GPUTexture*>(
+                        static_cast<const SDL_GPUTexture*>(rec.depth));
+                    const auto info = depth_target_info(depth, step.depth_clear);
+                    pass = SDL_BeginGPURenderPass(command, color.data(),
+                                                  rec.color_count, &info);
+                } else {
+                    pass = SDL_BeginGPURenderPass(command, color.data(),
+                                                  rec.color_count, nullptr);
+                }
+                bound = stream::BindState{};
+                ++stat_passes_;
+                break;
+            }
+            case stream::StepKind::draw: {
+                const auto& rec = stream_.draws()[step.draw];
+                const auto decision = stream::decide_binds(bound, stream_, rec);
+                if (decision.pipeline) {
+                    SDL_BindGPUGraphicsPipeline(
+                        pass, const_cast<SDL_GPUGraphicsPipeline*>(
+                                  static_cast<const SDL_GPUGraphicsPipeline*>(
+                                      rec.pipeline)));
+                }
+                if ((decision.dyn & stream::kDynViewport) != 0) {
+                    SDL_GPUViewport viewport{0.0f, 0.0f,
+                                             static_cast<float>(rec.width),
+                                             static_cast<float>(rec.height),
+                                             0.0f, 1.0f};
+                    if (rec.dyn.viewport) {
+                        const auto& v = *rec.dyn.viewport;
+                        viewport = {v.rect.x, v.rect.y, v.rect.w, v.rect.h,
+                                    v.min_depth, v.max_depth};
+                    }
+                    SDL_SetGPUViewport(pass, &viewport);
+                }
+                if ((decision.dyn & stream::kDynScissor) != 0) {
+                    SDL_Rect rect{0, 0, static_cast<int>(rec.width),
+                                  static_cast<int>(rec.height)};
+                    if (rec.dyn.scissor) {
+                        const auto& r = *rec.dyn.scissor;
+                        rect = {r.x, r.y, r.w, r.h};
+                    }
+                    SDL_SetGPUScissor(pass, &rect);
+                }
+                if ((decision.dyn & stream::kDynStencil) != 0) {
+                    SDL_SetGPUStencilReference(pass, rec.dyn.stencil_ref);
+                }
+                vb.clear();
+                for (uint32_t i = 0; i < rec.vb_count; ++i) {
+                    vb.push_back({batch_buffer_, vb_pool_[rec.vb_first + i]});
+                }
+                if (!vb.empty()) {
+                    SDL_BindGPUVertexBuffers(pass, 0, vb.data(), vb.size());
+                }
+                const SDL_GPUBufferBinding index_binding{batch_buffer_,
+                                                         rec.index_offset};
+                SDL_BindGPUIndexBuffer(pass, &index_binding,
+                                       SDL_GPU_INDEXELEMENTSIZE_32BIT);
+                const auto& tex = stream_.tex_pool();
+                const auto& smp = stream_.smp_pool();
+                if (decision.vs_samplers) {
+                    vs.clear();
+                    for (uint32_t i = 0; i < rec.vs_count; ++i) {
+                        vs.push_back(
+                            {const_cast<SDL_GPUTexture*>(
+                                 static_cast<const SDL_GPUTexture*>(
+                                     tex[rec.vs_first + i])),
+                             const_cast<SDL_GPUSampler*>(
+                                 static_cast<const SDL_GPUSampler*>(
+                                     smp[rec.vs_first + i]))});
+                    }
+                    SDL_BindGPUVertexSamplers(pass, 0, vs.data(), vs.size());
+                }
+                if (decision.ps_samplers) {
+                    ps.clear();
+                    for (uint32_t i = 0; i < rec.ps_count; ++i) {
+                        ps.push_back(
+                            {const_cast<SDL_GPUTexture*>(
+                                 static_cast<const SDL_GPUTexture*>(
+                                     tex[rec.ps_first + i])),
+                             const_cast<SDL_GPUSampler*>(
+                                 static_cast<const SDL_GPUSampler*>(
+                                     smp[rec.ps_first + i]))});
+                    }
+                    SDL_BindGPUFragmentSamplers(pass, 0, ps.data(), ps.size());
+                }
+                SDL_PushGPUFragmentUniformData(
+                    command, 0, uni_bytes(rec.fragment_uniform),
+                    uni_size(rec.fragment_uniform));
+                for (uint32_t i = 0; i < rec.sub_count; ++i) {
+                    const auto& sub = subs_[rec.sub_first + i];
+                    SDL_PushGPUVertexUniformData(command, 0,
+                                                 uni_bytes(sub.uniform),
+                                                 uni_size(sub.uniform));
+                    SDL_DrawGPUIndexedPrimitives(pass, sub.index_count, 1, 0,
+                                                 0, 0);
+                }
+                break;
+            }
+            case stream::StepKind::end_pass:
+                SDL_EndGPURenderPass(pass);
+                pass = nullptr;
+                break;
+            case stream::StepKind::clear_pass: {
+                const auto info = color_info(
+                    const_cast<SDL_GPUTexture*>(
+                        static_cast<const SDL_GPUTexture*>(step.target)),
+                    true, step.color);
+                auto* p = SDL_BeginGPURenderPass(command, &info, 1, nullptr);
+                SDL_EndGPURenderPass(p);
+                ++stat_passes_;
+                break;
+            }
+            case stream::StepKind::clear_depth_pass: {
+                Texture depth;
+                depth.handle = const_cast<SDL_GPUTexture*>(
+                    static_cast<const SDL_GPUTexture*>(step.target));
+                const auto info = depth_target_info(depth, step.depth_clear);
+                auto* p = SDL_BeginGPURenderPass(command, nullptr, 0, &info);
+                SDL_EndGPURenderPass(p);
+                ++stat_passes_;
+                break;
+            }
+            case stream::StepKind::copy: {
+                auto* cp = SDL_BeginGPUCopyPass(command);
+                const SDL_GPUTextureLocation from{
+                    const_cast<SDL_GPUTexture*>(
+                        static_cast<const SDL_GPUTexture*>(step.target)),
+                    0, 0, 0, 0, 0};
+                const SDL_GPUTextureLocation to{
+                    const_cast<SDL_GPUTexture*>(
+                        static_cast<const SDL_GPUTexture*>(step.other)),
+                    0, 0, 0, 0, 0};
+                SDL_CopyGPUTextureToTexture(cp, &from, &to, step.copy_w,
+                                            step.copy_h, 1, false);
+                SDL_EndGPUCopyPass(cp);
+                break;
+            }
+            }
+        }
+        submit(command);
+        ++stat_submits_;
+        stat_draws_ += stats.draws;
+        timing_draws_ += stats.draws;
+        stream_.clear();
+        subs_.clear();
+        vb_pool_.clear();
+        uniforms_.clear();
+        uniform_words_.clear();
+        arena_.reset();
+        timing_note(t0, true);
+    }
+
     // Batching records only legacy draws: single RGBA8 target, default
     // samplers, no raster state. Anything else goes through the immediate
     // path (after a flush, so order is kept).
@@ -707,6 +1067,12 @@ public:
     }
 
     void flush_if_used(SDL_GPUTexture* handle) {
+        if (gpu_batch_mode() == 2) {
+            if (stream_.references(handle)) {
+                flush();
+            }
+            return;
+        }
         if (recs_.empty() || handle == nullptr) {
             return;
         }
@@ -1046,6 +1412,13 @@ private:
                              timing_flush_ms_ / timing_calls_,
                              timing_record_ms_ - timing_last_record_,
                              timing_flush_ms_ - timing_last_flush_);
+                if (gpu_batch_mode() == 2) {
+                    std::fprintf(stderr,
+                                 "GPU-STREAM draws=%llu passes=%llu submits=%llu\n",
+                                 static_cast<unsigned long long>(stat_draws_),
+                                 static_cast<unsigned long long>(stat_passes_),
+                                 static_cast<unsigned long long>(stat_submits_));
+                }
                 timing_last_record_ = timing_record_ms_;
                 timing_last_flush_ = timing_flush_ms_;
             }
@@ -1111,6 +1484,12 @@ private:
     uint32_t uni_size(uint32_t slot) const { return uniforms_[slot].bytes; }
 
     void maybe_full() {
+        if (gpu_batch_mode() == 2) {
+            if (batch_full(arena_.used(), stream_.size())) {
+                flush();
+            }
+            return;
+        }
         if (batch_full(arena_.used(), recs_.size())) {
             flush();
         }
@@ -1141,6 +1520,8 @@ private:
 
     // batch state (render thread only)
     std::vector<Rec> recs_;
+    stream::Stream stream_;
+    uint64_t stat_passes_{}, stat_submits_{}, stat_draws_{};
     std::vector<Sub> subs_;
     std::vector<uint32_t> vb_pool_;
     std::vector<SDL_GPUTexture*> tex_pool_;

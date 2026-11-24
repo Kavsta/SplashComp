@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/gpu_stream.h"
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -17,14 +19,17 @@ namespace nwii::runtime {
 // record list; one flush uploads the arena once, runs one render pass per run
 // of draws with the same colour target and submits one command buffer.
 
-// NWIIU_GPU_BATCH=1 enables batching; default off.
-inline bool gpu_batch_enabled() {
-    static const bool enabled = [] {
+// NWIIU_GPU_BATCH: 0/unset = immediate, 1 = legacy-only batching (pmsubmit),
+// 2 = full recorded stream with pass coalescing (gpu_stream.h).
+inline int gpu_batch_mode() {
+    static const int mode = [] {
         const char* v = std::getenv("NWIIU_GPU_BATCH");
-        return v != nullptr && v[0] != '\0' && v[0] != '0';
+        return stream::parse_batch_mode(v);
     }();
-    return enabled;
+    return mode;
 }
+
+inline bool gpu_batch_enabled() { return gpu_batch_mode() != 0; }
 
 // NWIIU_GPU_TIMING=1 prints host-side submission cost per 500 draws.
 inline bool gpu_timing_enabled() {
