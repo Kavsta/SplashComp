@@ -1906,6 +1906,16 @@ private:
     }
 
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
+        // pmvisual NWIIU_SKIP_MASKED=1: a draw whose CB_TARGET_MASK is 0 writes
+        // no colour (the game's depth-only pre-pass). Without RASTER_STATE there
+        // is no depth attachment and no colour write mask, so such a draw would
+        // paint its (depth, 0, 0, 1) output into the scene colour target (the red
+        // cast of the harbour / title-loop floor). Nothing to draw.
+        static const bool skip_masked =
+            NWII_CACHED_GETENV("NWIIU_SKIP_MASKED") != nullptr;
+        if (skip_masked && !raster_on_ && state.cb_target_mask == 0) {
+            return true;
+        }
         const auto fallback = [&](std::string_view reason,
                                   uint32_t input_buffer = UINT32_MAX) {
             if (flightrec::on()) {
