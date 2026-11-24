@@ -4,6 +4,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
+#include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
@@ -1252,7 +1253,51 @@ private:
         return pixels;
     }
 
-    WwhdGpu::Texture gpu_sampled_texture(uint32_t descriptor) {
+    // Samples a live GPU render target without leaving the GPU
+    // (NWIIU_RT_DIRECT_SAMPLE=1): the target itself is bound, or a GPU copy
+    // of it when it is also the colour output of this draw. Returns a null
+    // texture when the legacy CPU snapshot must be used.
+    WwhdGpu::Texture gpu_direct_target_sample(
+        const TargetKey& sampled_key, const TargetKey& live_key,
+        WwhdGpu::Texture live, const TargetKey* output_key,
+        const Surface& value) {
+        switch (rt_sample_path(rt_direct_sample_, live_key, output_key)) {
+        case RtSamplePath::cpu_snapshot:
+            flightrec::rec_verbose(flightrec::EvTexture, value.image,
+                                   uint64_t{live.width} << 32 | live.height,
+                                   value.format, 5);
+            return {};
+        case RtSamplePath::bind_target:
+            flightrec::rec_verbose(flightrec::EvTexture, value.image,
+                                   uint64_t{live.width} << 32 | live.height,
+                                   value.format, 3);
+            return live;
+        case RtSamplePath::gpu_snapshot: break;
+        }
+        flightrec::rec_verbose(flightrec::EvTexture, value.image,
+                               uint64_t{live.width} << 32 | live.height,
+                               value.format, 4);
+        auto snapshot = gpu_sample_copies_.find(sampled_key);
+        if (snapshot != gpu_sample_copies_.end() &&
+            (snapshot->second.width != live.width ||
+             snapshot->second.height != live.height)) {
+            gpu_->release(snapshot->second);
+            gpu_sample_copies_.erase(snapshot);
+            snapshot = gpu_sample_copies_.end();
+        }
+        if (snapshot == gpu_sample_copies_.end()) {
+            snapshot = gpu_sample_copies_
+                           .emplace(sampled_key,
+                                    gpu_->create_texture(live.width,
+                                                         live.height, {}))
+                           .first;
+        }
+        gpu_->copy(live, snapshot->second);
+        return snapshot->second;
+    }
+
+    WwhdGpu::Texture gpu_sampled_texture(
+        uint32_t descriptor, const TargetKey* output_key = nullptr) {
         if (descriptor == 0) {
             return {};
         }
@@ -1260,6 +1305,12 @@ private:
         const auto target_key_value = target_key(value);
         if (const auto target = gpu_targets_.find(target_key_value);
             target != gpu_targets_.end()) {
+            if (const auto direct = gpu_direct_target_sample(
+                    target_key_value, target->first, target->second,
+                    output_key, value);
+                direct.handle != nullptr) {
+                return direct;
+            }
             // ponytail: CPU snapshot avoids render-target sampling hazards;
             // replace with a GPU copy when this path is performance-critical.
             const auto pixels = gpu_->download(target->second);
@@ -1280,18 +1331,19 @@ private:
                 .first->second;
         }
         for (const auto& [candidate_key, candidate] : gpu_targets_) {
-            if (std::get<0>(candidate_key) != value.image ||
-                std::get<3>(candidate_key) != value.format ||
-                std::get<4>(candidate_key) != value.image_size ||
-                std::get<5>(candidate_key) != value.mode ||
-                std::get<6>(candidate_key) != value.swizzle ||
-                std::get<7>(candidate_key) != value.pitch) {
+            if (!rt_same_backing(candidate_key, target_key_value)) {
                 continue;
             }
             // A GX2 texture view can describe the same backing image with
             // reduced logical dimensions while preserving its full pitch and
             // allocation size. Sample the live GPU target instead of stale
             // guest memory, retaining the dimensions of the backing image.
+            if (const auto direct = gpu_direct_target_sample(
+                    target_key_value, candidate_key, candidate, output_key,
+                    value);
+                direct.handle != nullptr) {
+                return direct;
+            }
             const auto pixels = gpu_->download(candidate);
             if (auto snapshot = gpu_sample_copies_.find(target_key_value);
                 snapshot != gpu_sample_copies_.end()) {
@@ -1855,6 +1907,8 @@ private:
         for (const int index : triangles) {
             indices.push_back(static_cast<uint32_t>(index));
         }
+        const TargetKey output_key =
+            target_key(surface(state.color_buffers[0].args[0]));
         std::vector<WwhdGpu::Texture> vertex_sampled;
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
@@ -1864,7 +1918,7 @@ private:
             }
             try {
                 vertex_sampled.push_back(gpu_sampled_texture(
-                    state.vertex_texture_addresses[slot]));
+                    state.vertex_texture_addresses[slot], &output_key));
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     std::fprintf(stderr,
@@ -1884,7 +1938,7 @@ private:
             }
             try {
                 sampled.push_back(gpu_sampled_texture(
-                    state.pixel_texture_addresses[slot]));
+                    state.pixel_texture_addresses[slot], &output_key));
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     const auto value =
@@ -3456,6 +3510,10 @@ private:
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
     std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
     const AsyncCommand* current_async_{};
+    // NWIIU_RT_DIRECT_SAMPLE=1: sample live render targets on the GPU
+    // (gx2_rt_sample.h). Default off until validated on more scenes/titles.
+    bool rt_direct_sample_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_RT_DIRECT_SAMPLE"))};
     // NWIIU_TEX_REVALIDATE=0 opts out (perf A/B).
     bool texture_revalidate_{[] {
         const char* value = NWII_CACHED_GETENV("NWIIU_TEX_REVALIDATE");

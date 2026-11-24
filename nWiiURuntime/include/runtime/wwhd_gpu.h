@@ -4,6 +4,7 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -116,8 +117,25 @@ public:
             fail("SDL_CreateGPUTexture sampled");
         }
         Texture result{texture, width, height};
-        upload(result, pixels);
+        if (!pixels.empty()) {
+            upload(result, pixels);
+        }
         return result;
+    }
+
+    // GPU-to-GPU copy (same format, top-left region common to both). Used
+    // to sample a render target that is also the draw's output without a
+    // CPU round trip; the queue orders it before the following draw.
+    void copy(Texture source, Texture destination) {
+        auto* command = command_buffer();
+        auto* pass = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureLocation from{source.handle, 0, 0, 0, 0, 0};
+        const SDL_GPUTextureLocation to{destination.handle, 0, 0, 0, 0, 0};
+        SDL_CopyGPUTextureToTexture(
+            pass, &from, &to, std::min(source.width, destination.width),
+            std::min(source.height, destination.height), 1, false);
+        SDL_EndGPUCopyPass(pass);
+        submit(command);
     }
 
     void upload(Texture texture, std::span<const uint8_t> pixels) {
