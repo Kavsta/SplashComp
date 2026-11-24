@@ -144,6 +144,7 @@ struct Gx2State {
     Gx2ScalarState<8> stencil_mask_reg;
     Gx2ScalarState<8> stream_out_buffer;
     Gx2ScalarState<8> stream_out_context;
+    Gx2ScalarState<8> stream_out_save;
     Gx2ScalarState<5> last_color_clear;
     uint64_t color_clear_count{};
     Gx2ScalarState<4> last_depth_stencil_clear;

@@ -1401,6 +1401,54 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                         cpu.pc);
         return success(client);
     });
+    // FSMakeDir (Cemu coreinit_FS.cpp FSMakeDirAsync/FSMakeDir creates a
+    // directory in the volume). Only the writable save namespace can be
+    // written; /vol/content is read-only (permission error), like the console.
+    bind("coreinit", "FSMakeDir", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto path = guest_string(cpu.gpr[5], kPathLimit, cpu.pc);
+        if (!path) {
+            return finish(client, kErrorInvalidPath, mask);
+        }
+        constexpr std::string_view save_prefix = "/vol/save";
+        if (path->compare(0, save_prefix.size(), save_prefix) != 0 ||
+            (path->size() > save_prefix.size() &&
+             (*path)[save_prefix.size()] != '/')) {
+            return finish(client, kErrorPermission, mask);
+        }
+        std::string relative = path->substr(save_prefix.size());
+        while (!relative.empty() && relative.front() == '/') {
+            relative.erase(relative.begin());
+        }
+        int32_t detail{};
+        const auto resolved = resolve_save(0, relative, true, detail);
+        if (!resolved) {
+            return finish(client, detail, mask);
+        }
+        std::error_code error;
+        if (std::filesystem::exists(resolved->path, error)) {
+            return finish(client, kErrorExists, mask);
+        }
+        std::filesystem::create_directories(resolved->path, error);
+        if (error) {
+            return finish(client, error_from_code(error), mask);
+        }
+        return success(client);
+    });
+    // FSUnmount has no Cemu implementation; the volume is always
+    // mounted in this runtime, so a valid command succeeds.
+    bind("coreinit", "FSUnmount", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[5];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        return success(client);
+    });
     bind("coreinit", "FSOpenDir", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[7];

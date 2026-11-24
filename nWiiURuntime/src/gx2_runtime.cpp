@@ -1870,6 +1870,19 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
                 {true, integer_arguments<8>(cpu, memory_)};
             return HleAction::return_to_lr;
         });
+    // Cemu GX2_Streamout.cpp GX2SaveStreamOutContext emits a
+    // STRMOUT_BUFFER_UPDATE packet that stores the write offset into the
+    // buffer's context; stream-out is state-only in this renderer (nothing
+    // writes through it), so the call is recorded like GX2SetStreamOutContext.
+    runtime.register_handler(
+        "gx2", "GX2SaveStreamOutContext",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] < 4) {  // GX2_MAX_STREAMOUT_BUFFERS
+                state_.stream_out_save =
+                    {true, integer_arguments<8>(cpu, memory_)};
+            }
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2SetDRCGamma",
         [this](CPUContext& cpu, GuestMemory&) {

@@ -854,6 +854,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
           "Initialize__Q3_2nn4boss17PlayReportSettingFPvUi",
           "Set__Q3_2nn4boss17PlayReportSettingFPCcUi",
           "Initialize__Q3_2nn4boss4TaskFPCcUi",
+          "Initialize__Q3_2nn4boss4TaskFPCc",
           "Register__Q3_2nn4boss4TaskFRQ3_2nn4boss11TaskSetting",
           "Set__Q3_2nn4boss17PlayReportSettingFUiT1",
           "StartScheduling__Q3_2nn4boss4TaskFb",
@@ -863,6 +864,46 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             [](CPUContext& cpu, GuestMemory&) {
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
+            });
+    }
+    // SpotPass tasks never exist (offline; WWHD fails nn_boss init), so
+    // every task query reports zero / no result and clears its out-parameter.
+    for (const char* symbol :
+         {"GetContentLength__Q3_2nn4boss4TaskCFPUi",
+          "GetHttpStatusCode__Q3_2nn4boss4TaskCFPUi",
+          "GetProcessedLength__Q3_2nn4boss4TaskCFPUi",
+          "GetResult__Q3_2nn4boss4TaskCFPUi",
+          "GetTurnState__Q3_2nn4boss4TaskCFPUi"}) {
+        register_handler(
+            "nn_boss", symbol,
+            [](CPUContext& cpu, GuestMemory& memory) {
+                if (cpu.gpr[4] != 0) {
+                    memory.write32(cpu.gpr[4], 0, cpu.pc);
+                }
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            });
+    }
+    // Browser launch is unavailable on this runtime.
+    register_handler(
+        "sysapp", "SYSSwitchToBrowserForViewer",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // STOP list: lzma920 is a game-supplied library with no Cemu or WWHD
+    // stub; these need a real LZMA decoder (or loading the RPL).
+    for (const char* symbol :
+         {"Lzma2Dec_AllocateProbs", "Lzma2Dec_DecodeToDic", "Lzma2Dec_Init",
+          "LzmaDec_AllocateProbs", "LzmaDec_DecodeToDic", "LzmaDec_FreeProbs",
+          "LzmaDec_Init"}) {
+        register_handler(
+            "lzma920", symbol,
+            [name = std::string(symbol)](CPUContext& cpu,
+                                         GuestMemory&) -> HleAction {
+                throw GuestFault("STOP unsupported HLE lzma920::" + name +
+                                     " (needs an LZMA decoder)",
+                                 cpu.lr, 4, cpu.pc, MemoryAccess::read);
             });
     }
     register_handler(
@@ -1142,8 +1183,12 @@ void CafeRuntime::register_imports(Executor& executor) const {
 
     for (const auto& [address, target] : image_.imports) {
         // _iob is data, initialized by CafeCoreinit at its import address.
-        if (target.module == "coreinit" && target.symbol == "_iob") {
-            continue;
+        if (target.module == "coreinit" &&
+            (target.symbol == "_iob" || target.symbol == "environ" ||
+             target.symbol == "__gh_FOPEN_MAX" ||
+             target.symbol == "__cpp_exception_init_ptr" ||
+             target.symbol == "__cpp_exception_cleanup_ptr")) {
+            continue;  // data, initialized by CafeCoreinit
         }
         const auto module = handlers_.find(target.module);
 

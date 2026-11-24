@@ -93,6 +93,21 @@ CafeCoreinit::CafeCoreinit(
     abi::write_u32(memory_, abi::kOsSystemInfo, 0x14, 2 * 1024 * 1024, 0);
     abi::write_u32(memory_, abi::kOsSystemInfo, 0x18, 512 * 1024, 0);
     abi::write_u32(memory_, abi::kOsSystemInfo, 0x1C, 5, 0);
+    // coreinit data imports other than _iob (Cemu coreinit_GHS.cpp
+    // PrepareGHSRuntime, coreinit.cpp): environ = NULL, __gh_FOPEN_MAX = 100
+    // (u16, big endian), C++ exception hook pointers = NULL.
+    for (const auto& [address, import] : image_.imports) {
+        if (import.module != "coreinit") {
+            continue;
+        }
+        if (import.symbol == "environ" ||
+            import.symbol == "__cpp_exception_init_ptr" ||
+            import.symbol == "__cpp_exception_cleanup_ptr") {
+            memory_.patch32(address, 0);
+        } else if (import.symbol == "__gh_FOPEN_MAX") {
+            memory_.patch32(address, abi::kGhsIobCount << 16);
+        }
+    }
     for (const auto& [address, import] : image_.imports) {
         if (import.module == "coreinit" && import.symbol == "_iob") {
           try {
@@ -3662,6 +3677,115 @@ runtime.register_handler(
             memory.write32(abi::kGhsErrno, cpu.gpr[3], cpu.pc);
             return HleAction::return_to_lr;
         });
+    // Cemu __ghs_flock_create assigns a free lock index into the flock.
+    // All GHS file locks share one mutex here, so the index is the flock's own
+    // slot in the flock array (valid and unique).
+    runtime.register_handler(
+        "coreinit", "__ghs_flock_create",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t flock = cpu.gpr[3];
+            const uint32_t last = abi::kGhsFlocks +
+                                  (abi::kGhsIobCount - 1) * sizeof(uint32_t);
+            if (flock < abi::kGhsFlocks || flock > last ||
+                (flock - abi::kGhsFlocks) % sizeof(uint32_t) != 0) {
+                fault("invalid GHS flock", flock, 4, cpu.pc);
+            }
+            memory_.write32(flock, (flock - abi::kGhsFlocks) / sizeof(uint32_t),
+                            cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    // empty in WWHD (threads.cpp) and Cemu has no thread-exit blocking.
+    for (const char* symbol :
+         {"OSBlockThreadsOnExit", "OSSavesDone_ReadyToRelease"}) {
+        runtime.register_handler(
+            "coreinit", symbol, [](CPUContext&, GuestMemory&) {
+                return HleAction::return_to_lr;
+            });
+    }
+    // Cemu coreinit_DynLoad.cpp OSDynLoad_GetNumberOfRPLs returns the
+    // loaded module count; this runtime loads exactly the main RPX.
+    runtime.register_handler(
+        "coreinit", "OSDynLoad_GetNumberOfRPLs",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    // WWHD hle/coreinit_misc.cpp OSPanic / Cemu coreinit.cpp OSPanic:
+    // report file:line and message, then stop.
+    runtime.register_handler(
+        "coreinit", "OSPanic",
+        [this](CPUContext& cpu, GuestMemory&) -> HleAction {
+            const auto text = [this, &cpu](uint32_t address) {
+                std::string value;
+                for (uint32_t i = 0; address != 0 && i < 256; ++i) {
+                    const auto byte = memory_.read8(address + i, cpu.pc);
+                    if (byte == 0) {
+                        break;
+                    }
+                    value.push_back(static_cast<char>(byte));
+                }
+                return value;
+            };
+            const std::string message =
+                "OSPanic " + text(cpu.gpr[3]) + ":" +
+                std::to_string(static_cast<int32_t>(cpu.gpr[4])) + " " +
+                text(cpu.gpr[5]);
+            std::fprintf(stderr, "%s\n", message.c_str());
+            throw GuestFault("STOP " + message, cpu.lr, 4, cpu.pc,
+                             MemoryAccess::read);
+        });
+    // one-shot OSSetAlarm (Cemu coreinit_Alarm.cpp OSSetAlarm): stored
+    // like OSSetPeriodicAlarm above (no timer dispatch in this runtime).
+    runtime.register_handler(
+        "coreinit", "OSSetAlarm",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t alarm = cpu.gpr[3];
+            validate_range(alarm, abi::kOsAlarmSize, cpu.pc,
+                           MemoryAccess::read);
+            validate_range(alarm, abi::kOsAlarmSize, cpu.pc,
+                           MemoryAccess::write);
+            if (abi::read_u32(memory_, alarm, abi::kAlarmTagOffset,
+                              cpu.pc) != abi::kOsAlarmTag) {
+                fault("invalid alarm", alarm, abi::kOsAlarmSize, cpu.pc,
+                      MemoryAccess::read);
+            }
+            const uint64_t delay = static_cast<uint64_t>(cpu.gpr[5]) << 32 |
+                                   cpu.gpr[6];
+            const uint64_t now = machine_ == nullptr
+                                     ? ticks_
+                                     : machine_->current_time_ticks();
+            abi::write_u32(memory_, alarm, abi::kAlarmCallbackOffset,
+                           cpu.gpr[7], cpu.pc);
+            abi::write_u64(memory_, alarm, abi::kAlarmNextFireOffset,
+                           now + delay, cpu.pc);
+            abi::write_u64(memory_, alarm, abi::kAlarmPeriodOffset, 0,
+                           cpu.pc);
+            abi::write_u32(memory_, alarm, abi::kAlarmStateOffset, 1, cpu.pc);
+            abi::write_u32(memory_, alarm, abi::kAlarmContextOffset, 0,
+                           cpu.pc);
+            cpu.gpr[3] = 1;
+            return HleAction::return_to_lr;
+        });
+    // STOP list: no Cemu/WWHD implementation or needs guest-context /
+    // guest-callback machinery this runtime does not have.
+    for (const auto& [symbol, why] :
+         {std::pair<const char*, const char*>{
+              "MEMVisitAllocatedForExpHeap",
+              "needs a guest visitor callback loop over the used-block chain"},
+          {"OSSaveContext", "setjmp-like CPU context capture"},
+          {"OSLoadContext", "CPU context restore"},
+          {"OSSwitchStack", "stack switch with a guest call"},
+          {"OSDynLoad_GetLoaderHeapStatistics",
+           "no reference implementation"}}) {
+        runtime.register_handler(
+            "coreinit", symbol,
+            [symbol = std::string(symbol), why = std::string(why)](
+                CPUContext& cpu, GuestMemory&) -> HleAction {
+                throw GuestFault("STOP unsupported HLE coreinit::" + symbol +
+                                     " (" + why + ")",
+                                 cpu.lr, 4, cpu.pc, MemoryAccess::read);
+            });
+    }
     runtime.register_handler(
         "coreinit", "__ghs_flock_destroy",
         [this](CPUContext& cpu, GuestMemory&) {
