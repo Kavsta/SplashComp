@@ -117,7 +117,7 @@ void test_serialization_roundtrip() {
     LatteTranslation y;
     test::require(!deserialize_translation(extra, y), "trailing byte rejected");
     auto bad = bytes;
-    bad[8] ^= 0xFF;  // first SPIR-V word is at offset 4+4
+    bad[4] ^= 0xFF;  // first SPIR-V word follows the u32 length
     LatteTranslation z;
     test::require(!deserialize_translation(bad, z), "non-SPIR-V rejected");
     // a hostile count must not allocate
