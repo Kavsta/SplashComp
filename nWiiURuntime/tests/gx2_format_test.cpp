@@ -1,0 +1,130 @@
+#include "runtime/gx2_format.h"
+#include "runtime/gx2_sampler.h"
+#include "test_support.h"
+
+namespace {
+using namespace nwii::runtime;
+
+void test_format_table() {
+    const auto check = [](uint32_t gx2, HostFormat host, uint8_t bytes,
+                          const char* what) {
+        const auto info = gx2_color_format_info(gx2);
+        test::require(info.has_value() && info->host == host &&
+                          info->bytes_per_texel == bytes && info->exact,
+                      what);
+    };
+    check(0x1A, HostFormat::rgba8, 4, "0x1A rgba8");
+    check(0x41A, HostFormat::rgba8_srgb, 4, "0x41A srgb");
+    check(0x816, HostFormat::r11g11b10f, 4, "0x816 r11g11b10f");
+    check(0x80E, HostFormat::r32f, 4, "0x80E r32f");
+    check(0x820, HostFormat::rgba16f, 8, "0x820 rgba16f");
+    check(0x81F, HostFormat::rgba16f, 8, "0x81F rgba16f");
+    check(0x01, HostFormat::r8, 1, "0x01 r8");
+    check(0x07, HostFormat::rg8, 2, "0x07 rg8");
+    check(0x19, HostFormat::rgb10a2, 4, "0x19 rgb10a2");
+    check(0x31, HostFormat::bc1, 8, "bc1");
+    check(0x433, HostFormat::bc3_srgb, 16, "bc3 srgb");
+    check(0x35, HostFormat::bc5, 16, "bc5");
+    test::require(gx2_color_format_info(0x31)->block_compressed, "bc is block");
+    test::require(!gx2_color_format_info(0x11).has_value(), "D24S8 not colour");
+    const auto unknown = gx2_color_format_info(0x2A);
+    test::require(unknown && !unknown->exact &&
+                      unknown->host == HostFormat::rgba8,
+                  "unknown falls back to rgba8");
+}
+
+void test_pack_is_zero_for_legacy() {
+    const HostFormat one[] = {HostFormat::rgba8};
+    test::require(host_format_pack(one, 1) == 0, "single rgba8 key unchanged");
+    const HostFormat two[] = {HostFormat::rgba8, HostFormat::r32f};
+    test::require(host_format_pack(two, 2) != 0, "mrt changes the key");
+    const HostFormat other[] = {HostFormat::rgba16f};
+    test::require(host_format_pack(other, 1) != 0, "format changes the key");
+}
+
+void test_texel_conversion() {
+    uint8_t out[4];
+    const uint8_t half_one[8] = {0x00, 0x3C, 0x00, 0x38, 0x00, 0x00, 0x00, 0x3C};
+    texel_to_rgba8(HostFormat::rgba16f, half_one, out);  // 1.0 0.5 0 1
+    test::require(out[0] == 255 && out[1] == 128 && out[2] == 0 && out[3] == 255,
+                  "rgba16f -> rgba8 clamps and scales");
+    const float f[1] = {2.0f};
+    texel_to_rgba8(HostFormat::r32f, reinterpret_cast<const uint8_t*>(f), out);
+    test::require(out[0] == 255, "r32f above 1 clamps");
+    // r11g11b10: r = 1.0 (exp 15, man 0 -> 0x3C0), g = 0.5 (0x380), b = 0
+    const uint32_t word = 0x3C0u | (0x380u << 11);
+    texel_to_rgba8(HostFormat::r11g11b10f,
+                   reinterpret_cast<const uint8_t*>(&word), out);
+    test::require(out[0] == 255 && out[1] == 128 && out[2] == 0,
+                  "r11g11b10f decode");
+    const uint32_t ten = 0x3FFu | (3u << 30);
+    texel_to_rgba8(HostFormat::rgb10a2, reinterpret_cast<const uint8_t*>(&ten),
+                   out);
+    test::require(out[0] == 255 && out[1] == 0 && out[3] == 255, "rgb10a2");
+    test::require(texels_to_rgba8(HostFormat::r8, 1,
+                                  reinterpret_cast<const uint8_t*>("ab"), 2)
+                          .size() == 8,
+                  "bulk size");
+}
+
+void test_sampler_decode() {
+    // clampX=2(clamp last) clampY=1(mirror) clampZ=0, mag=1 min=0, mip=2,
+    // aniso=3, border=1, compare=3
+    const uint32_t w0 = 2u | 1u << 3 | 1u << 9 | 0u << 12 | 2u << 17 |
+                        3u << 19 | 1u << 22 | 3u << 26;
+    // min_lod 1.0 (16), max_lod 8.0 (128), bias -0.5 (-8 -> 0xFF8)
+    const uint32_t w1 = 16u | 128u << 10 | 0xFF8u << 20;
+    const auto d = decode_gx2_sampler(w0, w1, 0);
+    test::require(d.clamp_x == SamplerClamp::clamp_last &&
+                      d.clamp_y == SamplerClamp::mirror &&
+                      d.clamp_z == SamplerClamp::wrap,
+                  "clamp modes");
+    test::require(d.mag_linear && !d.min_linear, "filters");
+    test::require(d.mip_filter == 2 && d.max_aniso == 3 && d.border_type == 1 &&
+                      d.depth_compare == 3,
+                  "mip/aniso/border/compare");
+    test::require(d.min_lod == 1.0f && d.max_lod == 8.0f && d.lod_bias == -0.5f,
+                  "lod fields");
+    test::require(sampler_address(d.clamp_x) == SamplerAddress::clamp_to_edge &&
+                      sampler_address(d.clamp_y) == SamplerAddress::mirrored_repeat &&
+                      sampler_address(SamplerClamp::wrap) == SamplerAddress::repeat &&
+                      sampler_address(SamplerClamp::clamp_border) ==
+                          SamplerAddress::clamp_to_edge,
+                  "address modes");
+}
+
+void test_lod_clamp_and_key() {
+    auto d = decode_gx2_sampler(2u << 17, 0 | 160u << 10, 0);
+    auto single = d;
+    clamp_lod_to_levels(single, 1);
+    test::require(single.mip_filter == 0 && single.max_lod == 0.0f,
+                  "one level disables mips");
+    auto many = d;
+    clamp_lod_to_levels(many, 4);
+    test::require(many.max_lod == 3.0f && many.mip_filter == 2, "levels cap lod");
+    test::require(sampler_key(single) != sampler_key(many), "keys differ");
+    test::require(sampler_key(many) == sampler_key(many), "key stable");
+}
+
+void test_mip_layout() {
+    test::require(full_mip_count(1280, 720) == 11, "1280x720 chain");
+    test::require(full_mip_count(1, 1) == 1, "1x1");
+    test::require(mip_dim(5, 1) == 2 && mip_dim(5, 4) == 1, "mip dims");
+    test::require(clamp_mip_count(64, 64, 99) == 7, "clamped to chain");
+    test::require(clamp_mip_count(64, 64, 0) == 1, "at least one");
+    // 8x8 rgba8: 256 + 64 + 16 + 4
+    test::require(mip_chain_bytes(8, 8, 4, 4, false) == 340, "rgba8 bytes");
+    // 8x8 bc1: 4 + 1 + 1 + 1 blocks of 8 bytes
+    test::require(mip_chain_bytes(8, 8, 4, 8, true) == 56, "bc1 bytes");
+}
+} // namespace
+
+int main() {
+    test_format_table();
+    test_pack_is_zero_for_legacy();
+    test_texel_conversion();
+    test_sampler_decode();
+    test_lod_clamp_and_key();
+    test_mip_layout();
+    return 0;
+}

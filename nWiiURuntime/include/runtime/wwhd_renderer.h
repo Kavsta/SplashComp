@@ -5,7 +5,9 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
+#include "runtime/gx2_format.h"
 #include "runtime/gx2_rt_sample.h"
+#include "runtime/gx2_sampler.h"
 #include "runtime/gx2_surface_cache.h"
 #include "runtime/gx2_surface_copy.h"
 #include "runtime/gx2_surface_readback.h"
@@ -1202,6 +1204,42 @@ private:
         return rects;
     }
 
+    // NWIIU_RT_FORMATS=1: host format of a colour surface (RGBA8 when off,
+    // for depth / block formats, and for formats we do not model).
+    HostFormat host_format_of(const Surface& value) {
+        if (!rt_formats_on_) {
+            return HostFormat::rgba8;
+        }
+        const auto info = gx2_color_format_info(value.format);
+        if (!info || info->block_compressed) {
+            return HostFormat::rgba8;
+        }
+        if (!info->exact) {
+            static std::set<uint32_t> logged;
+            if (logged.insert(value.format).second) {
+                std::fprintf(stderr,
+                             "RT-FORMAT unknown GX2 format %X: RGBA8 fallback\n",
+                             value.format);
+            }
+        }
+        return info->host;
+    }
+
+    // MRT colour targets 1..7 (NWIIU_RT_FORMATS=1): created empty, rendered
+    // by the GPU path only.
+    WwhdGpu::Texture& gpu_target_unseeded(uint32_t descriptor) {
+        const auto value = surface(descriptor);
+        const auto key = target_key(value);
+        if (const auto found = gpu_targets_.find(key);
+            found != gpu_targets_.end()) {
+            return found->second;
+        }
+        return gpu_targets_
+            .emplace(key, gpu_->create_target(value.width, value.height, {},
+                                              host_format_of(value)))
+            .first->second;
+    }
+
     WwhdGpu::Texture& gpu_target(uint32_t descriptor,
                                  SDL_Texture* software_target) {
         const auto value = surface(descriptor);
@@ -1239,7 +1277,8 @@ private:
         }
         SDL_DestroySurface(rgba);
         return gpu_targets_
-            .emplace(key, gpu_->create_target(value.width, value.height, pixels))
+            .emplace(key, gpu_->create_target(value.width, value.height, pixels,
+                                              host_format_of(value)))
             .first->second;
     }
 
@@ -1352,7 +1391,8 @@ private:
         auto snapshot = gpu_sample_copies_.find(sampled_key);
         if (snapshot != gpu_sample_copies_.end() &&
             (snapshot->second.width != live.width ||
-             snapshot->second.height != live.height)) {
+             snapshot->second.height != live.height ||
+             snapshot->second.format != live.format)) {
             gpu_->release(snapshot->second);
             gpu_sample_copies_.erase(snapshot);
             snapshot = gpu_sample_copies_.end();
@@ -1361,7 +1401,8 @@ private:
             snapshot = gpu_sample_copies_
                            .emplace(sampled_key,
                                     gpu_->create_texture(live.width,
-                                                         live.height, {}))
+                                                         live.height, {},
+                                                         live.format))
                            .first;
         }
         gpu_->copy(live, snapshot->second);
@@ -2311,6 +2352,37 @@ private:
             gpu_->clear(output, clear->second);
             pending_clears_.erase(clear);
         }
+        // pmfmt: extra colour targets (MRT) and per-slot GX2 samplers.
+        std::vector<WwhdGpu::Texture> mrt_targets;
+        if (rt_formats_on_) {
+            for (size_t i = 1; i < state.color_buffers.size(); ++i) {
+                const auto& buffer = state.color_buffers[i];
+                if (!buffer.valid || buffer.args[0] == 0) {
+                    continue;
+                }
+                mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
+                surface_cache_.on_gpu_write(
+                    target_key(surface(buffer.args[0])), swap_count_,
+                    kRoleColor);
+            }
+        }
+        std::vector<SDL_GPUSampler*> ps_samplers;
+        if (sampler_state_on_) {
+            for (const uint32_t slot : translated.ps_sampler_slots) {
+                SDL_GPUSampler* sampler = nullptr;
+                if (slot < state.pixel_sampler_addresses.size() &&
+                    state.pixel_sampler_addresses[slot] != 0) {
+                    const uint32_t at = state.pixel_sampler_addresses[slot];
+                    auto desc = decode_gx2_sampler(mem_.read32(at, 0),
+                                                   mem_.read32(at + 4, 0),
+                                                   mem_.read32(at + 8, 0));
+                    clamp_lod_to_levels(desc, 1);  // only level 0 is uploaded
+                    sampler = gpu_->sampler_for(desc);
+                }
+                ps_samplers.push_back(sampler);
+            }
+        }
+        const WwhdGpu::DrawExtras extras{mrt_targets, ps_samplers};
         if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr &&
             state.draw_count >= 15 && state.draw_count <= 17) {
             std::fprintf(stderr, "GPU-BIND draw#%llu output=%p",
@@ -2481,10 +2553,11 @@ private:
             }
             gpu_->draw_rects(pipeline_key, translated, output, streams, *rects,
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
-                             sampled);
+                             sampled, extras);
         } else {
             gpu_->draw(pipeline_key, translated, output, streams, indices,
-                       vertex_uniforms, pixel_uniforms, vertex_sampled, sampled);
+                       vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
+                       extras);
         }
         if ((NWII_CACHED_GETENV("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
              NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) &&
@@ -2584,7 +2657,8 @@ private:
                 gpu_targets_
                     .emplace(destination_key,
                              gpu_->create_target(destination.width,
-                                                 destination.height))
+                                                 destination.height, {},
+                                                 host_format_of(destination)))
                     .first;
         }
         // The copy overwrites everything a deferred clear would have cleared.
@@ -3887,6 +3961,12 @@ private:
         };
         capture_textures(state.vertex_texture_addresses);
         capture_textures(state.pixel_texture_addresses);
+        for (const uint32_t sampler : state.pixel_sampler_addresses) {
+            if (sampler != 0) {
+                snap.add(sampler, 0x0C);  // GX2 sampler words (pmfmt)
+            }
+        }
+
     }
 
     void async_record(Gx2Event event, const Gx2State& state) {
@@ -4135,6 +4215,12 @@ private:
     // NWIIU_SURFACE_CACHE=1 (default off): surface state machine
     // (gx2_surface_cache.h) decides which GPU surface backs a sample.
     SurfaceCache surface_cache_;
+    // NWIIU_RT_FORMATS=1 (default off): real colour-target formats + MRT.
+    // NWIIU_SAMPLER_STATE=1 (default off): GX2 sampler words per slot.
+    bool rt_formats_on_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_RT_FORMATS"))};
+    bool sampler_state_on_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_SAMPLER_STATE"))};
     // NWIIU_GPU_COPY=1: GX2CopySurface / clears of GPU-resident surfaces stay
     // on the GPU (gx2_surface_copy.h). Needs the surface cache bookkeeping,
     // which is always maintained.
