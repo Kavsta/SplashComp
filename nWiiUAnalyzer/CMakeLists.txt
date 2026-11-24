@@ -24,6 +24,8 @@ function(add_nwiiu_test name source)
 endfunction()
 
 add_nwiiu_test(game_config_test tests/game_config_test.cpp)
+target_compile_definitions(game_config_test PRIVATE
+    NWIIU_CONFIGS_DIR="${PROJECT_SOURCE_DIR}/configs")
 add_nwiiu_test(hash_test tests/hash_test.cpp)
 add_nwiiu_test(rpx_test tests/rpx_test.cpp)
 add_nwiiu_test(analysis_test tests/analysis_test.cpp)
