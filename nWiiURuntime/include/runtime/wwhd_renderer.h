@@ -2014,9 +2014,9 @@ private:
             range_mode = !index_range.empty &&
                          index_range.max_index - index_range.min_index <
                              drawprep::max_range_vertices;
-            if (range_mode) {
-                prep_stats_tick(state);
-            }
+        }
+        if (range_mode || vtx_cache_on_) {
+            prep_stats_tick(state);
         }
         if (!range_mode) {
             legacy_source_indices = draw_indices(state.last_draw);
@@ -2083,13 +2083,17 @@ private:
                                           : source.size / source.stride;
             WwhdGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
-            if (range_mode) {
-                const uint32_t range_count = max_index - range_first + 1;
+            if (range_mode || vtx_cache_on_) {
+                // VTX_CACHE alone: whole bound buffer through the fast kernels
+                // (legacy extent), cached by raw-byte signature.
+                const uint32_t range_count =
+                    range_mode ? max_index - range_first + 1 : vertices;
                 const drawprep::InputFmt fmt{input.data_format, input.offset,
                                              input.endian, input.num_format,
                                              input.is_signed};
                 const uint32_t available =
                     source.stride == 0 ? 0u : source.size / source.stride;
+                const uint32_t stream_first = range_mode ? range_first : 0u;
                 prep_verts_legacy_ += vertices;
                 prep_verts_decoded_ += range_count;
                 const auto decode_into = [&](std::vector<uint8_t>& out) {
@@ -2097,7 +2101,7 @@ private:
                                0);
                     drawprep::decode_vertices(mem_, fmt, source.address,
                                               source.stride, available,
-                                              range_first, range_count,
+                                              stream_first, range_count,
                                               out.data());
                 };
                 if (vtx_cache_on_) {
@@ -2110,7 +2114,7 @@ private:
                     const drawprep::StreamKey key{
                         source.address, source.stride, input.offset,
                         input.data_format, input.endian, input.num_format,
-                        input.is_signed ? 1u : 0u, range_first, range_count,
+                        input.is_signed ? 1u : 0u, stream_first, range_count,
                         available};
                     const auto signature = [&] {
                         return drawprep::raw_stream_signature(mem_, key);
@@ -4519,7 +4523,7 @@ private:
     }
     bool shader_memo_on_{prep_gate("NWIIU_SHADER_MEMO")};
     bool vtx_range_on_{prep_gate("NWIIU_VTX_RANGE")};
-    bool vtx_cache_on_{vtx_range_on_ && prep_gate("NWIIU_VTX_CACHE")};
+    bool vtx_cache_on_{prep_gate("NWIIU_VTX_CACHE")};
     drawprep::ShaderMemo shader_memo_;
     uint64_t shader_memo_seen_invalidates_{};
     drawprep::StreamCache stream_cache_;
