@@ -1627,7 +1627,10 @@ private:
             }
             // 15 = 16_16 and 31 = 16_16_16_16 (integer, norm/scaled per
             // num_format; Color Splash UI quads), expanded to float4 below.
-            const bool narrow = input.data_format == 25 ||
+            // 1 = 8 (single unorm/uint/scaled byte, read by the narrow path
+            // as a one-component attribute).
+            const bool narrow = input.data_format == 1 ||
+                                input.data_format == 25 ||
                                 input.data_format == 32 ||
                                 input.data_format == 16 ||
                                 input.data_format == 26 ||
@@ -1635,10 +1638,21 @@ private:
                                 input.data_format == 15 ||
                                 input.data_format == 31;
             const uint32_t narrow_n =
-                (input.data_format == 16 || input.data_format == 7 ||
-                 input.data_format == 15)
+                input.data_format == 1
+                    ? 1u
+                : (input.data_format == 16 || input.data_format == 7 ||
+                   input.data_format == 15)
                     ? 2u
                     : 4u;
+            if (!narrow && input.data_format != 13 && input.data_format != 14 &&
+                input.data_format != 29 && input.data_format != 30 &&
+                input.data_format != 47 && input.data_format != 48 &&
+                input.data_format != 34 && input.data_format != 35) {
+                // Not expressible on the GPU path: use the software fallback
+                // instead of aborting the whole run.
+                return fallback("unsupported-vertex-format",
+                                input.data_format);
+            }
             const auto [format, components] =
                 narrow ? std::pair{SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 4u}
                        : gpu_vertex_format(input.data_format);
