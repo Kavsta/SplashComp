@@ -496,6 +496,21 @@ void test_integer_kill_discards_fragment() {
     test::require(supported, "KILLE_INT compiles to fragment discard");
 }
 
+void test_float_kill_discards_matching_fragments() {
+    const auto vs = vertex_program();
+    auto ps = conversion_vertex_program();
+    put_word(ps, 8, cf_export(1, 0, 0));
+    put_word(ps, 20, 0x2Cu << 7);
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto result = translate_latte(LatteShaderInput{
+        no_registers, vs, no_registers, ps, fs});
+    test::require(result.fragment_glsl.find(" == ") != std::string::npos &&
+                      result.fragment_glsl.find("discard") != std::string::npos &&
+                      result.fragment_spirv.front() == 0x07230203u,
+                  "KILLE compares floating point values and discards");
+}
+
 void test_uniform_block_source_records_compact_binding() {
     const auto vs = uniform_block_vertex_program();
     const auto ps = pixel_program();
@@ -603,6 +618,7 @@ int main() {
     test_sample_lz_translates();
     test_sample_l_translates();
     test_integer_kill_discards_fragment();
+    test_float_kill_discards_matching_fragments();
     test_execute_mask_control_flow_translates();
     test_vertex_semantic_table_maps_semantic_to_gpr_plus_one();
     test_unmapped_fetch_semantics_are_ignored();

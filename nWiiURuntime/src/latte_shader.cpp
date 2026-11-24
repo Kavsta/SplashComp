@@ -623,6 +623,13 @@ private:
                 case 0x79:
                     expression = "uintBitsToFloat(uint(" + first + "))";
                     break;
+                case 0x2C:
+                    if (std::string_view(stage_) != "pixel") {
+                        throw std::runtime_error("KILLE outside pixel shader");
+                    }
+                    output << "  if (" << first << " == " << second
+                           << ") discard;\n";
+                    continue;
                 case 0x46:
                     if (std::string_view(stage_) != "pixel") {
                         throw std::runtime_error("KILLE_INT outside pixel shader");
