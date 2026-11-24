@@ -314,6 +314,22 @@ void test_dot4_ieee_translates() {
                   "DOT4_IEEE translates and compiles");
 }
 
+void test_cube_reduction_translates() {
+    auto vs = dot_vertex_program();
+    for (uint32_t channel = 0; channel < 4; ++channel) {
+        const uint32_t word = alu_dot_word1(channel, channel == 0);
+        put_word(vs, 44 + channel * 8, (word & ~(0x7FFu << 7)) | (0x52u << 7));
+    }
+    const auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto result = translate_latte(LatteShaderInput{
+        no_registers, vs, no_registers, ps, fs});
+    test::require(result.vertex_glsl.find("cubeResult1") != std::string::npos &&
+                      result.vertex_spirv.front() == 0x07230203u,
+                  "CUBE reduction compiles to SPIR-V");
+}
+
 void test_reached_alu_nop_continues_to_program_end() {
     const auto vs = nop_vertex_program();
     const auto ps = pixel_program();
@@ -647,6 +663,7 @@ int main() {
     test_reached_mov_sample_pipeline_translates_to_spirv();
     test_reached_literal_and_dot4_forms_translate();
     test_dot4_ieee_translates();
+    test_cube_reduction_translates();
     test_reached_alu_nop_continues_to_program_end();
     test_reached_title_arithmetic_and_fetch4_translate();
     test_reached_integer_alu_forms_translate();

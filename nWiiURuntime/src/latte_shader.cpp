@@ -388,7 +388,33 @@ private:
         const uint32_t group_opcode = group.empty()
                                           ? 0u
                                           : (group.front().w1 >> 7) & 0x7FFu;
-        if (group_opcode == 0x50 || group_opcode == 0x51) {
+        if (group_opcode == 0x52) {
+            if (group.size() < 4) {
+                throw std::runtime_error("Latte CUBE group must contain four lanes");
+            }
+            const auto x = source(group[1], 1, literals, kcache_, kcache_banks_, uniform_blocks_);
+            const auto y = source(group[0], 1, literals, kcache_, kcache_banks_, uniform_blocks_);
+            const auto z = source(group[0], 0, literals, kcache_, kcache_banks_, uniform_blocks_);
+            output << "  vec3 cubeDir" << group_id << " = vec3(" << x << "," << y << "," << z << ");\n"
+                   << "  vec3 cubeAbs" << group_id << " = abs(cubeDir" << group_id << ");\n"
+                   << "  vec4 cubeResult" << group_id << ";\n"
+                   << "  if (cubeAbs" << group_id << ".z >= max(cubeAbs" << group_id << ".x, cubeAbs" << group_id << ".y)) {\n"
+                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".z < 0.0 ? -cubeDir" << group_id << ".x : cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".z, intBitsToFloat(cubeDir" << group_id << ".z < 0.0 ? 5 : 4));\n"
+                   << "  } else if (cubeAbs" << group_id << ".y >= cubeAbs" << group_id << ".x) {\n"
+                   << "    cubeResult" << group_id << " = vec4(cubeDir" << group_id << ".y < 0.0 ? -cubeDir" << group_id << ".z : cubeDir" << group_id << ".z, cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".y, intBitsToFloat(cubeDir" << group_id << ".y < 0.0 ? 3 : 2));\n"
+                   << "  } else {\n"
+                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".x < 0.0 ? cubeDir" << group_id << ".z : -cubeDir" << group_id << ".z, 2.0 * cubeDir" << group_id << ".x, intBitsToFloat(cubeDir" << group_id << ".x < 0.0 ? 1 : 0));\n  }\n";
+            for (size_t i = 0; i < 4; ++i) {
+                const auto& instruction = group[i];
+                const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                if (((instruction.w1 >> 4) & 1u) != 0) {
+                    writes << "  R[" << ((instruction.w1 >> 21) & 0x7Fu) << "]."
+                           << kChannel[channel] << " = cubeResult" << group_id << "." << kChannel[i] << ";\n";
+                }
+                writes << "  PV." << kChannel[channel] << " = cubeResult" << group_id << "." << kChannel[i] << ";\n";
+            }
+            first_instruction = 4;
+        } else if (group_opcode == 0x50 || group_opcode == 0x51) {
             if (group.size() < 4) {
                 throw std::runtime_error(
                     "Latte DOT4 group must contain four lanes");
