@@ -1,6 +1,8 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
 #include "runtime/machine.h"
+#include "runtime/flightrec.h"
+#include "runtime/native_movie.h"
 #include "runtime/memory.h"
 
 #include <algorithm>
