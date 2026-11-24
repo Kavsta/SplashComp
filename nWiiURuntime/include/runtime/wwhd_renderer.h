@@ -5,6 +5,7 @@
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_rt_sample.h"
+#include "runtime/gx2_surface_cache.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
@@ -1303,8 +1304,19 @@ private:
         }
         const auto value = surface(descriptor);
         const auto target_key_value = target_key(value);
+        // NWIIU_SURFACE_CACHE=1: the cache decides which GPU-resident
+        // surface backs this sample (exact key, else same backing image);
+        // the map walk below is the legacy equivalent.
+        std::optional<TargetKey> cached_source;
+        if (surface_cache_on_) {
+            cached_source = surface_cache_.gpu_source(target_key_value);
+            if (cached_source) {
+                surface_cache_.touch(*cached_source).roles |= kRoleSampled;
+            }
+        }
         if (const auto target = gpu_targets_.find(target_key_value);
-            target != gpu_targets_.end()) {
+            target != gpu_targets_.end() &&
+            (!surface_cache_on_ || cached_source == target_key_value)) {
             if (const auto direct = gpu_direct_target_sample(
                     target_key_value, target->first, target->second,
                     output_key, value);
@@ -1331,7 +1343,10 @@ private:
                 .first->second;
         }
         for (const auto& [candidate_key, candidate] : gpu_targets_) {
-            if (!rt_same_backing(candidate_key, target_key_value)) {
+            if (surface_cache_on_
+                    ? !(cached_source && *cached_source == candidate_key &&
+                        rt_same_backing(candidate_key, target_key_value))
+                    : !rt_same_backing(candidate_key, target_key_value)) {
                 continue;
             }
             // A GX2 texture view can describe the same backing image with
@@ -2111,6 +2126,9 @@ private:
         }
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
+        surface_cache_.on_gpu_write(
+            target_key(surface(state.color_buffers[0].args[0])), swap_count_,
+            kRoleColor);
         if (const auto clear = pending_clears_.find(software_target);
             clear != pending_clears_.end()) {
             gpu_->clear(output, clear->second);
@@ -2359,6 +2377,7 @@ private:
             fail("SDL GPU target download");
         }
         gpu_->release(found->second);
+        surface_cache_.erase(found->first);
         gpu_targets_.erase(found);
     }
 
@@ -3519,6 +3538,11 @@ private:
         const char* value = NWII_CACHED_GETENV("NWIIU_TEX_REVALIDATE");
         return value == nullptr || std::string_view(value) != "0";
     }()};
+    // NWIIU_SURFACE_CACHE=1 (default off): surface state machine
+    // (gx2_surface_cache.h) decides which GPU surface backs a sample.
+    SurfaceCache surface_cache_;
+    bool surface_cache_on_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_SURFACE_CACHE"))};
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;
