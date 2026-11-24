@@ -2689,6 +2689,7 @@ private:
         }
         const auto key = target_key(surface(args[0]));
         const auto clear = decode_depth_clear(as_float(args[1]), args[2], args[3]);
+        ++rt_.clears;
         auto& pending = pending_depth_clears_[key];
         pending = merge_depth_clear(pending, clear);
     }
@@ -2731,11 +2732,34 @@ private:
             return false;
         }
         out.key = pack_raster_key(decoded);
+        if (NWII_CACHED_GETENV("NWIIU_RASTER_TRACE") != nullptr) {
+            ++rt_.draws;
+            rt_.depth += decoded.has_depth;
+            rt_.test += decoded.depth_test;
+            rt_.write += decoded.depth_write;
+            rt_.stencil += decoded.stencil_test;
+            rt_.cull += decoded.cull != 0;
+            rt_.mask_partial += decoded.color_mask != 0xF;
+            rt_.half_z += state.clip_half_z;
+            if (rt_.draws % 2000 == 0) {
+                std::fprintf(stderr,
+                             "RASTER-TRACE draws=%llu depth=%llu test=%llu write=%llu stencil=%llu cull=%llu "
+                             "mask!=F=%llu halfz=%llu viewport=%llu scissor=%llu depth_tex=%zu depth_clears=%llu\n",
+                             (unsigned long long)rt_.draws, (unsigned long long)rt_.depth,
+                             (unsigned long long)rt_.test, (unsigned long long)rt_.write,
+                             (unsigned long long)rt_.stencil, (unsigned long long)rt_.cull,
+                             (unsigned long long)rt_.mask_partial, (unsigned long long)rt_.half_z,
+                             (unsigned long long)rt_.viewport, (unsigned long long)rt_.scissor,
+                             depth_targets_.size(), (unsigned long long)rt_.clears);
+            }
+        }
         out.stencil_ref = static_cast<uint8_t>(state.stencil_mask.args[2]);
         out.viewport = decode_viewport(state.viewport.valid, state.viewport.args,
                                        output.width, output.height);
         out.scissor = decode_scissor(state.scissor.valid, state.scissor.args,
                                      output.width, output.height);
+        rt_.viewport += out.viewport.has_value();
+        rt_.scissor += out.scissor.has_value();
         if (out.scissor && (out.scissor->w == 0 || out.scissor->h == 0)) {
             return false;
         }
@@ -4308,6 +4332,10 @@ private:
     bool raster_on_{raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"))};
     std::map<DepthMapKey, DepthEntry> depth_targets_;
     std::map<TargetKey, DepthClear> pending_depth_clears_;
+    struct RasterTrace {
+        uint64_t draws{}, depth{}, test{}, write{}, stencil{}, cull{},
+            mask_partial{}, half_z{}, viewport{}, scissor{}, clears{};
+    } rt_;
     SDL_GPUTexture* bound_depth_{};
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;
 };
