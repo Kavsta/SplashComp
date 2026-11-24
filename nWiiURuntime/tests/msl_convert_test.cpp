@@ -1,0 +1,112 @@
+// SPIR-V -> MSL conversion, SDL_GPU Metal binding remap and MSL cache key /
+// disk cache. Synthetic hand-written shaders only.
+#include "runtime/msl_convert.h"
+#include "test_support.h"
+
+#include <shaderc/shaderc.hpp>
+
+#include <filesystem>
+#include <fstream>
+
+namespace {
+using namespace nwii::runtime::msl;
+
+std::vector<uint32_t> compile(const char* glsl, shaderc_shader_kind kind) {
+    shaderc::Compiler c;
+    shaderc::CompileOptions o;
+    o.SetTargetEnvironment(shaderc_target_env_vulkan, shaderc_env_version_vulkan_1_0);
+    const auto r = c.CompileGlslToSpv(glsl, kind, "t", o);
+    test::require(r.GetCompilationStatus() == shaderc_compilation_status_success,
+                  "glsl compiles");
+    return {r.cbegin(), r.cend()};
+}
+
+const char* kVs = R"(#version 450
+layout(location=0) in vec4 a0;
+layout(location=0) out vec4 v0;
+layout(std140, set=1, binding=0) uniform VsRegs { vec4 c[4]; };
+void main() { v0 = a0 * c[1]; gl_Position = c[0] + a0; })";
+
+const char* kPs = R"(#version 450
+layout(location=0) in vec4 v0;
+layout(location=0) out vec4 outColor;
+layout(std140, set=3, binding=0) uniform PsRegs { vec4 c[4]; };
+layout(set=2, binding=0) uniform sampler2D tex0;
+layout(set=2, binding=1) uniform sampler2D tex1;
+void main() { outColor = texture(tex0, v0.xy) * texture(tex1, v0.zw) * c[2]; })";
+
+bool has(const std::string& s, const char* needle) {
+    return s.find(needle) != std::string::npos;
+}
+}  // namespace
+
+int main() {
+    // backend selection
+    test::require(parse_backend(nullptr) == Backend::vulkan, "default vulkan");
+    test::require(parse_backend("vulkan") == Backend::vulkan, "vulkan");
+    test::require(parse_backend("metal") == Backend::metal, "metal");
+    test::require(parse_backend("bogus") == Backend::vulkan, "unknown -> vulkan");
+
+    // binding remap table
+    const auto vt = binding_table(Stage::vertex, 0);
+    test::require(vt.size() == 1 && vt[0].set == 1 && vt[0].binding == 0 &&
+                      vt[0].uniform_buffer && vt[0].msl_buffer == 0,
+                  "vertex ubo set1/0 -> buffer(0)");
+    const auto pt = binding_table(Stage::fragment, 2);
+    test::require(pt.size() == 3, "fragment table size");
+    test::require(pt[0].set == 3 && pt[0].uniform_buffer && pt[0].msl_buffer == 0,
+                  "fragment ubo set3/0 -> buffer(0)");
+    test::require(pt[2].set == 2 && pt[2].binding == 1 && !pt[2].uniform_buffer &&
+                      pt[2].msl_texture == 1 && pt[2].msl_sampler == 1,
+                  "sampler 1 -> texture(1)/sampler(1)");
+
+    // conversion
+    const auto vs = compile(kVs, shaderc_glsl_vertex_shader);
+    const auto ps = compile(kPs, shaderc_glsl_fragment_shader);
+    const auto vmsl = spirv_to_msl(vs, Stage::vertex, 0);
+    test::require(has(vmsl, "vertex main0"), "vertex entry main0");
+    test::require(has(vmsl, "[[buffer(0)]]"), "vertex ubo buffer(0)");
+    test::require(has(vmsl, "[[attribute(0)]]"), "vertex attribute(0)");
+    const auto pmsl = spirv_to_msl(ps, Stage::fragment, 2);
+    test::require(has(pmsl, "fragment main0"), "fragment entry main0");
+    test::require(has(pmsl, "[[buffer(0)]]"), "fragment ubo buffer(0)");
+    test::require(has(pmsl, "[[texture(0)]]") && has(pmsl, "[[texture(1)]]"),
+                  "fragment textures 0,1");
+    test::require(has(pmsl, "[[sampler(0)]]") && has(pmsl, "[[sampler(1)]]"),
+                  "fragment samplers 0,1");
+    bool threw = false;
+    try { spirv_to_msl({1, 2, 3}, Stage::vertex, 0); } catch (const std::exception&) { threw = true; }
+    test::require(threw, "garbage SPIR-V throws");
+
+    // cache key separation
+    const auto k = cache_key(vs, Stage::vertex, 0);
+    test::require(k == cache_key(vs, Stage::vertex, 0), "key stable");
+    test::require(k != cache_key(vs, Stage::fragment, 0), "key differs by stage");
+    test::require(k != cache_key(vs, Stage::vertex, 1), "key differs by sampler count");
+    test::require(k != cache_key(ps, Stage::vertex, 0), "key differs by spirv");
+    test::require(k != cache_key(vs, Stage::vertex, 0, Backend::vulkan),
+                  "key differs by backend");
+    test::require(k.rfind("metal-", 0) == 0, "key tagged with backend");
+
+    // disk cache
+    const auto dir = std::filesystem::temp_directory_path() / "nwiiu_msl_test";
+    std::filesystem::remove_all(dir);
+    test::require(!load_cached(dir, k).has_value(), "miss on empty dir");
+    test::require(store_cached(dir, k, vmsl), "store");
+    const auto got = load_cached(dir, k);
+    test::require(got && *got == vmsl, "roundtrip");
+    // corruption -> miss
+    {
+        const auto path = dir / "msl" / (k + ".nwmsl");
+        std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
+        f.seekp(-1, std::ios::end);
+        f.put('X');
+    }
+    test::require(!load_cached(dir, k).has_value(), "corrupt entry is a miss");
+    // convert_cached repairs and then hits
+    test::require(convert_cached(dir, vs, Stage::vertex, 0) == vmsl, "convert_cached");
+    test::require(load_cached(dir, k).has_value(), "repaired");
+    test::require(convert_cached({}, ps, Stage::fragment, 2) == pmsl, "no-dir convert");
+    std::filesystem::remove_all(dir);
+    return 0;
+}

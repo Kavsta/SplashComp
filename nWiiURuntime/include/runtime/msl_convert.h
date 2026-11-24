@@ -1,0 +1,71 @@
+#pragma once
+
+// Metal backend support for WwhdGpu: SPIR-V (the translator's canonical
+// output) -> MSL via SPIRV-Cross, with the resource binding convention of
+// SDL_GPU's Metal driver, plus a small on-disk MSL cache.
+//
+// SDL_GPU Metal convention (SDL_gpu.h, "For MSL/metallib"):
+//   [[buffer(n)]]  uniform buffers first (then storage buffers); the vertex
+//                  stage's vertex buffers follow (SDL offsets them itself)
+//   [[texture(n)]] / [[sampler(n)]]  sampled textures, same index n
+// The emitted GLSL uses the Vulkan convention (VS ubo set=1, PS ubo set=3,
+// samplers set=2 in both stages), so each (set, binding) is remapped here.
+
+#include <cstdint>
+#include <filesystem>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace nwii::runtime::msl {
+
+enum class Backend { vulkan, metal };
+
+// NWIIU_GPU_BACKEND=vulkan|metal (default vulkan). The runtime has no
+// per-profile environment, so the env var is the profile-level switch too.
+Backend parse_backend(const char* value);
+Backend selected_backend();
+const char* backend_name(Backend b);
+
+enum class Stage { vertex, fragment };
+
+struct Binding {
+    uint32_t set{};
+    uint32_t binding{};
+    bool uniform_buffer{};   // else a combined image sampler
+    uint32_t msl_buffer{};   // valid for uniform buffers
+    uint32_t msl_texture{};  // valid for samplers
+    uint32_t msl_sampler{};
+    bool operator==(const Binding&) const = default;
+};
+
+// Remap table for a stage with `sampler_count` sampled textures
+// (sampler i = set 2 binding i; one uniform buffer).
+std::vector<Binding> binding_table(Stage stage, uint32_t sampler_count);
+
+// MSL entry point name SPIRV-Cross gives GLSL `main`.
+inline constexpr const char* kEntryPoint = "main0";
+
+// Throws std::runtime_error with the SPIRV-Cross message on failure.
+std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
+                         uint32_t sampler_count);
+
+// Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
+// backend tag and the converter stamp (bump kConverterVersion on any change
+// of options/remap). Hex string.
+inline constexpr uint32_t kConverterVersion = 1;
+std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
+                      uint32_t sampler_count, Backend backend = Backend::metal);
+
+// Disk cache at <dir>/msl/<key>.nwmsl (checksummed). Corrupt -> miss.
+std::optional<std::string> load_cached(const std::filesystem::path& dir,
+                                       const std::string& key);
+bool store_cached(const std::filesystem::path& dir, const std::string& key,
+                  const std::string& msl);
+
+// load_cached, else convert and store. `dir` empty = no disk cache.
+std::string convert_cached(const std::filesystem::path& dir,
+                           const std::vector<uint32_t>& spirv, Stage stage,
+                           uint32_t sampler_count);
+
+}  // namespace nwii::runtime::msl
