@@ -1,4 +1,5 @@
 #include "runtime/env_cache.h"
+#include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 
 #include "runtime/cafe_abi.h"
@@ -1604,6 +1605,14 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     }
     found->second.last_used = state_.swap_count;
     const auto& display_list = found->second;
+    flightrec::rec_verbose(flightrec::EvDlReplayBegin, address, size);
+    struct ReplayEnd {
+        uint32_t address;
+        uint64_t commands;
+        ~ReplayEnd() {
+            flightrec::rec_verbose(flightrec::EvDlReplayEnd, address, commands);
+        }
+    } replay_end{address, display_list.commands.size()};
     uint32_t replay_data_offset = 0;
 
     for (const auto& recorded : display_list.commands) {
@@ -2543,6 +2552,8 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             auto& display_list = current_display_list();
             const uint32_t size = display_list.size;
+            flightrec::rec_verbose(flightrec::EvDlRecord, display_list.address, size,
+                           display_list.commands.size());
             if (display_list.capacity == 0x1000u &&
                 NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr,

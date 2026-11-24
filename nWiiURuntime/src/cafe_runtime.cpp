@@ -1,5 +1,6 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
+#include "runtime/flightrec.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
@@ -1161,6 +1162,23 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
             }
             return handler(cpu, memory);
         };
+    }
+    // Flight recorder: GX2 calls (verbose) and H264 calls (light) record the
+    // symbol hash and the first three argument registers. The wrapper is
+    // installed only when the recorder is on, so off costs nothing.
+    if (flightrec::on() && (module == "gx2" || module == "h264")) {
+        const bool light = module != "gx2";
+        if (light || flightrec::verbose()) {
+            const uint64_t name_hash = flightrec::hash_str(symbol.c_str());
+            const uint16_t ev =
+                light ? flightrec::EvImportCall : flightrec::EvGx2Call;
+            handler = [name_hash, ev, handler = std::move(handler)](
+                          CPUContext& cpu, GuestMemory& memory) {
+                flightrec::rec(ev, name_hash, cpu.gpr[3], cpu.gpr[4],
+                               cpu.gpr[5]);
+                return handler(cpu, memory);
+            };
+        }
     }
     auto module_it = handlers_.try_emplace(std::move(module)).first;
     if (module_it->first == "snd_core") {

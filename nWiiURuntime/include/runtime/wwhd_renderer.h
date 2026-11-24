@@ -3,6 +3,7 @@
 #include "runtime/env_cache.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
+#include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
@@ -1368,6 +1369,9 @@ private:
                 gpu_texture_sigs_[key], swap_count_,
                 [&] { return content_signature(mem_, value); });
         }
+        flightrec::rec(flightrec::EvTexture, value.image,
+                       uint64_t{value.width} << 32 | value.height,
+                       value.format, 1);
         return gpu_textures_
             .emplace(key, gpu_->create_texture(value.width, value.height,
                                                pixels))
@@ -1416,6 +1420,9 @@ private:
         if (!changed) {
             return;
         }
+        flightrec::rec(flightrec::EvTexture, value.image,
+                       uint64_t{value.width} << 32 | value.height,
+                       value.format, 2);
         try {
             gpu_->upload(texture, decoded_pixels(value));
         } catch (const std::exception& error) {
@@ -1560,6 +1567,10 @@ private:
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
         const auto fallback = [&](std::string_view reason,
                                   uint32_t input_buffer = UINT32_MAX) {
+            if (flightrec::on()) {
+                flightrec::note_fallback(std::string(reason).c_str(),
+                                         state.draw_count);
+            }
             if (NWII_CACHED_GETENV("NWIIU_GPU_FALLBACK_TRACE") != nullptr) {
                 static uint32_t reports = 0;
                 if (reports++ < 128) {
@@ -2311,6 +2322,12 @@ private:
         if (!state.color_buffers[0].valid) {
             return;
         }
+        flightrec::rec_verbose(
+            flightrec::EvDraw, state.vertex_shader_address,
+            state.pixel_shader_address, state.fetch_shader_address,
+            uint64_t{state.last_draw.mode} << 48 |
+                uint64_t{state.last_draw.count & 0xFFFFu} << 32 |
+                state.color_buffers[0].args[0]);
         trace_shader(state);
         auto& output = target(state.color_buffers[0].args[0]);
         if (gpu_draw(state, output.texture)) {
@@ -2738,6 +2755,7 @@ private:
 
     void swap(const Gx2State& state) {
         ++swap_count_;
+        flightrec::note_swap(state.draw_count);
         if (NWII_CACHED_GETENV("NWIIU_FRAG_DUMP") != nullptr && dbg_ub_addr_ != 0 &&
             swap_count_ % 20 == 0) {
             std::fprintf(stderr, "UB-AT-SWAP swap=%llu addr=%08X:", 

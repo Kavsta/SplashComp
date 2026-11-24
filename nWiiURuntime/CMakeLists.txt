@@ -11,7 +11,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/cafe_padscore.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
-                                  src/patch_guard.cpp)
+                                  src/patch_guard.cpp src/flightrec.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nwiiu_runtime PUBLIC include)
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC)
@@ -102,6 +102,10 @@ add_executable(gx2_texture_signature_test tests/gx2_texture_signature_test.cpp)
 target_link_libraries(gx2_texture_signature_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_texture_signature_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_texture_signature_test COMMAND gx2_texture_signature_test)
+add_executable(flightrec_test tests/flightrec_test.cpp)
+target_link_libraries(flightrec_test PRIVATE nwiiu_runtime)
+target_include_directories(flightrec_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME flightrec_test COMMAND flightrec_test)
 
 add_executable(cafe_olv_test tests/cafe_olv_test.cpp)
 target_link_libraries(cafe_olv_test PRIVATE nwiiu_runtime)
