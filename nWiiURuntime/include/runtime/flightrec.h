@@ -38,6 +38,7 @@ enum Ev : uint16_t {
     EvFallback,    // a0 reason hash, a1 draw count
     EvTrigger,     // a0 dump number
     EvNote,        // free form
+    EvMovie,       // a0 serial, a1 kind (1 publish, 2 direct present, 3 substituted upload, 4 session fallback, 5 frame not in store), a2 swap
     EvCount
 };
 

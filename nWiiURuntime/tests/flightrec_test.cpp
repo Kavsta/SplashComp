@@ -73,6 +73,23 @@ void test_unwrapped_ring_and_shared_ring() {
                   "shared and thread rings each hold their records");
 }
 
+void test_movie_event_id_is_appended() {
+    test::require(EvMovie == EvNote + 1 && EvMovie < EvCount,
+                  "EvMovie appended after EvNote, ids stay stable");
+    Recorder recorder(8, 1, 0);
+    Ring* ring = recorder.new_ring("m");
+    recorder.record(ring, EvMovie, 77, 2, 5, 0);
+    const auto path = temp_path("fr_movie");
+    test::require(recorder.dump(path.c_str(), "x", 0), "dump written");
+    DumpFile file;
+    test::require(read_dump(path, file), "dump decodes");
+    std::filesystem::remove(path);
+    test::require(file.rings.size() == 1 && file.rings[0].records.size() == 1 &&
+                      file.rings[0].records[0].ev == EvMovie &&
+                      file.rings[0].records[0].a[0] == 77,
+                  "movie record round trips");
+}
+
 void test_swap_triggers_fire_once() {
     SwapTriggers triggers;
     triggers.parse("10, 20,x");
@@ -94,6 +111,7 @@ void test_hash_is_stable_and_distinct() {
 int main() {
     test_ring_wrap_order_and_fields();
     test_unwrapped_ring_and_shared_ring();
+    test_movie_event_id_is_appended();
     test_swap_triggers_fire_once();
     test_hash_is_stable_and_distinct();
 }
