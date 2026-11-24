@@ -3010,6 +3010,8 @@ runtime.register_handler(
             // the next sample after the guest rewrites them.
             if (size != 0) {
                 pending_texture_invalidates_.emplace_back(buffer, size);
+            } else if ((mode & 0x2u) != 0) {  // TEXTURE, no usable range
+                pending_texture_recheck_ = true;
             }
             return HleAction::return_to_lr;
         });

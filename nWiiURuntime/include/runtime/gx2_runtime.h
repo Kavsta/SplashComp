@@ -256,6 +256,12 @@ public:
     std::vector<std::pair<uint32_t, uint32_t>> take_texture_invalidates() {
         return std::exchange(pending_texture_invalidates_, {});
     }
+    // A TEXTURE-mode GX2Invalidate with size 0 carries no usable range (the
+    // pointer is a texture descriptor, not the image): consumers re-validate
+    // every cached guest texture once.
+    bool take_texture_recheck() {
+        return std::exchange(pending_texture_recheck_, false);
+    }
 
 private:
     struct RecordedDisplayListCommand {
@@ -310,6 +316,7 @@ private:
         recording_display_list_stack_;
     std::map<uint32_t, RecordedDisplayList> recorded_display_lists_;
     std::vector<std::pair<uint32_t, uint32_t>> pending_texture_invalidates_;
+    bool pending_texture_recheck_{};
     uint32_t replay_data_cursor_{0x1000};
     uint64_t stat_last_draws_{0};
     uint64_t stat_display_list_calls_{0};

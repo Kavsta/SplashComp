@@ -1257,6 +1257,49 @@ void test_invalidate_records_aligned_range() {
                   "GX2Invalidate records mode/buffer/size and 0x100 aligned size");
 }
 
+void test_texture_invalidate_ranges_and_recheck_flag() {
+    auto image = make_image();
+    image.memory.map(kInvalBuffer, 0x300, {true, true, false});
+    image.imports.emplace(
+        kInvalidateImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2Invalidate"});
+
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invalidate = [&](uint32_t mode, uint32_t size) {
+        CPUContext cpu;
+        cpu.pc = kInvalidateImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = mode;
+        cpu.gpr[4] = kInvalBuffer;
+        cpu.gpr[5] = size;
+        return executor.run(cpu, 1).category == StopCategory::instruction_budget;
+    };
+
+    // Size 0 with the TEXTURE bit (CPU|TEXTURE, a descriptor pointer): no
+    // range, but the renderer must re-validate cached textures.
+    test::require(invalidate(0x42, 0), "size-0 texture invalidate returns");
+    test::require(runtime.gx2().take_texture_invalidates().empty() &&
+                      runtime.gx2().take_texture_recheck(),
+                  "size-0 TEXTURE invalidate sets the recheck flag, no range");
+    test::require(!runtime.gx2().take_texture_recheck(),
+                  "recheck flag is consumed once");
+
+    // Size 0 without the TEXTURE bit does not.
+    test::require(invalidate(0x48, 0), "size-0 shader invalidate returns");
+    test::require(!runtime.gx2().take_texture_recheck(),
+                  "size-0 non-texture invalidate leaves the flag clear");
+
+    // A ranged invalidate records the range and no recheck-all.
+    test::require(invalidate(0x42, 0x200), "ranged invalidate returns");
+    const auto ranges = runtime.gx2().take_texture_invalidates();
+    test::require(ranges.size() == 1 && ranges[0].first == kInvalBuffer &&
+                      ranges[0].second == 0x200 &&
+                      !runtime.gx2().take_texture_recheck(),
+                  "ranged TEXTURE invalidate is recorded as a range");
+}
+
 void test_invalidate_none_mode_skips_validation() {
     auto image = make_image();
     image.imports.emplace(
@@ -3845,6 +3888,7 @@ int main() {
     test_set_swap_interval_records_observed_interval();
     test_temp_get_gpu_version_returns_latte_revision();
     test_invalidate_records_aligned_range();
+    test_texture_invalidate_ranges_and_recheck_flag();
     test_invalidate_none_mode_skips_validation();
     test_invalidate_unmapped_buffer_faults_atomically();
     test_calc_fetch_shader_size_matches_latte_formula();

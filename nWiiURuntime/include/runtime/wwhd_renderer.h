@@ -4,6 +4,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_texture_signature.h"
 #include "runtime/latte_shader.h"
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
@@ -1338,6 +1339,7 @@ private:
         const auto key = texture_key(value);
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
+            refresh_gpu_texture(key, value, found->second);
             if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
                              value.image);
@@ -1360,10 +1362,65 @@ private:
                          value.image, pixels[0], pixels[1], pixels[2],
                          pixels[3]);
         }
+        if (texture_revalidate_ && !async_) {
+            validate_texture_signature(
+                gpu_texture_sigs_[key], swap_count_,
+                [&] { return content_signature(mem_, value); });
+        }
         return gpu_textures_
             .emplace(key, gpu_->create_texture(value.width, value.height,
                                                pixels))
             .first->second;
+    }
+
+    // Content signature of a guest-memory image (bounded read, one span).
+    template <typename Memory>
+    static uint64_t content_signature(const Memory& memory,
+                                      const Surface& value) {
+        constexpr uint32_t kMaxBytes = 16u << 20;
+        const uint32_t bytes = std::min<uint32_t>(
+            value.image_size != 0 ? value.image_size
+                                  : value.pitch * value.height,
+            kMaxBytes);
+        thread_local std::vector<uint8_t> buffer;
+        buffer.resize(bytes);
+        try {
+            memory.read_bytes(value.image, buffer, 0);
+        } catch (const std::exception&) {
+            return 0;  // unreadable: stable signature, never "changed"
+        }
+        return texture_signature(buffer);
+    }
+
+    // The guest may rewrite a sampled image in place (video planes) and
+    // GX2Invalidate often has no usable range, so the cached upload is
+    // validated against a content signature, once per swap per texture.
+    // Async mode: the guest thread decides (it owns live memory) and lists
+    // the changed keys in the command; the render thread only sees snapshots.
+    void refresh_gpu_texture(const TextureKey& key, const Surface& value,
+                             WwhdGpu::Texture& texture) {
+        if (!texture_revalidate_) {
+            return;
+        }
+        bool changed = false;
+        if (async_) {
+            changed = current_async_ != nullptr &&
+                      current_async_->refresh.count(key) != 0;
+        } else {
+            changed = validate_texture_signature(
+                          gpu_texture_sigs_[key], swap_count_,
+                          [&] { return content_signature(mem_, value); }) ==
+                      TextureValidation::changed;
+        }
+        if (!changed) {
+            return;
+        }
+        try {
+            gpu_->upload(texture, decoded_pixels(value));
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "GPU texture refresh failed image=%08X: %s\n",
+                         value.image, error.what());
+        }
     }
     std::vector<uint32_t> gpu_uniforms(
         std::span<const uint32_t> registers,
@@ -2888,8 +2945,39 @@ private:
         log << '\n';
     }
 
+    // Marks cached GPU texture signatures overlapping the invalidated ranges
+    // (or all of them for a rangeless TEXTURE invalidate) for re-validation
+    // at their next use.
+    template <typename Map>
+    static void invalidate_signatures(
+        Map& signatures,
+        const std::vector<std::pair<uint32_t, uint32_t>>& ranges,
+        bool recheck_all) {
+        for (auto& [key, state] : signatures) {
+            bool hit = recheck_all;
+            const uint32_t image = std::get<0>(key.first);
+            const uint32_t recorded_size = std::get<4>(key.first);
+            const uint32_t image_size =
+                recorded_size != 0 ? recorded_size : 0x1000u;
+            for (const auto& [buffer, size] : ranges) {
+                if (hit) {
+                    break;
+                }
+                hit = size == 0xFFFFFFFFu ||
+                      (image < buffer + size && buffer < image + image_size);
+            }
+            if (hit) {
+                texture_signature_invalidate(state);
+            }
+        }
+    }
+
     void evict_invalidated_textures(
-        const std::vector<std::pair<uint32_t, uint32_t>>& ranges) {
+        const std::vector<std::pair<uint32_t, uint32_t>>& ranges,
+        bool recheck_all = false) {
+        if (!async_) {
+            invalidate_signatures(gpu_texture_sigs_, ranges, recheck_all);
+        }
         if (ranges.empty()) {
             return;
         }
@@ -2945,6 +3033,7 @@ private:
     struct AsyncCommand;
     void execute(Gx2Event event, const Gx2State& state,
                  const AsyncCommand* async) {
+        current_async_ = async;
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
@@ -2962,8 +3051,11 @@ private:
                 swap(state);
                 fps_tick(state.swap_count);
                 if (async == nullptr) {
-                    evict_invalidated_textures(
-                        gx2_.take_texture_invalidates());
+                    {
+                        auto invalidates = gx2_.take_texture_invalidates();
+                        evict_invalidated_textures(
+                            invalidates, gx2_.take_texture_recheck());
+                    }
                     queue_audio();
                     cafe_.service_audio_frame();
                 } else {
@@ -2992,6 +3084,7 @@ private:
         Gx2State state;
         RenderSnapshot snapshot;
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
+        std::set<TextureKey> refresh;  // cached GPU textures to re-upload
         std::vector<int16_t> audio;
     };
 
@@ -3015,7 +3108,7 @@ private:
     // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
     // the vertex stream builder, draw_indices() and decoded_pixels()).
     void async_capture(Gx2Event event, const Gx2State& state,
-                       RenderSnapshot& snap) {
+                       RenderSnapshot& snap, std::set<TextureKey>& refresh) {
         auto& memory = image_.memory;
         const auto descriptor = [&](uint32_t address) {
             if (address != 0) {
@@ -3082,8 +3175,19 @@ private:
                 if (value.image == 0) {
                     continue;
                 }
+                const auto key = texture_key(value);
+                if (texture_revalidate_ &&
+                    validate_texture_signature(
+                        async_guest_sigs_[key], state.swap_count,
+                        [&] { return content_signature(memory, value); }) ==
+                        TextureValidation::changed) {
+                    // Rewritten in place: re-capture it for the render thread
+                    // and have it re-upload the cached GPU texture.
+                    async_known_textures_.erase(key);
+                    refresh.insert(key);
+                }
                 // Both shader stages may sample an image; key it once.
-                if (async_known_textures_.insert(texture_key(value)).second) {
+                if (async_known_textures_.insert(key).second) {
                     const uint64_t size =
                         value.image_size != 0
                             ? value.image_size
@@ -3111,11 +3215,13 @@ private:
         auto command = std::make_unique<AsyncCommand>();
         command->event = event;
         command->state = state;
-        async_capture(event, state, command->snapshot);
+        async_capture(event, state, command->snapshot, command->refresh);
         command->snapshot.finalize(image_.memory);
         const bool swap = event == Gx2Event::swap_scan_buffers;
         if (swap) {
             command->invalidates = gx2_.take_texture_invalidates();
+            invalidate_signatures(async_guest_sigs_, command->invalidates,
+                                  gx2_.take_texture_recheck());
             // Only the software path's cache (textures_) is evicted by
             // invalidates; the GPU texture cache never is. Re-copy only keys
             // the software path has decoded.
@@ -3323,6 +3429,16 @@ private:
     WwhdGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
     std::map<TextureKey, WwhdGpu::Texture> gpu_textures_;
+    // Content signatures of guest textures (render thread / sync mode) and
+    // the guest thread's own view in async mode.
+    std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
+    const AsyncCommand* current_async_{};
+    // NWIIU_TEX_REVALIDATE=0 opts out (perf A/B).
+    bool texture_revalidate_{[] {
+        const char* value = NWII_CACHED_GETENV("NWIIU_TEX_REVALIDATE");
+        return value == nullptr || std::string_view(value) != "0";
+    }()};
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;

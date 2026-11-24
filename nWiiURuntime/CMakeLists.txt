@@ -98,6 +98,11 @@ target_link_libraries(cafe_filesystem_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_filesystem_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_filesystem_test COMMAND cafe_filesystem_test)
 
+add_executable(gx2_texture_signature_test tests/gx2_texture_signature_test.cpp)
+target_link_libraries(gx2_texture_signature_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_texture_signature_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_texture_signature_test COMMAND gx2_texture_signature_test)
+
 add_executable(cafe_olv_test tests/cafe_olv_test.cpp)
 target_link_libraries(cafe_olv_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_olv_test PRIVATE ../nWiiUAnalyzer/tests)
