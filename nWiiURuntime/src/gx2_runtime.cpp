@@ -3089,6 +3089,7 @@ runtime.register_handler(
             // Let the renderer evict cached texture uploads covering this
             // range; CPU-rendered layers (fonts, 2D UI) are re-uploaded on
             // the next sample after the guest rewrites them.
+            surface_op({Gx2SurfaceOp::Kind::invalidate, buffer, size, mode, 0});
             if (size != 0) {
                 pending_texture_invalidates_.emplace_back(buffer, size);
             } else if ((mode & 0x2u) != 0) {  // TEXTURE, no usable range

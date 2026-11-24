@@ -6,6 +6,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_surface_cache.h"
+#include "runtime/gx2_surface_readback.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
@@ -92,6 +93,7 @@ public:
         gpu_ = std::make_unique<WwhdGpu>();
         cafe_.set_vpad_buttons(0);
         gx2_.attach_event_callback(this, render_event);
+        install_surface_hook();
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
         // a command ring on the guest thread; this (SDL main) thread renders.
         if (const char* async = NWII_CACHED_GETENV("NWIIU_ASYNC_RENDER");
@@ -2338,6 +2340,91 @@ private:
         return true;
     }
 
+    // pmsurf: surface operations the runtime offers before touching guest
+    // memory (gx2_runtime.h Gx2SurfaceHook). Runs on the thread that owns
+    // the GPU (sync / host-thread dispatch); never installed work in async
+    // mode (the runtime checks).
+    void install_surface_hook() {
+        gx2_.set_surface_hook(
+            [this](const Gx2SurfaceOp& op) { return surface_hook(op); });
+    }
+
+    bool surface_hook(const Gx2SurfaceOp& op) {
+        switch (op.kind) {
+        case Gx2SurfaceOp::Kind::invalidate:
+            readback_for_invalidate(op.mode, op.a, op.b);
+            return false;
+        default: return false;
+        }
+    }
+
+    // NWIIU_RT_READBACK=invalidate|always: write GPU-resident surfaces back
+    // to guest RAM when the guest signals a CPU read. Default (never) writes
+    // nothing, like Cemu.
+    void readback_for_invalidate(uint32_t mode, uint32_t buffer,
+                                 uint32_t size) {
+        if (readback_policy_ == ReadbackPolicy::never) {
+            return;
+        }
+        for (const auto& key :
+             readback_set(surface_cache_, readback_policy_, mode, buffer,
+                          size)) {
+            const auto target = gpu_targets_.find(key);
+            if (target == gpu_targets_.end()) {
+                continue;
+            }
+            const uint32_t format = std::get<3>(key);
+            if (readback_bytes_per_element(format) == 0) {
+                static int logged = 0;
+                if (logged++ < 4) {
+                    std::fprintf(stderr,
+                                 "RT-READBACK skipped: unsupported format %08X image=%08X\n",
+                                 format, std::get<0>(key));
+                }
+                continue;
+            }
+            flush_gpu_clear(key);
+            const auto pixels = gpu_->download(target->second);
+            std::vector<uint8_t> image(std::get<4>(key), 0);
+            const uint32_t pitch = std::get<7>(key);
+            const uint32_t mode_bits = std::get<5>(key);
+            const uint32_t swizzle = std::get<6>(key);
+            // start from the current guest bytes so padding is preserved
+            image_.memory.read_bytes(std::get<0>(key), image, 0);
+            if (!encode_surface_pixels(
+                    pixels.data(), target->second.width, target->second.height,
+                    format, image,
+                    [&](uint32_t x, uint32_t y, uint32_t bpe) {
+                        return tiled_offset(x, y, pitch, mode_bits, swizzle,
+                                            bpe);
+                    })) {
+                continue;
+            }
+            image_.memory.write_bytes(std::get<0>(key), image, 0);
+            surface_cache_.on_readback(key);
+            flightrec::rec_verbose(flightrec::EvTexture, std::get<0>(key),
+                                   uint64_t{std::get<1>(key)} << 32 |
+                                       std::get<2>(key),
+                                   format, 6);
+        }
+    }
+
+    // A fast clear is deferred until the next draw on the target; anything
+    // that reads the GPU texture first must apply it (RAM is not filled for
+    // GPU-resident surfaces, plan step 4/5).
+    void flush_gpu_clear(const TargetKey& key) {
+        const auto software = targets_.find(key);
+        const auto gpu = gpu_targets_.find(key);
+        if (software == targets_.end() || gpu == gpu_targets_.end()) {
+            return;
+        }
+        if (const auto clear = pending_clears_.find(software->second.texture);
+            clear != pending_clears_.end()) {
+            gpu_->clear(gpu->second, clear->second);
+            pending_clears_.erase(clear);
+        }
+    }
+
     void clear(const Gx2State& state) {
         auto& output = target(state.last_color_clear.args[0]);
         // GX2 fast clears only touch CMASK metadata; the color data stays
@@ -3541,6 +3628,9 @@ private:
     // NWIIU_SURFACE_CACHE=1 (default off): surface state machine
     // (gx2_surface_cache.h) decides which GPU surface backs a sample.
     SurfaceCache surface_cache_;
+    // NWIIU_RT_READBACK=never|invalidate|always (default never).
+    ReadbackPolicy readback_policy_{
+        parse_readback_policy(NWII_CACHED_GETENV("NWIIU_RT_READBACK"))};
     bool surface_cache_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_SURFACE_CACHE"))};
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;

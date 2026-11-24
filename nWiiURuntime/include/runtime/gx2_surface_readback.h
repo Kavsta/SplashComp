@@ -79,4 +79,55 @@ inline std::vector<Gx2RtKey> readback_set(const SurfaceCache& cache,
     return out;
 }
 
+
+// Bytes per element of the guest formats the readback can encode from an
+// RGBA8 GPU target; 0 = not supported (HDR/float/sRGB targets would need the
+// real-format targets of plan step 7).
+constexpr uint32_t readback_bytes_per_element(uint32_t format) {
+    switch (format & 0x3Fu) {
+    case 0x01: return 1;  // R8
+    case 0x07: return 2;  // RG8
+    case 0x19:
+    case 0x1A: return 4;  // RGBA8 (0x19 is stored B,G,R,A like the clear path)
+    default: return 0;
+    }
+}
+
+// Encodes `rgba` (width*height*4, row-major) into the guest surface layout.
+// `offset(x, y, bytes_per_element)` returns the byte offset of a pixel in the
+// guest image (linear or tiled; the renderer passes its tiled_offset).
+// `out` is the guest image (image_size bytes) and is updated in place.
+// Returns false when the format is unsupported or a pixel falls outside it.
+template <typename OffsetFn>
+bool encode_surface_pixels(const uint8_t* rgba, uint32_t width,
+                           uint32_t height, uint32_t format,
+                           std::vector<uint8_t>& out, OffsetFn offset) {
+    const uint32_t bpe = readback_bytes_per_element(format);
+    if (bpe == 0) {
+        return false;
+    }
+    const bool swap_rb = (format & 0x3Fu) == 0x19;
+    for (uint32_t y = 0; y < height; ++y) {
+        for (uint32_t x = 0; x < width; ++x) {
+            const size_t at = (size_t{y} * width + x) * 4;
+            const size_t dst = offset(x, y, bpe);
+            if (dst + bpe > out.size()) {
+                return false;
+            }
+            const uint8_t r = rgba[at], g = rgba[at + 1], b = rgba[at + 2],
+                          a = rgba[at + 3];
+            switch (bpe) {
+            case 1: out[dst] = r; break;
+            case 2: out[dst] = r; out[dst + 1] = g; break;
+            default:
+                out[dst] = swap_rb ? b : r;
+                out[dst + 1] = g;
+                out[dst + 2] = swap_rb ? r : b;
+                out[dst + 3] = a;
+            }
+        }
+    }
+    return true;
+}
+
 }  // namespace nwii::runtime

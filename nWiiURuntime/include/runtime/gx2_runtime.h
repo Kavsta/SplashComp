@@ -204,6 +204,19 @@ enum class Gx2Event {
 
 using Gx2EventCallback = void (*)(void*, Gx2Event, const Gx2State&);
 
+// Surface operations the renderer may take over (pmsurf). The runtime asks
+// the hook on the render-owning thread before doing the guest-memory work;
+// a true return means "handled on the GPU, skip the guest-memory path".
+struct Gx2SurfaceOp {
+    enum class Kind : uint8_t { invalidate, copy, clear };
+    Kind kind{};
+    uint32_t a{};     // invalidate: buffer; copy: source descriptor; clear: descriptor
+    uint32_t b{};     // invalidate: size;   copy: destination descriptor
+    uint32_t mode{};  // invalidate: GX2InvalidateMode bits
+    uint32_t sub_resource_args{};  // copy: r4|r5|r7|r8 (mip/slice args)
+};
+using Gx2SurfaceHook = std::function<bool(const Gx2SurfaceOp&)>;
+
 class Gx2Runtime {
 public:
     explicit Gx2Runtime(ExecutionImage& image);
@@ -237,6 +250,11 @@ public:
         async_render_ = static_cast<bool>(main_service_);
     }
     bool async_render() const { return async_render_; }
+    // Not installed in async-render mode (the guest thread must not touch
+    // the GPU there); surface ops then always take the guest-memory path.
+    void set_surface_hook(Gx2SurfaceHook hook) {
+        surface_hook_ = std::move(hook);
+    }
     void main_service(int timeout_us) const {
         if (main_service_) {
             main_service_(timeout_us);
@@ -295,6 +313,19 @@ private:
             event_callback_(event_context_, event, state_);
         }
     }
+    bool surface_op(const Gx2SurfaceOp& op) const {
+        if (!surface_hook_ || async_render_) {
+            return false;
+        }
+        bool handled = false;
+        if (event_dispatch_) {
+            event_dispatch_([&] { handled = surface_hook_(op); });
+        } else {
+            handled = surface_hook_(op);
+        }
+        return handled;
+    }
+    Gx2SurfaceHook surface_hook_;
     std::function<void(const std::function<void()>&)> event_dispatch_;
     bool async_render_{};
     std::function<void(int)> main_service_;
