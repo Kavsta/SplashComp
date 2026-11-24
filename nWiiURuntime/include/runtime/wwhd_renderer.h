@@ -2387,6 +2387,60 @@ private:
             }
         }
         const WwhdGpu::DrawExtras extras{mrt_targets, ps_samplers};
+        // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
+        // draw while swap_count_ is in [lo, hi] (target / blend / alpha test /
+        // every sampled texture with format, mips, tile mode, sampler words).
+        if (const char* vt = NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE")) {
+            static const std::pair<uint64_t, uint64_t> range = [vt] {
+                char* end = nullptr;
+                const uint64_t lo = std::strtoull(vt, &end, 0);
+                const uint64_t hi = (end && *end == '-')
+                                        ? std::strtoull(end + 1, nullptr, 0)
+                                        : lo;
+                return std::pair{lo, hi};
+            }();
+            if (swap_count_ >= range.first && swap_count_ <= range.second) {
+                const auto out = surface(state.color_buffers[0].args[0]);
+                std::fprintf(
+                    stderr,
+                    "VISDRAW swap=%llu d=%llu ps=%08X vs=%08X mode=%u cnt=%u "
+                    "out=%08X %ux%u fmt=%X blend0=%08X cc=%08X tm=%08X "
+                    "at=%u,%u,%u,%g",
+                    static_cast<unsigned long long>(swap_count_),
+                    static_cast<unsigned long long>(state.draw_count),
+                    state.pixel_shader_address, state.vertex_shader_address,
+                    state.last_draw.mode, state.last_draw.count, out.image,
+                    out.width, out.height, out.format, state.cb_blend0_control,
+                    state.cb_color_control, state.cb_target_mask,
+                    state.alpha_test.valid ? 1u : 0u,
+                    state.alpha_test.args[0], state.alpha_test.args[1],
+                    static_cast<double>(as_float(state.alpha_test.args[2])));
+                for (const uint32_t slot : translated.ps_sampler_slots) {
+                    if (slot >= state.pixel_texture_addresses.size() ||
+                        state.pixel_texture_addresses[slot] == 0) {
+                        continue;
+                    }
+                    const uint32_t d = state.pixel_texture_addresses[slot];
+                    const auto t = surface(d);
+                    uint32_t sw[3]{};
+                    if (slot < state.pixel_sampler_addresses.size() &&
+                        state.pixel_sampler_addresses[slot] != 0) {
+                        for (uint32_t k = 0; k < 3; ++k) {
+                            sw[k] = mem_.read32(
+                                state.pixel_sampler_addresses[slot] + 4 * k, 0);
+                        }
+                    }
+                    std::fprintf(
+                        stderr,
+                        " | s%u %08X %ux%u fmt=%X mips=%u vmips=%u mode=%u "
+                        "comp=%08X smp=%08X,%08X,%08X",
+                        slot, t.image, t.width, t.height, t.format,
+                        mem_.read32(d + 0x10, 0), mem_.read32(d + 0x78, 0),
+                        t.mode, t.component_map, sw[0], sw[1], sw[2]);
+                }
+                std::fputc('\n', stderr);
+            }
+        }
         if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr &&
             state.draw_count >= 15 && state.draw_count <= 17) {
             std::fprintf(stderr, "GPU-BIND draw#%llu output=%p",

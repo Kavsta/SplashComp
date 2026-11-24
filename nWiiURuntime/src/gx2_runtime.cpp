@@ -2209,6 +2209,28 @@ runtime.register_handler(
         if (ctx.empty()) {
             return issued_blocks;
         }
+        if (NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr) {
+            // pmvisual: which state registers raw display lists carry
+            // (SX_ALPHA_TEST_CONTROL 0x104, SX_ALPHA_REF 0x10E, DB_DEPTH_CONTROL
+            // 0x200, PA_SU_SC_MODE_CNTL 0x205, blend 0x1E0, colour ctl 0x202).
+            static std::set<std::array<uint32_t, 8>> seen;
+            const std::array<uint32_t, 8> key{
+                decoded.has(0x104) ? decoded.reg(0x104) : 0xFFFFFFFFu,
+                decoded.has(0x10E) ? decoded.reg(0x10E) : 0xFFFFFFFFu,
+                decoded.has(0x200) ? decoded.reg(0x200) : 0xFFFFFFFFu,
+                decoded.has(0x205) ? decoded.reg(0x205) : 0xFFFFFFFFu,
+                decoded.has(0x1E0) ? decoded.reg(0x1E0) : 0xFFFFFFFFu,
+                decoded.has(0x202) ? decoded.reg(0x202) : 0xFFFFFFFFu,
+                decoded.has(0x08E) ? decoded.reg(0x08E) : 0xFFFFFFFFu,
+                decoded.has(0x210) ? 1u : 0u};
+            if (seen.size() < 400 && seen.insert(key).second) {
+                std::fprintf(stderr,
+                             "PM4-STATE alpha_ctl=%08X alpha_ref=%08X "
+                             "depth=%08X su=%08X blend0=%08X cc=%08X tm=%08X ps=%u\n",
+                             key[0], key[1], key[2], key[3], key[4], key[5],
+                             key[6], key[7]);
+            }
+        }
         {
             // blend / color-control / target-mask registers.
             const pm4::BlendRegs blend = pm4::blend_regs(decoded);
