@@ -151,6 +151,8 @@ struct Gx2State {
     uint64_t depth_stencil_clear_count{};
     Gx2ScalarState<4> blend_constant;
     Gx2ScalarState<3> alpha_test;
+    // GX2SetRasterizerClipControl[Ex] halfZClip (false = GL-style z in [-w,w])
+    bool clip_half_z{};
     // Latte register mirrors used by the renderer pipeline blend state
     // (CB_BLEND0_CONTROL 0xA1E0, CB_COLOR_CONTROL 0xA202, CB_TARGET_MASK 0xA08E).
     uint32_t cb_blend0_control{0};
@@ -200,6 +202,7 @@ enum class Gx2Event {
     draw,
     copy_scan_buffer,
     swap_scan_buffers,
+    clear_depth_stencil,  // pmrender: depth/stencil clear recorded in last_depth_stencil_clear
 };
 
 using Gx2EventCallback = void (*)(void*, Gx2Event, const Gx2State&);

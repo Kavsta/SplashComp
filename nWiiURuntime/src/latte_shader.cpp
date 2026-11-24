@@ -1,5 +1,6 @@
 #include "runtime/env_cache.h"
 #include "runtime/latte_shader.h"
+#include "runtime/gx2_raster_state.h"
 
 #include <shaderc/shaderc.hpp>
 
@@ -1176,6 +1177,13 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
     for (size_t i = 0; i < result.fetch_blocks.size(); ++i) {
         vertex << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
     }
+    // NWIIU_RASTER_STATE: last vector zm.x = 1 remaps Latte GL-style clip z
+    // [-w,w] to SDL_GPU's [0,w] (0 when the guest set half-Z clip).
+    const bool raster_z =
+        raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"));
+    if (raster_z) {
+        vertex << "vec4 zm; ";
+    }
     vertex << "};\n";
     for (size_t i = 0; i < result.sampler_slots.size(); ++i) {
         vertex << "layout(set=2, binding=" << i
@@ -1219,6 +1227,10 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
         vertex << ");\n";
     }
     vertex << vertex_body.str();
+    if (raster_z) {
+        vertex << "  gl_Position.z = mix(gl_Position.z, "
+                  "(gl_Position.z + gl_Position.w) * 0.5, zm.x);\n";
+    }
     if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
         NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_VERTEX") != nullptr) {
         vertex << "  const vec2 debugPositions[4] = vec2[4]("
