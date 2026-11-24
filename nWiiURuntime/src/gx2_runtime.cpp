@@ -2146,6 +2146,15 @@ runtime.register_handler(
         const uint32_t list = cpu.gpr[3];
         const uint32_t bytes = cpu.gpr[4] & ~3u;
         std::map<uint32_t, uint32_t> ctx;  // context reg offset (reg-0xA000)
+        // IT_SET_RESOURCE uniform-block descriptors (Cemu
+        // _GX2SubmitUniformBlock: 7 dwords per block at
+        // mmSQ_{PS,VTX}_UNIFORM_BLOCK_START + index * 7 relative to the
+        // resource base: physical address, size - 1, 0, 1, 0, 0, 0xC0000000).
+        struct UniformBlockPacket {
+            bool pixel;
+            uint32_t index, address, size;
+        };
+        std::vector<UniformBlockPacket> uniform_blocks;
         uint32_t pos = 0;
         bool bad = false;
         while (pos + 4 <= bytes) {
@@ -2172,14 +2181,75 @@ runtime.register_handler(
                     ctx[reg + i - 1] =
                         memory_.read32(list + pos + 4 + i * 4, cpu.pc);
                 }
+            } else if (op == 0x6D && cnt >= 8) {  // IT_SET_RESOURCE
+                constexpr uint32_t kPsBlocks = 0x250, kVsBlocks = 0x7E0;
+                const uint32_t first = memory_.read32(list + pos + 4, cpu.pc);
+                for (uint32_t group = 0; (group + 1) * 7 + 1 <= cnt; ++group) {
+                    const uint32_t reg = first + group * 7;
+                    const bool ps =
+                        reg >= kPsBlocks && reg < kPsBlocks + 7 * 16;
+                    const bool vs =
+                        reg >= kVsBlocks && reg < kVsBlocks + 7 * 16;
+                    if (!ps && !vs) {
+                        continue;
+                    }
+                    const uint32_t base = ps ? kPsBlocks : kVsBlocks;
+                    if ((reg - base) % 7 != 0) {
+                        continue;
+                    }
+                    const uint32_t at = list + pos + 8 + group * 28;
+                    UniformBlockPacket block{ps, (reg - base) / 7,
+                                             memory_.read32(at, cpu.pc),
+                                             memory_.read32(at + 4, cpu.pc) + 1};
+                    if (trace) {
+                        std::fprintf(stderr,
+                                     "PM4-UBLOCK list=%08X %s index=%u "
+                                     "address=%08X size=%u\n",
+                                     list, ps ? "PS" : "VS", block.index,
+                                     block.address, block.size);
+                    }
+                    uniform_blocks.push_back(block);
+                }
             } else if (trace && op != 0x10) {
                 std::fprintf(stderr, "PM4 list=%08X pos=%X op=%02X cnt=%u\n",
                              list, pos, op, cnt);
             }
             pos += 4 + cnt * 4;
         }
+        bool issued_blocks = false;
+        for (const auto& block : uniform_blocks) {
+            // Same effect as the guest calling GX2Set{Pixel,Vertex}UniformBlock
+            // (recorded when a display list is being built).
+            const char* wanted = block.pixel ? "GX2SetPixelUniformBlock"
+                                             : "GX2SetVertexUniformBlock";
+            if (block.size == 0 || block.index >= 16) {
+                continue;
+            }
+            try {
+                memory_.validate_range(block.address, block.size, cpu.pc,
+                                       MemoryAccess::read);
+            } catch (const GuestFault&) {
+                continue;
+            }
+            for (size_t index = 0; index < display_list_handler_names_.size();
+                 ++index) {
+                if (display_list_handler_names_[index] != wanted) {
+                    continue;
+                }
+                CPUContext issue = cpu;
+                issue.gpr[3] = block.index;
+                issue.gpr[4] = block.size;
+                issue.gpr[5] = block.address;
+                if (!record_display_list_command(
+                        static_cast<uint32_t>(index + 1), issue)) {
+                    display_list_handlers_[index](issue, memory_);
+                }
+                issued_blocks = true;
+                break;
+            }
+        }
         if (ctx.empty()) {
-            return false;
+            return issued_blocks;
         }
         {
             // blend / color-control / target-mask registers.
