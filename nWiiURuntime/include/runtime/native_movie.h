@@ -21,7 +21,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <algorithm>
+#include <cmath>
 #include <span>
+#include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -47,7 +51,7 @@ inline bool direct_enabled() { return level() >= 2; }
 inline std::atomic<int>& full_write_storage() {
     static std::atomic<int> value{[] {
         const char* env = std::getenv("NWIIU_NATIVE_MOVIE_FULLWRITE");
-        return env != nullptr && env[0] == '1' ? 1 : 0;
+        return env != nullptr && env[0] == '0' ? 0 : 1;  // default on (measured: ~0.02 ms)
     }()};
     return value;
 }
@@ -204,6 +208,72 @@ private:
 inline Store& store() {
     static Store instance;
     return instance;
+}
+
+// ---- NV12 -> RGBA (direct tier) ----------------------------------------
+// The game's movie shader applies a matrix and then pow(x, 2.2) into its
+// linear scene buffer, which SDL's NV12 path cannot reproduce, so the direct
+// tier converts on the CPU: matrix, then an optional output gamma LUT.
+struct ConvertParams {
+    float y_scale = 1.0f, y_bias = 0.0f;  // y' = (Y - y_bias) * y_scale
+    float cr_r = 1.402f, cb_g = 0.344f, cr_g = 0.714f, cb_b = 1.772f;
+    float gamma = 1.0f;  // output = 255 * (v/255)^gamma
+};
+inline ConvertParams params_for(std::string_view matrix, float gamma) {
+    ConvertParams p;
+    if (matrix == "bt601") {
+        p = {1.164f, 16.0f, 1.596f, 0.392f, 0.813f, 2.017f, 1.0f};
+    } else if (matrix != "bt601_full") {  // bt709 default
+        p = {1.164f, 16.0f, 1.793f, 0.213f, 0.533f, 2.112f, 1.0f};
+    }
+    p.gamma = gamma;
+    return p;
+}
+inline void nv12_to_rgba(const Frame& frame, const ConvertParams& p,
+                         std::vector<uint8_t>& rgba) {
+    const uint32_t width = frame.width, height = frame.height;
+    rgba.resize(static_cast<size_t>(width) * height * 4);
+    uint8_t lut[256];
+    for (int i = 0; i < 256; ++i) {
+        lut[i] = p.gamma == 1.0f
+                     ? static_cast<uint8_t>(i)
+                     : static_cast<uint8_t>(std::lround(
+                           255.0f * std::pow(i / 255.0f, p.gamma)));
+    }
+    const auto luma = frame.luma();
+    const auto chroma = frame.chroma();
+    const auto rows = [&](uint32_t begin, uint32_t end) {
+        for (uint32_t y = begin; y < end; ++y) {
+            uint8_t* out = rgba.data() + static_cast<size_t>(y) * width * 4;
+            const uint8_t* yrow = luma.data() + static_cast<size_t>(y) * frame.pitch;
+            const uint8_t* crow = chroma.data() + static_cast<size_t>(y / 2) * frame.pitch;
+            for (uint32_t x = 0; x < width; ++x, out += 4) {
+                const float luma_value = (yrow[x] - p.y_bias) * p.y_scale;
+                const float cb = static_cast<float>(crow[x & ~1u]) - 128.0f;
+                const float cr = static_cast<float>(crow[(x & ~1u) + 1]) - 128.0f;
+                const auto clamp8 = [&](float v) {
+                    return lut[static_cast<int>(std::clamp(v + 0.5f, 0.0f, 255.0f))];
+                };
+                out[0] = clamp8(luma_value + p.cr_r * cr);
+                out[1] = clamp8(luma_value - p.cb_g * cb - p.cr_g * cr);
+                out[2] = clamp8(luma_value + p.cb_b * cb);
+                out[3] = 255;
+            }
+        }
+    };
+    if (height < 256) {
+        rows(0, height);
+        return;
+    }
+    constexpr uint32_t kThreads = 4;
+    std::vector<std::thread> threads;
+    const uint32_t band = (height + kThreads - 1) / kThreads;
+    for (uint32_t t = 1; t < kThreads; ++t) {
+        threads.emplace_back(rows, std::min(height, t * band),
+                             std::min(height, (t + 1) * band));
+    }
+    rows(0, std::min(height, band));
+    for (auto& thread : threads) thread.join();
 }
 
 // ---- plane expansion ---------------------------------------------------

@@ -2922,18 +2922,16 @@ private:
         return true;
     }
 
-    static SDL_Colorspace movie_colorspace() {
-        // NWIIU_NATIVE_MOVIE_MATRIX=bt601_full|bt601|bt709 (default bt709).
-        // bt601_full is what the Color Splash movie shader computes.
-        const char* value = NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_MATRIX");
-        const std::string_view name = value == nullptr ? "" : value;
-        if (name == "bt601_full") {
-            return SDL_COLORSPACE_JPEG;
-        }
-        if (name == "bt601") {
-            return SDL_COLORSPACE_BT601_LIMITED;
-        }
-        return SDL_COLORSPACE_BT709_LIMITED;
+    // NWIIU_NATIVE_MOVIE_MATRIX=bt601_full|bt601|bt709 (default bt709) and
+    // NWIIU_NATIVE_MOVIE_GAMMA (default 1; Color Splash's movie shader ends
+    // in pow(x, 2.2), so its profile uses 2.2 to match the game picture).
+    static native_movie::ConvertParams movie_params() {
+        const char* matrix = NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_MATRIX");
+        const char* gamma = NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_GAMMA");
+        return native_movie::params_for(
+            matrix == nullptr ? "" : matrix,
+            gamma == nullptr ? 1.0f
+                             : std::max(0.1f, std::strtof(gamma, nullptr)));
     }
 
     bool movie_present(uint32_t serial) {
@@ -2949,16 +2947,13 @@ private:
             SDL_DestroyTexture(movie_texture_);
             const SDL_PropertiesID props = SDL_CreateProperties();
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
-                                  SDL_PIXELFORMAT_NV12);
+                                  SDL_PIXELFORMAT_RGBA32);
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
                                   SDL_TEXTUREACCESS_STREAMING);
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
                                   frame->width);
             SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
                                   frame->height);
-            SDL_SetNumberProperty(props,
-                                  SDL_PROP_TEXTURE_CREATE_COLORSPACE_NUMBER,
-                                  movie_colorspace());
             movie_texture_ = SDL_CreateTextureWithProperties(renderer_, props);
             SDL_DestroyProperties(props);
             if (movie_texture_ == nullptr ||
@@ -2972,11 +2967,9 @@ private:
             movie_nv12_serial_ = 0;
         }
         if (movie_nv12_serial_ != frame->serial) {
-            if (!SDL_UpdateNVTexture(movie_texture_, nullptr,
-                                     frame->luma().data(),
-                                     static_cast<int>(frame->pitch),
-                                     frame->chroma().data(),
-                                     static_cast<int>(frame->pitch))) {
+            native_movie::nv12_to_rgba(*frame, movie_params(), movie_rgba_);
+            if (!SDL_UpdateTexture(movie_texture_, nullptr, movie_rgba_.data(),
+                                   static_cast<int>(frame->width * 4))) {
                 fail("SDL native movie upload");
             }
             movie_nv12_serial_ = frame->serial;
@@ -3826,6 +3819,7 @@ private:
     uint32_t movie_width_{};
     uint32_t movie_height_{};
     uint32_t movie_nv12_serial_{};
+    std::vector<uint8_t> movie_rgba_;
     uint64_t movie_presents_{};
     uint64_t movie_skipped_{};
     uint64_t movie_trace_logs_{};

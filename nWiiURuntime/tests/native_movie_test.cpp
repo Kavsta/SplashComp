@@ -241,9 +241,43 @@ void test_level_override() {
     set_enabled_for_test(0);
     test::require(!enabled(), "level 0");
 }
+void test_nv12_to_rgba() {
+    Frame frame;
+    frame.width = 4;
+    frame.height = 2;
+    frame.pitch = 4;
+    frame.nv12.assign(4 * 2 + 4 * 1, 0);
+    std::fill(frame.nv12.begin(), frame.nv12.begin() + 8, 100);  // Y
+    for (int i = 8; i < 12; i += 2) { frame.nv12[i] = 128; frame.nv12[i + 1] = 128; }
+    std::vector<uint8_t> rgba;
+    nv12_to_rgba(frame, params_for("bt601_full", 1.0f), rgba);
+    test::require(rgba.size() == 32 && rgba[0] == 100 && rgba[1] == 100 &&
+                      rgba[2] == 100 && rgba[3] == 255,
+                  "neutral chroma gives grey = Y (full range matrix)");
+    nv12_to_rgba(frame, params_for("bt709", 1.0f), rgba);
+    test::require(rgba[0] == 98 && rgba[1] == 98,  // (100-16)*1.164
+                  "limited range expands luma");
+    // Red-ish chroma: Cr = 228 -> R = Y + 1.402*100 clamps to 240, G drops.
+    frame.nv12[9] = 228;
+    nv12_to_rgba(frame, params_for("bt601_full", 1.0f), rgba);
+    test::require(rgba[0] == 240 && rgba[1] == 29 && rgba[2] == 100,
+                  "chroma drives the colour channels");
+    nv12_to_rgba(frame, params_for("bt601_full", 2.2f), rgba);
+    test::require(rgba[2] == 33 && rgba[0] < 240,
+                  "gamma 2.2 darkens mid tones: 100 -> 33");
+    // Large frame goes through the threaded path with the same result.
+    Frame big;
+    big.width = 64; big.height = 300; big.pitch = 64;
+    big.nv12.assign(64 * 300 * 3 / 2, 128);
+    nv12_to_rgba(big, params_for("bt601_full", 1.0f), rgba);
+    bool all = rgba.size() == 64u * 300 * 4;
+    for (size_t i = 0; all && i < rgba.size(); i += 4) all = rgba[i] == 128 && rgba[i + 3] == 255;
+    test::require(all, "threaded conversion covers every row");
+}
 }  // namespace
 
 int main() {
+    test_nv12_to_rgba();
     test_session_fallback_and_retire();
     test_expand_plane();
     test_level_override();
