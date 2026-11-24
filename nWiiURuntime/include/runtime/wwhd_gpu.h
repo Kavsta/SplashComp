@@ -271,8 +271,7 @@ public:
         if (texture == nullptr) {
             fail("SDL_CreateGPUTexture target");
         }
-        Texture result{texture, width, height, format,
-                       static_cast<uint8_t>(levels)};
+        Texture result{texture, width, height, format};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
@@ -340,7 +339,8 @@ public:
         if (texture == nullptr) {
             fail("SDL_CreateGPUTexture sampled");
         }
-        Texture result{texture, width, height, format};
+        Texture result{texture, width, height, format,
+                       static_cast<uint8_t>(levels)};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
