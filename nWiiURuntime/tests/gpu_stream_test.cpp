@@ -220,6 +220,38 @@ void test_sample_attachment_of_open_pass_breaks() {
     test::require(st.passes == 2, "feedback sample starts a new pass");
 }
 
+void test_depth_sampled_then_written_splits() {
+    // pmnx: a depth target sampled by a draw and attached by another draw of
+    // the same merged run would be a feedback loop.
+    Stream s;
+    draw_to(s, H(1), H(10));                    // writes depth 10
+    draw_to(s, H(1), H(10), {H(10)});           // samples depth 10 while attached
+    draw_to(s, H(1), H(10));                    // writes again
+    PlanStats st;
+    build_plan(s, &st);
+    test::require(st.passes == 2, "sampling the attached depth splits the pass");
+    // sampled first in a pass that does not attach it, written in the next
+    Stream t;
+    draw_to(t, H(1), nullptr, {H(10)});
+    draw_to(t, H(1), H(10));
+    build_plan(t, &st);
+    test::require(st.passes == 2, "sample then write needs two passes");
+    // MRT: sampling the second colour attachment
+    Stream m;
+    DrawRec d;
+    d.pipeline = H(1);
+    d.colors[0] = H(1);
+    d.colors[1] = H(2);
+    d.color_count = 2;
+    m.add_draw(d);
+    d.ps_first = 0;
+    d.ps_count = 1;
+    m.push_tex(H(2), H(800));
+    m.add_draw(d);
+    build_plan(m, &st);
+    test::require(st.passes == 2, "sampling an MRT attachment splits the pass");
+}
+
 void test_depth_clear_fold_and_merge() {
     Stream s;
     DepthClear c;
@@ -390,6 +422,7 @@ int main() {
     test_copy_settles_pending_clear();
     test_sample_after_render_needs_no_flush();
     test_sample_attachment_of_open_pass_breaks();
+    test_depth_sampled_then_written_splits();
     test_depth_clear_fold_and_merge();
     test_references_and_reset();
     test_bind_dedup();
