@@ -2470,6 +2470,21 @@ private:
                 return std::pair{lo, hi};
             }();
             if (swap_count_ >= range.first && swap_count_ <= range.second) {
+                if (const char* dir = NWII_CACHED_GETENV("NWIIU_VISUAL_GLSL");
+                    dir != nullptr && !translated.fragment_glsl.empty() &&
+                    dumped_.insert("vg" + std::to_string(state.pixel_shader_address))
+                        .second) {
+                    std::filesystem::create_directories(dir);
+                    const auto stem = std::filesystem::path(dir) /
+                                      ("ps_" + std::to_string(state.pixel_shader_address));
+                    std::ofstream(stem.string() + ".frag") << translated.fragment_glsl;
+                    std::ofstream(stem.string() + ".vert") << translated.vertex_glsl;
+                    std::ofstream ub(stem.string() + ".ub", std::ios::binary);
+                    ub.write(reinterpret_cast<const char*>(
+                                 state.pixel_uniform_registers.data()),
+                             static_cast<std::streamsize>(
+                                 state.pixel_uniform_registers.size() * 4));
+                }
                 const auto out = surface(state.color_buffers[0].args[0]);
                 std::fprintf(
                     stderr,
