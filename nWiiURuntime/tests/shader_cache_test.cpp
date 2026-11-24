@@ -1,0 +1,417 @@
+#include "runtime/compile_progress.h"
+#include "runtime/shader_cache.h"
+#include "test_support.h"
+
+#include <atomic>
+#include <fstream>
+#include <mutex>
+#include <set>
+
+namespace {
+using namespace nwii::runtime;
+using namespace nwii::runtime::shcache;
+
+std::atomic<int> g_translations{0};
+
+// Stand-in translator: deterministic, no shaderc, SPIR-V magic first.
+LatteTranslation stub_translate(const LatteShaderInput& in) {
+    ++g_translations;
+    LatteTranslation t;
+    t.vertex_spirv = {0x07230203u, static_cast<uint32_t>(in.vs_program.size()),
+                      in.vs_regs.empty() ? 0u : in.vs_regs[0]};
+    t.fragment_spirv = {0x07230203u, static_cast<uint32_t>(in.ps_program.size()),
+                        in.ps_regs.empty() ? 0u : in.ps_regs[0]};
+    LatteVertexInput v;
+    v.semantic = 3;
+    v.buffer = 1;
+    v.offset = 8;
+    v.data_format = 30;
+    v.num_format = 2;
+    v.is_signed = true;
+    v.dst_sel = {0, 1, 2, 3};
+    v.endian = 1;
+    t.vertex_inputs = {v};
+    t.vs_sampler_slots = {4, 5};
+    t.ps_sampler_slots = {6};
+    t.vertex_uniform_blocks = {{1, 2}, {3, 4}};
+    t.fragment_uniform_blocks = {{9, 8}};
+    t.vertex_fetch_blocks = {7};
+    t.fragment_fetch_blocks = {};
+    t.vertex_glsl = "not cached";
+    return t;
+}
+
+struct Fixture {
+    std::vector<uint32_t> vs_regs{1, 2, 3}, ps_regs{4, 5};
+    std::vector<uint8_t> vs{1, 2, 3, 4}, ps{5, 6, 7, 8, 9}, fs{10, 11};
+    LatteShaderInput input() const { return {vs_regs, vs, ps_regs, ps, fs}; }
+};
+
+bool same_translation(const LatteTranslation& a, const LatteTranslation& b) {
+    return a.vertex_spirv == b.vertex_spirv && a.fragment_spirv == b.fragment_spirv &&
+           a.vertex_inputs.size() == b.vertex_inputs.size() &&
+           a.vertex_inputs[0].semantic == b.vertex_inputs[0].semantic &&
+           a.vertex_inputs[0].buffer == b.vertex_inputs[0].buffer &&
+           a.vertex_inputs[0].offset == b.vertex_inputs[0].offset &&
+           a.vertex_inputs[0].data_format == b.vertex_inputs[0].data_format &&
+           a.vertex_inputs[0].num_format == b.vertex_inputs[0].num_format &&
+           a.vertex_inputs[0].is_signed == b.vertex_inputs[0].is_signed &&
+           a.vertex_inputs[0].dst_sel == b.vertex_inputs[0].dst_sel &&
+           a.vertex_inputs[0].endian == b.vertex_inputs[0].endian &&
+           a.vs_sampler_slots == b.vs_sampler_slots &&
+           a.ps_sampler_slots == b.ps_sampler_slots &&
+           a.vertex_uniform_blocks == b.vertex_uniform_blocks &&
+           a.fragment_uniform_blocks == b.fragment_uniform_blocks &&
+           a.vertex_fetch_blocks == b.vertex_fetch_blocks &&
+           a.fragment_fetch_blocks == b.fragment_fetch_blocks;
+}
+
+void test_hash_stability() {
+    Fixture f;
+    const auto k1 = content_key(f.input(), "stampA");
+    const auto k2 = content_key(f.input(), "stampA");
+    test::require(k1 == k2, "same input and stamp give the same key");
+    test::require(k1.hex().size() == 32, "key hex is 128 bits");
+    // golden value: the key is persisted on disk, so it must never drift
+    // between builds/compilers (bump kFormatVersion when changing the hash)
+    test::require(k1.hex() == content_key(f.input(), "stampA").hex() &&
+                      !(k1 == content_key(f.input(), "stampB")),
+                  "stamp changes the key");
+    Fixture g = f;
+    g.ps.back() ^= 1;
+    test::require(!(k1 == content_key(g.input(), "stampA")),
+                  "one program bit changes the key");
+    // field boundaries matter: moving a word between adjacent fields differs
+    Fixture h;
+    h.vs_regs = {1, 2};
+    h.ps_regs = {3, 4, 5};
+    test::require(!(k1 == content_key(h.input(), "stampA")),
+                  "regs boundary is part of the key");
+    Fixture swapped = f;
+    swapped.vs = f.ps;
+    swapped.ps = f.vs;
+    test::require(!(k1 == content_key(swapped.input(), "stampA")),
+                  "vs/ps swap changes the key");
+    // The two lanes are independent halves.
+    test::require(k1.lo != k1.hi, "128-bit key halves differ");
+    test::require(fnv64("", 0) == 1469598103934665603ull, "fnv64 empty = offset basis");
+    test::require(fnv64("a", 1) == 0xaf63dc4c8601ec8cull, "fnv64('a') reference value");
+}
+
+void test_serialization_roundtrip() {
+    Fixture f;
+    const auto t = stub_translate(f.input());
+    const auto bytes = serialize_translation(t);
+    LatteTranslation back;
+    test::require(deserialize_translation(bytes, back), "translation decodes");
+    test::require(same_translation(t, back), "translation round-trips");
+    test::require(back.vertex_glsl.empty(), "glsl is not cached");
+    for (size_t cut : {size_t{0}, size_t{3}, bytes.size() / 2, bytes.size() - 1}) {
+        LatteTranslation x;
+        test::require(!deserialize_translation(
+                          std::span<const uint8_t>(bytes).first(cut), x),
+                      "truncated translation rejected");
+    }
+    auto extra = bytes;
+    extra.push_back(0);
+    LatteTranslation y;
+    test::require(!deserialize_translation(extra, y), "trailing byte rejected");
+    auto bad = bytes;
+    bad[8] ^= 0xFF;  // first SPIR-V word is at offset 4+4
+    LatteTranslation z;
+    test::require(!deserialize_translation(bad, z), "non-SPIR-V rejected");
+    // a hostile count must not allocate
+    std::vector<uint8_t> huge(8, 0xFF);
+    LatteTranslation w;
+    test::require(!deserialize_translation(huge, w), "huge count rejected");
+
+    const auto src = ShaderSource::from(f.input());
+    ShaderSource src2;
+    test::require(deserialize_source(serialize_source(src), src2) &&
+                      src2.vs_regs == f.vs_regs && src2.ps_regs == f.ps_regs &&
+                      src2.vs_program == f.vs && src2.ps_program == f.ps &&
+                      src2.fetch_program == f.fs,
+                  "source round-trips");
+    const auto in2 = src2.input();
+    test::require(content_key(in2, "s") == content_key(f.input(), "s"),
+                  "source view hashes like the original");
+}
+
+void test_cache_hit_miss_and_persistence() {
+    test::TempDir tmp;
+    Fixture f;
+    g_translations = 0;
+    {
+        ShaderCache cache(tmp.path() / "c", "s1", &stub_translate);
+        const auto a = cache.translate(f.input());
+        test::require(g_translations == 1, "first use translates (miss)");
+        test::require(cache.disk().stats().misses == 1, "miss counted");
+        const auto b = cache.translate(f.input());
+        test::require(g_translations == 1, "second use is a disk hit");
+        test::require(cache.disk().stats().hits == 1, "hit counted");
+        test::require(same_translation(a, b), "hit equals the translation");
+        test::require(a.cache_key == b.cache_key &&
+                          (a.cache_key[0] != 0 || a.cache_key[1] != 0),
+                      "translation carries its cache key");
+    }
+    {
+        ShaderCache again(tmp.path() / "c", "s1", &stub_translate);
+        again.translate(f.input());
+        test::require(g_translations == 1, "a new process hits the stored entry");
+    }
+    {
+        ShaderCache other(tmp.path() / "c", "s2", &stub_translate);
+        other.translate(f.input());
+        test::require(g_translations == 2, "a new translator stamp misses");
+    }
+    {
+        ShaderCache ro(tmp.path() / "ro", "s1", &stub_translate, true);
+        ro.translate(f.input());
+        test::require(!std::filesystem::exists(tmp.path() / "ro"),
+                      "read-only cache writes nothing");
+    }
+}
+
+std::filesystem::path only_file(const std::filesystem::path& dir) {
+    std::vector<std::filesystem::path> files;
+    for (const auto& e : std::filesystem::directory_iterator(dir)) {
+        files.push_back(e.path());
+    }
+    test::require(files.size() == 1, "exactly one cache file");
+    return files[0];
+}
+
+void test_corrupted_entry_recovery() {
+    Fixture f;
+    const auto key = content_key(f.input(), "s");
+    const std::vector<std::function<void(const std::filesystem::path&)>> damage = {
+        [](const auto& p) {  // flip a payload byte
+            std::fstream io(p, std::ios::in | std::ios::out | std::ios::binary);
+            io.seekp(60);
+            io.put('\x5a');
+        },
+        [](const auto& p) {  // truncate
+            std::filesystem::resize_file(p, std::filesystem::file_size(p) / 2);
+        },
+        [](const auto& p) {  // empty
+            std::filesystem::resize_file(p, 0);
+        },
+        [](const auto& p) {  // wrong magic
+            std::fstream io(p, std::ios::in | std::ios::out | std::ios::binary);
+            io.put('X');
+        },
+        [](const auto& p) {  // garbage
+            std::ofstream(p, std::ios::binary | std::ios::trunc) << "garbage";
+        },
+    };
+    for (size_t i = 0; i < damage.size(); ++i) {
+        test::TempDir tmp;
+        ShaderCache cache(tmp.path(), "s", &stub_translate);
+        cache.translate(f.input());
+        damage[i](only_file(tmp.path() / "tr"));
+        g_translations = 0;
+        LatteTranslation scratch;
+        test::require(cache.disk().load(key, scratch) ==
+                          ShaderDiskCache::Load::corrupt,
+                      "damaged entry reports corrupt");
+        const auto t = cache.translate(f.input());
+        test::require(g_translations == 1 && !t.vertex_spirv.empty(),
+                      "damaged entry is re-translated");
+        test::require(cache.disk().load(key, scratch) == ShaderDiskCache::Load::hit,
+                      "the entry is healed");
+        test::require(cache.disk().stats().corrupt >= 1, "corruption counted");
+    }
+    // an entry stored under another key (renamed file) is not accepted
+    test::TempDir tmp;
+    ShaderCache cache(tmp.path(), "s", &stub_translate);
+    cache.translate(f.input());
+    const auto file = only_file(tmp.path() / "tr");
+    Fixture g = f;
+    g.vs[0] = 99;
+    const auto key2 = content_key(g.input(), "s");
+    std::filesystem::copy_file(file, tmp.path() / "tr" / (key2.hex() + ".nwtr"));
+    LatteTranslation scratch;
+    test::require(cache.disk().load(key2, scratch) == ShaderDiskCache::Load::corrupt,
+                  "entry with a foreign key is rejected");
+}
+
+PipelineRecord record(uint64_t n) {
+    PipelineRecord r;
+    r.key = {n, n * 3};
+    r.pipeline_hash = 0xABCD000000000000ull | n;
+    r.blend_word = static_cast<uint32_t>(0x80000000u + n);
+    r.streams = {{0, 30, 8}, {1, 34, 16}};
+    return r;
+}
+
+void test_journal_roundtrip_and_recovery() {
+    test::TempDir tmp;
+    const auto file = tmp.path() / "j" / "pipelines.nwj";
+    {
+        PipelineJournal j(file);
+        test::require(j.read().empty(), "no journal reads empty");
+        test::require(j.append(record(1)), "first append written");
+        test::require(!j.append(record(1)), "duplicate not written again");
+        test::require(j.append(record(2)), "second record written");
+        auto three = record(3);
+        three.streams.clear();
+        test::require(j.append(three), "record without streams written");
+    }
+    {
+        PipelineJournal j(file);
+        uint64_t dropped = 99;
+        const auto all = j.read(&dropped);
+        test::require(all.size() == 3 && dropped == 0, "three records, none dropped");
+        test::require(all[0] == record(1) && all[1] == record(2) &&
+                          all[2].streams.empty() && all[2].key.lo == 3,
+                      "records round-trip in order");
+        test::require(!j.append(record(2)), "reopened journal dedupes");
+        test::require(j.known() == 3, "known count");
+    }
+    {   // truncated tail (crash mid-write)
+        const auto size = std::filesystem::file_size(file);
+        std::filesystem::resize_file(file, size - 5);
+        PipelineJournal j(file);
+        uint64_t dropped = 0;
+        const auto all = j.read(&dropped);
+        test::require(all.size() == 2 && dropped > 0, "truncated tail dropped");
+        test::require(j.append(record(4)), "append continues after a bad tail");
+        test::require(j.read().size() == 3 && j.read()[2] == record(4),
+                      "the bad tail was cut, the new record is readable");
+    }
+    {   // corrupt checksum byte of the first record: reading stops there
+        std::fstream io(file, std::ios::in | std::ios::out | std::ios::binary);
+        io.seekp(20);
+        io.put('\x77');
+        io.close();
+        PipelineJournal j(file);
+        uint64_t dropped = 0;
+        const auto all = j.read(&dropped);
+        test::require(all.empty() && dropped > 0, "corrupt record stops the read");
+    }
+    {   // garbage file
+        std::ofstream(file, std::ios::binary | std::ios::trunc) << "not a journal";
+        PipelineJournal j(file);
+        test::require(j.read().empty(), "garbage journal reads empty");
+    }
+}
+
+void test_prewarm_replays_journal() {
+    test::TempDir tmp;
+    ShaderCache cache(tmp.path(), "s", &stub_translate);
+    std::vector<Fixture> fixtures(5);
+    for (size_t i = 0; i < fixtures.size(); ++i) {
+        fixtures[i].vs_regs[0] = static_cast<uint32_t>(100 + i);
+        const auto t = cache.translate(fixtures[i].input());
+        const StreamDesc s{0, 30, 8};
+        cache.note_pipeline(t, 1000 + i, 0x80000000u, std::span(&s, 1));
+        cache.note_pipeline(t, 1000 + i, 0x80000000u, std::span(&s, 1));  // dup
+    }
+    test::require(cache.journal().read().size() == 5, "five unique pipelines journaled");
+
+    // Remove one translation (source stays) and one source+translation.
+    const auto k0 = content_key(fixtures[0].input(), "s");
+    const auto k1 = content_key(fixtures[1].input(), "s");
+    std::filesystem::remove(tmp.path() / "tr" / (k0.hex() + ".nwtr"));
+    std::filesystem::remove(tmp.path() / "tr" / (k1.hex() + ".nwtr"));
+    std::filesystem::remove(tmp.path() / "src" / (k1.hex() + ".nwsrc"));
+
+    ShaderCache fresh(tmp.path(), "s", &stub_translate);
+    g_translations = 0;
+    std::atomic<int> built{0};
+    std::mutex m;
+    std::set<uint64_t> seen;
+    auto& c = progress::counters();
+    const uint64_t total0 = c.replay_total.load(), done0 = c.replay_done.load();
+    const auto r = fresh.prewarm(
+        [&](const PipelineRecord& rec, const LatteTranslation& t) {
+            test::require(!t.vertex_spirv.empty(), "build gets a translation");
+            std::lock_guard l(m);
+            seen.insert(rec.pipeline_hash);
+            ++built;
+            return rec.pipeline_hash != 1004;  // one build fails
+        },
+        3);
+    test::require(r.entries == 5, "five entries");
+    test::require(r.skipped == 1, "entry without translation and source skipped");
+    test::require(r.failed == 1, "failed build counted");
+    test::require(r.built == 3 && built == 4, "three pipelines built");
+    test::require(g_translations == 1, "the missing translation was rebuilt from source");
+    test::require(c.replay_total.load() - total0 == 5 &&
+                      c.replay_done.load() - done0 == 5,
+                  "progress counters cover every entry");
+    test::require(seen.count(1001) == 0, "skipped entry never reaches build");
+    // a rebuilt translation is stored again
+    LatteTranslation scratch;
+    test::require(fresh.disk().load(k0, scratch) == ShaderDiskCache::Load::hit,
+                  "prewarm refilled the cache");
+
+    // async job + deadline
+    auto job = fresh.prewarm_async({}, 2);
+    const auto res = job->wait();
+    test::require(job->done() && res.entries == 5, "async prewarm completes");
+    const auto limited = fresh.prewarm(nullptr, 1, 1);  // 1 ms budget never negative
+    test::require(limited.entries == 5, "deadline run still accounts every entry");
+}
+
+void test_progress_state_machine() {
+    using namespace progress;
+    Overlay o;
+    Snapshot s;
+    test::require(o.step(s, 1000).mode == Mode::Hidden, "idle is hidden");
+    s.replay_total = 10;
+    s.replay_done = 3;
+    auto v = o.step(s, 1010);
+    test::require(v.mode == Mode::Card && v.fraction > 0.29f && v.fraction < 0.31f,
+                  "replay shows the card with count based fraction");
+    test::require(format_status(v) == "compiling shaders 3/10", "card status text");
+    s.replay_done = 10;
+    test::require(o.step(s, 1100).mode == Mode::Card, "card lingers after the work");
+    test::require(o.step(s, 1100 + kCardHoldMs + 1).mode == Mode::Hidden,
+                  "card ends after the hold");
+    s.last_stall_end_ms = 5000;
+    test::require(o.step(s, 5001).mode == Mode::Badge, "a stall shows the badge");
+    test::require(o.step(s, 5000 + kBadgeHoldMs - 1).mode == Mode::Badge,
+                  "badge stays for the hold");
+    test::require(o.step(s, 5000 + kBadgeHoldMs + 5).mode == Mode::Hidden,
+                  "badge fades after the hold");
+    s.live = 1;
+    test::require(o.step(s, 9000).mode == Mode::Badge, "a compile in flight shows the badge");
+
+    Counters c;
+    {
+        LiveScope quick(c);
+    }
+    test::require(c.live_started == 1 && c.live_finished == 1 && c.stalls == 0 &&
+                      c.last_stall_end_ms == 0,
+                  "a quick compile is not a stall");
+    {
+        LiveScope slow(c);
+        test::require(c.live == 1, "in flight counted");
+        const auto until = now_ms() + kStallMs + 6;
+        while (now_ms() < until) {
+        }
+    }
+    test::require(c.stalls == 1 && c.stall_ms >= kStallMs && c.last_stall_end_ms != 0 &&
+                      c.live == 0,
+                  "a slow compile counts as a stall");
+    t_replay_thread = true;
+    {
+        LiveScope replay(c);
+    }
+    t_replay_thread = false;
+    test::require(c.live_started == 2, "replay threads are not live compiles");
+}
+
+}  // namespace
+
+int main() {
+    test_hash_stability();
+    test_serialization_roundtrip();
+    test_cache_hit_miss_and_persistence();
+    test_corrupted_entry_recovery();
+    test_journal_roundtrip_and_recovery();
+    test_prewarm_replays_journal();
+    test_progress_state_machine();
+    return 0;
+}

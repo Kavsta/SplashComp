@@ -11,8 +11,21 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/cafe_padscore.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
-                                  src/patch_guard.cpp src/flightrec.cpp)
+                                  src/patch_guard.cpp src/flightrec.cpp
+                                  src/shader_cache.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+# Shader cache translator stamp: a hash of the translator sources, so a changed
+# translator invalidates every cached translation (re-configure is triggered
+# by CMAKE_CONFIGURE_DEPENDS).
+file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/src/latte_shader.cpp NWIIU_LATTE_CPP_SHA)
+file(SHA256 ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/latte_shader.h NWIIU_LATTE_H_SHA)
+string(SUBSTRING "${NWIIU_LATTE_CPP_SHA}" 0 16 NWIIU_LATTE_CPP_SHA)
+string(SUBSTRING "${NWIIU_LATTE_H_SHA}" 0 16 NWIIU_LATTE_H_SHA)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${CMAKE_CURRENT_SOURCE_DIR}/src/latte_shader.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/runtime/latte_shader.h)
+set_source_files_properties(src/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
+    "NWIIU_TRANSLATOR_STAMP=\"${NWIIU_LATTE_CPP_SHA}-${NWIIU_LATTE_H_SHA}\"")
 target_include_directories(nwiiu_runtime PUBLIC include)
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC)
 if(APPLE)
@@ -102,6 +115,10 @@ add_executable(gx2_texture_signature_test tests/gx2_texture_signature_test.cpp)
 target_link_libraries(gx2_texture_signature_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_texture_signature_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_texture_signature_test COMMAND gx2_texture_signature_test)
+add_executable(shader_cache_test tests/shader_cache_test.cpp)
+target_link_libraries(shader_cache_test PRIVATE nwiiu_runtime)
+target_include_directories(shader_cache_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shader_cache_test COMMAND shader_cache_test)
 add_executable(flightrec_test tests/flightrec_test.cpp)
 target_link_libraries(flightrec_test PRIVATE nwiiu_runtime)
 target_include_directories(flightrec_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -140,3 +157,10 @@ add_executable(gx2_pm4_resource_test tests/gx2_pm4_resource_test.cpp)
 target_link_libraries(gx2_pm4_resource_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_pm4_resource_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_pm4_resource_test COMMAND gx2_pm4_resource_test)
+
+# Offline shader cache prepare (journal replay without the game).
+find_package(SDL3 CONFIG QUIET)
+if(TARGET SDL3::SDL3)
+    add_executable(nwiiu_shader_prepare tools/shader_prepare.cpp)
+    target_link_libraries(nwiiu_shader_prepare PRIVATE nwiiu_runtime SDL3::SDL3)
+endif()

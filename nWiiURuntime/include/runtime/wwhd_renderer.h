@@ -7,7 +7,9 @@
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
+#include "runtime/compile_card.h"
 #include "runtime/latte_shader.h"
+#include "runtime/shader_cache.h"
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
 
@@ -88,6 +90,7 @@ public:
             fail("SDL audio");
         }
         gpu_ = std::make_unique<WwhdGpu>();
+        run_startup_prewarm();
         cafe_.set_vpad_buttons(0);
         gx2_.attach_event_callback(this, render_event);
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
@@ -115,6 +118,12 @@ public:
             async_queue_.clear();
         }
         gx2_.attach_event_callback(nullptr, nullptr);
+        prewarm_job_.reset();
+        if (const auto snap = progress::read(); snap.stalls != 0) {
+            std::fprintf(stderr, "SHADER-LIVE-SUMMARY stalls=%llu stall_ms=%llu\n",
+                         static_cast<unsigned long long>(snap.stalls),
+                         static_cast<unsigned long long>(snap.stall_ms));
+        }
         for (const auto& [address, target] : targets_) {
             (void)address;
             SDL_DestroyTexture(target.texture);
@@ -1496,7 +1505,84 @@ private:
         const auto vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
         const auto ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
         const auto fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
-        return translate_latte({vs_regs, vs, ps_regs, ps, fs});
+        const LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
+        if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
+            return cache->translate(input);  // disk cache, else translate
+        }
+        return translate_latte(input);
+    }
+
+    // Startup prewarm: replay the pipeline journal on worker threads and hold
+    // the game behind the progress card until it is done (or the time cap).
+    void run_startup_prewarm() {
+        auto* cache = shcache::ShaderCache::instance();
+        const char* enable = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM");
+        if (cache == nullptr || (enable != nullptr && enable[0] == '0')) {
+            return;
+        }
+        const char* hold_env = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_HOLD");
+        const bool hold = hold_env == nullptr || hold_env[0] != '0';
+        const char* max_env = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_MAX_S");
+        const uint64_t max_ms =
+            (max_env != nullptr ? std::strtoull(max_env, nullptr, 10) : 180) *
+            1000;
+        const uint64_t start = SDL_GetTicks();
+        prewarm_job_ = cache->prewarm_async(
+            [this](const shcache::PipelineRecord& record,
+                   const LatteTranslation& translated) {
+                return gpu_->prewarm_pipeline(record, translated);
+            },
+            0, max_ms);
+        if (hold) {
+            progress::Overlay overlay;
+            while (!prewarm_job_->done()) {
+                SDL_Event event;
+                while (SDL_PollEvent(&event)) {
+                    if (event.type == SDL_EVENT_QUIT) {
+                        SDL_PushEvent(&event);  // pump_events() sees it later
+                        prewarm_job_->wait();
+                        break;
+                    }
+                }
+                auto view = overlay.step(progress::read(), progress::now_ms());
+                if (view.mode != progress::Mode::Card) {
+                    view.mode = progress::Mode::Card;  // job still starting
+                }
+                SDL_SetRenderTarget(renderer_, nullptr);
+                SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+                SDL_RenderClear(renderer_);
+                if (progress::card_enabled()) {
+                    progress::draw_card(renderer_, view, progress::now_ms());
+                }
+                SDL_RenderPresent(renderer_);
+                SDL_Delay(16);
+            }
+        }
+        const auto done = prewarm_job_->wait();
+        std::fprintf(stderr,
+                     "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
+                     "failed=%llu hold=%d ms=%llu\n",
+                     static_cast<unsigned long long>(done.entries),
+                     static_cast<unsigned long long>(done.built),
+                     static_cast<unsigned long long>(done.skipped),
+                     static_cast<unsigned long long>(done.failed), hold ? 1 : 0,
+                     static_cast<unsigned long long>(SDL_GetTicks() - start));
+    }
+
+    // Progress card / badge on top of the presented frame.
+    bool draw_progress_overlay() {
+        static bool first_frame = true;
+        if (first_frame) {
+            first_frame = false;
+            std::fprintf(stderr, "SHADER-FIRSTFRAME ms=%llu\n",
+                         static_cast<unsigned long long>(SDL_GetTicks()));
+        }
+        if (progress::card_enabled()) {
+            const uint64_t now = progress::now_ms();
+            progress::draw_card(
+                renderer_, progress_overlay_.step(progress::read(), now), now);
+        }
+        return true;
     }
 
     // shader objects are re-loaded at recycled guest addresses
@@ -2841,7 +2927,7 @@ private:
             !SDL_RenderClear(renderer_) ||
             !SDL_RenderTexture(renderer_, source.texture, nullptr,
                                &destination) ||
-            !SDL_RenderPresent(renderer_)) {
+            !draw_progress_overlay() || !SDL_RenderPresent(renderer_)) {
             fail("SDL GX2 present");
         }
     }
@@ -3448,6 +3534,8 @@ private:
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
     std::unique_ptr<WwhdGpu> gpu_;
+    std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
+    progress::Overlay progress_overlay_;
     WwhdGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
     std::map<TextureKey, WwhdGpu::Texture> gpu_textures_;

@@ -1,13 +1,17 @@
 #pragma once
 
+#include "runtime/compile_progress.h"
 #include "runtime/latte_shader.h"
+#include "runtime/shader_cache.h"
 
 #include <SDL3/SDL.h>
 
 #include <array>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <tuple>
@@ -55,6 +59,33 @@ public:
             SDL_DestroyGPUDevice(device_);
             device_ = nullptr;
             fail("SDL_CreateGPUSampler");
+        }
+    }
+
+    // Prewarm: build (and keep) the pipeline for a journal record. Safe from
+    // worker threads. False when the driver rejected it.
+    bool prewarm_pipeline(const shcache::PipelineRecord& record,
+                          const LatteTranslation& translated) {
+        std::vector<VertexStream> streams;
+        streams.reserve(record.streams.size());
+        for (const auto& d : record.streams) {
+            VertexStream stream;
+            stream.location = d.location;
+            stream.format = static_cast<SDL_GPUVertexElementFormat>(d.format);
+            stream.pitch = d.pitch;
+            streams.push_back(std::move(stream));
+        }
+        const auto key = std::tuple<uint32_t, uint32_t, uint32_t>{
+            static_cast<uint32_t>(record.pipeline_hash),
+            static_cast<uint32_t>(record.pipeline_hash >> 32),
+            record.blend_word};
+        try {
+            graphics_pipeline(key, translated, streams);
+            return true;
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "SHADER-PREWARM pipeline failed: %s\n",
+                         error.what());
+            return false;
         }
     }
 
@@ -437,10 +468,16 @@ private:
         const std::tuple<uint32_t, uint32_t, uint32_t>& key,
         const LatteTranslation& translated,
         std::span<const VertexStream> streams) {
-        if (const auto found = pipelines_.find(key);
-            found != pipelines_.end()) {
-            return found->second;
+        {
+            std::lock_guard lock(pipelines_mutex_);
+            if (const auto found = pipelines_.find(key);
+                found != pipelines_.end()) {
+                return found->second;
+            }
         }
+        // Miss: a live compile when this is the render thread (progress card /
+        // stall counters); prewarm threads are excluded by t_replay_thread.
+        progress::LiveScope live_compile;
         const SDL_GPUShaderCreateInfo vertex_info{
             translated.vertex_spirv.size() * sizeof(uint32_t),
             reinterpret_cast<const uint8_t*>(translated.vertex_spirv.data()),
@@ -534,12 +571,42 @@ private:
         if (pipeline == nullptr) {
             fail("SDL_CreateGPUGraphicsPipeline");
         }
-        pipelines_.emplace(key, pipeline);
-        return pipeline;
+        SDL_GPUGraphicsPipeline* result = pipeline;
+        {
+            std::lock_guard lock(pipelines_mutex_);
+            const auto inserted = pipelines_.emplace(key, pipeline);
+            if (!inserted.second) {  // prewarm and the draw raced: keep the first
+                result = inserted.first->second;
+            }
+        }
+        if (result != pipeline) {
+            SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
+        }
+        if (live_compile.elapsed_ms() > progress::kStallMs &&
+            !progress::t_replay_thread) {
+            std::fprintf(stderr, "SHADER-LIVE pipeline %08x%08x blend=%08x ms=%llu\n",
+                         std::get<1>(key), std::get<0>(key), std::get<2>(key),
+                         static_cast<unsigned long long>(live_compile.elapsed_ms()));
+        }
+        if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
+            std::vector<shcache::StreamDesc> descs;
+            descs.reserve(streams.size());
+            for (const auto& stream : streams) {
+                descs.push_back({stream.location,
+                                 static_cast<uint32_t>(stream.format),
+                                 stream.pitch});
+            }
+            cache->note_pipeline(
+                translated,
+                (static_cast<uint64_t>(std::get<1>(key)) << 32) | std::get<0>(key),
+                std::get<2>(key), descs);
+        }
+        return result;
     }
 
     SDL_GPUDevice* device_{};
     SDL_GPUSampler* sampler_{};
+    std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
              SDL_GPUGraphicsPipeline*>
         pipelines_;
