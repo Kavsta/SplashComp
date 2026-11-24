@@ -9,6 +9,7 @@
 #include <filesystem>
 #include <map>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 namespace nwii::runtime {
@@ -17,6 +18,10 @@ class Machine;
 
 class CafeCoreinit {
 public:
+    // pmcpu: incremental expanded-heap mirroring (default on;
+    // NWIIU_HEAP_MIRROR_FULL=1 or this setter restores the full rewrite).
+    static void set_incremental_mirror(bool on);
+
     explicit CafeCoreinit(
         ExecutionImage& image,
         std::optional<std::filesystem::path> shared_font = std::nullopt);
@@ -111,6 +116,19 @@ private:
         std::map<uint32_t, ExpandedAllocation> allocated;
         uint32_t flags;
         bool mirror_blocks;
+        // Last block header written to guest memory per block address
+        // (pmcpu: lets mirror_expanded skip unchanged blocks).
+        struct MirrorRec {
+            uint32_t attribs, data_size, prev, next;
+            uint16_t tag;
+            uint32_t generation;
+            bool operator==(const MirrorRec& o) const {
+                return attribs == o.attribs && data_size == o.data_size &&
+                       prev == o.prev && next == o.next && tag == o.tag;
+            }
+        };
+        mutable std::unordered_map<uint32_t, MirrorRec> mirror_shadow{};
+        mutable uint32_t mirror_generation{0};
     };
     struct UnitHeap {
         uint32_t handle;
@@ -185,6 +203,8 @@ HleAction lock_fast_mutex(uint32_t address, CPUContext& cpu);
 HleAction unlock_fast_mutex(uint32_t address, CPUContext& cpu);
     void mirror_frame(const FrameHeap& heap);
     void mirror_expanded(const ExpandedHeap& heap, uint32_t pc);
+    void mirror_block(const ExpandedHeap& heap, uint32_t block,
+                      const ExpandedHeap::MirrorRec& rec, uint32_t pc);
     void mirror_mutex(uint32_t address, const MutexState& state, uint32_t pc);
     HleAction lock_mutex(uint32_t address, CPUContext& cpu);
     HleAction unlock_mutex(uint32_t address, CPUContext& cpu);

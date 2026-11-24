@@ -93,6 +93,11 @@ target_link_libraries(latte_shader_test PRIVATE nwiiu_runtime)
 target_include_directories(latte_shader_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME latte_shader_test COMMAND latte_shader_test)
 
+add_executable(cafe_heap_mirror_test tests/cafe_heap_mirror_test.cpp)
+target_link_libraries(cafe_heap_mirror_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_heap_mirror_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_heap_mirror_test COMMAND cafe_heap_mirror_test)
+
 add_executable(cafe_coreinit_test tests/cafe_coreinit_test.cpp)
 target_link_libraries(cafe_coreinit_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_coreinit_test PRIVATE ../nWiiUAnalyzer/tests)
