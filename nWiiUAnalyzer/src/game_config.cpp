@@ -262,7 +262,7 @@ GameConfig parse_game_config(std::string_view text,
             }
             table = decode_key(trim(line.substr(1, line.size() - 2)), number);
             if (table != "target" && table != "hle_hooks" &&
-                table != "system") {
+                table != "system" && table != "shader_scan") {
                 config_error(number, "unknown table '" + table + "'");
             }
             if (break_at == std::string_view::npos) {
@@ -282,7 +282,9 @@ GameConfig parse_game_config(std::string_view text,
             config_error(number, "missing value");
         }
 
-        if (table.empty()) {
+        if (table == "shader_scan") {
+            // read by the runtime's shader scanner (nwiiu_shader_scan), not here
+        } else if (table.empty()) {
             assign_root(config, key, value, number);
         } else if (table == "target") {
             assign_target(config.target, key, value, number);

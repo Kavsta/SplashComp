@@ -1,0 +1,120 @@
+#include "runtime/lz.h"
+
+namespace nwii::runtime::lz {
+
+namespace {
+
+// Shared decoder. `version` 0x10 or 0x11.
+std::optional<std::vector<uint8_t>> decode(std::span<const uint8_t> in,
+                                           uint8_t version, size_t max_output) {
+    if (in.size() < 4 || in[0] != version) {
+        return std::nullopt;
+    }
+    size_t pos = 4;
+    uint64_t size = static_cast<uint64_t>(in[1]) | (static_cast<uint64_t>(in[2]) << 8) |
+                    (static_cast<uint64_t>(in[3]) << 16);
+    if (size == 0) {
+        if (in.size() < 8) {
+            return std::nullopt;
+        }
+        size = static_cast<uint64_t>(in[4]) | (static_cast<uint64_t>(in[5]) << 8) |
+               (static_cast<uint64_t>(in[6]) << 16) |
+               (static_cast<uint64_t>(in[7]) << 24);
+        pos = 8;
+    }
+    if (size > max_output) {
+        return std::nullopt;
+    }
+    std::vector<uint8_t> out;
+    out.reserve(static_cast<size_t>(size));
+    const auto need = [&](size_t n) { return in.size() - pos >= n; };
+    while (out.size() < size) {
+        if (!need(1)) {
+            return std::nullopt;
+        }
+        const uint8_t flags = in[pos++];
+        for (int bit = 0; bit < 8 && out.size() < size; ++bit) {
+            if ((flags & (0x80u >> bit)) == 0) {
+                if (!need(1)) {
+                    return std::nullopt;
+                }
+                out.push_back(in[pos++]);
+                continue;
+            }
+            if (!need(2)) {
+                return std::nullopt;
+            }
+            const uint32_t b0 = in[pos], b1 = in[pos + 1];
+            uint32_t length, disp;
+            if (version == 0x10) {
+                length = (b0 >> 4) + 3;
+                disp = ((b0 & 0xF) << 8 | b1) + 1;
+                pos += 2;
+            } else if ((b0 >> 4) == 0) {
+                if (!need(3)) {
+                    return std::nullopt;
+                }
+                length = (((b0 & 0xF) << 4) | (b1 >> 4)) + 0x11;
+                disp = (((b1 & 0xF) << 8) | in[pos + 2]) + 1;
+                pos += 3;
+            } else if ((b0 >> 4) == 1) {
+                if (!need(4)) {
+                    return std::nullopt;
+                }
+                length = (((b0 & 0xF) << 12) | (b1 << 4) | (in[pos + 2] >> 4)) + 0x111;
+                disp = (((in[pos + 2] & 0xF) << 8) | in[pos + 3]) + 1;
+                pos += 4;
+            } else {
+                length = (b0 >> 4) + 1;
+                disp = (((b0 & 0xF) << 8) | b1) + 1;
+                pos += 2;
+            }
+            if (disp > out.size()) {
+                return std::nullopt;  // reference before the start
+            }
+            // a copy may run past the declared size: that is damage
+            if (out.size() + length > size) {
+                return std::nullopt;
+            }
+            const size_t from = out.size() - disp;
+            for (uint32_t i = 0; i < length; ++i) {
+                out.push_back(out[from + i]);  // overlapping copies repeat
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::optional<std::vector<uint8_t>> lz10_decompress(std::span<const uint8_t> data,
+                                                    size_t max_output) {
+    return decode(data, 0x10, max_output);
+}
+
+std::optional<std::vector<uint8_t>> lz11_decompress(std::span<const uint8_t> data,
+                                                    size_t max_output) {
+    return decode(data, 0x11, max_output);
+}
+
+std::optional<std::vector<uint8_t>> decompress_wrapped(std::span<const uint8_t> data,
+                                                       size_t max_output) {
+    for (const size_t offset : {size_t{0xC}, size_t{8}, size_t{4}, size_t{0}}) {
+        if (data.size() <= offset) {
+            continue;
+        }
+        const auto rest = data.subspan(offset);
+        if (rest[0] == 0x11) {
+            if (auto r = lz11_decompress(rest, max_output)) {
+                return r;
+            }
+        } else if (rest[0] == 0x10) {
+            if (auto r = lz10_decompress(rest, max_output)) {
+                return r;
+            }
+        }
+    }
+    return std::nullopt;
+}
+
+}  // namespace nwii::runtime::lz

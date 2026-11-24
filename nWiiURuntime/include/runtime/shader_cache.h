@@ -78,7 +78,28 @@ struct ShaderSource {
 // version, from the build) and the debug env flags that change the output.
 ShaderKey content_key(const LatteShaderInput& input, std::string_view stamp);
 
+// --- stage keys (the stage-level `st/` cache) ---
+// The translator reads exactly: for the pixel stage the PS program; for the
+// vertex stage the VS program, the semantic table in vs_regs and the surviving
+// vertex inputs as (semantic, components, dst_sel). Keys hash those inputs plus
+// the format version, the translator stamp and the debug env flags.
+struct VertexSigEntry {
+    uint32_t semantic{};
+    uint32_t components{};
+    std::array<uint32_t, 4> dst_sel{};
+    bool operator==(const VertexSigEntry&) const = default;
+};
+// The canonical vertex signature of the (already semantic-filtered) inputs.
+std::vector<VertexSigEntry> vertex_signature(std::span<const LatteVertexInput> inputs);
+ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view stamp);
+ShaderKey vs_stage_key(std::span<const uint8_t> vs_program,
+                       std::span<const uint32_t> vs_regs,
+                       std::span<const VertexSigEntry> signature,
+                       std::string_view stamp);
+
 // --- serialisation (exposed for tests) ---
+std::vector<uint8_t> serialize_stage(const LatteStage& s);
+bool deserialize_stage(std::span<const uint8_t> bytes, LatteStage& s);
 std::vector<uint8_t> serialize_translation(const LatteTranslation& t);
 bool deserialize_translation(std::span<const uint8_t> bytes, LatteTranslation& t);
 std::vector<uint8_t> serialize_source(const ShaderSource& s);
@@ -109,6 +130,12 @@ public:
     enum class Load { hit, miss, corrupt };
     Load load(const ShaderKey& key, LatteTranslation& out);
     bool store(const ShaderKey& key, const LatteTranslation& t);
+    // Stage entries (`st/<key>.nwst`). Misses/corruption are counted in
+    // stage_stats().
+    Load load_stage(const ShaderKey& key, LatteStage& out);
+    bool store_stage(const ShaderKey& key, const LatteStage& s);
+    bool has_stage(const ShaderKey& key) const;
+    CacheStats stage_stats() const;
     bool has_source(const ShaderKey& key) const;
     bool store_source(const ShaderKey& key, const ShaderSource& s);
     bool load_source(const ShaderKey& key, ShaderSource& out);
@@ -121,6 +148,7 @@ private:
     std::filesystem::path dir_;
     mutable std::mutex mutex_;
     CacheStats stats_;
+    CacheStats stage_stats_;
 };
 
 class PipelineJournal {
@@ -143,6 +171,17 @@ private:
 };
 
 using Translator = LatteTranslation (*)(const LatteShaderInput&);
+
+// Stage-level translators (replaceable for tests). With the default
+// ShaderCache translator the real ones are used and a pair miss is assembled
+// from cached/translated stages.
+struct StageTranslators {
+    std::vector<LatteVertexInput> (*inputs)(std::span<const uint8_t>,
+                                            std::span<const uint32_t>) = &latte_vertex_inputs;
+    LatteStage (*vertex)(std::span<const uint8_t>, std::span<const uint32_t>,
+                         std::span<const LatteVertexInput>) = &translate_vertex_stage;
+    LatteStage (*pixel)(std::span<const uint8_t>) = &translate_pixel_stage;
+};
 
 struct PrewarmResult {
     uint64_t entries = 0, built = 0, skipped = 0, failed = 0;
@@ -197,6 +236,18 @@ public:
     std::unique_ptr<PrewarmJob> prewarm_async(BuildFn build, unsigned threads = 0,
                                               uint64_t deadline_ms = 0);
 
+    // Enable stage assembly with custom stage translators (tests).
+    void set_stage_translators(const StageTranslators& s) {
+        stages_ = s;
+        use_stages_ = true;
+    }
+    bool use_stages() const { return use_stages_; }
+    // Builds the translation for a pair miss: via cached stages (stage mode)
+    // or the pair translator. `stage_hits` (optional) receives 0..2 in stage
+    // mode, -1 otherwise.
+    LatteTranslation build(const LatteShaderInput& input, const ShaderKey& key,
+                           int* stage_hits = nullptr);
+
     ShaderDiskCache& disk() { return disk_; }
     PipelineJournal& journal() { return journal_; }
     const std::string& stamp() const { return stamp_; }
@@ -207,6 +258,8 @@ private:
     std::string stamp_;
     Translator translator_;
     bool read_only_;
+    StageTranslators stages_;
+    bool use_stages_ = false;
 };
 
 // Translator stamp compiled into the build (hash of latte_shader.cpp).

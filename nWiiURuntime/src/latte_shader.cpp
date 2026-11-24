@@ -977,6 +977,8 @@ std::vector<uint32_t> compile(const std::string& source,
 }
 } // namespace
 
+uint32_t latte_format_components(uint32_t data_format) { return components(data_format); }
+
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
     switch (endian) {
     case 0:
@@ -993,32 +995,37 @@ uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
     }
 }
 
-LatteTranslation translate_latte(const LatteShaderInput& input) {
-    LatteTranslation result;
-    result.vertex_inputs = parse_fetch(input.fetch_program);
-    if (input.vs_regs.size() > 17) {
+std::vector<LatteVertexInput> latte_vertex_inputs(
+    std::span<const uint8_t> fetch_program, std::span<const uint32_t> vs_regs) {
+    std::vector<LatteVertexInput> inputs = parse_fetch(fetch_program);
+    if (vs_regs.size() > 17) {
         const size_t semantic_count =
-            std::min<size_t>({input.vs_regs[16], 32,
-                              input.vs_regs.size() - 17});
-        const auto semantics = input.vs_regs.subspan(17, semantic_count);
-        std::erase_if(result.vertex_inputs, [&](const LatteVertexInput& value) {
+            std::min<size_t>({vs_regs[16], 32, vs_regs.size() - 17});
+        const auto semantics = vs_regs.subspan(17, semantic_count);
+        std::erase_if(inputs, [&](const LatteVertexInput& value) {
             return std::none_of(
                 semantics.begin(), semantics.end(), [&](uint32_t semantic) {
                     return (semantic & 0xFFu) == value.semantic;
                 });
         });
     }
+    return inputs;
+}
 
-    Emitter vertex_emitter("vertex", input.vs_program);
+LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
+                                  std::span<const uint32_t> vs_regs,
+                                  std::span<const LatteVertexInput> vertex_inputs) {
+    LatteStage result;
+    Emitter vertex_emitter("vertex", vs_program);
     std::ostringstream vertex_body;
     vertex_emitter.emit(vertex_body);
-    result.vs_sampler_slots = vertex_emitter.samplers();
-    result.vertex_uniform_blocks = vertex_emitter.uniform_blocks();
-    result.vertex_fetch_blocks = vertex_emitter.fetch_blocks();
+    result.sampler_slots = vertex_emitter.samplers();
+    result.uniform_blocks = vertex_emitter.uniform_blocks();
+    result.fetch_blocks = vertex_emitter.fetch_blocks();
 
     std::ostringstream vertex;
     vertex << "#version 450\n";
-    for (const auto& value : result.vertex_inputs) {
+    for (const auto& value : vertex_inputs) {
         vertex << "layout(location=" << value.semantic << ") in "
                << vector_type(components(value.data_format)) << " a"
                << value.semantic << ";\n";
@@ -1029,15 +1036,15 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     }
     vertex << "layout(std140, set=1, binding=0) uniform VsRegs { "
               "vec4 c[256]; vec4 b["
-           << std::max<size_t>(1, result.vertex_uniform_blocks.size())
+           << std::max<size_t>(1, result.uniform_blocks.size())
            << "]; ";
-    for (size_t i = 0; i < result.vertex_fetch_blocks.size(); ++i) {
+    for (size_t i = 0; i < result.fetch_blocks.size(); ++i) {
         vertex << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
     }
     vertex << "};\n";
-    for (size_t i = 0; i < result.vs_sampler_slots.size(); ++i) {
+    for (size_t i = 0; i < result.sampler_slots.size(); ++i) {
         vertex << "layout(set=2, binding=" << i
-               << ") uniform sampler2D tex" << result.vs_sampler_slots[i]
+               << ") uniform sampler2D tex" << result.sampler_slots[i]
                << ";\n";
     }
     vertex << "void main() {\n"
@@ -1048,15 +1055,14 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     vertex << "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n"
               "  R[0] = vec4(intBitsToFloat(gl_VertexIndex), 0.0, 0.0, "
               "intBitsToFloat(gl_InstanceIndex));\n";
-    for (const auto& value : result.vertex_inputs) {
+    for (const auto& value : vertex_inputs) {
         uint32_t gpr = value.semantic + 1;
-        if (input.vs_regs.size() > 17) {
+        if (vs_regs.size() > 17) {
             const size_t semantic_count =
-                std::min<size_t>({input.vs_regs[16], 32,
-                                  input.vs_regs.size() - 17});
+                std::min<size_t>({vs_regs[16], 32, vs_regs.size() - 17});
             bool found = false;
             for (size_t index = 0; index < semantic_count; ++index) {
-                if ((input.vs_regs[17 + index] & 0xFFu) == value.semantic) {
+                if ((vs_regs[17 + index] & 0xFFu) == value.semantic) {
                     gpr = static_cast<uint32_t>(index + 1);
                     found = true;
                     break;
@@ -1067,7 +1073,6 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
                                          std::to_string(value.semantic));
             }
         }
-        const uint32_t count = components(value.data_format);
         vertex << "  R[" << gpr << "] = vec4(";
         for (uint32_t i = 0; i < 4; ++i) {
             if (i != 0) {
@@ -1077,7 +1082,6 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
                                value.dst_sel[i]);
         }
         vertex << ");\n";
-        static_cast<void>(count);
     }
     vertex << vertex_body.str();
     if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
@@ -1089,13 +1093,19 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
                   "0.0,1.0);\n";
     }
     vertex << "}\n";
-    result.vertex_glsl = vertex.str();
-    Emitter pixel_emitter("pixel", input.ps_program);
+    result.glsl = vertex.str();
+    result.spirv = compile(result.glsl, shaderc_glsl_vertex_shader, "Latte vertex");
+    return result;
+}
+
+LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
+    LatteStage result;
+    Emitter pixel_emitter("pixel", ps_program);
     std::ostringstream pixel_body;
     pixel_emitter.emit(pixel_body);
-    result.ps_sampler_slots = pixel_emitter.samplers();
-    result.fragment_uniform_blocks = pixel_emitter.uniform_blocks();
-    result.fragment_fetch_blocks = pixel_emitter.fetch_blocks();
+    result.sampler_slots = pixel_emitter.samplers();
+    result.uniform_blocks = pixel_emitter.uniform_blocks();
+    result.fetch_blocks = pixel_emitter.fetch_blocks();
 
     std::ostringstream fragment;
     fragment << "#version 450\n";
@@ -1109,22 +1119,22 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     }
     fragment << "layout(std140, set=3, binding=0) uniform PsRegs { "
                 "vec4 c[256]; vec4 b["
-             << std::max<size_t>(1, result.fragment_uniform_blocks.size())
+             << std::max<size_t>(1, result.uniform_blocks.size())
              << "]; ";
-    for (size_t i = 0; i < result.fragment_fetch_blocks.size(); ++i) {
+    for (size_t i = 0; i < result.fetch_blocks.size(); ++i) {
         fragment << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
     }
     fragment << "};\n";
-    for (size_t i = 0; i < result.ps_sampler_slots.size(); ++i) {
+    for (size_t i = 0; i < result.sampler_slots.size(); ++i) {
         fragment << "layout(set=2, binding=" << i
-                 << ") uniform sampler2D tex" << result.ps_sampler_slots[i]
+                 << ") uniform sampler2D tex" << result.sampler_slots[i]
                  << ";\n";
     }
     fragment << "void main() {\n";
     if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
-        !result.ps_sampler_slots.empty()) {
+        !result.sampler_slots.empty()) {
         fragment << "  outColor0 = texelFetch(tex"
-                 << result.ps_sampler_slots.front() << ", ivec2(0), 0);\n";
+                 << result.sampler_slots.front() << ", ivec2(0), 0);\n";
     } else {
         fragment << "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
                     "  bool execActive=true, predicateState=false; "
@@ -1140,12 +1150,33 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
         }
     }
     fragment << "}\n";
-    result.fragment_glsl = fragment.str();
-    result.vertex_spirv = compile(result.vertex_glsl,
-                                  shaderc_glsl_vertex_shader, "Latte vertex");
-    result.fragment_spirv = compile(result.fragment_glsl,
-                                    shaderc_glsl_fragment_shader, "Latte pixel");
+    result.glsl = fragment.str();
+    result.spirv = compile(result.glsl, shaderc_glsl_fragment_shader, "Latte pixel");
     return result;
+}
+
+LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
+                                std::vector<LatteVertexInput> vertex_inputs) {
+    LatteTranslation result;
+    result.vertex_inputs = std::move(vertex_inputs);
+    result.vertex_spirv = std::move(vertex.spirv);
+    result.vs_sampler_slots = std::move(vertex.sampler_slots);
+    result.vertex_uniform_blocks = std::move(vertex.uniform_blocks);
+    result.vertex_fetch_blocks = std::move(vertex.fetch_blocks);
+    result.vertex_glsl = std::move(vertex.glsl);
+    result.fragment_spirv = std::move(pixel.spirv);
+    result.ps_sampler_slots = std::move(pixel.sampler_slots);
+    result.fragment_uniform_blocks = std::move(pixel.uniform_blocks);
+    result.fragment_fetch_blocks = std::move(pixel.fetch_blocks);
+    result.fragment_glsl = std::move(pixel.glsl);
+    return result;
+}
+
+LatteTranslation translate_latte(const LatteShaderInput& input) {
+    auto inputs = latte_vertex_inputs(input.fetch_program, input.vs_regs);
+    LatteStage vertex = translate_vertex_stage(input.vs_program, input.vs_regs, inputs);
+    LatteStage pixel = translate_pixel_stage(input.ps_program);
+    return assemble_latte(std::move(vertex), std::move(pixel), std::move(inputs));
 }
 
 } // namespace nwii::runtime

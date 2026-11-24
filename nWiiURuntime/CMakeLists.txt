@@ -12,7 +12,9 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/flightrec.cpp
-                                  src/shader_cache.cpp)
+                                  src/shader_cache.cpp src/lz.cpp
+                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp
+                                  src/shader_scan.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Shader cache translator stamp: a hash of the translator sources, so a changed
 # translator invalidates every cached translation (re-configure is triggered
@@ -158,9 +160,38 @@ target_link_libraries(gx2_pm4_resource_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_pm4_resource_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_pm4_resource_test COMMAND gx2_pm4_resource_test)
 
+add_executable(lz_test tests/lz_test.cpp)
+target_link_libraries(lz_test PRIVATE nwiiu_runtime)
+target_include_directories(lz_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME lz_test COMMAND lz_test)
+
+add_executable(pm4_shader_test tests/pm4_shader_test.cpp)
+target_link_libraries(pm4_shader_test PRIVATE nwiiu_runtime)
+target_include_directories(pm4_shader_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME pm4_shader_test COMMAND pm4_shader_test)
+
+add_executable(nw4f_bfsha_test tests/nw4f_bfsha_test.cpp)
+target_link_libraries(nw4f_bfsha_test PRIVATE nwiiu_runtime)
+target_include_directories(nw4f_bfsha_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME nw4f_bfsha_test COMMAND nw4f_bfsha_test)
+
+add_executable(shader_stage_test tests/shader_stage_test.cpp)
+target_link_libraries(shader_stage_test PRIVATE nwiiu_runtime)
+target_include_directories(shader_stage_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shader_stage_test COMMAND shader_stage_test)
+
+add_executable(shader_scan_test tests/shader_scan_test.cpp)
+target_link_libraries(shader_scan_test PRIVATE nwiiu_runtime)
+target_include_directories(shader_scan_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shader_scan_test COMMAND shader_scan_test $<TARGET_FILE:nwiiu_shader_scan>)
+
 # Offline shader cache prepare (journal replay without the game).
 find_package(SDL3 CONFIG QUIET)
 if(TARGET SDL3::SDL3)
     add_executable(nwiiu_shader_prepare tools/shader_prepare.cpp)
     target_link_libraries(nwiiu_shader_prepare PRIVATE nwiiu_runtime SDL3::SDL3)
 endif()
+
+# Offline static shader scanner (no GPU needed).
+add_executable(nwiiu_shader_scan tools/shader_scan.cpp)
+target_link_libraries(nwiiu_shader_scan PRIVATE nwiiu_runtime)

@@ -17,3 +17,15 @@ title_id = "000500001F600B00"
 #   NWIIU_DL_PATCH_SHADERS=1   patch display-list shaders (required to render)
 #   NWIIU_IDLE_SKIP=1          skip idle sleeps in virtual time
 #   NWIIU_ASYNC_RENDER=1       optional, async GX2 renderer (default off)
+
+# Static shader scanner (nwiiu_shader_scan). Without this section the scanner
+# refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
+# (LZ11-wrapped *.bfsha.lz) whose stages are PM4 display lists, i.e. the same
+# decode path the runtime uses (NWIIU_DL_PATCH_SHADERS=1) -> key_path "pm4_dl".
+[shader_scan]
+containers = ["nw4f_bfsha"]
+roots = ["content/shaders"]
+compression = ["lz11_wrapped", "none"]
+key_path = "pm4_dl"
+skip_streamout = true
+max_vs_signatures_per_program = 8

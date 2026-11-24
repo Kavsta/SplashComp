@@ -62,6 +62,31 @@ struct LatteTranslation {
     std::string fragment_glsl;  // diagnostics / tests
 };
 
+// One translated shader stage. The translator reads only (VS) the vs program,
+// the semantic table in vs_regs and the surviving vertex inputs, and (PS) the
+// ps program, so a stage is cacheable on exactly those inputs.
+struct LatteStage {
+    std::vector<uint32_t> spirv;
+    std::vector<uint32_t> sampler_slots;
+    std::vector<LatteUniformBlockRef> uniform_blocks;
+    std::vector<uint32_t> fetch_blocks;
+    std::string glsl;  // diagnostics / tests
+};
+
+// Fetch-shader inputs that survive the VS semantic table filter (parse_fetch +
+// erase). Throws like translate_latte on a malformed fetch program.
+std::vector<LatteVertexInput> latte_vertex_inputs(
+    std::span<const uint8_t> fetch_program, std::span<const uint32_t> vs_regs);
+LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
+                                  std::span<const uint32_t> vs_regs,
+                                  std::span<const LatteVertexInput> vertex_inputs);
+LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program);
+LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
+                                std::vector<LatteVertexInput> vertex_inputs);
+
+// Components (1-4) of a supported SQ_DATA_FORMAT; throws for unsupported formats.
+uint32_t latte_format_components(uint32_t data_format);
+
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian);
 
 // SDL_GPU SPIR-V binding conventions used by the emitted GLSL:
