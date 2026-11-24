@@ -17,8 +17,10 @@
 #include <cstdlib>
 #include <cstdint>
 #include <limits>
+#include <array>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 #include <cmath>
