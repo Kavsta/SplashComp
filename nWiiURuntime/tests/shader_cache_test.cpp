@@ -94,7 +94,7 @@ void test_hash_stability() {
                   "vs/ps swap changes the key");
     // The two lanes are independent halves.
     test::require(k1.lo != k1.hi, "128-bit key halves differ");
-    test::require(fnv64("", 0) == 1469598103934665603ull, "fnv64 empty = offset basis");
+    test::require(fnv64("", 0) == 14695981039346656037ull, "fnv64 empty = offset basis");
     test::require(fnv64("a", 1) == 0xaf63dc4c8601ec8cull, "fnv64('a') reference value");
 }
 

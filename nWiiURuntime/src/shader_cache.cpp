@@ -251,7 +251,7 @@ LatteShaderInput ShaderSource::input() const {
 }
 
 ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
-    uint64_t a = 1469598103934665603ull;
+    uint64_t a = 14695981039346656037ull;
     uint64_t b = 0x84222325CBF29CE4ull;  // second lane, different basis
     const auto feed = [&](const void* data, size_t size) {
         a = fnv64(data, size, a);

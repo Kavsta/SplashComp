@@ -64,7 +64,7 @@ struct ShaderKey {
 
 // 64-bit FNV-1a over bytes (also the payload checksum).
 uint64_t fnv64(const void* data, size_t size,
-               uint64_t seed = 1469598103934665603ull);
+               uint64_t seed = 14695981039346656037ull);
 
 // Owned copy of the translator input.
 struct ShaderSource {
