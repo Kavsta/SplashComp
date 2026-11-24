@@ -150,13 +150,15 @@ uint32_t source_count(const AluInstruction& instruction) {
     switch ((instruction.w1 >> 7) & 0x7FFu) {
     case 0x19: return 1;
     case 0x16: return 1;
+    case 0x18: return 1;  // MOVA_INT
     case 0x50: return 2;
     default: return 2;
     }
 }
 bool is_transcendental(uint32_t opcode) {
     return (opcode >= 0x61 && opcode <= 0x6F) || opcode == 0x73 ||
-           opcode == 0x75 || opcode == 0x79;
+           opcode == 0x74 || opcode == 0x75 || opcode == 0x76 ||
+           opcode == 0x79;
 }
 
 
@@ -467,6 +469,18 @@ private:
                 continue;
             }
 
+            if (encoding == 0 && opcode == 0x18) {
+                // MOVA_INT: AR = clamp(int(src), -256, 255); the source is
+                // an integer bit pattern (R600 ISA; Cemu's MOVA_INT agrees).
+                const uint32_t channel = (instruction.w1 >> 29) & 3u;
+                writes << "  AR." << kChannel[channel]
+                       << " = float(clamp(floatBitsToInt("
+                       << source(instruction, 0, literals, kcache_,
+                                 kcache_banks_, uniform_blocks_)
+                       << "), -256, 255));\n";
+                continue;
+            }
+
             std::string predicate;
             std::string predicate_name;
             const auto first = source(instruction, 0, literals, kcache_,
@@ -633,6 +647,9 @@ private:
                 case 0x6A: expression = "sqrt(" + first + ")"; break;
                 case 0x64:
                 case 0x65:
+                    expression = "clamp(1.0 / " + first +
+                                 ", -3.4028234e38, 3.4028234e38)";
+                    break;
                 case 0x66: expression = "(1.0 / " + first + ")"; break;
                 case 0x69: expression = "inversesqrt(" + first + ")"; break;
                 // R700 scalar transcendental opcodes. The guest shader ISA
@@ -704,6 +721,80 @@ private:
                         "uintBitsToFloat(floatBitsToUint(" + first +
                         ") & floatBitsToUint(" + second + "))";
                     break;
+                case 0x31:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") | floatBitsToUint(" + second + "))";
+                    break;
+                case 0x32:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") ^ floatBitsToUint(" + second + "))";
+                    break;
+                case 0x33:
+                    expression = "uintBitsToFloat(~floatBitsToUint(" + first + "))";
+                    break;
+                case 0x35:
+                    expression =
+                        "uintBitsToFloat(floatBitsToUint(" + first +
+                        ") - floatBitsToUint(" + second + "))";
+                    break;
+                case 0x36:
+                    expression = "intBitsToFloat(max(floatBitsToInt(" + first +
+                                 "), floatBitsToInt(" + second + ")))";
+                    break;
+                case 0x37:
+                    expression = "intBitsToFloat(min(floatBitsToInt(" + first +
+                                 "), floatBitsToInt(" + second + ")))";
+                    break;
+                case 0x38:
+                    expression = "uintBitsToFloat(max(floatBitsToUint(" + first +
+                                 "), floatBitsToUint(" + second + ")))";
+                    break;
+                case 0x39:
+                    expression = "uintBitsToFloat(min(floatBitsToUint(" + first +
+                                 "), floatBitsToUint(" + second + ")))";
+                    break;
+                case 0x74:  // MULHI_INT
+                    expression =
+                        "intBitsToFloat(mulhi_i(floatBitsToInt(" + first +
+                        "), floatBitsToInt(" + second + ")))";
+                    break;
+                case 0x76:  // MULHI_UINT
+                    expression =
+                        "uintBitsToFloat(mulhi_u(floatBitsToUint(" + first +
+                        "), floatBitsToUint(" + second + ")))";
+                    break;
+                case 0x63: expression = "log2(" + first + ")"; break;
+                case 0x67:
+                case 0x68:
+                    expression = "clamp(inversesqrt(" + first +
+                                 "), -3.4028234e38, 3.4028234e38)";
+                    break;
+                case 0x2D:
+                case 0x2E:
+                case 0x2F:
+                case 0x40:
+                case 0x41:
+                case 0x47:
+                case 0x48: {
+                    if (std::string_view(stage_) != "pixel") {
+                        throw std::runtime_error("KILL outside pixel shader");
+                    }
+                    std::string a = first, b = second;
+                    if (opcode == 0x40 || opcode == 0x41) {
+                        a = "floatBitsToUint(" + first + ")";
+                        b = "floatBitsToUint(" + second + ")";
+                    } else if (opcode == 0x47 || opcode == 0x48) {
+                        a = "floatBitsToInt(" + first + ")";
+                        b = "floatBitsToInt(" + second + ")";
+                    }
+                    const char* cmp = (opcode == 0x2D || opcode == 0x40 ||
+                                       opcode == 0x47) ? " > "
+                                      : opcode == 0x2F ? " != " : " >= ";
+                    output << "  if (" << a << cmp << b << ") discard;\n";
+                    continue;
+                }
                 default:
                     throw std::runtime_error(unsupported(
                         stage_, i * 8, instruction.w0, instruction.w1));
@@ -888,7 +979,7 @@ private:
                 continue;
             }
             if (opcode != 0x0F && opcode != 0x10 && opcode != 0x11 &&
-                opcode != 0x13) {
+                opcode != 0x12 && opcode != 0x13) {
                 throw std::runtime_error(
                     unsupported("pixel TEX", offset, w0, w1));
             }
@@ -907,7 +998,12 @@ private:
                    << selected("R[" + std::to_string(source_gpr) + "]",
                                (w2 >> 23) & 7u)
                    << ")";
-            if (opcode == 0x11) {
+            if (opcode == 0x12) {  // SAMPLE_LB: bias = src.w + lod_bias (1.3.3 fixed)
+                int32_t lod_bias = static_cast<int32_t>((w1 >> 21) & 0x7Fu);
+                if (lod_bias >= 64) lod_bias -= 128;
+                output << ", R[" << source_gpr << "].w + "
+                       << (static_cast<float>(lod_bias) / 8.0f);
+            } else if (opcode == 0x11) {
                 output << ", R[" << source_gpr << "].w";
             } else if (opcode == 0x13) {
                 output << ", 0.0";
@@ -934,6 +1030,12 @@ private:
         if (std::string{stage_} == "vertex") {
             if (type == 1 && base == 60) {
                 output << "  gl_Position = " << value << ";\n";
+            } else if (type == 1 && base >= 61 && base <= 63) {
+                // POS1..3: point size / edge flag / layer; only point size is used
+                if (base == 61) {
+                    output << "  gl_PointSize = "
+                           << selected("R[" + std::to_string(gpr) + "]", w1 & 7u) << ";\n";
+                }
             } else if (type == 2 && base < 32) {
                 output << "  v" << base << " = " << value << ";\n";
             } else {
@@ -941,8 +1043,10 @@ private:
             }
         } else if (type == 0 && base < 8) {
             output << "  outColor" << base << " = " << value << ";\n";
-        } else if (type == 1 && base == 61) {
-            output << "  gl_FragDepth = R[" << gpr << "].x;\n";
+        } else if ((type == 0 || type == 1) && base == 61) {
+            // pixel export array base 61 = Z (Cemu: depth export; R600 ISA SQ_EXPORT_PIXEL)
+            output << "  gl_FragDepth = " << selected("R[" + std::to_string(gpr) + "]", w1 & 7u)
+                   << ";\n";
         } else {
             throw std::runtime_error(
                 "unsupported Latte pixel export type=" +
@@ -959,6 +1063,10 @@ private:
     std::vector<uint32_t> fetch_blocks_;
     uint32_t group_index_{};
 };
+
+constexpr const char* kMulHiHelpers =
+    "uint mulhi_u(uint a, uint b) { uint hi, lo; umulExtended(a, b, hi, lo); return hi; }\n"
+    "int mulhi_i(int a, int b) { int hi, lo; imulExtended(a, b, hi, lo); return hi; }\n";
 
 std::vector<uint32_t> compile(const std::string& source,
                               shaderc_shader_kind kind, const char* name) {
@@ -978,6 +1086,33 @@ std::vector<uint32_t> compile(const std::string& source,
 } // namespace
 
 uint32_t latte_format_components(uint32_t data_format) { return components(data_format); }
+
+size_t latte_program_extent(std::span<const uint8_t> program) {
+    size_t extent = 0;
+    auto read = [&](size_t offset, uint32_t& value) {
+        if (offset > program.size() || program.size() - offset < 4) return false;
+        value = static_cast<uint32_t>(program[offset]) | (static_cast<uint32_t>(program[offset + 1]) << 8) |
+                (static_cast<uint32_t>(program[offset + 2]) << 16) |
+                (static_cast<uint32_t>(program[offset + 3]) << 24);
+        return true;
+    };
+    for (size_t cf = 0;; cf += 8) {
+        uint32_t w0 = 0, w1 = 0;
+        if (!read(cf, w0) || !read(cf + 4, w1)) break;
+        extent = std::max(extent, cf + 8);
+        const uint32_t type = (w1 >> 28) & 3u;
+        const uint32_t opcode = (w1 >> 23) & 0x7Fu;
+        if (type == 2 || type == 3) {
+            const size_t slots = ((w1 >> 18) & 0x7Fu) + 1;
+            extent = std::max(extent, static_cast<size_t>(w0 & 0x3FFFFFu) * 8 + slots * 8);
+        } else if (type == 0 && (opcode == 1 || opcode == 2 || opcode == 3)) {
+            const size_t count = ((w1 >> 10) & 7u) + (((w1 >> 19) & 1u) << 3) + 1;
+            extent = std::max(extent, static_cast<size_t>(w0) * 8 + count * 16);
+        }
+        if (((type == 0 || type == 1) && ((w1 >> 21) & 1u) != 0) || (opcode == 0x14 && type == 0)) break;
+    }
+    return extent;
+}
 
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
     switch (endian) {
@@ -1047,7 +1182,7 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
                << ") uniform sampler2D tex" << result.sampler_slots[i]
                << ";\n";
     }
-    vertex << "void main() {\n"
+    vertex << kMulHiHelpers << "void main() {\n"
               "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
               "  vec4 AR=vec4(0.0);\n"
               "  bool execActive=true, predicateState=false; "
@@ -1130,13 +1265,14 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
                  << ") uniform sampler2D tex" << result.sampler_slots[i]
                  << ";\n";
     }
-    fragment << "void main() {\n";
+    fragment << kMulHiHelpers << "void main() {\n";
     if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
         !result.sampler_slots.empty()) {
         fragment << "  outColor0 = texelFetch(tex"
                  << result.sampler_slots.front() << ", ivec2(0), 0);\n";
     } else {
         fragment << "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
+                    "  vec4 AR=vec4(0.0);\n"
                     "  bool execActive=true, predicateState=false; "
                     "bool execStack[4]; int execStackIndex=0;\n"
                     "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n";

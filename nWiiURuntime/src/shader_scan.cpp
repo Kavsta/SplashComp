@@ -2,6 +2,7 @@
 
 #include "runtime/lz.h"
 #include "runtime/nw4f_bfsha.h"
+#include "runtime/latte_shader.h"
 #include "runtime/pm4_shader.h"
 
 #include <algorithm>
@@ -277,6 +278,14 @@ std::string normalise_failure(std::string_view message) {
     return out;
 }
 
+// Debug aid: NWIIU_SCAN_DUMP_FAILED=dir writes the raw program bytes of each failing stage.
+void dump_failed_program(const std::string& name, const std::vector<uint8_t>& program) {
+    const char* dir = std::getenv("NWIIU_SCAN_DUMP_FAILED");
+    if (dir == nullptr || *dir == 0) return;
+    std::ofstream f(std::string(dir) + "/" + name + ".bin", std::ios::binary);
+    f.write(reinterpret_cast<const char*>(program.data()), static_cast<std::streamsize>(program.size()));
+}
+
 std::string Report::text() const {
     std::ostringstream o;
     o << "files=" << files_seen << " archives=" << archives << " archive_errors="
@@ -300,6 +309,7 @@ std::string Report::text() const {
         const auto s = failure_sample.find(group);
         if (s != failure_sample.end()) o << "      e.g. " << s->second << "\n";
     }
+    for (const auto& f : failures) o << "  fail " << f.where << ": " << first_line(f.message.c_str()) << "\n";
     for (const auto& e : archive_errors) o << "archive error: " << e << "\n";
     return o.str();
 }
@@ -475,7 +485,18 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             }
             std::vector<uint8_t> program(st.program);
             program.insert(program.end(), st.tail.begin(), st.tail.end());
+            if (std::getenv("NWIIU_SCAN_SIZEDBG") && st.program.size() != size)
+                std::fprintf(stderr, "sizedbg %s reg=%u record=%zu tail=%zu\n", where.c_str(), size, st.program.size(), st.tail.size());
             program.resize(size);
+            // same extension the runtime applies (SQ_PGM_SIZE can omit trailing fetch clauses)
+            const uint32_t extent = static_cast<uint32_t>(
+                std::min<size_t>(latte_program_extent(program), pm4::kMaxProgramBytes));
+            if (extent > size && extent <= st.program.size() + st.tail.size()) {
+                program.assign(st.program.begin(), st.program.end());
+                program.insert(program.end(), st.tail.begin(), st.tail.end());
+                program.resize(extent);
+                obj->words[obj->size_word] = extent;
+            }
             StageId id{obj->words, program};
             id.words[obj->ptr_word] = 0;
             auto& index = vertex ? vs_index : ps_index;
@@ -641,6 +662,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         } catch (const std::exception& e) {
             ps_res[i].status = "failed";
             fail(ps_list[i].archive + ":PS#" + std::to_string(ps_list[i].index), e.what());
+            dump_failed_program(ps_list[i].archive + "_PS" + std::to_string(ps_list[i].index), ps_list[i].program);
         }
     });
 

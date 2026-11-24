@@ -89,6 +89,14 @@ uint32_t latte_format_components(uint32_t data_format);
 
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian);
 
+// Bytes of program the control-flow words of `program` reference (CF words
+// themselves, ALU clauses incl. literal slots, TEX/VTX fetch clauses). The
+// walk follows the CF stream from byte 0 to the first end-of-program word or
+// to the end of `program`. NW4F shader archives record a SQ_PGM_SIZE that can
+// omit trailing fetch clauses, so callers extend the registered size to this
+// value (never shrink it). Pure; throws nothing.
+size_t latte_program_extent(std::span<const uint8_t> program);
+
 // SDL_GPU SPIR-V binding conventions used by the emitted GLSL:
 //   VS uniforms:  layout(std140, set=1, binding=0) uniform VsRegs {vec4 c[256];}
 //   PS uniforms:  layout(std140, set=3, binding=0) uniform PsRegs {vec4 c[256];}

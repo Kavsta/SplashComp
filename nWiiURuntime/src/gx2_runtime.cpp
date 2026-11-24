@@ -7,6 +7,7 @@
 #include "runtime/execution_image.h"
 #include "runtime/latte_surface.h"
 #include "runtime/memory.h"
+#include "runtime/latte_shader.h"
 #include "runtime/pm4_shader.h"
 #include "runtime/machine.h"
 
@@ -2247,10 +2248,20 @@ runtime.register_handler(
         const auto synth = [&](std::vector<uint32_t> words, uint32_t size_word,
                                uint32_t ptr_word) {
             const uint32_t prog = words[ptr_word];
-            const uint32_t size = std::min<uint32_t>(words[size_word], pm4::kMaxProgramBytes);
+            uint32_t size = std::min<uint32_t>(words[size_word], pm4::kMaxProgramBytes);
             std::vector<uint8_t> code(size);
             if (size != 0) {
                 memory_.read_bytes(prog, code, cpu.pc);
+                // SQ_PGM_SIZE can omit trailing fetch clauses (NW4F shaders):
+                // extend to what the control flow references.
+                const uint32_t extent = static_cast<uint32_t>(
+                    std::min<size_t>(latte_program_extent(code), pm4::kMaxProgramBytes));
+                if (extent > size) {
+                    size = extent;
+                    code.assign(size, 0);
+                    memory_.read_bytes(prog, code, cpu.pc);
+                    words[size_word] = size;
+                }
             }
             uint64_t h = 1469598103934665603ull;
             for (uint32_t i = 0; i < words.size(); ++i) {

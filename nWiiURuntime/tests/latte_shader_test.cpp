@@ -861,9 +861,138 @@ void test_vertex_fetch_endian_modes_match_cemu() {
         "vertex words honor Latte SWAP_NONE, SWAP_U16, and SWAP_U32");
 }
 
+// ---- latteops: opcodes/exports the title scan reported missing (synthetic words only).
+// Semantics cross-checked against Cemu's Latte ISA tables / GLSL emitter and the
+// AMD R600/R700 ISA documents; implementation is our own.
+std::string pixel_glsl_for_alu(uint32_t w0, uint32_t w1, uint32_t export_type = 0,
+                               uint32_t export_base = 0) {
+    std::vector<uint8_t> ps(24);
+    put_word(ps, 0, 2);
+    put_word(ps, 4, (8u << 26) | 0x80000000u);
+    put_word(ps, 8, cf_export(1, export_type, export_base));
+    put_word(ps, 12, cf_export_word(true));
+    put_word(ps, 16, w0);
+    put_word(ps, 20, w1);
+    return nwii::runtime::translate_pixel_stage(ps).glsl;
+}
+uint32_t alu_src(uint32_t sel) { return sel | (sel << 13) | 0x80000000u; }
+bool has(const std::string& text, const char* needle) {
+    return text.find(needle) != std::string::npos;
+}
+
+void test_mova_int_loads_address_register() {
+    // the exact word pair shape that failed in a scan: src R0.x, op 0x18, no GPR write
+    const auto glsl = pixel_glsl_for_alu(0x801f0000u, 0x00000c00u);
+    test::require(has(glsl, "AR.x = float(clamp(floatBitsToInt(R[0].x), -256, 255))"),
+                  "MOVA_INT converts the integer source into AR");
+}
+
+void test_kill_comparison_family() {
+    struct Case { uint32_t op; const char* text; };
+    for (const Case c : {Case{0x2D, "R[1].x > R[1].x"}, Case{0x2E, "R[1].x >= R[1].x"},
+                         Case{0x2F, "R[1].x != R[1].x"},
+                         Case{0x40, "floatBitsToUint(R[1].x) > floatBitsToUint(R[1].x)"},
+                         Case{0x41, "floatBitsToUint(R[1].x) >= floatBitsToUint(R[1].x)"},
+                         Case{0x47, "floatBitsToInt(R[1].x) > floatBitsToInt(R[1].x)"},
+                         Case{0x48, "floatBitsToInt(R[1].x) >= floatBitsToInt(R[1].x)"}}) {
+        const auto glsl = pixel_glsl_for_alu(alu_src(1), c.op << 7);
+        test::require(has(glsl, (std::string("if (") + c.text + ") discard;").c_str()),
+                      "KILLGT/GE/NE (float, uint, int) discard on the compare");
+    }
+}
+
+void test_integer_logic_and_minmax_ops() {
+    struct Case { uint32_t op; const char* text; };
+    for (const Case c : {Case{0x31, "floatBitsToUint(R[1].x) | floatBitsToUint(R[1].x)"},
+                         Case{0x32, "floatBitsToUint(R[1].x) ^ floatBitsToUint(R[1].x)"},
+                         Case{0x35, "floatBitsToUint(R[1].x) - floatBitsToUint(R[1].x)"},
+                         Case{0x36, "max(floatBitsToInt(R[1].x), floatBitsToInt(R[1].x))"},
+                         Case{0x37, "min(floatBitsToInt(R[1].x), floatBitsToInt(R[1].x))"},
+                         Case{0x38, "max(floatBitsToUint(R[1].x), floatBitsToUint(R[1].x))"},
+                         Case{0x39, "min(floatBitsToUint(R[1].x), floatBitsToUint(R[1].x))"},
+                         Case{0x74, "mulhi_i(floatBitsToInt(R[1].x)"},
+                         Case{0x76, "mulhi_u(floatBitsToUint(R[1].x)"}}) {
+        const auto glsl = pixel_glsl_for_alu(alu_src(1), (c.op << 7) | (1u << 4) | (1u << 21));
+        test::require(has(glsl, c.text), "integer ALU opcode translates");
+    }
+    const auto not_glsl = pixel_glsl_for_alu(alu_src(1), (0x33u << 7) | (1u << 4) | (1u << 21));
+    test::require(has(not_glsl, "~floatBitsToUint(R[1].x)"), "NOT_INT translates");
+}
+
+void test_scalar_log_and_clamped_recip_ops() {
+    const auto write = (1u << 4) | (1u << 21);
+    test::require(has(pixel_glsl_for_alu(alu_src(1), (0x63u << 7) | write), "log2(R[1].x)"),
+                  "LOG_IEEE is log2");
+    test::require(has(pixel_glsl_for_alu(alu_src(1), (0x68u << 7) | write),
+                      "clamp(inversesqrt(R[1].x), -3.4028234e38, 3.4028234e38)"),
+                  "RECIPSQRT_FF clamps to the largest finite float");
+    test::require(has(pixel_glsl_for_alu(alu_src(1), (0x65u << 7) | write),
+                      "clamp(1.0 / R[1].x, -3.4028234e38, 3.4028234e38)"),
+                  "RECIP_FF clamps to the largest finite float");
+    test::require(has(pixel_glsl_for_alu(alu_src(1), (0x66u << 7) | write), "(1.0 / R[1].x)") &&
+                      !has(pixel_glsl_for_alu(alu_src(1), (0x66u << 7) | write), "3.4028234e38"),
+                  "RECIP_IEEE stays an unclamped reciprocal");
+}
+
+void test_pixel_depth_export_type_zero_base_61() {
+    const auto glsl = pixel_glsl_for_alu(alu_mov_word0(1, 0, true), alu_mov_word1(1, 0), 0, 61);
+    test::require(has(glsl, "gl_FragDepth = R[1].x;"), "pixel export type 0 base 61 writes depth");
+}
+
+void test_vertex_point_size_position_export() {
+    auto vs = dependent_group_vertex_program();
+    put_word(vs, 8, cf_export(2, 1, 61));
+    const auto glsl = nwii::runtime::translate_vertex_stage(vs, {}, {}).glsl;
+    test::require(has(glsl, "gl_PointSize = R[2].x;"), "POS1 export drives point size");
+}
+
+void test_sample_lb_applies_bias() {
+    auto ps = pixel_program();
+    put_word(ps, 16, 0x12u);
+    const auto plain = nwii::runtime::translate_pixel_stage(ps).glsl;
+    test::require(has(plain, "texture(tex0, vec2(") && has(plain, ".w + 0"),
+                  "SAMPLE_LB passes src.w as the LOD bias");
+    put_word(ps, 20, 0xF00D1000u | (0x7Eu << 21));  // lod_bias field = -2 -> -0.25
+    test::require(has(nwii::runtime::translate_pixel_stage(ps).glsl, ".w + -0.25"),
+                  "SAMPLE_LB adds the signed 1.3.3 lod_bias field");
+}
+
+void test_program_extent_covers_trailing_fetch_clauses() {
+    // CF0: TEX clause at 64-bit address 0x70 (byte 896), 1 fetch; CF1: export + end.
+    std::vector<uint8_t> prog(40);
+    put_word(prog, 0, 0x70);
+    put_word(prog, 4, cf_normal(0x70, 1, 1));
+    put_word(prog, 8, cf_export(0, 0, 0));
+    put_word(prog, 12, cf_export_word(true));
+    test::require(nwii::runtime::latte_program_extent(prog) == 896 + 16,
+                  "extent includes the trailing TEX clause past the recorded size");
+    bool truncated = false;
+    try {
+        nwii::runtime::translate_pixel_stage(prog);
+    } catch (const std::exception& e) {
+        truncated = has(e.what(), "truncated Latte pixel shader at byte 896");
+    }
+    test::require(truncated, "a program cut before its TEX clause reports truncation");
+    prog.resize(896 + 16);
+    put_word(prog, 896, 0x10u);
+    put_word(prog, 900, 0xF00D1000u);
+    put_word(prog, 904, 0x10800000u);
+    test::require(nwii::runtime::latte_program_extent(prog) == 896 + 16 &&
+                      !nwii::runtime::translate_pixel_stage(prog).spirv.empty(),
+                  "extended program translates");
+}
+
 } // namespace
 
 int main() {
+    test_mova_int_loads_address_register();
+    test_kill_comparison_family();
+    test_integer_logic_and_minmax_ops();
+    test_scalar_log_and_clamped_recip_ops();
+    test_pixel_depth_export_type_zero_base_61();
+    test_vertex_point_size_position_export();
+    test_sample_lb_applies_bias();
+    test_program_extent_covers_trailing_fetch_clauses();
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();
     test_tex_inside_pushed_region_is_exec_guarded();
