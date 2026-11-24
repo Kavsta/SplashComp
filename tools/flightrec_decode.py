@@ -11,7 +11,7 @@ import sys
 
 EVENTS = ["none", "swap", "draw", "gx2call", "import", "dl_record",
           "dl_replay_begin", "dl_replay_end", "texture", "fallback",
-          "trigger", "note"]
+          "trigger", "note", "movie"]
 HEADER = struct.Struct("<8sIIIiiIIIQ32s")
 RING = struct.Struct("<IIQQQQ32s")
 RECORD = struct.Struct("<QIHBBQQQQ")

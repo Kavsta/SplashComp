@@ -1,6 +1,8 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
 #include "runtime/machine.h"
+#include "runtime/flightrec.h"
+#include "runtime/native_movie.h"
 #include "runtime/memory.h"
 
 #include <algorithm>
@@ -150,9 +152,16 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
         auto it = decoders.find(cpu.gpr[3]);
         return it == decoders.end() ? nullptr : it->second.get();
     };
-    for (const char* name : {"H264DECOpen", "H264DECBegin"})
-        bind(name, [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t { return find(cpu, decoders) ? 0 : kInvalid; });
-    bind("H264DECClose", [](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t { decoders.erase(cpu.gpr[3]); return 0; });
+    bind("H264DECOpen", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t { return find(cpu, decoders) ? 0 : kInvalid; });
+    bind("H264DECBegin", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
+        if (!find(cpu, decoders)) return kInvalid;
+        if (native_movie::enabled()) native_movie::store().begin_session();
+        return 0;
+    });
+    bind("H264DECClose", [](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
+        if (decoders.erase(cpu.gpr[3]) != 0 && native_movie::enabled()) native_movie::store().end_session();
+        return 0;
+    });
     bind("H264DECSetParam_FPTR_OUTPUT", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
         auto* d = find(cpu, decoders); if (!d) return kInvalid; d->callback = cpu.gpr[4]; return 0;
     });
@@ -180,8 +189,24 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
     });
     const auto deliver = [](Decoder& d, GuestMemory& memory, Machine* host, uint32_t pc) {
 #if defined(__APPLE__)
-        for (const auto& frame : d.ready) {
-            memory.write_bytes(frame.output, frame.pixels, pc);
+        for (auto& frame : d.ready) {
+            if (native_movie::enabled() && !native_movie::store().fallback()) {
+                // Keep the frame on the host; the guest buffer gets a tag per
+                // plane, which the game copies into its textures.
+                if (native_movie::keep_full_write()) memory.write_bytes(frame.output, frame.pixels, pc);
+                const uint32_t serial = native_movie::store().publish(
+                    frame.output, frame.width, frame.height, frame.pitch, frame.timestamp, std::move(frame.pixels));
+                memory.write_bytes(frame.output, native_movie::encode_tag(0, serial), pc);
+                memory.write_bytes(frame.output + frame.pitch * frame.height, native_movie::encode_tag(1, serial), pc);
+                flightrec::rec(flightrec::EvMovie, serial, 1, 0);
+            } else {
+                if (native_movie::enabled()) {
+                    static bool logged = false;
+                    if (!logged) { logged = true; std::fprintf(stderr, "NATIVE-MOVIE fallback: no tagged texture seen, writing full frames\n"); }
+                    flightrec::rec(flightrec::EvMovie, 0, 4, 0);
+                }
+                memory.write_bytes(frame.output, frame.pixels, pc);
+            }
             // Dedicated work-buffer slots keep callback arguments alive across scheduler slices.
             const uint32_t arg = d.work + 256 + (d.callback_slot++ % 16) * 192;
             for (uint32_t off = 0; off < 192; off += 4) memory.write32(arg + off, 0, pc);

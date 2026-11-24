@@ -111,6 +111,15 @@ The general CTest suite can be run with:
 ctest --test-dir build --output-on-failure
 ```
 
+### Native movie path (optional)
+
+`NWIIU_NATIVE_MOVIE=1` keeps each decoded H.264 frame on the host and lets the
+game copy only a small tag through its own texture upload; the renderer then
+builds the movie textures straight from the host frame. `NWIIU_NATIVE_MOVIE=2`
+additionally presents the decoded frame directly when a game frame is nothing
+but the movie (a matrix can be chosen with `NWIIU_NATIVE_MOVIE_MATRIX=bt601_full|bt601|bt709`).
+The game keeps driving decode, timing, audio and end of movie. Default off.
+
 ## Scope and limitations
 
 - This is an experimental recompilation project, not a drop-in Wii U emulator.

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/native_movie.h"
 #include "runtime/env_cache.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
@@ -122,6 +123,7 @@ public:
         for (auto& scan : scan_targets_) {
             SDL_DestroyTexture(scan.texture);
         }
+        SDL_DestroyTexture(movie_texture_);
         SDL_DestroyTexture(feedback_target_.texture);
         for (const auto& [key, texture] : textures_) {
             (void)key;
@@ -1227,9 +1229,66 @@ private:
             .first->second;
     }
 
+    // Native movie: the tag the H.264 HLE left at the start of a plane image,
+    // if any (reads 8 bytes through mem_, so it works on the async snapshot).
+    std::optional<native_movie::Tag> movie_tag(const Surface& value) {
+        if (!native_movie::enabled() || !native_movie::store().active() ||
+            value.image == 0) {
+            return std::nullopt;
+        }
+        std::array<uint8_t, native_movie::kTagSize> bytes{};
+        try {
+            mem_.read_bytes(value.image, bytes, 0);
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        const auto tag = native_movie::decode_tag(bytes);
+        if (tag.has_value()) {
+            movie_tag_seen_ = true;
+        }
+        return tag;
+    }
+
+    // Substitute tier: texture bytes from the host frame named by the tag.
+    // Returns true when `pixels` was produced (or the frame is gone: then
+    // `pixels` is left empty and the caller keeps its previous upload).
+    bool movie_pixels(const Surface& value, std::vector<uint8_t>& pixels) {
+        const auto tag = movie_tag(value);
+        if (!tag.has_value()) {
+            return false;
+        }
+        const uint32_t format = value.format & 0x3Fu;
+        if (format != (tag->plane == 0 ? 0x01u : 0x07u)) {
+            return false;
+        }
+        const auto frame = native_movie::store().find(tag->serial);
+        if (frame == nullptr) {
+            flightrec::rec(flightrec::EvMovie, tag->serial, 5, swap_count_);
+            pixels.clear();
+            return true;
+        }
+        const uint32_t width = tag->plane == 0 ? frame->width : frame->width / 2;
+        const uint32_t height =
+            tag->plane == 0 ? frame->height : frame->height / 2;
+        if (value.width != width || value.height != height) {
+            return false;
+        }
+        native_movie::expand_plane(tag->plane == 0 ? frame->luma()
+                                                   : frame->chroma(),
+                                   frame->pitch, width, height,
+                                   tag->plane == 0 ? 1 : 2, pixels);
+        native_movie::store().note_identified(tag->serial);
+        flightrec::rec(flightrec::EvMovie, tag->serial, 3, swap_count_);
+        apply_component_map(value.component_map, pixels);
+        return true;
+    }
+
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
         std::vector<uint8_t> pixels(
             static_cast<size_t>(value.width) * value.height * 4);
+        if (movie_pixels(value, pixels)) {
+            return pixels;
+        }
         switch (value.format & 0x3Fu) {
         case 0x01: decode_r8(value, pixels); break;
         case 0x07: decode_rg8(value, pixels); break;
@@ -1349,6 +1408,12 @@ private:
             return found->second;
         }
         auto pixels = decoded_pixels(value);
+        if (pixels.empty()) {  // movie frame no longer in the store
+            pixels.assign(static_cast<size_t>(value.width) * value.height * 4, 0);
+        }
+        if (const auto tag = movie_tag(value)) {
+            movie_tex_serials_[key] = tag->serial;
+        }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
             value.image == 0x1EB65000) {
             for (size_t offset = 0; offset < pixels.size(); offset += 4) {
@@ -1404,6 +1469,24 @@ private:
     // the changed keys in the command; the render thread only sees snapshots.
     void refresh_gpu_texture(const TextureKey& key, const Surface& value,
                              WwhdGpu::Texture& texture) {
+        if (const auto tag = movie_tag(value)) {
+            // The guest bytes behind a tag never change (only the tag does),
+            // so the content signature cannot see a new frame: compare serials.
+            auto& last = movie_tex_serials_[key];
+            if (last == tag->serial) {
+                return;
+            }
+            auto pixels = decoded_pixels(value);
+            if (pixels.empty()) {
+                return;  // frame gone: keep the previous picture
+            }
+            last = tag->serial;
+            flightrec::rec(flightrec::EvTexture, value.image,
+                           uint64_t{value.width} << 32 | value.height,
+                           value.format, 2);
+            gpu_->upload(texture, pixels);
+            return;
+        }
         if (!texture_revalidate_) {
             return;
         }
@@ -2753,9 +2836,239 @@ private:
         }
     }
 
+    // ---- native movie path, direct tier (NWIIU_NATIVE_MOVIE=2) ----
+    bool movie_active() const {
+        return native_movie::direct_enabled() && native_movie::store().active();
+    }
+
+    // True when the draw must not execute (direct presentation covers it).
+    bool movie_on_draw(const Gx2State& state) {
+        if (!state.color_buffers[0].valid) {
+            return false;
+        }
+        native_movie::DrawInfo info;
+        const auto target_surface = surface(state.color_buffers[0].args[0]);
+        info.target_image = target_surface.image;
+        movie_sampled_.clear();
+        try {
+            const auto& translated = cached_shader(state);
+            for (const uint32_t slot : translated.ps_sampler_slots) {
+                if (slot >= state.pixel_texture_addresses.size() ||
+                    state.pixel_texture_addresses[slot] == 0) {
+                    continue;
+                }
+                const auto value = surface(state.pixel_texture_addresses[slot]);
+                if (value.image == 0) {
+                    continue;
+                }
+                if (const auto tag = movie_tag(value)) {
+                    info.movie_serial = tag->serial;
+                } else {
+                    movie_sampled_.push_back(value.image);
+                }
+            }
+        } catch (const std::exception&) {
+            // Unknown shader: classified by its target only.
+        }
+        info.sampled_images = movie_sampled_;
+        const bool blend = ((state.cb_color_control >> 8) & 1u) != 0;
+        const float view_w = std::fabs(as_float(state.viewport.args[2]));
+        const float view_h = std::fabs(as_float(state.viewport.args[3]));
+        info.opaque_fullscreen =
+            !blend && state.last_draw.count <= 6 &&
+            (!state.viewport.valid ||
+             (view_w + 1.0f >= static_cast<float>(target_surface.width) &&
+              view_h + 1.0f >= static_cast<float>(target_surface.height)));
+        const auto action = movie_cls_.on_draw(info);
+        if (NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_TRACE") != nullptr &&
+            (info.movie_serial.has_value() || movie_trace_logs_ < 400) &&
+            movie_trace_logs_++ < 2000) {
+            std::fprintf(
+                stderr,
+                "NATIVE-MOVIE draw#%llu swap=%llu target=%08X %ux%u serial=%d "
+                "sampled=%zu blend=%d count=%u vp=%d %gx%g full=%d direct=%d "
+                "action=%s\n",
+                static_cast<unsigned long long>(state.draw_count),
+                static_cast<unsigned long long>(swap_count_),
+                info.target_image, target_surface.width, target_surface.height,
+                info.movie_serial.has_value()
+                    ? static_cast<int>(*info.movie_serial) : -1,
+                movie_sampled_.size(), blend ? 1 : 0, state.last_draw.count,
+                state.viewport.valid ? 1 : 0, view_w, view_h,
+                info.opaque_fullscreen ? 1 : 0, movie_cls_.direct() ? 1 : 0,
+                action == native_movie::Action::skip ? "skip" : "execute");
+        }
+        if (action == native_movie::Action::skip) {
+            ++movie_skipped_;
+            return true;
+        }
+        return false;
+    }
+
+    // True when the scan copy is replaced by direct presentation.
+    bool movie_on_scan(const Gx2State& state) {
+        const uint32_t descriptor = state.last_scan_copy.args[0];
+        if (descriptor == 0) {
+            return false;
+        }
+        const auto serial =
+            movie_cls_.on_scan_copy(surface(descriptor).image);
+        if (!serial.has_value()) {
+            return false;
+        }
+        if (state.last_scan_copy.args[1] == 1) {
+            movie_present_ = serial;
+        }
+        return true;
+    }
+
+    // NWIIU_NATIVE_MOVIE_MATRIX=bt601_full|bt601|bt709 (default bt709) and
+    // NWIIU_NATIVE_MOVIE_GAMMA (default 1; Color Splash's movie shader ends
+    // in pow(x, 2.2), so its profile uses 2.2 to match the game picture).
+    static native_movie::ConvertParams movie_params() {
+        const char* matrix = NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_MATRIX");
+        const char* gamma = NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_GAMMA");
+        return native_movie::params_for(
+            matrix == nullptr ? "" : matrix,
+            gamma == nullptr ? 1.0f
+                             : std::max(0.1f, std::strtof(gamma, nullptr)));
+    }
+
+    bool movie_present(uint32_t serial) {
+        auto frame = native_movie::store().find(serial);
+        if (frame == nullptr) {
+            frame = movie_last_;
+        }
+        if (frame == nullptr) {
+            return false;
+        }
+        if (movie_texture_ == nullptr || movie_width_ != frame->width ||
+            movie_height_ != frame->height) {
+            SDL_DestroyTexture(movie_texture_);
+            const SDL_PropertiesID props = SDL_CreateProperties();
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                                  SDL_PIXELFORMAT_RGBA32);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                                  SDL_TEXTUREACCESS_STREAMING);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER,
+                                  frame->width);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER,
+                                  frame->height);
+            movie_texture_ = SDL_CreateTextureWithProperties(renderer_, props);
+            SDL_DestroyProperties(props);
+            if (movie_texture_ == nullptr ||
+                !SDL_SetTextureScaleMode(movie_texture_,
+                                         SDL_SCALEMODE_LINEAR) ||
+                !SDL_SetTextureBlendMode(movie_texture_, SDL_BLENDMODE_NONE)) {
+                fail("SDL native movie texture");
+            }
+            movie_width_ = frame->width;
+            movie_height_ = frame->height;
+            movie_nv12_serial_ = 0;
+        }
+        if (movie_nv12_serial_ != frame->serial) {
+            native_movie::nv12_to_rgba(*frame, movie_params(), movie_rgba_);
+            if (!SDL_UpdateTexture(movie_texture_, nullptr, movie_rgba_.data(),
+                                   static_cast<int>(frame->width * 4))) {
+                fail("SDL native movie upload");
+            }
+            movie_nv12_serial_ = frame->serial;
+        }
+        movie_last_ = frame;
+        if (const char* dir = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP")) {
+            const char* text = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
+            const uint64_t interval = text == nullptr
+                ? uint64_t{64}
+                : std::max<uint64_t>(1, std::strtoull(text, nullptr, 10));
+            if (swap_count_ % interval == 0) {
+                std::filesystem::create_directories(dir);
+                SDL_Texture* shot_target = SDL_CreateTexture(
+                    renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
+                    static_cast<int>(frame->width),
+                    static_cast<int>(frame->height));
+                if (shot_target != nullptr &&
+                    SDL_SetRenderTarget(renderer_, shot_target) &&
+                    SDL_RenderTexture(renderer_, movie_texture_, nullptr,
+                                      nullptr)) {
+                    if (SDL_Surface* shot =
+                            SDL_RenderReadPixels(renderer_, nullptr)) {
+                        const auto path =
+                            std::filesystem::path(dir) /
+                            ("frame_" + std::to_string(swap_count_) + ".bmp");
+                        SDL_SaveBMP(shot, path.string().c_str());
+                        SDL_DestroySurface(shot);
+                    }
+                }
+                SDL_SetRenderTarget(renderer_, nullptr);
+                SDL_DestroyTexture(shot_target);
+                std::fprintf(stderr,
+                             "FRAME swap=%llu native-movie serial=%u\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             frame->serial);
+            }
+        }
+        int output_width = 0;
+        int output_height = 0;
+        if (!SDL_GetRenderOutputSize(renderer_, &output_width,
+                                     &output_height)) {
+            fail("SDL_GetRenderOutputSize");
+        }
+        const SDL_FRect destination{
+            0.0f, 0.0f, static_cast<float>(output_width),
+            static_cast<float>(output_height)};
+        if (!SDL_SetRenderTarget(renderer_, nullptr) ||
+            !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
+            !SDL_RenderClear(renderer_) ||
+            !SDL_RenderTexture(renderer_, movie_texture_, nullptr,
+                               &destination) ||
+            !SDL_RenderPresent(renderer_)) {
+            fail("SDL native movie present");
+        }
+        if (++movie_presents_ % 300 == 1) {
+            std::fprintf(stderr,
+                         "NATIVE-MOVIE presents=%llu skipped-draws=%llu "
+                         "swap=%llu serial=%u\n",
+                         static_cast<unsigned long long>(movie_presents_),
+                         static_cast<unsigned long long>(movie_skipped_),
+                         static_cast<unsigned long long>(swap_count_),
+                         frame->serial);
+        }
+        return true;
+    }
+
+    // Called once per swap: retire the store after a long time with no tagged
+    // texture and no open decoder session (frees ~50 MB, no stale frames).
+    void movie_swap_housekeeping() {
+        if (!native_movie::enabled() || !native_movie::store().active()) {
+            return;
+        }
+        if (movie_tag_seen_) {
+            movie_tag_seen_ = false;
+            movie_idle_swaps_ = 0;
+            return;
+        }
+        if (++movie_idle_swaps_ >= 120 &&
+            !native_movie::store().session_open()) {
+            native_movie::store().retire();
+            movie_last_.reset();
+            movie_tex_serials_.clear();
+            movie_idle_swaps_ = 0;
+            std::fprintf(stderr, "NATIVE-MOVIE store retired swap=%llu\n",
+                         static_cast<unsigned long long>(swap_count_));
+        }
+    }
+
     void swap(const Gx2State& state) {
         ++swap_count_;
         flightrec::note_swap(state.draw_count);
+        if (native_movie::enabled()) {
+            movie_swap_housekeeping();
+            const auto serial = std::exchange(movie_present_, std::nullopt);
+            movie_cls_.on_swap();
+            if (serial.has_value() && movie_present(*serial)) {
+                return;
+            }
+        }
         if (NWII_CACHED_GETENV("NWIIU_FRAG_DUMP") != nullptr && dbg_ub_addr_ != 0 &&
             swap_count_ % 20 == 0) {
             std::fprintf(stderr, "UB-AT-SWAP swap=%llu addr=%08X:", 
@@ -3060,13 +3373,23 @@ private:
         try {
             switch (event) {
             case Gx2Event::clear_color:
+                if (movie_active()) {
+                    movie_cls_.on_clear(
+                        surface(state.last_color_clear.args[0]).image);
+                }
                 clear(state);
                 break;
             case Gx2Event::draw:
+                if (movie_active() && movie_on_draw(state)) {
+                    break;
+                }
                 dump_draw(state);
                 draw(state);
                 break;
             case Gx2Event::copy_scan_buffer:
+                if (movie_active() && movie_on_scan(state)) {
+                    break;
+                }
                 copy_to_scan(state);
                 break;
             case Gx2Event::swap_scan_buffers:
@@ -3198,6 +3521,20 @@ private:
                     continue;
                 }
                 const auto key = texture_key(value);
+                if (native_movie::enabled() && native_movie::store().active()) {
+                    // A tagged plane: the render thread only needs the tag
+                    // (the pixels come from the host frame).
+                    std::array<uint8_t, native_movie::kTagSize> bytes{};
+                    try {
+                        memory.read_bytes(value.image, bytes, 0);
+                    } catch (...) {
+                    }
+                    if (native_movie::decode_tag(bytes).has_value()) {
+                        snap.add(value.image, native_movie::kTagSize);
+                        async_known_textures_.insert(key);
+                        continue;
+                    }
+                }
                 if (texture_revalidate_ &&
                     validate_texture_signature(
                         async_guest_sigs_[key], state.swap_count,
@@ -3454,6 +3791,7 @@ private:
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    std::map<TextureKey, uint32_t> movie_tex_serials_;  // last tagged serial uploaded
     std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
     const AsyncCommand* current_async_{};
     // NWIIU_TEX_REVALIDATE=0 opts out (perf A/B).
@@ -3473,6 +3811,20 @@ private:
     Target feedback_target_;
     std::set<std::string> dumped_;
     uint64_t swap_count_{};
+    native_movie::FrameClassifier movie_cls_;
+    std::vector<uint32_t> movie_sampled_;
+    std::optional<uint32_t> movie_present_;
+    std::shared_ptr<const native_movie::Frame> movie_last_;
+    SDL_Texture* movie_texture_{};
+    uint32_t movie_width_{};
+    uint32_t movie_height_{};
+    uint32_t movie_nv12_serial_{};
+    std::vector<uint8_t> movie_rgba_;
+    uint64_t movie_presents_{};
+    uint64_t movie_skipped_{};
+    uint64_t movie_trace_logs_{};
+    uint32_t movie_idle_swaps_{};
+    bool movie_tag_seen_{};
     uint32_t dbg_ub_addr_{};  // debug
     uint64_t scan_copies_{};
     uint64_t composite_logs_{};

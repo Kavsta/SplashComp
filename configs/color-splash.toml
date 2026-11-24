@@ -17,3 +17,8 @@ title_id = "000500001F600B00"
 #   NWIIU_DL_PATCH_SHADERS=1   patch display-list shaders (required to render)
 #   NWIIU_IDLE_SKIP=1          skip idle sleeps in virtual time
 #   NWIIU_ASYNC_RENDER=1       optional, async GX2 renderer (default off)
+#   NWIIU_NATIVE_MOVIE=2       optional, native movie path (1 = texture bytes from the
+#                              host frame, 2 = also present the decoded frame directly)
+#   NWIIU_NATIVE_MOVIE_MATRIX=bt601_full   the game's movie shader uses the BT.601
+#                              full-range matrix on video-range data
+#   NWIIU_NATIVE_MOVIE_GAMMA=2.2           and ends in pow(x, 2.2) (measured on box 3)
