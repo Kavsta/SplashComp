@@ -1862,6 +1862,10 @@ private:
     // finished translation is adopted into the memo on a later call. Gate off
     // = cached_shader() unchanged, never nullptr.
     const LatteTranslation* cached_shader_or_null(const Gx2State& state) {
+        // The sync path caps the memo at 512 and re-translates beyond it; a
+        // cold run passes that, so async keeps a larger memo (no in-line
+        // translate at the cap).
+        constexpr size_t kAsyncMemoCap = 4096;
         if (!shader_async::enabled()) {
             return &cached_shader(state);
         }
@@ -1881,7 +1885,7 @@ private:
                 return nullptr;
             }
             const LatteTranslation* result;
-            if (shader_translations_.size() >= 512) {
+            if (shader_translations_.size() >= kAsyncMemoCap) {
                 uncached_shader_ = std::move(ready->second);
                 result = &uncached_shader_;
             } else {
@@ -1895,7 +1899,7 @@ private:
         if (const auto* hit = adopt()) {
             return hit;
         }
-        if (shader_translations_.size() >= 512) {
+        if (shader_translations_.size() >= kAsyncMemoCap) {
             return &cached_shader(state);
         }
         const shader_async::Key akey{
