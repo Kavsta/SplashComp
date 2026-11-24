@@ -117,3 +117,8 @@ add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_act_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_act_test COMMAND cafe_act_test)
+
+add_executable(h264_runtime_test tests/h264_runtime_test.cpp)
+target_link_libraries(h264_runtime_test PRIVATE nwiiu_runtime)
+target_include_directories(h264_runtime_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME h264_runtime_test COMMAND h264_runtime_test)

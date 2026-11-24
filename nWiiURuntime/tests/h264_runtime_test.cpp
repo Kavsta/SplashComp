@@ -1,0 +1,343 @@
+// H264DEC* HLE (nWiiURuntime/src/h264_runtime.cpp): drives the registered
+// imports exactly as a guest would, using a tiny H.264 clip that the test
+// encodes itself with VideoToolbox. No game data is involved.
+#include "runtime/cafe_abi.h"
+#include "runtime/machine.h"
+#include "test_support.h"
+
+#include <array>
+#include <cstdlib>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <vector>
+
+#if defined(__APPLE__)
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreMedia/CoreMedia.h>
+#include <CoreVideo/CoreVideo.h>
+#include <VideoToolbox/VideoToolbox.h>
+#endif
+
+namespace {
+using nwii::runtime::CPUContext;
+using nwii::runtime::ExecutionImage;
+using nwii::runtime::ImportTarget;
+using nwii::runtime::Machine;
+
+constexpr uint32_t kBadStream = 0x1000000;
+constexpr uint32_t kInvalidParam = 0x1010000;
+
+constexpr uint32_t kSled = 0x02000000;      // nop sled used as the LR target
+constexpr uint32_t kCallback = 0x02001000;  // guest frame callback
+constexpr uint32_t kMarker = 0x10001000;    // callback stores r3 here
+constexpr uint32_t kWork = 0x10100000;
+constexpr uint32_t kWorkSize = 0x20000;
+constexpr uint32_t kStream = 0x10200000;
+constexpr uint32_t kOutput = 0x10300000;
+constexpr uint32_t kUser = 0x10400000;
+constexpr uint32_t kExit = 0xC0001000;
+constexpr uint32_t kSleep = 0xC0001004;
+
+constexpr uint32_t kInitParam = 0xC0002000;
+constexpr uint32_t kSetFptr = 0xC0002004;
+constexpr uint32_t kSetUser = 0xC0002008;
+constexpr uint32_t kSetPerFrame = 0xC000200C;
+constexpr uint32_t kOpen = 0xC0002010;
+constexpr uint32_t kBegin = 0xC0002014;
+constexpr uint32_t kSetBitstream = 0xC0002018;
+constexpr uint32_t kExecute = 0xC000201C;
+constexpr uint32_t kEnd = 0xC0002020;
+constexpr uint32_t kClose = 0xC0002024;
+
+void map_words(ExecutionImage& image, uint32_t address,
+               const std::vector<uint32_t>& words) {
+    std::vector<uint8_t> bytes(words.size() * 4);
+    for (size_t i = 0; i < words.size(); ++i) {
+        bytes[i * 4] = static_cast<uint8_t>(words[i] >> 24);
+        bytes[i * 4 + 1] = static_cast<uint8_t>(words[i] >> 16);
+        bytes[i * 4 + 2] = static_cast<uint8_t>(words[i] >> 8);
+        bytes[i * 4 + 3] = static_cast<uint8_t>(words[i]);
+    }
+    image.memory.map(address, static_cast<uint32_t>(bytes.size()),
+                     {true, false, true}, bytes);
+}
+
+ExecutionImage make_image() {
+    ExecutionImage image;
+    image.stack_base = 0x4FF00000;
+    image.stack_top = 0x50000000;
+    std::vector<uint32_t> sled(64, 0x60000000);
+    sled.back() = 0x48000000;  // b . (spin; used as the helper thread body)
+    map_words(image, kSled, sled);
+    // callback: lis r5,0x1000 ; stw r3,0x1000(r5) ; blr
+    map_words(image, kCallback,
+              {0x3CA01000, 0x90651000, 0x4E800020, 0x60000000});
+    image.memory.map(kMarker - 0x1000, 0x2000, {true, true, false});
+    image.memory.map(kWork, kWorkSize, {true, true, false});
+    image.memory.map(kStream, 0x100000, {true, true, false});
+    image.memory.map(kOutput, 0x100000, {true, true, false});
+    image.memory.map(kUser, 0x1000, {true, true, false});
+    const std::array<std::pair<uint32_t, const char*>, 10> imports{{
+        {kInitParam, "H264DECInitParam"},
+        {kSetFptr, "H264DECSetParam_FPTR_OUTPUT"},
+        {kSetUser, "H264DECSetParam_USER_MEMORY"},
+        {kSetPerFrame, "H264DECSetParam_OUTPUT_PER_FRAME"},
+        {kOpen, "H264DECOpen"},
+        {kBegin, "H264DECBegin"},
+        {kSetBitstream, "H264DECSetBitstream"},
+        {kExecute, "H264DECExecute"},
+        {kEnd, "H264DECEnd"},
+        {kClose, "H264DECClose"},
+    }};
+    for (const auto& [address, name] : imports) {
+        image.imports.emplace(address, ImportTarget{"h264", name});
+    }
+    image.imports.emplace(kExit, ImportTarget{"coreinit", "OSExitThread"});
+    image.imports.emplace(kSleep, ImportTarget{"coreinit", "OSSleepTicks"});
+    return image;
+}
+
+// Calls a guest import like a PPC `bl`, runs until it returns to the sled and
+// reports r3.
+uint32_t call(Machine& machine, uint32_t import, std::array<uint32_t, 4> args,
+              double fpr1 = 0.0) {
+    auto& cpu = machine.main_context();
+    cpu.running = true;
+    cpu.pc = import;
+    cpu.lr = kSled;
+    for (size_t i = 0; i < args.size(); ++i) cpu.gpr[3 + i] = args[i];
+    cpu.fpr[1][0] = std::bit_cast<uint64_t>(fpr1);
+    machine.run(1, 1);
+    return cpu.gpr[3];
+}
+
+#if defined(__APPLE__)
+// Encodes one solid-colour 64x48 keyframe (Y=120 Cb=90 Cr=200, video range)
+// and returns it as an Annex B access unit with SPS/PPS in front.
+struct Clip {
+    std::vector<uint8_t> annexb;
+    uint32_t width = 64, height = 48;
+};
+
+Clip encode_clip() {
+    Clip clip;
+    struct Capture {
+        std::vector<uint8_t>* out;
+        bool ok = false;
+    } capture{&clip.annexb};
+
+    VTCompressionSessionRef session{};
+    const OSStatus created = VTCompressionSessionCreate(
+        nullptr, clip.width, clip.height, kCMVideoCodecType_H264, nullptr,
+        nullptr, nullptr,
+        [](void* ref, void*, OSStatus status, VTEncodeInfoFlags,
+           CMSampleBufferRef sample) {
+            auto& cap = *static_cast<Capture*>(ref);
+            if (status != 0 || sample == nullptr) return;
+            const auto format = CMSampleBufferGetFormatDescription(sample);
+            const auto put_nal = [&](const uint8_t* p, size_t n) {
+                const uint8_t start[]{0, 0, 0, 1};
+                cap.out->insert(cap.out->end(), start, start + 4);
+                cap.out->insert(cap.out->end(), p, p + n);
+            };
+            for (size_t i = 0; i < 2; ++i) {
+                const uint8_t* set{};
+                size_t size{};
+                if (CMVideoFormatDescriptionGetH264ParameterSetAtIndex(
+                        format, i, &set, &size, nullptr, nullptr) == 0) {
+                    put_nal(set, size);
+                }
+            }
+            CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sample);
+            size_t length{};
+            char* data{};
+            if (CMBlockBufferGetDataPointer(block, 0, nullptr, &length,
+                                            &data) != 0) {
+                return;
+            }
+            for (size_t offset = 0; offset + 4 <= length;) {
+                uint32_t nal = 0;
+                for (int b = 0; b < 4; ++b) {
+                    nal = (nal << 8) | static_cast<uint8_t>(data[offset + b]);
+                }
+                offset += 4;
+                if (offset + nal > length) break;
+                put_nal(reinterpret_cast<const uint8_t*>(data) + offset, nal);
+                offset += nal;
+            }
+            cap.ok = true;
+        },
+        &capture, &session);
+    test::require(created == 0 && session != nullptr,
+                  "VideoToolbox H.264 encoder session for the synthetic clip");
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_RealTime,
+                         kCFBooleanTrue);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering,
+                         kCFBooleanFalse);
+    VTSessionSetProperty(session, kVTCompressionPropertyKey_ProfileLevel,
+                         kVTProfileLevel_H264_Baseline_AutoLevel);
+    VTCompressionSessionPrepareToEncodeFrames(session);
+
+    CVPixelBufferRef pixels{};
+    test::require(CVPixelBufferCreate(
+                      nullptr, clip.width, clip.height,
+                      kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange, nullptr,
+                      &pixels) == 0,
+                  "NV12 source buffer");
+    CVPixelBufferLockBaseAddress(pixels, 0);
+    for (size_t plane = 0; plane < 2; ++plane) {
+        auto* base = static_cast<uint8_t*>(
+            CVPixelBufferGetBaseAddressOfPlane(pixels, plane));
+        const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(pixels, plane);
+        const size_t rows = CVPixelBufferGetHeightOfPlane(pixels, plane);
+        for (size_t row = 0; row < rows; ++row) {
+            if (plane == 0) {
+                std::memset(base + row * stride, 120, clip.width);
+            } else {
+                for (size_t x = 0; x < clip.width / 2; ++x) {
+                    base[row * stride + x * 2] = 90;
+                    base[row * stride + x * 2 + 1] = 200;
+                }
+            }
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pixels, 0);
+
+    CFMutableDictionaryRef frame_props = CFDictionaryCreateMutable(
+        nullptr, 1, &kCFTypeDictionaryKeyCallBacks,
+        &kCFTypeDictionaryValueCallBacks);
+    CFDictionarySetValue(frame_props, kVTEncodeFrameOptionKey_ForceKeyFrame,
+                         kCFBooleanTrue);
+    VTCompressionSessionEncodeFrame(session, pixels,
+                                    CMTimeMake(0, 30), CMTimeMake(1, 30),
+                                    frame_props, nullptr, nullptr);
+    VTCompressionSessionCompleteFrames(session, kCMTimeInvalid);
+    CFRelease(frame_props);
+    CVPixelBufferRelease(pixels);
+    VTCompressionSessionInvalidate(session);
+    CFRelease(session);
+    test::require(capture.ok && clip.annexb.size() > 16,
+                  "the encoder produced an Annex B access unit");
+    return clip;
+}
+
+void test_decode_delivers_frame_through_callback() {
+    const Clip clip = encode_clip();
+    auto image = make_image();
+    Machine machine(image);
+    auto& mem = image.memory;
+
+    test::require(call(machine, kInitParam, {kWorkSize, kWork}) == 0,
+                  "H264DECInitParam accepts a sized work buffer");
+    test::require(call(machine, kSetFptr, {kWork, kCallback}) == 0,
+                  "FPTR_OUTPUT registers the frame callback");
+    mem.write32(kUser + 0x800, kUser, 0);
+    test::require(call(machine, kSetUser, {kWork, kUser + 0x800}) == 0,
+                  "USER_MEMORY is accepted");
+    test::require(call(machine, kSetPerFrame, {kWork, 1}) == 0,
+                  "OUTPUT_PER_FRAME is accepted");
+    test::require(call(machine, kOpen, {kWork}) == 0, "H264DECOpen");
+    test::require(call(machine, kBegin, {kWork}) == 0, "H264DECBegin");
+
+    mem.write_bytes(kStream, clip.annexb, 0);
+    test::require(call(machine, kSetBitstream,
+                       {kWork, kStream,
+                        static_cast<uint32_t>(clip.annexb.size()), 0},
+                       0.5) == 0,
+                  "H264DECSetBitstream");
+    // Execute returns (0x80 | 100): frame available, result code 100.
+    test::require(call(machine, kExecute, {kWork, kOutput}) == 0xE4,
+                  "H264DECExecute decodes a keyframe and reports frame ready");
+    test::require(call(machine, kEnd, {kWork}) == 0, "H264DECEnd flushes");
+    test::require(call(machine, kClose, {kWork}) == 0, "H264DECClose");
+
+    // The decoded frame is queued as a guest callback; let it run.
+    // The callback borrows a ready guest thread once the owner is blocked, so
+    // the "game" sleeps like a real movie loop waiting for its frame while a
+    // helper thread keeps the scheduler busy.
+    // Core 0's default (idle) thread becomes the spinning helper.
+    namespace abi = nwii::runtime::abi;
+    auto& helper = machine.context(abi::kDefaultThreadCore0);
+    helper.pc = kSled;
+    helper.running = true;
+    machine.resume_thread(abi::kDefaultThreadCore0);
+    auto& main = machine.main_context();
+    main.running = true;
+    main.pc = kSleep;
+    main.lr = kSled;
+    main.gpr[3] = 0;
+    main.gpr[4] = 1000000;
+    machine.run(200, 1);
+    const uint32_t arg = mem.read32(kMarker, 0);
+    test::require(arg != 0, "the guest frame callback ran with an argument");
+    // H264OutputCBStruct: frame count, array of result pointers, user param.
+    test::require(mem.read32(arg, 0) == 1, "callback reports one frame");
+    const uint32_t results = mem.read32(arg + 4, 0);
+    const uint32_t frame = mem.read32(results, 0);
+    test::require(mem.read32(frame + 0x00, 0) == 100, "frame result code");
+    test::require(std::bit_cast<double>(mem.read64(frame + 0x08, 0)) == 0.5,
+                  "frame carries the bitstream timestamp");
+    test::require(mem.read32(frame + 0x10, 0) == clip.width &&
+                      mem.read32(frame + 0x14, 0) == clip.height,
+                  "frame width and height");
+    const uint32_t pitch = mem.read32(frame + 0x18, 0);
+    test::require(pitch >= clip.width && pitch % 256 == 0,
+                  "bytes per row is 256-aligned");
+    test::require(mem.read32(frame + 0x44, 0) == kOutput,
+                  "image pointer is the buffer passed to Execute");
+
+    // NV12 at the output buffer: luma then interleaved CbCr, solid colour.
+    const auto near = [](uint8_t value, int expect) {
+        return std::abs(static_cast<int>(value) - expect) <= 3;
+    };
+    test::require(near(mem.read8(kOutput + 5 * pitch + 7, 0), 120) &&
+                      near(mem.read8(kOutput + 40 * pitch + 60, 0), 120),
+                  "luma plane holds the encoded solid colour");
+    const uint32_t chroma = kOutput + pitch * clip.height;
+    test::require(near(mem.read8(chroma + 3 * pitch + 6, 0), 90) &&
+                      near(mem.read8(chroma + 3 * pitch + 7, 0), 200),
+                  "chroma plane holds interleaved Cb/Cr");
+}
+#endif
+
+void test_parameter_and_stream_errors() {
+    auto image = make_image();
+    Machine machine(image);
+    auto& mem = image.memory;
+    test::require(call(machine, kInitParam, {16, kWork}) == kInvalidParam,
+                  "an undersized work buffer is INVALID_PARAM");
+    test::require(call(machine, kInitParam, {kWorkSize, 0}) == kInvalidParam,
+                  "a null work buffer is INVALID_PARAM");
+    test::require(call(machine, kOpen, {kWork}) == kInvalidParam,
+                  "Open on an uninitialised context is INVALID_PARAM");
+    test::require(call(machine, kExecute, {kWork, kOutput}) == kInvalidParam,
+                  "Execute without a context is INVALID_PARAM");
+    test::require(call(machine, kInitParam, {kWorkSize, kWork}) == 0,
+                  "InitParam succeeds");
+    test::require(call(machine, kExecute, {kWork, kOutput}) == kInvalidParam,
+                  "Execute without a bitstream is INVALID_PARAM");
+#if defined(__APPLE__)
+    const std::array<uint8_t, 16> junk{1, 2, 3, 4, 5, 6, 7, 8,
+                                       9, 8, 7, 6, 5, 4, 3, 2};
+    mem.write_bytes(kStream, junk, 0);
+    test::require(call(machine, kSetBitstream, {kWork, kStream, 16, 0}) == 0,
+                  "SetBitstream stores the bitstream");
+    test::require(call(machine, kExecute, {kWork, kOutput}) == kBadStream,
+                  "a stream without start codes is BAD_STREAM");
+#else
+    (void)mem;
+#endif
+    test::require(call(machine, kClose, {kWork}) == 0, "Close is idempotent");
+    test::require(call(machine, kOpen, {kWork}) == kInvalidParam,
+                  "a closed context is gone");
+}
+}  // namespace
+
+int main() {
+    test_parameter_and_stream_errors();
+#if defined(__APPLE__)
+    test_decode_delivers_frame_through_callback();
+#endif
+    return 0;
+}
