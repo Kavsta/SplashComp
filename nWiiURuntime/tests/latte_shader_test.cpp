@@ -4,6 +4,7 @@
 #include "test_support.h"
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace {
@@ -238,6 +239,84 @@ std::vector<uint8_t> fetch_program() {
     put_word(bytes, 20, 0x27961000u);
     put_word(bytes, 24, 0x000A0000u);
     return bytes;
+}
+
+
+uint32_t tex_dst_word1(uint32_t destination, uint32_t sx, uint32_t sy,
+                       uint32_t sz, uint32_t sw) {
+    return 0xF0000000u | destination | (sx << 9) | (sy << 12) |
+           (sz << 15) | (sw << 18);
+}
+
+std::vector<uint8_t> sample_program(uint32_t w1, bool push_first) {
+    std::vector<uint8_t> bytes(push_first ? 48 : 32);
+    if (push_first) {
+        put_word(bytes, 0, 0);
+        put_word(bytes, 4, cf_normal(0, 0x0B, 1));
+        put_word(bytes, 8, 4);
+        put_word(bytes, 12, cf_normal(4, 1, 1));
+        put_word(bytes, 16, cf_export(0, 0, 0));
+        put_word(bytes, 20, cf_export_word(true));
+        put_word(bytes, 32, 0x10u);
+        put_word(bytes, 36, w1);
+        put_word(bytes, 40, 0x10800000u);
+    } else {
+        put_word(bytes, 0, 2);
+        put_word(bytes, 4, cf_normal(2, 1, 1));
+        put_word(bytes, 8, cf_export(0, 0, 0));
+        put_word(bytes, 12, cf_export_word(true));
+        put_word(bytes, 16, 0x10u);
+        put_word(bytes, 20, w1);
+        put_word(bytes, 24, 0x10800000u);
+    }
+    return bytes;
+}
+
+std::string sample_fragment(uint32_t w1, bool push_first = false) {
+    const auto vs = vertex_program();
+    const auto ps = sample_program(w1, push_first);
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    return translate_latte(LatteShaderInput{
+        no_registers, vs, no_registers, ps, fs}).fragment_glsl;
+}
+
+void test_tex_destination_swizzle_selects_written_channels() {
+    // (7,7,7,X): only .w is written, with the sampled x component.
+    const auto glsl = sample_fragment(tex_dst_word1(0, 7, 7, 7, 0));
+    test::require(glsl.find("R[0].w = texel.x") != std::string::npos &&
+                      glsl.find("R[0].x = texel") == std::string::npos &&
+                      glsl.find("R[0].y = texel") == std::string::npos &&
+                      glsl.find("R[0].z = texel") == std::string::npos,
+                  "TEX dst mask 7 leaves channels untouched");
+}
+
+void test_tex_destination_constants_emit_zero_and_one() {
+    const auto glsl = sample_fragment(tex_dst_word1(0, 4, 5, 0, 7));
+    test::require(glsl.find("R[0].x = 0.0;") != std::string::npos &&
+                      glsl.find("R[0].y = 1.0;") != std::string::npos &&
+                      glsl.find("R[0].z = texel.x") != std::string::npos &&
+                      glsl.find("R[0].w = texel") == std::string::npos,
+                  "TEX dst selectors 4/5 write 0.0/1.0");
+}
+
+void test_tex_inside_pushed_region_is_exec_guarded() {
+    const auto glsl = sample_fragment(tex_dst_word1(0, 0, 1, 2, 3), true);
+    const auto sample = glsl.find("vec4 texel = texture(tex0");
+    const auto guard = glsl.find("if (execActive) {", sample);
+    const auto write = glsl.find("R[0].x = texel.x");
+    test::require(sample != std::string::npos && guard != std::string::npos &&
+                      write != std::string::npos && guard < write,
+                  "TEX result write is wrapped in if (execActive)");
+}
+
+void test_tex_identity_swizzle_writes_all_channels() {
+    const auto glsl = sample_fragment(tex_dst_word1(0, 0, 1, 2, 3));
+    test::require(glsl.find("R[0].x = texel.x") != std::string::npos &&
+                      glsl.find("R[0].y = texel.y") != std::string::npos &&
+                      glsl.find("R[0].z = texel.z") != std::string::npos &&
+                      glsl.find("R[0].w = texel.w") != std::string::npos,
+                  "identity TEX swizzle writes xyzw");
 }
 
 void test_reached_mov_sample_pipeline_translates_to_spirv() {
@@ -785,6 +864,10 @@ void test_vertex_fetch_endian_modes_match_cemu() {
 } // namespace
 
 int main() {
+    test_tex_destination_swizzle_selects_written_channels();
+    test_tex_destination_constants_emit_zero_and_one();
+    test_tex_inside_pushed_region_is_exec_guarded();
+    test_tex_identity_swizzle_writes_all_channels();
     test_reached_mov_sample_pipeline_translates_to_spirv();
     test_reached_literal_and_dot4_forms_translate();
     test_dot4_ieee_translates();

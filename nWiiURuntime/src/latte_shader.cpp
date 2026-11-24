@@ -786,12 +786,16 @@ private:
             };
             auto emit_tex_result = [&](const std::string& value,
                                        const char* source_type) {
+                // Results are written only while the exec mask is active;
+                // the sample itself stays unconditional so implicit
+                // derivatives remain defined.
+                output << "    if (execActive) {\n";
                 for (uint32_t channel = 0; channel < 4; ++channel) {
                     const uint32_t selector = (w1 >> (9 + channel * 3)) & 7u;
                     if (selector == 7) {
                         continue;
                     }
-                    output << "    R[" << destination << "]."
+                    output << "      R[" << destination << "]."
                            << kChannel[channel] << " = ";
                     if (selector < 4) {
                         if (std::string_view(source_type) == "int") {
@@ -810,6 +814,7 @@ private:
                     }
                     output << ";\n";
                 }
+                output << "    }\n";
             };
             if (opcode == 0x07 || opcode == 0x08) { // GET_GRADIENTS_H/V
                 if (std::string_view(stage_) != "pixel") {
@@ -865,6 +870,7 @@ private:
                        << src << "]." << kChannel[(w0 >> 24) & 3u] << ") + "
                        << offset_vec << ", 0, " << (kLatteFetchBlockVectors - 1)
                        << ")];\n";
+                output << "    if (execActive) {\n";
                 for (uint32_t i = 0; i < 4; ++i) {
                     const uint32_t sel = (w1 >> (9 + i * 3)) & 7u;
                     if (sel < 4) {
@@ -878,7 +884,7 @@ private:
                                << " = 1.0;\n";
                     }
                 }
-                output << "  }\n";
+                output << "    }\n  }\n";
                 continue;
             }
             if (opcode != 0x0F && opcode != 0x10 && opcode != 0x11 &&
@@ -891,7 +897,7 @@ private:
                 throw std::runtime_error("separate Latte resource/sampler slots unsupported");
             }
             record_sampler();
-            output << "  R[" << destination << "] = "
+            output << "  { vec4 texel = "
                    << (opcode == 0x11 || opcode == 0x13 ? "textureLod(tex"
                                                        : "texture(tex")
                    << resource << ", vec2("
@@ -907,6 +913,8 @@ private:
                 output << ", 0.0";
             }
             output << ");\n";
+            emit_tex_result("texel", "float");
+            output << "  }\n";
         }
     }
 
