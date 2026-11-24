@@ -27,12 +27,24 @@
 
 namespace nwii::runtime::native_movie {
 
-inline bool enabled() {
-    static const bool value = [] {
+// 0 = off, 1 = substitute (texture bytes come from the host frame),
+// 2 = substitute + direct presentation. Read from NWIIU_NATIVE_MOVIE once.
+inline std::atomic<int>& level_storage() {
+    static std::atomic<int> value{[] {
         const char* env = std::getenv("NWIIU_NATIVE_MOVIE");
-        return env != nullptr && env[0] != '\0' && env[0] != '0';
-    }();
+        if (env == nullptr || env[0] == '\0' || env[0] == '0') {
+            return 0;
+        }
+        return env[0] >= '2' && env[0] <= '9' ? 2 : 1;
+    }()};
     return value;
+}
+inline int level() { return level_storage().load(std::memory_order_relaxed); }
+inline bool enabled() { return level() >= 1; }
+inline bool direct_enabled() { return level() >= 2; }
+// Tests only: override the env (0, 1 or 2).
+inline void set_enabled_for_test(int value) {
+    level_storage().store(value, std::memory_order_relaxed);
 }
 
 // ---- plane tag ------------------------------------------------------
@@ -108,6 +120,7 @@ public:
             return entry.reused_at != 0 &&
                    frame->serial - entry.reused_at >= kGrace;
         });
+        ++published_;
         frames_.push_back({frame, 0});
         while (frames_.size() > kCap) {
             frames_.pop_front();
@@ -123,6 +136,38 @@ public:
             }
         }
         return nullptr;
+    }
+    // A decoder session (H264DECBegin .. Close). The fallback is armed per
+    // session: kFallbackFrames published with no tagged texture ever seen by
+    // the renderer means the title does not carry the tag to its textures.
+    static constexpr uint32_t kFallbackFrames = 30;
+    void begin_session() {
+        std::lock_guard lock(mutex_);
+        session_open_ = true;
+        published_ = identified_ = 0;
+        active_.store(!frames_.empty(), std::memory_order_release);
+    }
+    void end_session() {
+        std::lock_guard lock(mutex_);
+        session_open_ = false;
+    }
+    bool session_open() const {
+        std::lock_guard lock(mutex_);
+        return session_open_;
+    }
+    void note_identified(uint32_t /*serial*/) {
+        std::lock_guard lock(mutex_);
+        ++identified_;
+    }
+    bool fallback() const {
+        std::lock_guard lock(mutex_);
+        return published_ >= kFallbackFrames && identified_ == 0;
+    }
+    // Renderer: no tagged texture for a long while and no open session.
+    void retire() {
+        std::lock_guard lock(mutex_);
+        frames_.clear();
+        active_.store(false, std::memory_order_release);
     }
     // True once any frame was published; the renderer does no work before.
     bool active() const { return active_.load(std::memory_order_acquire); }
@@ -140,11 +185,35 @@ private:
     std::deque<Entry> frames_;
     uint32_t serial_{};
     std::atomic<bool> active_{};
+    bool session_open_{};
+    uint32_t published_{};
+    uint32_t identified_{};
 };
 
 inline Store& store() {
     static Store instance;
     return instance;
+}
+
+// ---- plane expansion ---------------------------------------------------
+// Host plane -> the RGBA8 bytes the renderer uploads for an R8 (1 channel,
+// -> r,0,0,255) or RG8 (2 channels, -> r,g,0,255) guest texture.
+// `pitch` is bytes per source row; `width`/`height` are texels.
+inline void expand_plane(std::span<const uint8_t> src, uint32_t pitch,
+                         uint32_t width, uint32_t height, uint32_t channels,
+                         std::vector<uint8_t>& rgba) {
+    rgba.assign(static_cast<size_t>(width) * height * 4, 0);
+    for (uint32_t y = 0; y < height; ++y) {
+        const size_t row = static_cast<size_t>(y) * pitch;
+        uint8_t* out = rgba.data() + static_cast<size_t>(y) * width * 4;
+        for (uint32_t x = 0; x < width; ++x, out += 4) {
+            const size_t at = row + static_cast<size_t>(x) * channels;
+            out[0] = at < src.size() ? src[at] : 0;
+            out[1] = channels > 1 && at + 1 < src.size() ? src[at + 1] : 0;
+            out[2] = 0;
+            out[3] = 255;
+        }
+    }
 }
 
 // ---- per-frame classification -----------------------------------------

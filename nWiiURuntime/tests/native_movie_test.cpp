@@ -185,9 +185,68 @@ void test_clear_and_self_sampling_spoil() {
     c.on_swap();
     test::require(!c.direct(), "clear and feedback frames break the streak");
 }
+void test_session_fallback_and_retire() {
+    Store frames;
+    const auto publish = [&](uint32_t i) {
+        frames.publish(0x13000000u + (i % 8) * 0x1000u, 16, 8, 16, 0.0,
+                       std::vector<uint8_t>(16 * 8 * 3 / 2, 1));
+    };
+    frames.begin_session();
+    for (uint32_t i = 0; i < Store::kFallbackFrames - 1; ++i) publish(i);
+    test::require(!frames.fallback(), "no fallback before 30 frames");
+    publish(99);
+    test::require(frames.fallback(), "fallback after 30 unidentified frames");
+    frames.begin_session();
+    test::require(!frames.fallback(), "a new session re-arms");
+    frames.note_identified(1);
+    for (uint32_t i = 0; i < 40; ++i) publish(i);
+    test::require(!frames.fallback(), "one identified frame prevents fallback");
+    test::require(frames.session_open(), "session open");
+    frames.end_session();
+    test::require(!frames.session_open(), "session closed");
+    test::require(frames.active() && frames.size() > 0, "frames kept");
+    frames.retire();
+    test::require(!frames.active() && frames.size() == 0, "retire empties");
+    publish(1);
+    test::require(frames.active(), "publish re-activates");
+}
+
+void test_expand_plane() {
+    std::vector<uint8_t> rgba;
+    const uint8_t r8[]{1, 2, 3, 99, 4, 5, 6, 99};  // 3x2, pitch 4
+    expand_plane(r8, 4, 3, 2, 1, rgba);
+    test::require(rgba.size() == 24 && rgba[0] == 1 && rgba[1] == 0 &&
+                      rgba[2] == 0 && rgba[3] == 255 && rgba[8] == 3 &&
+                      rgba[12] == 4 && rgba[20] == 6,
+                  "R8 -> r,0,0,255 honouring pitch");
+    const uint8_t rg[]{10, 11, 12, 13, 14, 15, 0, 0, 20, 21, 22, 23, 24, 25, 0, 0};
+    expand_plane(rg, 8, 3, 2, 2, rgba);
+    test::require(rgba[0] == 10 && rgba[1] == 11 && rgba[2] == 0 &&
+                      rgba[3] == 255 && rgba[8] == 14 && rgba[9] == 15 &&
+                      rgba[12] == 20 && rgba[13] == 21,
+                  "RG8 -> r,g,0,255");
+    expand_plane(std::span<const uint8_t>{r8}.first(2), 4, 3, 1, 1, rgba);
+    test::require(rgba.size() == 12 && rgba[0] == 1 && rgba[4] == 2 &&
+                      rgba[8] == 0 && rgba[11] == 255,
+                  "short source is zero padded");
+    expand_plane(r8, 4, 1, 1, 1, rgba);
+    test::require(rgba.size() == 4 && rgba[0] == 1, "odd 1x1");
+}
+
+void test_level_override() {
+    set_enabled_for_test(2);
+    test::require(enabled() && direct_enabled(), "level 2");
+    set_enabled_for_test(1);
+    test::require(enabled() && !direct_enabled(), "level 1");
+    set_enabled_for_test(0);
+    test::require(!enabled(), "level 0");
+}
 }  // namespace
 
 int main() {
+    test_session_fallback_and_retire();
+    test_expand_plane();
+    test_level_override();
     test_tag_round_trip();
     test_store_lifetime_follows_the_output_ring();
     test_direct_after_streak();
