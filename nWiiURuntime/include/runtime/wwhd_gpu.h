@@ -170,6 +170,7 @@ public:
               std::span<const uint32_t> indices,
               std::span<const uint32_t> vertex_uniforms,
               std::span<const uint32_t> fragment_uniforms,
+              std::span<const Texture> vertex_sampled,
               std::span<const Texture> sampled) {
         auto* pipeline = graphics_pipeline(key, translated, streams);
         std::vector<SDL_GPUBuffer*> buffers;
@@ -213,6 +214,15 @@ public:
         const SDL_GPUBufferBinding index_binding{index_buffer, 0};
         SDL_BindGPUIndexBuffer(pass, &index_binding,
                                SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
+        vertex_sampler_bindings.reserve(vertex_sampled.size());
+        for (const auto texture : vertex_sampled) {
+            vertex_sampler_bindings.push_back({texture.handle, sampler_});
+        }
+        if (!vertex_sampler_bindings.empty()) {
+            SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),
+                                      vertex_sampler_bindings.size());
+        }
         std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
         sampler_bindings.reserve(sampled.size());
         for (const auto texture : sampled) {
@@ -240,6 +250,7 @@ public:
         std::span<const RectQuad> rects,
         std::span<const uint32_t> base_vertex_uniforms,
         std::span<const uint32_t> fragment_uniforms,
+        std::span<const Texture> vertex_sampled,
         std::span<const Texture> sampled) {
         if (base_vertex_uniforms.size() < 8 * 4) {
             throw std::runtime_error("short GX2 rect vertex uniform table");
@@ -286,6 +297,15 @@ public:
         const SDL_GPUBufferBinding index_binding{index_buffer, 0};
         SDL_BindGPUIndexBuffer(pass, &index_binding,
                                SDL_GPU_INDEXELEMENTSIZE_32BIT);
+        std::vector<SDL_GPUTextureSamplerBinding> vertex_sampler_bindings;
+        vertex_sampler_bindings.reserve(vertex_sampled.size());
+        for (const auto texture : vertex_sampled) {
+            vertex_sampler_bindings.push_back({texture.handle, sampler_});
+        }
+        if (!vertex_sampler_bindings.empty()) {
+            SDL_BindGPUVertexSamplers(pass, 0, vertex_sampler_bindings.data(),
+                                      vertex_sampler_bindings.size());
+        }
         std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
         sampler_bindings.reserve(sampled.size());
         for (const auto texture : sampled) {
@@ -425,7 +445,8 @@ private:
             translated.vertex_spirv.size() * sizeof(uint32_t),
             reinterpret_cast<const uint8_t*>(translated.vertex_spirv.data()),
             "main", SDL_GPU_SHADERFORMAT_SPIRV, SDL_GPU_SHADERSTAGE_VERTEX,
-            0, 0, 0, 1, 0};
+            static_cast<uint32_t>(translated.vs_sampler_slots.size()), 0, 0, 1,
+            0};
         const SDL_GPUShaderCreateInfo fragment_info{
             translated.fragment_spirv.size() * sizeof(uint32_t),
             reinterpret_cast<const uint8_t*>(translated.fragment_spirv.data()),

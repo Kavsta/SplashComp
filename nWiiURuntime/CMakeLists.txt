@@ -4,7 +4,7 @@ pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
 add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/ppc_semantics.cpp src/executor.cpp
                                   src/cafe_runtime.cpp src/cafe_proc_ui.cpp
-                                  src/gx2_runtime.cpp
+                                  src/gx2_runtime.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp
                                   src/cafe_filesystem.cpp src/cafe_olv.cpp
@@ -15,6 +15,9 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 target_include_directories(nwiiu_runtime PUBLIC include)
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC)
+if(APPLE)
+    target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
+endif()
 find_package(Threads REQUIRED)
 target_link_libraries(nwiiu_runtime PUBLIC Threads::Threads)
 target_compile_options(nwiiu_runtime PRIVATE

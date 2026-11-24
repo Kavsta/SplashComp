@@ -49,6 +49,7 @@ struct LatteTranslation {
     std::vector<uint32_t> vertex_spirv;
     std::vector<uint32_t> fragment_spirv;
     std::vector<LatteVertexInput> vertex_inputs;
+    std::vector<uint32_t> vs_sampler_slots;  // reached VS texture resource ids
     std::vector<uint32_t> ps_sampler_slots;  // reached PS texture resource ids
     std::vector<LatteUniformBlockRef> vertex_uniform_blocks;
     std::vector<LatteUniformBlockRef> fragment_uniform_blocks;

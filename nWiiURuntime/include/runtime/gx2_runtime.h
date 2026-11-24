@@ -184,6 +184,7 @@ struct Gx2State {
     uint32_t fetch_shader_address{};
     uint32_t compute_shader_address{};
     Gx2ScalarState<2> drc_gamma;
+    std::array<uint32_t, 32> vertex_texture_addresses{};
     std::array<uint32_t, 32> pixel_texture_addresses{};
     std::array<Gx2AttribBufferState, 16> attribute_buffers{};
     uint64_t draw_count{};

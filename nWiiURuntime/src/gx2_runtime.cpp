@@ -21,6 +21,7 @@
 #include <cmath>
 
 namespace nwii::runtime {
+void register_h264_decoder(CafeRuntime& runtime, Machine*& machine);
 namespace {
 constexpr uint32_t kDefaultCommandBufferSize = 0x400000;
 constexpr uint32_t kMinimumCommandBufferSize = 0x2000;
@@ -1757,19 +1758,7 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
-    // No hardware decoder: every other H264DEC call fails with INVALID_PARAM so
-    // the guest takes its "movie unavailable" path.
-    for (const char* name :
-         {"H264DECOpen", "H264DECBegin", "H264DECClose", "H264DECEnd",
-          "H264DECExecute", "H264DECInitParam", "H264DECSetBitstream",
-          "H264DECSetParam_FPTR_OUTPUT", "H264DECSetParam_OUTPUT_PER_FRAME",
-          "H264DECSetParam_USER_MEMORY"}) {
-        runtime.register_handler(
-            "h264", name, [](CPUContext& cpu, GuestMemory&) {
-                cpu.gpr[3] = 0x1010000;  // INVALID_PARAM: game skips video
-                return HleAction::return_to_lr;
-            });
-    }
+    register_h264_decoder(runtime, machine_);
     runtime.register_handler(
         "gx2", "GX2DebugTagUserStringVA",
         [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
@@ -3141,6 +3130,20 @@ runtime.register_handler(
         "gx2", "GX2SetShaderModeEx",
         [this](CPUContext& cpu, GuestMemory&) {
             state_.shader_mode = {true, integer_arguments<7>(cpu, memory_)};
+            static uint32_t trace_count = 0;
+            const uint64_t draw = state_.draw_count;
+            if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
+                (trace_count++ < 32 || (draw >= 53500 && draw <= 53750))) {
+                std::fprintf(
+                    stderr,
+                    "SHADER-MODE draw#%llu lr=%08X mode=%u vs_gpr=%u "
+                    "vs_stack=%u gs_gpr=%u gs_stack=%u ps_gpr=%u ps_stack=%u "
+                    "vs=%08X ps=%08X\n",
+                    static_cast<unsigned long long>(draw), cpu.lr, cpu.gpr[3],
+                    cpu.gpr[4], cpu.gpr[5], cpu.gpr[6], cpu.gpr[7], cpu.gpr[8],
+                    cpu.gpr[9], state_.vertex_shader_address,
+                    state_.pixel_shader_address);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3172,6 +3175,16 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             set_uniform_registers(memory_, cpu, state_.pixel_uniform_registers,
                                   state_.pixel_uniforms_valid);
+            static uint32_t trace_count = 0;
+            if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
+                trace_count++ < 32) {
+                std::fprintf(
+                    stderr,
+                    "PS-UNIFORM draw#%llu lr=%08X data=%08X offset=%u "
+                    "count=%u\n",
+                    static_cast<unsigned long long>(state_.draw_count), cpu.lr,
+                    cpu.gpr[5], cpu.gpr[3], cpu.gpr[4]);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3197,6 +3210,12 @@ runtime.register_handler(
         "gx2", "GX2SetPixelUniformBlock",
         [this](CPUContext& cpu, GuestMemory&) {
             bind_uniform_block(memory_, cpu, state_.pixel_uniform_blocks);
+            if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr) {
+                std::fprintf(stderr,
+                             "PS-BLOCK draw#%llu index=%u size=%u address=%08X\n",
+                             static_cast<unsigned long long>(state_.draw_count),
+                             cpu.gpr[3], cpu.gpr[4], cpu.gpr[5]);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3208,6 +3227,12 @@ runtime.register_handler(
         "gx2", "GX2SetPixelTexture",
         [this](CPUContext& cpu, GuestMemory&) {
             bind_texture(memory_, cpu, state_.pixel_texture_addresses);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetVertexTexture",
+        [this](CPUContext& cpu, GuestMemory&) {
+            bind_texture(memory_, cpu, state_.vertex_texture_addresses);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3769,7 +3794,7 @@ runtime.register_handler(
           "GX2SetLineWidth", "GX2SetPixelSamplerBorderColor",
           "GX2SetPointSize", "GX2SetPolygonControlReg",
           "GX2SetRasterizerClipControl", "GX2SetVertexSampler",
-          "GX2SetVertexSamplerBorderColor", "GX2SetVertexTexture"}) {
+          "GX2SetVertexSamplerBorderColor"}) {
         runtime.register_handler(
             "gx2", symbol,
             [](CPUContext&, GuestMemory&) {

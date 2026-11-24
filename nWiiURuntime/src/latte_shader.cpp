@@ -13,6 +13,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -620,6 +621,8 @@ private:
                         ") ? 0xFFFFFFFFu : 0u)";
                     break;
                 case 0x10: expression = "fract(" + first + ")"; break;
+                case 0x11: expression = "trunc(" + first + ")"; break;
+                case 0x12: expression = "ceil(" + first + ")"; break;
                 case 0x14: expression = "floor(" + first + ")"; break;
                 case 0x19: expression = first; break;
                 case 0x13: expression = "roundEven(" + first + ")"; break;
@@ -632,6 +635,10 @@ private:
                 case 0x65:
                 case 0x66: expression = "(1.0 / " + first + ")"; break;
                 case 0x69: expression = "inversesqrt(" + first + ")"; break;
+                // R700 scalar transcendental opcodes. The guest shader ISA
+                // defines SIN/COS directly on the input angle (radians).
+                case 0x6E: expression = "sin(" + first + ")"; break;
+                case 0x6F: expression = "cos(" + first + ")"; break;
                 case 0x6B:
                     expression = "intBitsToFloat(int(" + first + "))";
                     break;
@@ -768,6 +775,75 @@ private:
             const uint32_t w1 = word(program_, offset + 4, stage_);
             const uint32_t w2 = word(program_, offset + 8, stage_);
             const uint32_t opcode = w0 & 0x1Fu;
+            const uint32_t resource = (w0 >> 8) & 0xFFu;
+            const uint32_t source_gpr = (w0 >> 16) & 0x7Fu;
+            const uint32_t destination = w1 & 0x7Fu;
+            auto record_sampler = [&] {
+                if (std::find(samplers_.begin(), samplers_.end(), resource) ==
+                    samplers_.end()) {
+                    samplers_.push_back(resource);
+                }
+            };
+            auto emit_tex_result = [&](const std::string& value,
+                                       const char* source_type) {
+                for (uint32_t channel = 0; channel < 4; ++channel) {
+                    const uint32_t selector = (w1 >> (9 + channel * 3)) & 7u;
+                    if (selector == 7) {
+                        continue;
+                    }
+                    output << "    R[" << destination << "]."
+                           << kChannel[channel] << " = ";
+                    if (selector < 4) {
+                        if (std::string_view(source_type) == "int") {
+                            output << "intBitsToFloat(" << value << "."
+                                   << kChannel[selector] << ")";
+                        } else {
+                            output << value << "." << kChannel[selector];
+                        }
+                    } else if (selector == 4) {
+                        output << "0.0";
+                    } else if (selector == 5) {
+                        output << "1.0";
+                    } else {
+                        throw std::runtime_error(
+                            "unsupported Latte TEX destination selector");
+                    }
+                    output << ";\n";
+                }
+            };
+            if (opcode == 0x07 || opcode == 0x08) { // GET_GRADIENTS_H/V
+                if (std::string_view(stage_) != "pixel") {
+                    throw std::runtime_error(
+                        "vertex texture-gradient instruction unsupported");
+                }
+                output << "  { vec4 gradient = "
+                       << (opcode == 0x07 ? "dFdx" : "dFdy") << "(vec4(";
+                for (uint32_t channel = 0; channel < 4; ++channel) {
+                    if (channel != 0) {
+                        output << ", ";
+                    }
+                    output << selected("R[" + std::to_string(source_gpr) + "]",
+                                       (w2 >> (20 + channel * 3)) & 7u);
+                }
+                output << "));\n";
+                emit_tex_result("gradient", "float");
+                output << "  }\n";
+                continue;
+            }
+            if (opcode == 0x04) { // GET_TEXTURE_RESINFO
+                record_sampler();
+                const std::string lod = selected(
+                    "R[" + std::to_string(source_gpr) + "]",
+                    (w2 >> 29) & 7u);
+                output << "  { int levels = textureQueryLevels(tex" << resource
+                       << "); int mip = clamp(floatBitsToInt(" << lod
+                       << "), 0, levels - 1);\n"
+                          "    ivec4 info = ivec4(textureSize(tex"
+                       << resource << ", mip), 0, levels);\n";
+                emit_tex_result("info", "int");
+                output << "  }\n";
+                continue;
+            }
             if (opcode == 0 && ((w0 >> 8) & 0xFFu) >= 0x80u) {
                 // VTX_INST_FETCH from a uniform block (resource 0x80+n)
                 const uint32_t block = ((w0 >> 8) & 0xFFu) - 0x80u;
@@ -810,17 +886,11 @@ private:
                 throw std::runtime_error(
                     unsupported("pixel TEX", offset, w0, w1));
             }
-            const uint32_t resource = (w0 >> 8) & 0xFFu;
-            const uint32_t source_gpr = (w0 >> 16) & 0x7Fu;
-            const uint32_t destination = w1 & 0x7Fu;
             const uint32_t sampler = (w2 >> 15) & 0x1Fu;
             if (resource != sampler) {
                 throw std::runtime_error("separate Latte resource/sampler slots unsupported");
             }
-            if (std::find(samplers_.begin(), samplers_.end(), resource) ==
-                samplers_.end()) {
-                samplers_.push_back(resource);
-            }
+            record_sampler();
             output << "  R[" << destination << "] = "
                    << (opcode == 0x11 || opcode == 0x13 ? "textureLod(tex"
                                                        : "texture(tex")
@@ -934,6 +1004,7 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     Emitter vertex_emitter("vertex", input.vs_program);
     std::ostringstream vertex_body;
     vertex_emitter.emit(vertex_body);
+    result.vs_sampler_slots = vertex_emitter.samplers();
     result.vertex_uniform_blocks = vertex_emitter.uniform_blocks();
     result.vertex_fetch_blocks = vertex_emitter.fetch_blocks();
 
@@ -955,8 +1026,13 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
     for (size_t i = 0; i < result.vertex_fetch_blocks.size(); ++i) {
         vertex << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
     }
-    vertex << "};\n"
-              "void main() {\n"
+    vertex << "};\n";
+    for (size_t i = 0; i < result.vs_sampler_slots.size(); ++i) {
+        vertex << "layout(set=2, binding=" << i
+               << ") uniform sampler2D tex" << result.vs_sampler_slots[i]
+               << ";\n";
+    }
+    vertex << "void main() {\n"
               "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
               "  vec4 AR=vec4(0.0);\n"
               "  bool execActive=true, predicateState=false; "
@@ -1019,8 +1095,11 @@ LatteTranslation translate_latte(const LatteShaderInput& input) {
         fragment << "layout(location=" << location << ") in vec4 v"
                  << location << ";\n";
     }
-    fragment << "layout(location=0) out vec4 outColor0;\n"
-                "layout(std140, set=3, binding=0) uniform PsRegs { "
+    for (uint32_t location = 0; location < 8; ++location) {
+        fragment << "layout(location=" << location << ") out vec4 outColor"
+                 << location << ";\n";
+    }
+    fragment << "layout(std140, set=3, binding=0) uniform PsRegs { "
                 "vec4 c[256]; vec4 b["
              << std::max<size_t>(1, result.fragment_uniform_blocks.size())
              << "]; ";

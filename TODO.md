@@ -1,5 +1,47 @@
 # Project backlog
 
+- [ ] Finish H.264 playback integration. The macOS VideoToolbox backend in
+  `nWiiURuntime/src/h264_runtime.cpp` now decodes Annex B access units to NV12
+  and queues guest frame callbacks. A synthetic 32x32 red-frame check decoded
+  successfully (Y=81, output pitch=256); a game run decoded 607 1280x720 frames
+  and ended normally at 10 billion instructions. Visible playback is still
+  unverified: movie draws using VS `6001E700` / PS `6001EA20` fall back with
+  `unbound GX2 uniform block`. The diagnostic now reports shader stage, block
+  index, vector, validity, address and size, and pixel block binds can be
+  traced with `NWIIU_UNIFORM_TRACE`. The captured fragment shader reads only
+  `b[0].x`; the vertex shader has no uniform reads, pointing to fragment
+  uniform state rather than vertex fetch or movie texture setup. The focused
+  trace now shows the failing synthetic PS object has zero uniform-block
+  metadata, while the shader-mode HLE toggles register mode (1) and then
+  overwrites it with block mode (0) when the fake shader object is rebound.
+  `GX2SetPixelUniformBlock` is observed for slots 7–9, but never slot 0. Cemu's
+  implementation shows uniform blocks are PM4 `IT_SET_RESOURCE` packets;
+  `apply_patched_shader_list` currently parses context-register packets only.
+  This makes lost/reconstructed PM4 resource state the leading hypothesis, but
+  the run has not yet proved that the relevant display list contains a slot-0
+  descriptor. See `RENDERING-HANDOFF.md` for evidence and the next diagnostic.
+  Seek/rebegin behavior,
+  callback timing, cropping and buffered output still need validation.
+  The implementation uses VideoToolbox on Apple platforms; other hosts still
+  return a decoder error. Background evidence from the earlier stub run:
+  A targeted
+  Color Splash run pressed A at swaps 950–957, opened
+  `/vol/content/movie/gojika_op.mp4`, then called `H264DECInitParam` once and
+  `H264DECSetBitstream`/`H264DECExecute` 45 times each. Those functions
+  currently return `INVALID_PARAM` without decoding or invoking an output
+  callback. The scan output was black during this period. This strongly
+  identifies missing movie decoding as a cause of the black movie, but does
+  not establish why the game did not progress beyond it within the budget.
+  The captured import/file trace is `/tmp/colorsplash-import-investigation.log`.
+  Cemu's `h264_avc/H264Dec.cpp` and `H264DecBackendAVC.cpp` describe the guest
+  ABI, frame output callback and decoding backend. Implement those semantics
+  using an available host decoder; do not treat a successful return as a
+  substitute for delivering decoded frames.
+- [ ] Repair the existing `gx2_runtime_test` assertion
+  `GX2 display lists replay a command-aligned prefix`. The same failure was
+  reproduced with `gx2_runtime.cpp` from HEAD before the decoder changes,
+  compiled separately into the test, so this failure is not introduced by
+  H.264 integration. See `/tmp/gx2-before-decoder-test.log`.
 - [ ] Add a native controller configuration interface with device selection,
   button mapping, and saved profiles, with usability comparable to Dolphin or
   Cemu. Feed the selected controller into the native runtime's VPAD input.

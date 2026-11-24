@@ -1,0 +1,223 @@
+#include "runtime/cafe_runtime.h"
+#include "runtime/env_cache.h"
+#include "runtime/machine.h"
+#include "runtime/memory.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstdio>
+#include <deque>
+#include <map>
+#include <memory>
+#include <vector>
+#if defined(__APPLE__)
+#include <VideoToolbox/VideoToolbox.h>
+#endif
+
+namespace nwii::runtime {
+namespace {
+constexpr uint32_t kInvalid = 0x1010000;
+constexpr uint32_t kBadStream = 0x1000000;
+struct DecodedFrame {
+    uint32_t output{}, width{}, height{}, pitch{};
+    double timestamp{};
+    std::vector<uint8_t> pixels;
+};
+struct Decoder {
+    uint32_t work{}, work_size{}, callback{}, user{}, stream{}, length{};
+    double timestamp{};
+    uint32_t callback_slot{};
+    bool per_frame{};
+#if defined(__APPLE__)
+    CMVideoFormatDescriptionRef format{};
+    VTDecompressionSessionRef session{};
+    struct Request { uint32_t output; double timestamp; };
+    std::deque<Request> requests;
+    std::vector<uint8_t> sps, pps;
+    std::vector<DecodedFrame> ready;
+    ~Decoder() {
+        if (session) { VTDecompressionSessionInvalidate(session); CFRelease(session); }
+        if (format) CFRelease(format);
+    }
+    static void output(void* context, void* request, OSStatus status,
+                       VTDecodeInfoFlags, CVImageBufferRef image,
+                       CMTime, CMTime) {
+        if (status || !image || !request) return;
+        auto& self = *static_cast<Decoder*>(context);
+        auto& req = *static_cast<Request*>(request);
+        CVPixelBufferLockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+        const uint32_t width = CVPixelBufferGetWidth(image);
+        const uint32_t height = CVPixelBufferGetHeight(image);
+        const uint32_t pitch = (width + 255u) & ~255u;
+        DecodedFrame frame{req.output, width, height, pitch, req.timestamp, {}};
+        frame.pixels.resize(static_cast<size_t>(pitch) * height * 3 / 2);
+        for (size_t plane = 0; plane < 2; ++plane) {
+            const auto* data = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(image, plane));
+            const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(image, plane);
+            const size_t rows = plane == 0 ? height : height / 2;
+            const size_t offset = plane == 0 ? 0 : static_cast<size_t>(pitch) * height;
+            for (size_t row = 0; row < rows; ++row)
+                std::copy_n(data + row * stride, width, frame.pixels.data() + offset + row * pitch);
+        }
+        CVPixelBufferUnlockBaseAddress(image, kCVPixelBufferLock_ReadOnly);
+        self.ready.push_back(std::move(frame));
+    }
+    uint32_t decode(std::span<const uint8_t> bytes, uint32_t destination) {
+        std::vector<uint8_t> packet;
+        // Cafe supplies Annex B access units. VideoToolbox consumes length-prefixed NALs.
+        std::vector<std::pair<size_t, size_t>> starts;
+        for (size_t i = 0; i + 3 <= bytes.size();) {
+            size_t prefix = 0;
+            if (i + 4 <= bytes.size() && bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 0 && bytes[i+3] == 1) prefix = 4;
+            else if (bytes[i] == 0 && bytes[i+1] == 0 && bytes[i+2] == 1) prefix = 3;
+            if (prefix) { starts.emplace_back(i, prefix); i += prefix; } else ++i;
+        }
+        if (starts.empty()) return kBadStream;
+        for (size_t n = 0; n < starts.size(); ++n) {
+            const size_t begin = starts[n].first + starts[n].second;
+            size_t end = n + 1 < starts.size() ? starts[n+1].first : bytes.size();
+            while (end > begin && bytes[end-1] == 0) --end;
+            if (begin == end) continue;
+            const uint32_t type = bytes[begin] & 31;
+            if (type == 7) sps.assign(bytes.begin()+begin, bytes.begin()+end);
+            else if (type == 8) pps.assign(bytes.begin()+begin, bytes.begin()+end);
+            else {
+                const uint32_t size = end - begin;
+                for (int shift = 24; shift >= 0; shift -= 8) packet.push_back(size >> shift);
+                packet.insert(packet.end(), bytes.begin()+begin, bytes.begin()+end);
+            }
+        }
+        if (!session) {
+            if (sps.empty() || pps.empty()) return kBadStream;
+            const uint8_t* parameters[]{sps.data(), pps.data()};
+            const size_t sizes[]{sps.size(), pps.size()};
+            if (CMVideoFormatDescriptionCreateFromH264ParameterSets(kCFAllocatorDefault, 2, parameters, sizes, 4, &format)) return kBadStream;
+            int32_t pixel_format = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+            CFNumberRef number = CFNumberCreate(nullptr, kCFNumberSInt32Type, &pixel_format);
+            const void* keys[]{kCVPixelBufferPixelFormatTypeKey};
+            const void* values[]{number};
+            CFDictionaryRef attributes = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            VTDecompressionOutputCallbackRecord cb{output, this};
+            const auto status = VTDecompressionSessionCreate(nullptr, format, nullptr, attributes, &cb, &session);
+            CFRelease(attributes); CFRelease(number);
+            if (status) {
+                std::fprintf(stderr, "H264-ERROR create-session status=%d\n", static_cast<int>(status));
+                return kBadStream;
+            }
+        }
+        if (packet.empty()) return 0;
+        CMBlockBufferRef block{};
+        CMSampleBufferRef sample{};
+        OSStatus status = CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, packet.size(), nullptr, nullptr, 0, packet.size(), 0, &block);
+        if (!status) status = CMBlockBufferReplaceDataBytes(packet.data(), block, 0, packet.size());
+        const size_t size = packet.size();
+        if (!status) status = CMSampleBufferCreateReady(nullptr, block, format, 1, 0, nullptr, 1, &size, &sample);
+        if (!status) {
+            requests.push_back({destination, timestamp});
+            status = VTDecompressionSessionDecodeFrame(session, sample, 0, &requests.back(), nullptr);
+            VTDecompressionSessionWaitForAsynchronousFrames(session);
+        }
+        if (sample) CFRelease(sample);
+        if (block) CFRelease(block);
+        if (status) std::fprintf(stderr, "H264-ERROR decode status=%d\n", static_cast<int>(status));
+        return status ? kBadStream : 0;
+    }
+#endif
+};
+}
+
+void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
+    auto decoders = std::make_shared<std::map<uint32_t, std::shared_ptr<Decoder>>>();
+    const auto bind = [&](const char* name, auto operation) {
+        runtime.register_handler("h264", name,
+            [decoders, &machine, operation, name](CPUContext& cpu, GuestMemory& memory) {
+                const uint32_t context = cpu.gpr[3];
+                cpu.gpr[3] = operation(cpu, memory, *decoders, machine);
+                if (NWII_CACHED_GETENV("NWIIU_H264_TRACE"))
+                    std::fprintf(stderr, "H264-CALL %s context=%08X result=%08X\n", name, context, cpu.gpr[3]);
+                return HleAction::return_to_lr;
+            });
+    };
+    bind("H264DECInitParam", [](auto& cpu, auto& memory, auto& decoders, auto*) -> uint32_t {
+        if (cpu.gpr[3] < 4096 || cpu.gpr[4] == 0) return kInvalid;
+        memory.validate_range(cpu.gpr[4], cpu.gpr[3], cpu.pc, MemoryAccess::write);
+        auto decoder = std::make_shared<Decoder>();
+        decoder->work = cpu.gpr[4]; decoder->work_size = cpu.gpr[3];
+        decoders[decoder->work] = std::move(decoder);
+        return 0;
+    });
+    const auto find = [](auto& cpu, auto& decoders) -> Decoder* {
+        auto it = decoders.find(cpu.gpr[3]);
+        return it == decoders.end() ? nullptr : it->second.get();
+    };
+    for (const char* name : {"H264DECOpen", "H264DECBegin"})
+        bind(name, [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t { return find(cpu, decoders) ? 0 : kInvalid; });
+    bind("H264DECClose", [](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t { decoders.erase(cpu.gpr[3]); return 0; });
+    bind("H264DECSetParam_FPTR_OUTPUT", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
+        auto* d = find(cpu, decoders); if (!d) return kInvalid; d->callback = cpu.gpr[4]; return 0;
+    });
+    bind("H264DECSetParam_OUTPUT_PER_FRAME", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
+        auto* d = find(cpu, decoders); if (!d) return kInvalid; d->per_frame = cpu.gpr[4] != 0; return 0;
+    });
+    bind("H264DECSetParam_USER_MEMORY", [find](auto& cpu, auto& memory, auto& decoders, auto*) -> uint32_t {
+        auto* d = find(cpu, decoders); if (!d) return kInvalid; d->user = memory.read32(cpu.gpr[4], cpu.pc); return 0;
+    });
+    bind("H264DECSetBitstream", [find](auto& cpu, auto&, auto& decoders, auto*) -> uint32_t {
+        auto* d = find(cpu, decoders); if (!d) return kInvalid;
+        d->stream = cpu.gpr[4]; d->length = cpu.gpr[5];
+        d->timestamp = std::bit_cast<double>(cpu.fpr[1][0]); return 0;
+    });
+    bind("H264DECSetParam", [find](auto& cpu, auto& memory, auto& decoders, auto*) -> uint32_t {
+        auto* d = find(cpu, decoders); if (!d) return kInvalid;
+        switch (cpu.gpr[4]) {
+        case 1: d->callback = cpu.gpr[5]; break;
+        case 0x70000001: d->user = cpu.gpr[5]; break;
+        case 0x20000002: d->per_frame = memory.read8(cpu.gpr[5], cpu.pc) != 0; break;
+        case 0x20000030: break;
+        default: return kInvalid;
+        }
+        return 0;
+    });
+    const auto deliver = [](Decoder& d, GuestMemory& memory, Machine* host, uint32_t pc) {
+#if defined(__APPLE__)
+        for (const auto& frame : d.ready) {
+            memory.write_bytes(frame.output, frame.pixels, pc);
+            // Dedicated work-buffer slots keep callback arguments alive across scheduler slices.
+            const uint32_t arg = d.work + 256 + (d.callback_slot++ % 16) * 192;
+            for (uint32_t off = 0; off < 192; off += 4) memory.write32(arg + off, 0, pc);
+            const uint32_t result = arg + 32;
+            memory.write32(arg, 1, pc); memory.write32(arg+4, arg+16, pc); memory.write32(arg+8, d.user, pc);
+            memory.write32(arg+16, result, pc); memory.write32(result, 100, pc);
+            memory.write64(result+8, std::bit_cast<uint64_t>(frame.timestamp), pc);
+            memory.write32(result+16, frame.width, pc); memory.write32(result+20, frame.height, pc);
+            memory.write32(result+24, frame.pitch, pc); memory.write32(result+0x44, frame.output, pc);
+            if (host && d.callback) host->queue_callback(d.callback, arg);
+            if (NWII_CACHED_GETENV("NWIIU_H264_TRACE")) std::fprintf(stderr, "H264-FRAME %ux%u pitch=%u output=%08X callback=%08X timestamp=%g\n", frame.width, frame.height, frame.pitch, frame.output, d.callback, frame.timestamp);
+        }
+        d.ready.clear();
+#else
+        (void)d; (void)memory; (void)host; (void)pc;
+#endif
+    };
+    bind("H264DECExecute", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
+        auto* d = find(cpu, decoders); if (!d || !host || !d->length || d->length > 32*1024*1024) return kInvalid;
+#if defined(__APPLE__)
+        std::vector<uint8_t> bytes(d->length);
+        memory.read_bytes(d->stream, bytes, cpu.pc);
+        const auto status = d->decode(bytes, cpu.gpr[4]);
+        deliver(*d, memory, host, cpu.pc);
+        return status ? status : 0xE4;
+#else
+        (void)memory; (void)deliver;
+        return kInvalid;
+#endif
+    });
+    bind("H264DECEnd", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
+        auto* d = find(cpu, decoders); if (!d) return kInvalid;
+#if defined(__APPLE__)
+        if (d->session) { VTDecompressionSessionFinishDelayedFrames(d->session); VTDecompressionSessionWaitForAsynchronousFrames(d->session); }
+#endif
+        deliver(*d, memory, host, cpu.pc); return 0;
+    });
+}
+}
