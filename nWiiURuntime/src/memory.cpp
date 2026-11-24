@@ -123,15 +123,22 @@ void GuestMemory::map(uint32_t address, uint32_t size,
         [](const Mapping& mapping, uint32_t value) {
             return mapping.address < value;
         });
+    const auto describe = [&](const Mapping& other) {
+        char text[128];
+        std::snprintf(text, sizeof(text),
+                      "overlapping memory map: new 0x%08X+0x%X vs 0x%08X+0x%X",
+                      address, size, other.address, other.size);
+        return std::string(text);
+    };
     if (next != mappings_.end() && end > next->address) {
-        throw std::runtime_error("overlapping memory map");
+        throw std::runtime_error(describe(*next));
     }
     if (next != mappings_.begin()) {
         const auto& previous = *(next - 1);
         const uint64_t previous_end =
             static_cast<uint64_t>(previous.address) + previous.size;
         if (previous_end > address) {
-            throw std::runtime_error("overlapping memory map");
+            throw std::runtime_error(describe(previous));
         }
     }
 

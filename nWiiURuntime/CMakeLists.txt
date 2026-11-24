@@ -211,6 +211,11 @@ target_link_libraries(cafe_padscore_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_padscore_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_padscore_test COMMAND cafe_padscore_test)
 
+add_executable(cafe_offline_stubs_test tests/cafe_offline_stubs_test.cpp)
+target_link_libraries(cafe_offline_stubs_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_offline_stubs_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_offline_stubs_test COMMAND cafe_offline_stubs_test)
+
 add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_act_test PRIVATE ../nWiiUAnalyzer/tests)

@@ -110,12 +110,20 @@ CafeCoreinit::CafeCoreinit(
     }
     for (const auto& [address, import] : image_.imports) {
         if (import.module == "coreinit" && import.symbol == "_iob") {
-          try {
-    memory_.validate_range(address, abi::kGhsIobEntrySize * 3, 0,
-                           MemoryAccess::write);
-} catch (const GuestFault&) {
-    memory_.map(address + abi::kGhsIobEntrySize,
-                abi::kGhsIobEntrySize * 2, {true, true, false});
+          // _iob needs three 16-byte entries of data-import space. Map only
+// the entries the image's own .dimport_coreinit section does not
+// already cover, so a section that ends mid-array (Wind Waker HD:
+// 0x90 bytes, _iob at +0x70) does not collide with itself.
+for (uint32_t entry = 0; entry < 3; ++entry) {
+    const uint32_t entry_address =
+        address + entry * abi::kGhsIobEntrySize;
+    try {
+        memory_.validate_range(entry_address, abi::kGhsIobEntrySize, 0,
+                               MemoryAccess::write);
+    } catch (const GuestFault&) {
+        memory_.map(entry_address, abi::kGhsIobEntrySize,
+                    {true, true, false});
+    }
 }
 memory_.patch32(address, abi::kGhsIob);
         }

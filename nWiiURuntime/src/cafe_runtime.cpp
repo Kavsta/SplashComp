@@ -1,3 +1,4 @@
+#include <string_view>
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
 #include "runtime/flightrec.h"
@@ -657,14 +658,14 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                          });
     }
     register_handler(
-        "sndcore2", "AXSetDeviceUpsampleStage",
+        "snd_core", "AXSetDeviceUpsampleStage",
         [this](CPUContext& cpu, GuestMemory&) {
             device_upsample_stages_[cpu.gpr[3]] = cpu.gpr[4];
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
     register_handler(
-        "sndcore2", "AXGetDeviceUpsampleStage",
+        "snd_core", "AXGetDeviceUpsampleStage",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t device = cpu.gpr[3];
             if (cpu.gpr[4] != 0) {
@@ -929,6 +930,107 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             [](CPUContext&, GuestMemory&) {
                 return HleAction::return_to_lr;
             });
+    }
+    // Offline stubs for system services Wind Waker HD reaches during boot but
+    // which have no local meaning (no network, no Miiverse, no account UI).
+    // Each returns the "nothing here / not available" answer and never
+    // touches guest memory beyond the documented out-parameter.
+    for (const char* symbol :
+         {"VPADBASEGetHeadphoneStatus", "WPADGetBatteryLevel",
+          "SYSLaunchAccount", "SYSLaunchSettings",
+          "GetPrincipalId__Q2_2nn3actFv"}) {
+        const char* module =
+            std::string_view(symbol) == "VPADBASEGetHeadphoneStatus"
+                ? "vpadbase"
+            : std::string_view(symbol) == "WPADGetBatteryLevel" ? "padscore"
+            : std::string_view(symbol).starts_with("SYSLaunch") ? "sysapp"
+                                                                : "nn_act";
+        register_handler(module, symbol,
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0;
+                             return HleAction::return_to_lr;
+                         });
+    }
+    register_handler("padscore", "WPADControlMotor",
+                     [](CPUContext&, GuestMemory&) {
+                         return HleAction::return_to_lr;
+                     });
+    // WPADProbe(chan, type*): no Wii remote is ever attached (-1).
+    register_handler(
+        "padscore", "WPADProbe",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[4] != 0) {
+                memory.write32(cpu.gpr[4], 0xFFu, cpu.pc);
+            }
+            cpu.gpr[3] = 0xFFFFFFFFu;
+            return HleAction::return_to_lr;
+        });
+    register_handler("coreinit", "OSDynLoad_Release",
+                     [](CPUContext&, GuestMemory&) {
+                         return HleAction::return_to_lr;
+                     });
+    // ENVGetEnvironmentVariable(name, buffer, size): the environment is empty.
+    register_handler(
+        "coreinit", "ENVGetEnvironmentVariable",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[4] != 0 && cpu.gpr[5] != 0) {
+                memory.write8(cpu.gpr[4], 0, cpu.pc);
+            }
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // Miiverse (nn_olv): offline. Parameter setters, accessors and
+    // constructors are inert; operations that would talk to the server fail.
+    for (const char* symbol : {
+          "GetAppData__Q3_2nn3olv18DownloadedDataBaseCFPUcPUiUi",
+          "GetBodyMemo__Q3_2nn3olv18DownloadedDataBaseCFPUcPUiUi",
+          "GetBodyText__Q3_2nn3olv18DownloadedDataBaseCFPwUi",
+          "GetCommentCount__Q3_2nn3olv18DownloadedPostDataCFv",
+          "GetEmpathyCount__Q3_2nn3olv18DownloadedPostDataCFv",
+          "GetErrorCode__Q2_2nn3olvFRCQ2_2nn6Result",
+          "GetExternalImageDataSize__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetMiiNickname__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetPostDate__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetPostId__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetResultByPostApp__Q2_2nn3olvFv",
+          "GetTopicTag__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "GetUserPid__Q3_2nn3olv18DownloadedDataBaseCFv",
+          "SetAppData__Q3_2nn3olv15UploadParamBaseFPCUcUi",
+          "SetBodyTextMaxLength__Q3_2nn3olv28UploadPostDataByPostAppParamFUi",
+          "SetExternalImageData__Q3_2nn3olv15UploadParamBaseFPCUcUi",
+          "SetFlags__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetFlags__Q3_2nn3olv28UploadPostDataByPostAppParamFUi",
+          "SetPostDataMaxNum__Q3_2nn3olv25DownloadPostDataListParamFUi",
+          "SetPostId__Q3_2nn3olv19StartPortalAppParamFPCc",
+          "SetPostId__Q3_2nn3olv28UploadEmpathyToPostDataParamFPCc",
+          "SetSearchKey__Q3_2nn3olv15UploadParamBaseFPCwUc",
+          "SetSearchKey__Q3_2nn3olv25DownloadPostDataListParamFPCwUc",
+          "SetTopicTag__Q3_2nn3olv15UploadParamBaseFPCw",
+          "SetUserPid__Q3_2nn3olv19StartPortalAppParamFUi",
+          "TestFlags__Q3_2nn3olv18DownloadedDataBaseCFUi",
+          "__ct__Q3_2nn3olv19StartPortalAppParamFv",
+          "__ct__Q3_2nn3olv28UploadEmpathyToPostDataParamFv",
+          "__ct__Q3_2nn3olv28UploadPostDataByPostAppParamFv",
+          "__dt__Q3_2nn3olv15UploadParamBaseFv",
+          "__dt__Q3_2nn3olv18DownloadedDataBaseFv"}) {
+        register_handler("nn_olv", symbol,
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0;
+                             return HleAction::return_to_lr;
+                         });
+    }
+    for (const char* symbol : {
+          "Cancel__Q2_2nn3olvFv",
+          "DownloadExternalImageData__Q3_2nn3olv18DownloadedDataBaseCFPvPUiUi",
+          "DownloadPostDataList__Q2_2nn3olvFPQ3_2nn3olv19DownloadedTopicDataPQ3_2nn3olv18DownloadedPostDataPUiUiPCQ3_2nn3olv25DownloadPostDataListParam",
+          "StartPortalApp__Q2_2nn3olvFPCQ3_2nn3olv19StartPortalAppParam",
+          "UploadEmpathyToPostData__Q2_2nn3olvFPCQ3_2nn3olv28UploadEmpathyToPostDataParam",
+          "UploadPostDataByPostApp__Q2_2nn3olvFPCQ3_2nn3olv28UploadPostDataByPostAppParam"}) {
+        register_handler("nn_olv", symbol,
+                         [](CPUContext& cpu, GuestMemory&) {
+                             cpu.gpr[3] = 0xA1103000u;  // failure result
+                             return HleAction::return_to_lr;
+                         });
     }
 }
 
