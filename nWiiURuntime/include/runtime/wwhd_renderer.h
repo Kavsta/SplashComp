@@ -686,8 +686,7 @@ private:
                     throw std::runtime_error(
                         "R11G11B10 pixel exceeds GX2 surface");
                 }
-                const uint32_t packed =
-                    image_.memory.read32(surface.image + source, 0);
+                const uint32_t packed = mem_.read32(surface.image + source, 0);
                 const float red =
                     decode_unsigned_float(packed & 0x7FFu, 6);
                 const float green =
@@ -1306,7 +1305,7 @@ private:
                     const uint32_t words = std::min<uint32_t>(
                         blocks[block].size / 4, kLatteFetchBlockVectors * 4);
                     for (uint32_t i = 0; i < words; ++i) {
-                        values[first + i] = SDL_Swap32(image_.memory.read32(
+                        values[first + i] = SDL_Swap32(mem_.read32(
                             blocks[block].address + i * 4, 0));
                     }
                 }
@@ -1374,15 +1373,15 @@ private:
         const auto program = [&](uint32_t descriptor, uint32_t size_offset,
                                  uint32_t data_offset, uint32_t regs_bytes) {
             for (uint32_t i = 0; i < regs_bytes / 4; ++i) {
-                mix(image_.memory.read32(descriptor + i * 4, 0));
+                mix(mem_.read32(descriptor + i * 4, 0));
             }
             const uint32_t size =
-                image_.memory.read32(descriptor + size_offset, 0);
+                mem_.read32(descriptor + size_offset, 0);
             const uint32_t data =
-                image_.memory.read32(descriptor + data_offset, 0);
+                mem_.read32(descriptor + data_offset, 0);
             mix(size);
             for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
-                mix(image_.memory.read32(data + i, 0));
+                mix(mem_.read32(data + i, 0));
             }
         };
         program(state.vertex_shader_address, 0xD0, 0xD4, 0xD0);
@@ -1542,10 +1541,10 @@ private:
                         } else if (input.data_format == 32 ||
                                    input.data_format == 16) {
                             value = half_to_float(
-                                image_.memory.read16(base + component * 2, 0));
+                                mem_.read16(base + component * 2, 0));
                         } else {
                             const uint8_t b =
-                                image_.memory.read8(base + component, 0);
+                                mem_.read8(base + component, 0);
                             value = input.num_format == 0
                                         ? (input.is_signed
                                                ? std::max(-1.0f,
@@ -2755,18 +2754,38 @@ private:
     void async_capture(Gx2Event event, const Gx2State& state,
                        RenderSnapshot& snap) {
         auto& memory = image_.memory;
+        std::array<uint32_t, 11> render_target_images{};
+        size_t render_target_count = 0;
         const auto descriptor = [&](uint32_t address) {
             if (address != 0) {
                 snap.add(address, 0x9C);
             }
         };
+        const auto track_render_target = [&](uint32_t address) {
+            if (address == 0) {
+                return;
+            }
+            try {
+                const auto value = surface_live(address);
+                if (value.image != 0 && render_target_count <
+                                            render_target_images.size()) {
+                    render_target_images[render_target_count++] =
+                        value.image;
+                }
+            } catch (...) {
+            }
+        };
         // The renderer uses these descriptors without testing `valid`.
         for (const auto& buffer : state.color_buffers) {
             descriptor(buffer.args[0]);
+            track_render_target(buffer.args[0]);
         }
         descriptor(state.depth_buffer_address);
+        track_render_target(state.depth_buffer_address);
         descriptor(state.last_color_clear.args[0]);
+        track_render_target(state.last_color_clear.args[0]);
         descriptor(state.last_scan_copy.args[0]);
+        track_render_target(state.last_scan_copy.args[0]);
         if (event != Gx2Event::draw) {
             return;
         }
@@ -2819,10 +2838,17 @@ private:
             if (value.image == 0) {
                 continue;
             }
-            // Texture images are copied only the first time the renderer may
-            // decode them (its caches are keyed by the descriptor fields and
-            // dropped by the same GX2Invalidate ranges, mirrored at swap).
-            if (async_known_textures_.insert(texture_key(value)).second) {
+            // Keep ordinary texture snapshots first-use-only, but refresh a
+            // surface that has also been used as a render target. It may be
+            // read by the software fallback after the GPU path first cached
+            // the same descriptor.
+            const bool first_use =
+                async_known_textures_.insert(texture_key(value)).second;
+            if (first_use ||
+                std::find(render_target_images.begin(),
+                          render_target_images.begin() + render_target_count,
+                          value.image) !=
+                    render_target_images.begin() + render_target_count) {
                 const uint64_t size =
                     value.image_size != 0
                         ? value.image_size

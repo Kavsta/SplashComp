@@ -124,24 +124,13 @@ void GuestMemory::map(uint32_t address, uint32_t size,
             return mapping.address < value;
         });
     if (next != mappings_.end() && end > next->address) {
-std::fprintf(stderr,
-             "OVERLAP NEXT: requested [%08X, %llX), next [%08X, %llX)\n",
-             address, static_cast<unsigned long long>(end),
-             next->address,
-             static_cast<unsigned long long>(
-                 static_cast<uint64_t>(next->address) + next->size));
-throw std::runtime_error("overlapping memory map");
+        throw std::runtime_error("overlapping memory map");
     }
     if (next != mappings_.begin()) {
         const auto& previous = *(next - 1);
         const uint64_t previous_end =
             static_cast<uint64_t>(previous.address) + previous.size;
         if (previous_end > address) {
-std::fprintf(stderr,
-             "OVERLAP PREVIOUS: requested [%08X, %llX), previous [%08X, %llX)\n",
-             address, static_cast<unsigned long long>(end),
-             previous.address,
-             static_cast<unsigned long long>(previous_end));
             throw std::runtime_error("overlapping memory map");
         }
     }
