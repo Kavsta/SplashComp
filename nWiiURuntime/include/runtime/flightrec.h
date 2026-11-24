@@ -31,7 +31,7 @@ enum Ev : uint16_t {
     EvDraw,        // verbose: a0 vs, a1 ps, a2 fs, a3 mode<<48|count&0xFFFF<<32|colour0 image address
     EvGx2Call,     // verbose: a0 name hash, a1..a3 = r3..r5
     EvImportCall,  // light: a0 name hash, a1..a3 = r3..r5 (h264 etc.)
-    EvDlRecord,    // a0 display list address, a1 command count
+    EvDlRecord,    // a0 display list address, a1 used bytes, a2 capacity
     EvDlReplayBegin,  // a0 display list address, a1 size
     EvDlReplayEnd,    // a0 display list address, a1 commands replayed
     EvTexture,     // a0 image address, a1 w<<32|h, a2 format, a3 kind (1 upload, 2 refresh)

@@ -2553,7 +2553,7 @@ runtime.register_handler(
             auto& display_list = current_display_list();
             const uint32_t size = display_list.size;
             flightrec::rec_verbose(flightrec::EvDlRecord, display_list.address, size,
-                           display_list.commands.size());
+                           display_list.capacity);
             if (display_list.capacity == 0x1000u &&
                 NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr,
