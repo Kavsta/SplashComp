@@ -1436,12 +1436,19 @@ private:
             if (!source.valid || source.stride == 0) {
                 return false;
             }
+            // 15 = 16_16 and 31 = 16_16_16_16 (integer, norm/scaled per
+            // num_format; Color Splash UI quads), expanded to float4 below.
             const bool narrow = input.data_format == 32 ||
                                 input.data_format == 16 ||
                                 input.data_format == 26 ||
-                                input.data_format == 7;
+                                input.data_format == 7 ||
+                                input.data_format == 15 ||
+                                input.data_format == 31;
             const uint32_t narrow_n =
-                (input.data_format == 16 || input.data_format == 7) ? 2u : 4u;
+                (input.data_format == 16 || input.data_format == 7 ||
+                 input.data_format == 15)
+                    ? 2u
+                    : 4u;
             const auto [format, components] =
                 narrow ? std::pair{SDL_GPU_VERTEXELEMENTFORMAT_FLOAT4, 4u}
                        : gpu_vertex_format(input.data_format);
@@ -1481,6 +1488,20 @@ private:
                                    input.data_format == 16) {
                             value = half_to_float(
                                 mem_.read16(base + component * 2, 0));
+                        } else if (input.data_format == 15 ||
+                                   input.data_format == 31) {
+                            const uint16_t raw =
+                                mem_.read16(base + component * 2, 0);
+                            if (input.num_format == 0) {
+                                value = input.is_signed
+                                            ? std::max(-1.0f,
+                                                       static_cast<int16_t>(raw) / 32767.0f)
+                                            : raw / 65535.0f;
+                            } else {
+                                value = input.is_signed
+                                            ? static_cast<float>(static_cast<int16_t>(raw))
+                                            : static_cast<float>(raw);
+                            }
                         } else {
                             const uint8_t b =
                                 mem_.read8(base + component, 0);
