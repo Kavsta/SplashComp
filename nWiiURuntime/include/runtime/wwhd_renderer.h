@@ -1875,6 +1875,20 @@ private:
         if (!shader_memo_on_ && !vtx_cache_on_) {
             return;
         }
+        if (prep_stats_on_ && prep_inv_logged_ < 80 &&
+            prep_seen_invalidates_ != state.invalidate_seq) {
+            for (uint64_t i = prep_seen_invalidates_;
+                 i < state.invalidate_seq && prep_inv_logged_ < 80; ++i) {
+                const auto& r = state.invalidate_ring[i % state.invalidate_ring.size()];
+                if (swap_count_ >= 4300) {
+                    std::fprintf(stderr, "PREP-INV swap=%llu draw=%llu mode=%X buf=%08X size=%X\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count),
+                                 r.mode, r.buffer, r.size);
+                    ++prep_inv_logged_;
+                }
+            }
+        }
         drawprep::drain_invalidates(
             prep_seen_invalidates_, state.invalidate_seq,
             state.invalidate_ring,
@@ -4560,6 +4574,7 @@ private:
     drawprep::ShaderMemo shader_memo_;
     drawprep::StreamCache stream_cache_;
     uint64_t prep_seen_invalidates_{};
+    uint32_t prep_inv_logged_{};
     bool prep_stats_on_{std::getenv("NWIIU_PREP_STATS") != nullptr};
     uint64_t prep_ns_shader_{}, prep_ns_streams_{};
     std::chrono::steady_clock::time_point prep_clock() const {
