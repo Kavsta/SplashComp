@@ -4518,7 +4518,7 @@ private:
     uint64_t current_shader_hash_{};
     // pmrender2 B gates (default off, gate off = legacy path bit for bit).
     static bool prep_gate(const char* name) {
-        const char* v = NWII_CACHED_GETENV(name);
+        const char* v = std::getenv(name);
         return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
     }
     bool shader_memo_on_{prep_gate("NWIIU_SHADER_MEMO")};
