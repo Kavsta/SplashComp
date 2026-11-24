@@ -277,6 +277,12 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
         const char* v = std::getenv(name);
         field(v != nullptr ? v : "", v != nullptr ? std::strlen(v) + 1 : 0);
     }
+    // pmrender: raster-state vertex shaders carry the z remap (only salted
+    // when on, so existing caches stay valid with the gate off)
+    if (const char* r = std::getenv("NWIIU_RASTER_STATE");
+        r != nullptr && r[0] != '\0' && r[0] != '0') {
+        field("raster-z", 9);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
@@ -312,6 +318,10 @@ public:
                                  "NWIIU_GPU_DEBUG_FRAGMENT", "NWIIU_GPU_DEBUG_SAMPLE"}) {
             const char* v = std::getenv(name);
             field(v != nullptr ? v : "", v != nullptr ? std::strlen(v) + 1 : 0);
+        }
+        if (const char* r = std::getenv("NWIIU_RASTER_STATE");
+            r != nullptr && r[0] != '\0' && r[0] != '0') {
+            field("raster-z", 9);
         }
         field(stage, std::strlen(stage));
     }

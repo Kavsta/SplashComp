@@ -15,6 +15,7 @@
 #include "runtime/compile_card.h"
 #include "runtime/latte_shader.h"
 #include "runtime/shader_cache.h"
+#include "runtime/gx2_raster_state.h"
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
 
@@ -1474,6 +1475,9 @@ private:
                 std::fputc('\n', stderr);
             }
         }
+        if (const auto depth = gpu_sampled_depth(value)) {
+            return *depth;
+        }
         if (value.image == 0) {
             if (gpu_null_texture_.handle == nullptr) {
                 static constexpr std::array<uint8_t, 4> transparent{};
@@ -2415,6 +2419,20 @@ private:
                              translated.fragment_glsl.c_str());
             }
         }
+        // pmrender step 6 (NWIIU_RASTER_STATE=1): depth attachment, depth /
+        // stencil / cull / colour-mask pipeline state, viewport, scissor.
+        WwhdGpu::Raster raster_storage;
+        const WwhdGpu::Raster* raster = nullptr;
+        if (raster_on_ && gpu_->depth_supported()) {
+            vertex_uniforms.insert(
+                vertex_uniforms.end(),
+                {std::bit_cast<uint32_t>(vertex_zmode_value(state.clip_half_z)),
+                 0u, 0u, 0u});
+            if (!build_raster(state, output, raster_storage)) {
+                return true;  // culled both faces / empty scissor: nothing to draw
+            }
+            raster = &raster_storage;
+        }
         const auto pipeline_key =
             std::tuple{static_cast<uint32_t>(current_shader_hash_),
                        static_cast<uint32_t>(current_shader_hash_ >> 32),
@@ -2481,10 +2499,11 @@ private:
             }
             gpu_->draw_rects(pipeline_key, translated, output, streams, *rects,
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
-                             sampled);
+                             sampled, raster);
         } else {
             gpu_->draw(pipeline_key, translated, output, streams, indices,
-                       vertex_uniforms, pixel_uniforms, vertex_sampled, sampled);
+                       vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
+                       raster);
         }
         if ((NWII_CACHED_GETENV("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
              NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) &&
@@ -2651,6 +2670,108 @@ private:
                                        std::get<2>(key),
                                    format, 6);
         }
+    }
+
+    // ---- pmrender step 6: depth / raster state --------------------------------
+    struct DepthEntry {
+        WwhdGpu::Texture texture;
+        DepthClear pending;
+    };
+    using DepthMapKey = std::tuple<TargetKey, uint32_t, uint32_t>;
+
+    // GX2ClearDepthStencilEx / ClearBuffersEx: recorded, applied as the load
+    // op of the next pass that binds this depth buffer (or when it is
+    // sampled). Keyed by the depth surface; no RAM fill exists to skip.
+    void depth_clear(const Gx2State& state) {
+        const auto& args = state.last_depth_stencil_clear.args;
+        if (!raster_on_ || args[0] == 0) {
+            return;
+        }
+        const auto key = target_key(surface(args[0]));
+        const auto clear = decode_depth_clear(as_float(args[1]), args[2], args[3]);
+        auto& pending = pending_depth_clears_[key];
+        pending = merge_depth_clear(pending, clear);
+    }
+
+    DepthEntry& depth_entry(const TargetKey& key, uint32_t width,
+                            uint32_t height) {
+        const DepthMapKey map_key{key, width, height};
+        auto found = depth_targets_.find(map_key);
+        if (found == depth_targets_.end()) {
+            found = depth_targets_
+                        .emplace(map_key,
+                                 DepthEntry{gpu_->create_depth_target(width, height),
+                                            fresh_depth_clear()})
+                        .first;
+        }
+        if (const auto pending = pending_depth_clears_.find(key);
+            pending != pending_depth_clears_.end()) {
+            found->second.pending =
+                merge_depth_clear(found->second.pending, pending->second);
+            pending_depth_clears_.erase(pending);
+        }
+        return found->second;
+    }
+
+    // Fills `out`; false = the draw rasterises nothing.
+    bool build_raster(const Gx2State& state, const WwhdGpu::Texture& output,
+                      WwhdGpu::Raster& out) {
+        bool depth_bound = false;
+        TargetKey depth_key{};
+        if (state.depth_buffer_address != 0) {
+            const auto depth_surface = surface(state.depth_buffer_address);
+            depth_bound = depth_surface.image != 0 && depth_surface.width != 0 &&
+                          depth_surface.height != 0;
+            depth_key = target_key(depth_surface);
+        }
+        const auto decoded = decode_raster_state(
+            state.depth_stencil.args, state.stencil_mask.args,
+            state.polygon_control.args, state.cb_target_mask, depth_bound);
+        if (decoded.cull_all) {
+            return false;
+        }
+        out.key = pack_raster_key(decoded);
+        out.stencil_ref = static_cast<uint8_t>(state.stencil_mask.args[2]);
+        out.viewport = decode_viewport(state.viewport.valid, state.viewport.args,
+                                       output.width, output.height);
+        out.scissor = decode_scissor(state.scissor.valid, state.scissor.args,
+                                     output.width, output.height);
+        if (out.scissor && (out.scissor->w == 0 || out.scissor->h == 0)) {
+            return false;
+        }
+        if (decoded.has_depth) {
+            auto& entry = depth_entry(depth_key, output.width, output.height);
+            out.depth = entry.texture;
+            out.clear = entry.pending;
+            entry.pending = {};
+            bound_depth_ = out.depth.handle;
+        } else {
+            bound_depth_ = nullptr;
+        }
+        return true;
+    }
+
+    // A depth surface sampled as a texture (post effects: fog, DoF, outlines)
+    // reads the GPU depth, not stale guest RAM. Not while it is the depth
+    // attachment of the current draw (feedback), and only for a surface that
+    // was rendered here.
+    std::optional<WwhdGpu::Texture> gpu_sampled_depth(const Surface& value) {
+        if (!raster_on_ || value.image == 0) {
+            return std::nullopt;
+        }
+        for (auto& [key, entry] : depth_targets_) {
+            const auto& depth_key = std::get<0>(key);
+            if (std::get<0>(depth_key) != value.image ||
+                entry.texture.handle == bound_depth_) {
+                continue;
+            }
+            if (entry.pending.pending()) {
+                gpu_->clear_depth(entry.texture, entry.pending);
+                entry.pending = {};
+            }
+            return entry.texture;
+        }
+        return std::nullopt;
     }
 
     // A fast clear is deferred until the next draw on the target; anything
@@ -3706,6 +3827,9 @@ private:
                 }
                 clear(state);
                 break;
+            case Gx2Event::clear_depth_stencil:
+                depth_clear(state);
+                break;
             case Gx2Event::draw:
                 if (movie_active() && movie_on_draw(state)) {
                     break;
@@ -3793,6 +3917,7 @@ private:
         }
         descriptor(state.depth_buffer_address);
         descriptor(state.last_color_clear.args[0]);
+        descriptor(state.last_depth_stencil_clear.args[0]);
         descriptor(state.last_scan_copy.args[0]);
         if (event != Gx2Event::draw) {
             return;
@@ -4179,6 +4304,11 @@ private:
     uint64_t quad_logs_{};
     uint64_t overlay_logs_{};
     std::map<SDL_Texture*, std::array<float, 4>> pending_clears_;
+    // pmrender: NWIIU_RASTER_STATE=1 (default off) - depth + raster state.
+    bool raster_on_{raster_state_enabled(NWII_CACHED_GETENV("NWIIU_RASTER_STATE"))};
+    std::map<DepthMapKey, DepthEntry> depth_targets_;
+    std::map<TargetKey, DepthClear> pending_depth_clears_;
+    SDL_GPUTexture* bound_depth_{};
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;
 };
 

@@ -3502,6 +3502,7 @@ runtime.register_handler(
                 {true, {cpu.gpr[4], values[4], cpu.gpr[5] & 0xFFu,
                         cpu.gpr[6]}};
             ++state_.depth_stencil_clear_count;
+            notify(Gx2Event::clear_depth_stencil);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3513,6 +3514,7 @@ runtime.register_handler(
                 {true, {cpu.gpr[3], float_arguments<1>(cpu)[0],
                         cpu.gpr[4] & 0xFFu, cpu.gpr[5]}};
             ++state_.depth_stencil_clear_count;
+            notify(Gx2Event::clear_depth_stencil);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3695,6 +3697,20 @@ runtime.register_handler(
             state_.scissor = {true, integer_arguments<4>(cpu, memory_)};
             return HleAction::return_to_lr;
         });
+    // GX2SetRasterizerClipControl(rasterizerEnable, zClipEnable) keeps
+    // half-Z off; ...Ex(rasterizerEnable, zClipEnable, halfZClip) sets it.
+    runtime.register_handler(
+        "gx2", "GX2SetRasterizerClipControl",
+        [this](CPUContext&, GuestMemory&) {
+            state_.clip_half_z = false;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetRasterizerClipControlEx",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.clip_half_z = (cpu.gpr[5] & 1u) != 0;
+            return HleAction::return_to_lr;
+        });
     runtime.register_handler(
         "gx2", "GX2SetAlphaTest",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -3792,7 +3808,7 @@ runtime.register_handler(
           "GX2SetGeometryShaderOutputRingBuffer", "GX2SetGeometryTexture",
           "GX2SetLineWidth", "GX2SetPixelSamplerBorderColor",
           "GX2SetPointSize", "GX2SetPolygonControlReg",
-          "GX2SetRasterizerClipControl", "GX2SetVertexSampler",
+          "GX2SetVertexSampler",
           "GX2SetVertexSamplerBorderColor"}) {
         runtime.register_handler(
             "gx2", symbol,

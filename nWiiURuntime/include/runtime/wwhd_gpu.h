@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/compile_progress.h"
+#include "runtime/gx2_raster_state.h"
 #include "runtime/latte_shader.h"
 #include "runtime/shader_cache.h"
 
@@ -13,6 +14,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <tuple>
@@ -42,6 +44,18 @@ public:
 
     using RectQuad = std::array<RectVertex, 4>;
 
+    // pmrender (NWIIU_RASTER_STATE=1): per-draw raster state. `key` is the
+    // pipeline-key word (gx2_raster_state.h), `depth` the attachment when the
+    // key has one; the pass applies `clear` as its load op.
+    struct Raster {
+        uint64_t key{};
+        Texture depth{};
+        DepthClear clear{};
+        std::optional<ViewportDraw> viewport;
+        std::optional<ScissorDraw> scissor;
+        uint8_t stencil_ref{};
+    };
+
     WwhdGpu() {
         device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true,
                                       "vulkan");
@@ -61,6 +75,21 @@ public:
             device_ = nullptr;
             fail("SDL_CreateGPUSampler");
         }
+        constexpr auto depth_usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
+                                     SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        for (const auto candidate : {SDL_GPU_TEXTUREFORMAT_D32_FLOAT_S8_UINT,
+                                     SDL_GPU_TEXTUREFORMAT_D24_UNORM_S8_UINT}) {
+            if (SDL_GPUTextureSupportsFormat(device_, candidate,
+                                             SDL_GPU_TEXTURETYPE_2D,
+                                             depth_usage)) {
+                depth_format_ = candidate;
+                break;
+            }
+        }
+    }
+
+    bool depth_supported() const {
+        return depth_format_ != SDL_GPU_TEXTUREFORMAT_INVALID;
     }
 
     // Prewarm: build (and keep) the pipeline for a journal record. Safe from
@@ -81,7 +110,7 @@ public:
             static_cast<uint32_t>(record.pipeline_hash >> 32),
             record.blend_word};
         try {
-            graphics_pipeline(key, translated, streams);
+            graphics_pipeline(key, translated, streams, 0);
             return true;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "SHADER-PREWARM pipeline failed: %s\n",
@@ -130,6 +159,40 @@ public:
             upload(result, pixels);
         }
         return result;
+    }
+
+    Texture create_depth_target(uint32_t width, uint32_t height) {
+        if (!depth_supported()) {
+            fail("no depth format");
+        }
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = depth_format_;
+        info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
+                     SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = 1;
+        info.num_levels = 1;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        auto* texture = SDL_CreateGPUTexture(device_, &info);
+        if (texture == nullptr) {
+            fail("SDL_CreateGPUTexture depth");
+        }
+        return Texture{texture, width, height};
+    }
+
+    // Standalone depth/stencil clear (a pending clear that must land before
+    // the texture is sampled or released).
+    void clear_depth(Texture depth, const DepthClear& clear) {
+        if (!clear.pending() || depth.handle == nullptr) {
+            return;
+        }
+        auto* command = command_buffer();
+        const auto info = depth_target_info(depth, clear);
+        auto* pass = SDL_BeginGPURenderPass(command, nullptr, 0, &info);
+        SDL_EndGPURenderPass(pass);
+        submit(command);
     }
 
     Texture create_texture(uint32_t width, uint32_t height,
@@ -220,8 +283,10 @@ public:
               std::span<const uint32_t> vertex_uniforms,
               std::span<const uint32_t> fragment_uniforms,
               std::span<const Texture> vertex_sampled,
-              std::span<const Texture> sampled) {
-        auto* pipeline = graphics_pipeline(key, translated, streams);
+              std::span<const Texture> sampled,
+              const Raster* raster = nullptr) {
+        auto* pipeline = graphics_pipeline(key, translated, streams,
+                                           raster ? raster->key : 0);
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -256,8 +321,9 @@ public:
         const SDL_GPUColorTargetInfo color{
             target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
             SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
-        auto* pass = SDL_BeginGPURenderPass(command, &color, 1, nullptr);
+        auto* pass = begin_draw_pass(command, color, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        apply_raster_dynamic(pass, raster);
         SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                                  vertex_bindings.size());
         const SDL_GPUBufferBinding index_binding{index_buffer, 0};
@@ -300,11 +366,13 @@ public:
         std::span<const uint32_t> base_vertex_uniforms,
         std::span<const uint32_t> fragment_uniforms,
         std::span<const Texture> vertex_sampled,
-        std::span<const Texture> sampled) {
+        std::span<const Texture> sampled,
+        const Raster* raster = nullptr) {
         if (base_vertex_uniforms.size() < 8 * 4) {
             throw std::runtime_error("short GX2 rect vertex uniform table");
         }
-        auto* pipeline = graphics_pipeline(key, translated, streams);
+        auto* pipeline = graphics_pipeline(key, translated, streams,
+                                           raster ? raster->key : 0);
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -337,8 +405,9 @@ public:
         const SDL_GPUColorTargetInfo color{
             target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
             SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
-        auto* pass = SDL_BeginGPURenderPass(command, &color, 1, nullptr);
+        auto* pass = begin_draw_pass(command, color, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
+        apply_raster_dynamic(pass, raster);
         if (!vertex_bindings.empty()) {
             SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                                      vertex_bindings.size());
@@ -429,6 +498,48 @@ private:
                                  SDL_GetError());
     }
 
+    SDL_GPUDepthStencilTargetInfo depth_target_info(Texture depth,
+                                                    const DepthClear& clear) {
+        SDL_GPUDepthStencilTargetInfo info{};
+        info.texture = depth.handle;
+        info.clear_depth = clear.depth_value;
+        info.load_op = clear.depth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        info.store_op = SDL_GPU_STOREOP_STORE;
+        info.stencil_load_op =
+            clear.stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
+        info.stencil_store_op = SDL_GPU_STOREOP_STORE;
+        info.clear_stencil = clear.stencil_value;
+        return info;
+    }
+
+    SDL_GPURenderPass* begin_draw_pass(SDL_GPUCommandBuffer* command,
+                                       const SDL_GPUColorTargetInfo& color,
+                                       const Raster* raster) {
+        if (raster != nullptr && raster->depth.handle != nullptr) {
+            const auto depth = depth_target_info(raster->depth, raster->clear);
+            return SDL_BeginGPURenderPass(command, &color, 1, &depth);
+        }
+        return SDL_BeginGPURenderPass(command, &color, 1, nullptr);
+    }
+
+    void apply_raster_dynamic(SDL_GPURenderPass* pass, const Raster* raster) {
+        if (raster == nullptr || (raster->key >> 63) == 0) {
+            return;
+        }
+        if (raster->viewport) {
+            const auto& v = *raster->viewport;
+            const SDL_GPUViewport viewport{v.rect.x, v.rect.y, v.rect.w,
+                                           v.rect.h, v.min_depth, v.max_depth};
+            SDL_SetGPUViewport(pass, &viewport);
+        }
+        if (raster->scissor) {
+            const auto& r = *raster->scissor;
+            const SDL_Rect rect{r.x, r.y, r.w, r.h};
+            SDL_SetGPUScissor(pass, &rect);
+        }
+        SDL_SetGPUStencilReference(pass, raster->stencil_ref);
+    }
+
     SDL_GPUCommandBuffer* command_buffer() {
         auto* command = SDL_AcquireGPUCommandBuffer(device_);
         if (command == nullptr) {
@@ -483,9 +594,10 @@ private:
     }
 
     SDL_GPUGraphicsPipeline* graphics_pipeline(
-        const std::tuple<uint32_t, uint32_t, uint32_t>& key,
+        const std::tuple<uint32_t, uint32_t, uint32_t>& base_key,
         const LatteTranslation& translated,
-        std::span<const VertexStream> streams) {
+        std::span<const VertexStream> streams, uint64_t raster_key) {
+        const auto key = std::tuple_cat(base_key, std::tuple{raster_key});
         {
             std::lock_guard lock(pipelines_mutex_);
             if (const auto found = pipelines_.find(key);
@@ -556,6 +668,7 @@ private:
             }
         };
         const uint32_t blend_word = std::get<2>(key);
+        const auto raster = unpack_raster_key(raster_key);
         const bool blend_on = (blend_word & 0x80000000u) != 0;
         const uint32_t c_src = blend_word & 0x1F, c_op = (blend_word >> 5) & 7,
                        c_dst = (blend_word >> 8) & 0x1F;
@@ -567,7 +680,8 @@ private:
             SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
             {latte_factor(c_src), latte_factor(c_dst), latte_op(c_op),
              latte_factor(a_src), latte_factor(a_dst), latte_op(a_op),
-             0, blend_on, false, 0, 0}};
+             raster ? raster->color_mask : uint8_t{0}, blend_on,
+             raster.has_value(), 0, 0}};
         SDL_GPUGraphicsPipelineCreateInfo info{};
         info.vertex_shader = vertex;
         info.fragment_shader = fragment;
@@ -581,8 +695,55 @@ private:
         info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
         info.rasterizer_state.enable_depth_clip = true;
         info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        info.target_info = {&color, 1, SDL_GPU_TEXTUREFORMAT_INVALID,
-                            false, 0, 0, 0};
+        SDL_GPUTextureFormat depth_format = SDL_GPU_TEXTUREFORMAT_INVALID;
+        if (raster) {
+            // NWIIU_RASTER_FLIP_FACE=1 flips winding if the Y convention of
+            // the translated shaders turns out opposite to GX2's.
+            static const bool flip_face = [] {
+                const char* v = std::getenv("NWIIU_RASTER_FLIP_FACE");
+                return v != nullptr && v[0] == '1';
+            }();
+            info.rasterizer_state.cull_mode =
+                raster->cull == 1 ? SDL_GPU_CULLMODE_FRONT
+                : raster->cull == 2 ? SDL_GPU_CULLMODE_BACK
+                                    : SDL_GPU_CULLMODE_NONE;
+            info.rasterizer_state.front_face =
+                raster->front_cw != flip_face
+                    ? SDL_GPU_FRONTFACE_CLOCKWISE
+                    : SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
+            // Latte clip space z in [-w,w] is remapped in the vertex shader;
+            // geometry beyond the planes is clamped, not clipped (w<=0 is
+            // still removed by the x/y planes).
+            info.rasterizer_state.enable_depth_clip = false;
+            if (raster->has_depth) {
+                depth_format = depth_format_;
+                const auto face = [](const StencilFace& f) {
+                    SDL_GPUStencilOpState op{};
+                    op.fail_op = static_cast<SDL_GPUStencilOp>(
+                        sdl_stencil_op_value(f.fail));
+                    op.pass_op = static_cast<SDL_GPUStencilOp>(
+                        sdl_stencil_op_value(f.pass));
+                    op.depth_fail_op = static_cast<SDL_GPUStencilOp>(
+                        sdl_stencil_op_value(f.zfail));
+                    op.compare_op = static_cast<SDL_GPUCompareOp>(
+                        sdl_compare_op_value(f.func));
+                    return op;
+                };
+                auto& ds = info.depth_stencil_state;
+                ds.compare_op = static_cast<SDL_GPUCompareOp>(
+                    sdl_compare_op_value(raster->depth_func));
+                ds.front_stencil_state = face(raster->front);
+                ds.back_stencil_state = face(raster->back);
+                ds.compare_mask = raster->stencil_compare_mask;
+                ds.write_mask = raster->stencil_write_mask;
+                ds.enable_depth_test = raster->depth_test;
+                ds.enable_depth_write = raster->depth_write;
+                ds.enable_stencil_test = raster->stencil_test;
+            }
+        }
+        info.target_info = {&color, 1, depth_format,
+                            depth_format != SDL_GPU_TEXTUREFORMAT_INVALID, 0,
+                            0, 0};
         auto* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
         SDL_ReleaseGPUShader(device_, vertex);
         SDL_ReleaseGPUShader(device_, fragment);
@@ -614,10 +775,15 @@ private:
                                  static_cast<uint32_t>(stream.format),
                                  stream.pitch});
             }
-            cache->note_pipeline(
-                translated,
-                (static_cast<uint64_t>(std::get<1>(key)) << 32) | std::get<0>(key),
-                std::get<2>(key), descs);
+            // Raster-state pipelines are not journalled (the journal record
+            // has no raster word): prewarm only rebuilds the legacy ones.
+            if (raster_key == 0) {
+                cache->note_pipeline(
+                    translated,
+                    (static_cast<uint64_t>(std::get<1>(key)) << 32) |
+                        std::get<0>(key),
+                    std::get<2>(key), descs);
+            }
         }
         return result;
     }
@@ -625,7 +791,8 @@ private:
     SDL_GPUDevice* device_{};
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
+    SDL_GPUTextureFormat depth_format_{SDL_GPU_TEXTUREFORMAT_INVALID};
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
              SDL_GPUGraphicsPipeline*>
         pipelines_;
 };
