@@ -255,10 +255,67 @@ void CafeCoreinit::mirror_frame(const FrameHeap& heap) {
                    0);
 }
 
+namespace {
+// -1 = follow NWIIU_HEAP_MIRROR_FULL, 0 = full rewrite, 1 = incremental.
+std::atomic<int> g_incremental_mirror{-1};
+bool incremental_mirror_enabled() {
+    const int forced = g_incremental_mirror.load(std::memory_order_relaxed);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    static const bool full = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_HEAP_MIRROR_FULL");
+        return v != nullptr && v[0] == '1';
+    }();
+    return !full;
+}
+} // namespace
+
+void CafeCoreinit::set_incremental_mirror(bool on) {
+    g_incremental_mirror.store(on ? 1 : 0, std::memory_order_relaxed);
+}
+
+// Writes one 0x12-byte block header (big endian) with a single bulk write
+// instead of five per-word slow writes; skipped when the shadow shows the
+// guest already holds exactly this header.
+void CafeCoreinit::mirror_block(const ExpandedHeap& heap, uint32_t block,
+                                const ExpandedHeap::MirrorRec& rec,
+                                uint32_t pc) {
+    const bool incremental = incremental_mirror_enabled();
+    if (incremental) {
+        auto found = heap.mirror_shadow.find(block);
+        if (found != heap.mirror_shadow.end()) {
+            const bool same = found->second == rec;
+            found->second.generation = heap.mirror_generation;
+            if (same) {
+                return;
+            }
+        }
+        heap.mirror_shadow[block] = rec;
+        heap.mirror_shadow[block].generation = heap.mirror_generation;
+    }
+    uint8_t bytes[abi::kExpandedBlockTagOffset + 2];
+    auto put32 = [&](uint32_t offset, uint32_t v) {
+        bytes[offset] = static_cast<uint8_t>(v >> 24);
+        bytes[offset + 1] = static_cast<uint8_t>(v >> 16);
+        bytes[offset + 2] = static_cast<uint8_t>(v >> 8);
+        bytes[offset + 3] = static_cast<uint8_t>(v);
+    };
+    put32(abi::kExpandedBlockAttribsOffset, rec.attribs);
+    put32(abi::kExpandedBlockDataSizeOffset, rec.data_size);
+    put32(abi::kExpandedBlockPrevOffset, rec.prev);
+    put32(abi::kExpandedBlockNextOffset, rec.next);
+    bytes[abi::kExpandedBlockTagOffset] = static_cast<uint8_t>(rec.tag >> 8);
+    bytes[abi::kExpandedBlockTagOffset + 1] = static_cast<uint8_t>(rec.tag);
+    memory_.write_bytes(block, bytes, pc);
+}
+
 void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
     if (!heap.mirror_blocks) {
         return;
     }
+    const bool incremental = incremental_mirror_enabled();
+    ++heap.mirror_generation;
     const uint32_t free_head =
         heap.free.empty() ? 0 : heap.free.front().address;
     const uint32_t free_tail =
@@ -270,20 +327,14 @@ void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
 
     for (size_t index = 0; index < heap.free.size(); ++index) {
         const auto& block = heap.free[index];
-        abi::write_u32(memory_, block.address,
-                       abi::kExpandedBlockAttribsOffset, 0, pc);
-        abi::write_u32(memory_, block.address,
-                       abi::kExpandedBlockDataSizeOffset,
-                       block.size - abi::kExpandedBlockSize, pc);
-        abi::write_u32(memory_, block.address,
-                       abi::kExpandedBlockPrevOffset,
-                       index == 0 ? 0 : heap.free[index - 1].address, pc);
-        abi::write_u32(
-            memory_, block.address, abi::kExpandedBlockNextOffset,
+        ExpandedHeap::MirrorRec rec{
+            0,
+            block.size - abi::kExpandedBlockSize,
+            index == 0 ? 0 : heap.free[index - 1].address,
             index + 1 == heap.free.size() ? 0 : heap.free[index + 1].address,
-            pc);
-        abi::write_u16(memory_, block.address, abi::kExpandedBlockTagOffset,
-                       abi::kExpandedFreeTag, pc);
+            abi::kExpandedFreeTag,
+            0};
+        mirror_block(heap, block.address, rec, pc);
     }
 
     const uint32_t used_head =
@@ -306,22 +357,28 @@ void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
         ++next;
         const uint32_t block =
             allocation->first - abi::kExpandedBlockSize;
-        abi::write_u32(
-            memory_, block, abi::kExpandedBlockAttribsOffset,
-            allocation->second.from_end ? uint32_t{1} << 31 : 0, pc);
-        abi::write_u32(memory_, block, abi::kExpandedBlockDataSizeOffset,
-                       allocation->second.size, pc);
-        abi::write_u32(memory_, block, abi::kExpandedBlockPrevOffset,
-                       previous, pc);
-        abi::write_u32(
-            memory_, block, abi::kExpandedBlockNextOffset,
+        ExpandedHeap::MirrorRec rec{
+            allocation->second.from_end ? uint32_t{1} << 31 : 0,
+            allocation->second.size,
+            previous,
             next == heap.allocated.end()
                 ? 0
                 : next->first - abi::kExpandedBlockSize,
-            pc);
-        abi::write_u16(memory_, block, abi::kExpandedBlockTagOffset,
-                       abi::kExpandedUsedTag, pc);
+            abi::kExpandedUsedTag,
+            0};
+        mirror_block(heap, block, rec, pc);
         previous = block;
+    }
+
+    if (incremental) {
+        // Drop headers that are no longer in either list: the guest may
+        // reuse that memory, so a later identical header must be rewritten.
+        const size_t live = heap.free.size() + heap.allocated.size();
+        if (heap.mirror_shadow.size() > live) {
+            std::erase_if(heap.mirror_shadow, [&](const auto& entry) {
+                return entry.second.generation != heap.mirror_generation;
+            });
+        }
     }
 }
 
