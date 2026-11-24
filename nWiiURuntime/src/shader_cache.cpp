@@ -283,6 +283,9 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
         r != nullptr && r[0] != '\0' && r[0] != '0') {
         field("raster-z", 9);
     }
+    if (latte_alpha_test_enabled()) {
+        field("alpha-test", 11);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
@@ -322,6 +325,9 @@ public:
         if (const char* r = std::getenv("NWIIU_RASTER_STATE");
             r != nullptr && r[0] != '\0' && r[0] != '0') {
             field("raster-z", 9);
+        }
+        if (latte_alpha_test_enabled()) {
+            field("alpha-test", 11);
         }
         field(stage, std::strlen(stage));
     }

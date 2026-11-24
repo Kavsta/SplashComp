@@ -81,6 +81,13 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
                                   std::span<const uint32_t> vs_regs,
                                   std::span<const LatteVertexInput> vertex_inputs);
 LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program);
+
+// pmvisual NWIIU_ALPHA_TEST=1 (default off): pixel shaders get a trailing
+// `vec4 at` uniform (x = compare func + 1, 0 = test off; y = reference) and
+// discard on a failed alpha test of colour 0. The generated source differs
+// (shader-cache keys are salted).
+bool latte_alpha_test_enabled();
+std::string latte_alpha_test_glsl();
 LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
                                 std::vector<LatteVertexInput> vertex_inputs);
 

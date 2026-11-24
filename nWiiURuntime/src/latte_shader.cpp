@@ -1245,6 +1245,23 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
     return result;
 }
 
+bool latte_alpha_test_enabled() {
+    const char* v = NWII_CACHED_GETENV("NWIIU_ALPHA_TEST");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+std::string latte_alpha_test_glsl() {
+    // GX2 / SX_ALPHA_TEST_CONTROL compare funcs: 0 never 1 less 2 equal
+    // 3 lequal 4 greater 5 notequal 6 gequal 7 always.
+    return "  if (at.x > 0.5) {\n"
+           "    int f = int(at.x + 0.5) - 1; float aa = outColor0.a; float rf = at.y;\n"
+           "    bool pass = (f == 7) || (f == 1 && aa < rf) || (f == 2 && aa == rf) ||\n"
+           "                (f == 3 && aa <= rf) || (f == 4 && aa > rf) ||\n"
+           "                (f == 5 && aa != rf) || (f == 6 && aa >= rf);\n"
+           "    if (!pass) discard;\n"
+           "  }\n";
+}
+
 LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
     LatteStage result;
     Emitter pixel_emitter("pixel", ps_program);
@@ -1271,6 +1288,11 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
     for (size_t i = 0; i < result.fetch_blocks.size(); ++i) {
         fragment << "vec4 fb" << i << "[" << kLatteFetchBlockVectors << "]; ";
     }
+    // pmvisual NWIIU_ALPHA_TEST: last vector `at` = (func+1 or 0 = off, ref).
+    const bool alpha_test = latte_alpha_test_enabled();
+    if (alpha_test) {
+        fragment << "vec4 at; ";
+    }
     fragment << "};\n";
     for (size_t i = 0; i < result.sampler_slots.size(); ++i) {
         fragment << "layout(set=2, binding=" << i
@@ -1292,6 +1314,9 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
             fragment << "  R[" << location << "] = v" << location << ";\n";
         }
         fragment << pixel_body.str();
+        if (alpha_test) {
+            fragment << latte_alpha_test_glsl();
+        }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
             fragment << "  outColor0 = vec4(1.0,0.0,0.0,1.0);\n";

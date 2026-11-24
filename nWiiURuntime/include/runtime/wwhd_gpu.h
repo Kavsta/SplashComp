@@ -35,6 +35,7 @@ public:
         uint32_t width{};
         uint32_t height{};
         HostFormat format{HostFormat::rgba8};
+        uint8_t levels{1};  // pmvisual: >1 = GPU-generated mip chain
     };
 
     // Optional per-draw extras (pmfmt): colour targets 1..N for MRT passes
@@ -74,6 +75,14 @@ public:
         case HostFormat::rgba32f: return 16;
         default: return 4;
         }
+    }
+    // Full mip chain length of a width x height image (pmvisual).
+    static uint32_t mip_levels_for(uint32_t width, uint32_t height) {
+        uint32_t levels = 1;
+        for (uint32_t size = std::max(width, height); size > 1; size >>= 1) {
+            ++levels;
+        }
+        return levels;
     }
     static bool is_rgba8_family(HostFormat f) {
         return f == HostFormat::rgba8 || f == HostFormat::rgba8_srgb;
@@ -262,7 +271,8 @@ public:
         if (texture == nullptr) {
             fail("SDL_CreateGPUTexture target");
         }
-        Texture result{texture, width, height, format};
+        Texture result{texture, width, height, format,
+                       static_cast<uint8_t>(levels)};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
@@ -305,7 +315,8 @@ public:
 
     Texture create_texture(uint32_t width, uint32_t height,
                            std::span<const uint8_t> pixels,
-                           HostFormat format = HostFormat::rgba8) {
+                           HostFormat format = HostFormat::rgba8,
+                           uint32_t levels = 1) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
         info.format = sdl_format(format);
@@ -314,6 +325,16 @@ public:
         info.height = height;
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
+        if (levels > 1 && is_rgba8_family(format)) {
+            // pmvisual NWIIU_TEX_MIPS: level 0 is uploaded, the rest is
+            // generated on the GPU (needs the colour-target usage).
+            levels = std::min<uint32_t>(levels, mip_levels_for(width, height));
+            info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+            info.num_levels = levels;
+        } else {
+            levels = 1;
+        }
         info.sample_count = SDL_GPU_SAMPLECOUNT_1;
         auto* texture = SDL_CreateGPUTexture(device_, &info);
         if (texture == nullptr) {
@@ -362,6 +383,9 @@ public:
             texture.handle, 0, 0, 0, 0, 0, texture.width, texture.height, 1};
         SDL_UploadToGPUTexture(copy, &source, &destination, false);
         SDL_EndGPUCopyPass(copy);
+        if (texture.levels > 1) {
+            SDL_GenerateMipmapsForGPUTexture(command, texture.handle);
+        }
         submit(command);
         // no wait_idle(): SDL_GPU defers the release of an in-flight
         // transfer buffer until the copy has finished, and the queue orders

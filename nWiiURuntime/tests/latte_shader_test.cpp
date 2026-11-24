@@ -4,6 +4,7 @@
 #include "test_support.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <vector>
 
@@ -984,7 +985,36 @@ void test_program_extent_covers_trailing_fetch_clauses() {
 
 } // namespace
 
+void test_alpha_test_gate_adds_uniform_and_discard() {
+    // NWIIU_ALPHA_TEST=1 is set before the first translation (main), so every
+    // pixel shader here carries the alpha-test uniform + discard.
+    test::require(nwii::runtime::latte_alpha_test_enabled(),
+                  "alpha-test gate reads NWIIU_ALPHA_TEST");
+    const auto vs = vertex_program();
+    const auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto result = translate_latte(LatteShaderInput{
+        no_registers, vs, no_registers, ps, fs});
+    const auto& glsl = result.fragment_glsl;
+    test::require(glsl.find("vec4 at; };") != std::string::npos,
+                  "alpha test: trailing at vector ends the PsRegs block");
+    test::require(glsl.find("if (!pass) discard;") != std::string::npos &&
+                      glsl.find("outColor0.a") != std::string::npos,
+                  "alpha test: failing pass discards on colour 0 alpha");
+    const auto funcs = nwii::runtime::latte_alpha_test_glsl();
+    for (const char* op : {"aa < rf", "aa == rf", "aa <= rf", "aa > rf",
+                           "aa != rf", "aa >= rf", "f == 7"}) {
+        test::require(funcs.find(op) != std::string::npos,
+                      "alpha test: all compare functions are emitted");
+    }
+    test::require(!result.fragment_spirv.empty() &&
+                      result.fragment_spirv.front() == 0x07230203u,
+                  "alpha-test pixel shader compiles");
+}
+
 int main() {
+    setenv("NWIIU_ALPHA_TEST", "1", 1);
     test_mova_int_loads_address_register();
     test_kill_comparison_family();
     test_integer_logic_and_minmax_ops();
@@ -1023,4 +1053,5 @@ int main() {
     test_vertex_semantic_table_maps_semantic_to_gpr_plus_one();
     test_unmapped_fetch_semantics_are_ignored();
     test_vertex_fetch_endian_modes_match_cemu();
+    test_alpha_test_gate_adds_uniform_and_discard();
 }

@@ -1566,9 +1566,26 @@ private:
         flightrec::rec(flightrec::EvTexture, value.image,
                        uint64_t{value.width} << 32 | value.height,
                        value.format, 1);
+        // pmvisual: NWIIU_TEX_MIPS=1 builds a GPU mip chain for textures the
+        // guest gave mips (only level 0 is decoded); NWIIU_TEX_SRGB=1 (needs
+        // RT_FORMATS) uploads GX2 sRGB-typed (0x400) RGBA8 / BC1-3 data as an
+        // sRGB texture so sampling linearises like the console.
+        static const bool tex_mips =
+            NWII_CACHED_GETENV("NWIIU_TEX_MIPS") != nullptr;
+        static const bool tex_srgb =
+            NWII_CACHED_GETENV("NWIIU_TEX_SRGB") != nullptr;
+        const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+        HostFormat tex_format = HostFormat::rgba8;
+        if (tex_srgb && rt_formats_on_ && (value.format & 0x400u) != 0) {
+            const uint32_t hw = value.format & 0x3Fu;
+            if (hw == 0x1A || hw == 0x31 || hw == 0x32 || hw == 0x33) {
+                tex_format = HostFormat::rgba8_srgb;
+            }
+        }
         return gpu_textures_
-            .emplace(key, gpu_->create_texture(value.width, value.height,
-                                               pixels))
+            .emplace(key, gpu_->create_texture(
+                              value.width, value.height, pixels, tex_format,
+                              tex_mips && guest_mips > 1 ? guest_mips : 1u))
             .first->second;
     }
 
@@ -2246,6 +2263,18 @@ private:
             }
             return fallback(error.what());
         }
+        if (latte_alpha_test_enabled()) {
+            // pmvisual: trailing `at` vector the alpha-test shaders read.
+            const bool on = state.alpha_test.valid &&
+                            state.alpha_test.args[0] != 0 &&
+                            state.alpha_test.args[1] <= 7;
+            pixel_uniforms.insert(
+                pixel_uniforms.end(),
+                {std::bit_cast<uint32_t>(
+                     on ? static_cast<float>(state.alpha_test.args[1] + 1u)
+                        : 0.0f),
+                 on ? state.alpha_test.args[2] : 0u, 0u, 0u});
+        }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count >= (NWII_CACHED_GETENV("NWIIU_DIAG_LO") ? std::strtoull(NWII_CACHED_GETENV("NWIIU_DIAG_LO"), nullptr, 10) : 265ull) &&
             state.draw_count <= (NWII_CACHED_GETENV("NWIIU_DIAG_HI") ? std::strtoull(NWII_CACHED_GETENV("NWIIU_DIAG_HI"), nullptr, 10) : 270ull)) {
@@ -2372,7 +2401,13 @@ private:
         }
         std::vector<SDL_GPUSampler*> ps_samplers;
         if (sampler_state_on_) {
+            size_t sampler_index = 0;
             for (const uint32_t slot : translated.ps_sampler_slots) {
+                const uint32_t tex_levels =
+                    sampler_index < sampled.size()
+                        ? std::max<uint32_t>(1, sampled[sampler_index].levels)
+                        : 1u;
+                ++sampler_index;
                 SDL_GPUSampler* sampler = nullptr;
                 if (slot < state.pixel_sampler_addresses.size() &&
                     state.pixel_sampler_addresses[slot] != 0) {
@@ -2380,7 +2415,7 @@ private:
                     auto desc = decode_gx2_sampler(mem_.read32(at, 0),
                                                    mem_.read32(at + 4, 0),
                                                    mem_.read32(at + 8, 0));
-                    clamp_lod_to_levels(desc, 1);  // only level 0 is uploaded
+                    clamp_lod_to_levels(desc, tex_levels);  // level 0 (+ GPU mips)
                     sampler = gpu_->sampler_for(desc);
                 }
                 ps_samplers.push_back(sampler);

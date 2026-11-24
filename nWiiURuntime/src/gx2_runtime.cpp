@@ -2257,6 +2257,26 @@ runtime.register_handler(
                 }
             }
         }
+        if (NWII_CACHED_GETENV("NWIIU_ALPHA_TEST") != nullptr &&
+            (decoded.has(0x104) || decoded.has(0x10E))) {
+            for (size_t index = 0; index < display_list_handler_names_.size();
+                 ++index) {
+                if (display_list_handler_names_[index] !=
+                    "NWIIU_SetLatteAlphaTest") {
+                    continue;
+                }
+                CPUContext issue = cpu;
+                issue.gpr[3] = decoded.reg(0x104);
+                issue.gpr[4] = decoded.reg(0x10E);
+                issue.gpr[5] = (decoded.has(0x104) ? 1u : 0u) |
+                               (decoded.has(0x10E) ? 2u : 0u);
+                if (!record_display_list_command(
+                        static_cast<uint32_t>(index + 1), issue)) {
+                    display_list_handlers_[index](issue, memory_);
+                }
+                break;
+            }
+        }
         // Private guest region for the synthesised objects.
         constexpr uint32_t kBase = 0x60000000, kSize = 0x1000000;
         static uint32_t next = 0;
@@ -3833,6 +3853,20 @@ runtime.register_handler(
             if (cpu.gpr[6] & 1u) state_.cb_blend0_control = cpu.gpr[3];
             if (cpu.gpr[6] & 2u) state_.cb_color_control = cpu.gpr[4];
             if (cpu.gpr[6] & 4u) state_.cb_target_mask = cpu.gpr[5];
+            return HleAction::return_to_lr;
+        });
+    // internal command: SX_ALPHA_TEST_CONTROL / SX_ALPHA_REF decoded from raw
+    // PM4 display lists (r3=control, r4=ref float bits, r5=valid bits).
+    runtime.register_handler(
+        "gx2", "NWIIU_SetLatteAlphaTest",
+        [this](CPUContext& cpu, GuestMemory&) {
+            auto args = state_.alpha_test.args;
+            if (cpu.gpr[5] & 1u) {
+                args[0] = (cpu.gpr[3] >> 3) & 1u;  // ALPHA_TEST_ENABLE
+                args[1] = cpu.gpr[3] & 7u;         // ALPHA_FUNC
+            }
+            if (cpu.gpr[5] & 2u) args[2] = cpu.gpr[4];
+            state_.alpha_test = {true, args};
             return HleAction::return_to_lr;
         });
     for (const char* symbol :
