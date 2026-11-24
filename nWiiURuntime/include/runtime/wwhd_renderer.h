@@ -4393,6 +4393,26 @@ private:
             fps_log_ = now;
             return;
         }
+        // pmasync: per-frame time spikes (NWIIU_FRAME_TIMES=1, logging only).
+        static const bool frame_times = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_TIMES");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (frame_times) {
+            const uint64_t ns = SDL_GetTicksNS();
+            if (frame_prev_ns_ != 0) {
+                const double ms = static_cast<double>(ns - frame_prev_ns_) / 1e6;
+                ++frame_n_;
+                frame_max_ms_ = std::max(frame_max_ms_, ms);
+                frame_gt50_ += ms > 50.0;
+                frame_gt100_ += ms > 100.0;
+                if (ms > 50.0) {
+                    std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f\n", swap,
+                                 ms);
+                }
+            }
+            frame_prev_ns_ = ns;
+        }
         ++fps_frames_;
         if (now - fps_last_ < 1000) {
             return;
@@ -4408,6 +4428,15 @@ private:
         }
         if (now - fps_log_ >= 5000) {
             std::fprintf(stderr, "FPS %s\n", line);
+            if (frame_n_ != 0) {
+                std::fprintf(stderr,
+                             "FRAMETIMES frames=%llu gt50=%llu gt100=%llu "
+                             "max_ms=%.1f\n",
+                             static_cast<unsigned long long>(frame_n_),
+                             static_cast<unsigned long long>(frame_gt50_),
+                             static_cast<unsigned long long>(frame_gt100_),
+                             frame_max_ms_);
+            }
             if (async_) {
                 const double window = (now - fps_log_) / 1000.0;
                 std::fprintf(
@@ -4430,6 +4459,8 @@ private:
         fps_last_ = now;
     }
     uint64_t fps_last_{}, fps_log_{};
+    uint64_t frame_prev_ns_{}, frame_n_{}, frame_gt50_{}, frame_gt100_{};
+    double frame_max_ms_{};
     uint32_t fps_frames_{};
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
