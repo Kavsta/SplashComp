@@ -1016,9 +1016,21 @@ private:
     }
 
     void emit_export(std::ostringstream& output, uint32_t w0, uint32_t w1) {
-        const uint32_t base = w0 & 0x1FFFu;
+        const uint32_t base0 = w0 & 0x1FFFu;
         const uint32_t type = (w0 >> 13) & 3u;
-        const uint32_t gpr = (w0 >> 15) & 0x7Fu;
+        const uint32_t gpr0 = (w0 >> 15) & 0x7Fu;
+        // pmfix NWIIU_EXPORT_BURST: one CF export instruction can export
+        // burst+1 consecutive registers to consecutive array slots.
+        const uint32_t count =
+            latte_export_burst_enabled() ? ((w1 >> 17) & 0xFu) + 1u : 1u;
+        for (uint32_t step = 0; step < count; ++step) {
+            emit_export_one(output, w0, w1, type, base0 + step, gpr0 + step);
+        }
+    }
+
+    void emit_export_one(std::ostringstream& output, uint32_t w0, uint32_t w1,
+                         uint32_t type, uint32_t base, uint32_t gpr) {
+        static_cast<void>(w0);
         std::string value = "vec4(";
         for (uint32_t i = 0; i < 4; ++i) {
             if (i != 0) {
@@ -1113,6 +1125,68 @@ size_t latte_program_extent(std::span<const uint8_t> program) {
         if (((type == 0 || type == 1) && ((w1 >> 21) & 1u) != 0) || (opcode == 0x14 && type == 0)) break;
     }
     return extent;
+}
+
+uint32_t latte_pixel_output_mask(std::span<const uint8_t> program, bool burst) {
+    uint32_t mask = 0;
+    for (size_t cf = 0; cf + 8 <= program.size(); cf += 8) {
+        const auto read = [&](size_t offset) {
+            return static_cast<uint32_t>(program[offset]) |
+                   (static_cast<uint32_t>(program[offset + 1]) << 8) |
+                   (static_cast<uint32_t>(program[offset + 2]) << 16) |
+                   (static_cast<uint32_t>(program[offset + 3]) << 24);
+        };
+        const uint32_t w0 = read(cf);
+        const uint32_t w1 = read(cf + 4);
+        const uint32_t type = (w1 >> 28) & 3u;
+        const uint32_t opcode = (w1 >> 23) & 0x7Fu;
+        if (type == 1) {
+            const uint32_t export_type = (w0 >> 13) & 3u;
+            const uint32_t base = w0 & 0x1FFFu;
+            const uint32_t count = burst ? ((w1 >> 17) & 0xFu) + 1u : 1u;
+            for (uint32_t step = 0; step < count; ++step) {
+                if (export_type == 0 && base + step < 8) {
+                    mask |= 1u << (base + step);
+                }
+            }
+        }
+        if (((type == 0 || type == 1) && ((w1 >> 21) & 1u) != 0) ||
+            (opcode == 0x14 && type == 0)) {
+            break;
+        }
+    }
+    return mask;
+}
+
+LatteTranslation latte_depth_view_translation() {
+    LatteTranslation result;
+    const std::string vertex =
+        "#version 450\n"
+        "layout(std140, set=1, binding=0) uniform VsRegs { vec4 c[1]; };\n"
+        "layout(location=0) out vec4 v0;\n"
+        "void main() {\n"
+        "  vec2 p = vec2(float((gl_VertexIndex << 1) & 2), float(gl_VertexIndex & 2));\n"
+        "  v0 = vec4(p.x, 1.0 - p.y, 0.0, 1.0) + c[0] * 0.0;\n"
+        "  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);\n"
+        "}\n";
+    const std::string fragment =
+        "#version 450\n"
+        "layout(location=0) in vec4 v0;\n"
+        "layout(location=0) out vec4 outColor0;\n"
+        "layout(std140, set=3, binding=0) uniform PsRegs { vec4 c[1]; };\n"
+        "layout(set=2, binding=0) uniform sampler2D tex0;\n"
+        "void main() {\n"
+        "  float d = clamp(texture(tex0, v0.xy).r, 0.0, 1.0);\n"
+        "  float q = floor(d * 255.0 + 0.0001);\n"
+        "  outColor0 = vec4(q / 255.0, clamp(d * 255.0 - q, 0.0, 1.0), 0.0, 1.0) + c[0] * 0.0;\n"
+        "}\n";
+    result.vertex_glsl = vertex;
+    result.fragment_glsl = fragment;
+    result.vertex_spirv = compile(vertex, shaderc_glsl_vertex_shader, "depth view vertex");
+    result.fragment_spirv = compile(fragment, shaderc_glsl_fragment_shader, "depth view pixel");
+    result.ps_sampler_slots = {0};
+    result.cache_key = {0xDE97F1E1D0000001ull, 0xDE97F1E1D0000002ull};
+    return result;
 }
 
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
@@ -1248,6 +1322,14 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
 bool latte_alpha_test_enabled() {
     const char* v = NWII_CACHED_GETENV("NWIIU_ALPHA_TEST");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+bool latte_export_burst_enabled() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_EXPORT_BURST");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
 }
 
 std::string latte_alpha_test_glsl() {

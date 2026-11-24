@@ -1,6 +1,7 @@
 #include "runtime/env_cache.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_state_regs.h"
 
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_runtime.h"
@@ -1493,6 +1494,15 @@ Gx2DisplayListContext& Gx2Runtime::current_display_list() {
     return state_.display_lists[core];
 }
 
+namespace {
+// pmfix F4: NWIIU_STATE_REGS=1 decodes the Reg-struct state setters.
+bool state_regs_on() {
+    static const bool on =
+        state_regs_enabled(NWII_CACHED_GETENV("NWIIU_STATE_REGS"));
+    return on;
+}
+}  // namespace
+
 uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                                                    HleHandler handler) {
     display_list_stack_words_.push_back(
@@ -1505,6 +1515,12 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                 name == "GX2SetColorBufferRegs"
             ? kTextureSize
         : (name == "GX2SetBlendControlReg" || name == "GX2SetColorControlReg")
+            ? 8u
+        : (state_regs_on() && (name == "GX2SetDepthStencilControlReg" ||
+                               name == "GX2SetPolygonControlReg"))
+            ? 4u
+        : (state_regs_on() && (name == "GX2SetAlphaTestReg" ||
+                               name == "GX2SetStencilMaskReg"))
             ? 8u
             : 0);
     display_list_handler_names_.push_back(std::move(name));
@@ -1838,6 +1854,11 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         [this](CPUContext& cpu, GuestMemory&) {
             state_.depth_only_control =
                 {true, integer_arguments<8>(cpu, memory_)};
+            if (state_regs_on()) {  // pmfix F4: the renderer reads depth_stencil
+                state_.depth_stencil = {true, depth_only_to_depth_stencil(
+                                                  cpu.gpr[3], cpu.gpr[4],
+                                                  cpu.gpr[5])};
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -1845,6 +1866,11 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         [this](CPUContext& cpu, GuestMemory&) {
             state_.cull_only_control =
                 {true, integer_arguments<8>(cpu, memory_)};
+            if (state_regs_on()) {  // pmfix F4: the renderer reads polygon_control
+                state_.polygon_control = {true, cull_only_to_polygon_control(
+                                                    cpu.gpr[3], cpu.gpr[4],
+                                                    cpu.gpr[5])};
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -1870,6 +1896,11 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
         [this](CPUContext& cpu, GuestMemory&) {
             state_.stencil_mask_reg =
                 {true, integer_arguments<8>(cpu, memory_)};
+            if (state_regs_on() && cpu.gpr[3] != 0) {  // pmfix F4
+                state_.stencil_mask = {true, decode_stencil_mask_reg(
+                                                 memory_.read32(cpu.gpr[3], cpu.pc),
+                                                 memory_.read32(cpu.gpr[3] + 4, cpu.pc))};
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -2774,6 +2805,12 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2ConvertDepthBufferToTextureSurface",
         [this](CPUContext& cpu, GuestMemory&) {
+            // pmfix NWIIU_DEPTH_COPY: GPU-resident depth -> texture surface
+            // copy (the post effects sample the copy), guest RAM copy skipped.
+            if (surface_op({Gx2SurfaceOp::Kind::copy_depth, cpu.gpr[3],
+                            cpu.gpr[4], 0, cpu.gpr[5] | cpu.gpr[6]})) {
+                return HleAction::return_to_lr;
+            }
             convert_depth_buffer_to_texture_surface(memory_, cpu);
             return HleAction::return_to_lr;
         });
@@ -3869,14 +3906,47 @@ runtime.register_handler(
             state_.alpha_test = {true, args};
             return HleAction::return_to_lr;
         });
+    // pmfix F4 (NWIIU_STATE_REGS=1): Latte register words behind a pointer
+    // (display-list payload copy on replay). Without the gate they stay the
+    // no-ops they always were (registered below).
+    runtime.register_handler(
+        "gx2", "GX2SetDepthStencilControlReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (state_regs_on() && cpu.gpr[3] != 0) {
+                state_.depth_stencil = {true, decode_depth_stencil_reg(
+                                                  memory_.read32(cpu.gpr[3], cpu.pc))};
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetPolygonControlReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (state_regs_on() && cpu.gpr[3] != 0) {
+                state_.polygon_control = {true, decode_polygon_control_reg(
+                                                    memory_.read32(cpu.gpr[3], cpu.pc))};
+            }
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetAlphaTestReg",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (state_regs_on() && cpu.gpr[3] != 0) {
+                const auto decoded =
+                    decode_alpha_test_reg(memory_.read32(cpu.gpr[3], cpu.pc));
+                state_.alpha_test = {
+                    true,
+                    {decoded.enable, decoded.func,
+                     memory_.read32(cpu.gpr[3] + 4, cpu.pc)}};
+            }
+            return HleAction::return_to_lr;
+        });
     for (const char* symbol :
-         {"GX2SetAlphaTestReg", "GX2SetBlendConstantColorReg",
-          "GX2SetDepthStencilControlReg", "GX2SetGeometrySampler",
+         {"GX2SetBlendConstantColorReg", "GX2SetGeometrySampler",
           "GX2SetGeometrySamplerBorderColor", "GX2SetGeometryShader",
           "GX2SetGeometryShaderInputRingBuffer",
           "GX2SetGeometryShaderOutputRingBuffer", "GX2SetGeometryTexture",
           "GX2SetLineWidth", "GX2SetPixelSamplerBorderColor",
-          "GX2SetPointSize", "GX2SetPolygonControlReg",
+          "GX2SetPointSize",
           "GX2SetVertexSampler",
           "GX2SetVertexSamplerBorderColor"}) {
         runtime.register_handler(

@@ -211,10 +211,10 @@ using Gx2EventCallback = void (*)(void*, Gx2Event, const Gx2State&);
 // the hook on the render-owning thread before doing the guest-memory work;
 // a true return means "handled on the GPU, skip the guest-memory path".
 struct Gx2SurfaceOp {
-    enum class Kind : uint8_t { invalidate, copy, clear };
+    enum class Kind : uint8_t { invalidate, copy, clear, copy_depth };
     Kind kind{};
     uint32_t a{};     // invalidate: buffer; copy: source descriptor; clear: descriptor
-    uint32_t b{};     // invalidate: size;   copy: destination descriptor
+    uint32_t b{};     // invalidate: size;   copy: destination descriptor (copy_depth: depth buffer -> texture surface)
     uint32_t mode{};  // invalidate: GX2InvalidateMode bits
     uint32_t sub_resource_args{};  // copy: r4|r5|r7|r8 (mip/slice args)
 };

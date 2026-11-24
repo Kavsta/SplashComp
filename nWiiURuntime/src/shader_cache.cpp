@@ -286,6 +286,9 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_alpha_test_enabled()) {
         field("alpha-test", 11);
     }
+    if (latte_export_burst_enabled()) {
+        field("export-burst", 13);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
@@ -328,6 +331,9 @@ public:
         }
         if (latte_alpha_test_enabled()) {
             field("alpha-test", 11);
+        }
+        if (latte_export_burst_enabled()) {
+            field("export-burst", 13);
         }
         field(stage, std::strlen(stage));
     }

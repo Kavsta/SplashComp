@@ -983,6 +983,79 @@ void test_program_extent_covers_trailing_fetch_clauses() {
                   "extended program translates");
 }
 
+void test_pixel_output_mask_scans_exports() {
+    // MRT pass: exports colour 0, 1 and 2 (end on the last)
+    std::vector<uint8_t> prog(48);
+    put_word(prog, 0, cf_export(0, 0, 0));
+    put_word(prog, 4, cf_export_word(false));
+    put_word(prog, 8, cf_export(1, 0, 1));
+    put_word(prog, 12, cf_export_word(false));
+    put_word(prog, 16, cf_export(2, 0, 2));
+    put_word(prog, 20, cf_export_word(true));
+    test::require(nwii::runtime::latte_pixel_output_mask(prog) == 0x7,
+                  "export mask 0,1,2");
+    // colour 0 only
+    std::vector<uint8_t> single(16);
+    put_word(single, 0, cf_export(0, 0, 0));
+    put_word(single, 4, cf_export_word(true));
+    test::require(nwii::runtime::latte_pixel_output_mask(single) == 0x1,
+                  "export mask 0 only");
+    // depth export (type 0 base 61) and a parameter export are not colours;
+    // a colour export after the end word is ignored
+    std::vector<uint8_t> other(32);
+    put_word(other, 0, cf_export(0, 0, 61));
+    put_word(other, 4, cf_export_word(false));
+    put_word(other, 8, cf_export(1, 2, 3));
+    put_word(other, 12, cf_export_word(true));
+    put_word(other, 16, cf_export(2, 0, 5));
+    put_word(other, 20, cf_export_word(true));
+    test::require(nwii::runtime::latte_pixel_output_mask(other) == 0,
+                  "depth, param exports and code after the end are not colours");
+    test::require(nwii::runtime::latte_pixel_output_mask({}) == 0 &&
+                      nwii::runtime::latte_pixel_output_mask(
+                          std::span<const uint8_t>(single.data(), 6)) == 0,
+                  "empty / truncated programs");
+    std::vector<uint8_t> high(16);
+    put_word(high, 0, cf_export(0, 0, 3));
+    put_word(high, 4, cf_export_word(true));
+    test::require(nwii::runtime::latte_pixel_output_mask(high) == 0x8,
+                  "colour 3 only (hole below)");
+}
+
+void test_export_burst() {
+    // one export CF with BURST_COUNT 2 at array base 2, GPR 4: colours 2,3,4
+    std::vector<uint8_t> prog(16);
+    put_word(prog, 0, cf_export(4, 0, 2));
+    put_word(prog, 4, cf_export_word(true) | (2u << 17));
+    test::require(nwii::runtime::latte_pixel_output_mask(prog, true) == 0x1C,
+                  "burst export covers colours 2..4");
+    test::require(nwii::runtime::latte_pixel_output_mask(prog, false) == 0x04,
+                  "burst ignored when off");
+    // the emitter (gate on in main) writes outColor2..4 from R[4..6]
+    prog.resize(16);
+    const auto glsl = nwii::runtime::translate_pixel_stage(prog).glsl;
+    test::require(has(glsl, "outColor2 = vec4(R[4].x") &&
+                      has(glsl, "outColor3 = vec4(R[5].x") &&
+                      has(glsl, "outColor4 = vec4(R[6].x"),
+                  "burst export emits consecutive colour/register pairs");
+    // no burst bits: single export
+    std::vector<uint8_t> single(16);
+    put_word(single, 0, cf_export(1, 0, 0));
+    put_word(single, 4, cf_export_word(true));
+    const auto one = nwii::runtime::translate_pixel_stage(single).glsl;
+    test::require(has(one, "outColor0 = vec4(R[1].x") && !has(one, "outColor1 = vec4(R[2]"),
+                  "burst 0 is one export");
+}
+
+void test_depth_view_translation_compiles() {
+    const auto t = nwii::runtime::latte_depth_view_translation();
+    test::require(!t.vertex_spirv.empty() && t.vertex_spirv[0] == 0x07230203u &&
+                      !t.fragment_spirv.empty() && t.fragment_spirv[0] == 0x07230203u,
+                  "depth view shaders compile to SPIR-V");
+    test::require(t.ps_sampler_slots.size() == 1 && t.vertex_inputs.empty(),
+                  "one sampler, no vertex inputs");
+}
+
 } // namespace
 
 void test_alpha_test_gate_adds_uniform_and_discard() {
@@ -1015,6 +1088,7 @@ void test_alpha_test_gate_adds_uniform_and_discard() {
 
 int main() {
     setenv("NWIIU_ALPHA_TEST", "1", 1);
+    setenv("NWIIU_EXPORT_BURST", "1", 1);
     test_mova_int_loads_address_register();
     test_kill_comparison_family();
     test_integer_logic_and_minmax_ops();
@@ -1023,6 +1097,9 @@ int main() {
     test_vertex_point_size_position_export();
     test_sample_lb_applies_bias();
     test_program_extent_covers_trailing_fetch_clauses();
+    test_pixel_output_mask_scans_exports();
+    test_depth_view_translation_compiles();
+    test_export_burst();
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();
     test_tex_inside_pushed_region_is_exec_guarded();

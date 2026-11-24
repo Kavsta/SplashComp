@@ -87,12 +87,32 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program);
 // discard on a failed alpha test of colour 0. The generated source differs
 // (shader-cache keys are salted).
 bool latte_alpha_test_enabled();
+
+// pmfix NWIIU_EXPORT_BURST=1 (default off; shader-cache keys are salted): a
+// CF export with BURST_COUNT n (w1 bits 17-20) exports n+1 consecutive
+// registers: array base+i takes R[gpr+i] with the same swizzle. The Color
+// Splash G-buffer shaders export colours 2..4 as one burst; without this
+// outColor3/4 are never written. Cemu: LatteDecompiler export handling.
+bool latte_export_burst_enabled();
 std::string latte_alpha_test_glsl();
 LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
                                 std::vector<LatteVertexInput> vertex_inputs);
 
 // Components (1-4) of a supported SQ_DATA_FORMAT; throws for unsupported formats.
 uint32_t latte_format_components(uint32_t data_format);
+
+// pmfix F1: bit i set when the pixel program exports colour i (export type 0,
+// array base 0..7). Pure walk over the control-flow words like the emitter;
+// safe on any byte span (stops at the end or at the first truncated word).
+// Needed because translations loaded from the shader cache carry no program.
+uint32_t latte_pixel_output_mask(std::span<const uint8_t> program,
+                                 bool burst = latte_export_burst_enabled());
+
+// pmfix NWIIU_TARGET_DUMP: a fixed full-screen-triangle translation (no vertex
+// inputs, 3 indices) that samples tex0 (a depth texture) and writes
+// R = floor(d*255)/255, G = fract(d*255) so the depth can be rebuilt on the
+// CPU from an RGBA8 target. Built on demand, never used by the game path.
+LatteTranslation latte_depth_view_translation();
 
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian);
 

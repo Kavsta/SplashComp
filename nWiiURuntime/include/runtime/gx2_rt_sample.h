@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <tuple>
 
 namespace nwii::runtime {
@@ -53,6 +54,22 @@ constexpr RtSamplePath rt_sample_path(bool direct_enabled,
     }
     if (output != nullptr && *output == sampled_target) {
         return RtSamplePath::gpu_snapshot;
+    }
+    return RtSamplePath::bind_target;
+}
+
+// pmfix F1: the draw may write several colour buffers (MRT). Sampling any of
+// the ACTIVE ones in the same pass is a feedback loop, not just colour 0.
+constexpr RtSamplePath rt_sample_path(bool direct_enabled,
+                                      const Gx2RtKey& sampled_target,
+                                      std::span<const Gx2RtKey> active_outputs) {
+    if (!direct_enabled) {
+        return RtSamplePath::cpu_snapshot;
+    }
+    for (const auto& output : active_outputs) {
+        if (output == sampled_target) {
+            return RtSamplePath::gpu_snapshot;
+        }
     }
     return RtSamplePath::bind_target;
 }

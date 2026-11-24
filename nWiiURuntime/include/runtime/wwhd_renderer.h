@@ -7,7 +7,9 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_format.h"
+#include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
+#include "runtime/target_dump.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/gx2_surface_cache.h"
 #include "runtime/gx2_surface_copy.h"
@@ -1405,7 +1407,17 @@ private:
         const TargetKey& sampled_key, const TargetKey& live_key,
         WwhdGpu::Texture live, const TargetKey* output_key,
         const Surface& value) {
-        switch (rt_sample_path(rt_direct_sample_, live_key, output_key)) {
+        const RtSamplePath sample_path =
+            mrt_active_on_
+                ? rt_sample_path(rt_direct_sample_, live_key,
+                                 std::span<const Gx2RtKey>(sample_outputs_))
+                : rt_sample_path(rt_direct_sample_, live_key, output_key);
+        last_sample_src_ = sample_path == RtSamplePath::bind_target
+                               ? TexSource::rt_bind
+                           : sample_path == RtSamplePath::gpu_snapshot
+                               ? TexSource::rt_gpucopy
+                               : TexSource::rt_cpucopy;
+        switch (sample_path) {
         case RtSamplePath::cpu_snapshot:
             flightrec::rec_verbose(flightrec::EvTexture, value.image,
                                    uint64_t{live.width} << 32 | live.height,
@@ -1444,6 +1456,7 @@ private:
 
     WwhdGpu::Texture gpu_sampled_texture(
         uint32_t descriptor, const TargetKey* output_key = nullptr) {
+        last_sample_src_ = TexSource::null_texture;
         if (descriptor == 0) {
             return {};
         }
@@ -1475,6 +1488,7 @@ private:
             }
             // ponytail: CPU snapshot avoids render-target sampling hazards;
             // replace with a GPU copy when this path is performance-critical.
+            last_sample_src_ = TexSource::rt_cpucopy;
             const auto pixels = gpu_->download(target->second);
             if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                 std::fprintf(stderr,
@@ -1509,6 +1523,7 @@ private:
                 direct.handle != nullptr) {
                 return direct;
             }
+            last_sample_src_ = TexSource::rt_cpucopy;
             const auto pixels = gpu_->download(candidate);
             if (auto snapshot = gpu_sample_copies_.find(target_key_value);
                 snapshot != gpu_sample_copies_.end()) {
@@ -1549,13 +1564,18 @@ private:
             }
         }
         if (const auto depth = gpu_sampled_depth(value)) {
+            last_sample_src_ = TexSource::depth_gpu;
             return *depth;
         }
+        last_sample_src_ = gx2_is_depth_format(value.format)
+                               ? TexSource::depth_ram_fallback
+                               : TexSource::static_upload;
         if (value.image == 0) {
             if (gpu_null_texture_.handle == nullptr) {
                 static constexpr std::array<uint8_t, 4> transparent{};
                 gpu_null_texture_ = gpu_->create_texture(1, 1, transparent);
             }
+            last_sample_src_ = TexSource::null_texture;
             return gpu_null_texture_;
         }
         const auto key = texture_key(value);
@@ -1737,7 +1757,8 @@ private:
     }
 
 
-    LatteTranslation translate_shader(const Gx2State& state) {
+    LatteTranslation translate_shader(const Gx2State& state,
+                                      bool bypass_cache = false) {
         const auto words = [this](uint32_t address, uint32_t count) {
             std::vector<uint32_t> values(count);
             for (uint32_t i = 0; i < count; ++i) {
@@ -1761,7 +1782,8 @@ private:
         const auto ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
         const auto fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
         const LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
-        if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
+        if (auto* cache = shcache::ShaderCache::instance();
+            cache != nullptr && !bypass_cache) {
             return cache->translate(input);  // disk cache, else translate
         }
         return translate_latte(input);
@@ -1867,6 +1889,249 @@ private:
         program(state.pixel_shader_address, 0xA4, 0xA8, 0xA4);
         program(state.fetch_shader_address, 0x08, 0x0C, 0);
         return h;
+    }
+
+    // ---- pmfix NWIIU_TARGET_DUMP ----------------------------------------
+    struct DumpTarget {
+        unsigned slot{};
+        WwhdGpu::Texture texture;
+        uint32_t image{};
+        uint32_t format{};
+        bool active{true};
+    };
+    struct TargetDumpGroup {
+        uint64_t swap{};
+        uint64_t last_draw{};
+        std::vector<DumpTarget> targets;
+        WwhdGpu::Texture depth{};
+        uint32_t depth_image{};
+        bool valid{};
+        bool same_set(const TargetDumpGroup& other) const {
+            if (targets.size() != other.targets.size() ||
+                depth_image != other.depth_image) {
+                return false;
+            }
+            for (size_t i = 0; i < targets.size(); ++i) {
+                if (targets[i].texture.handle != other.targets[i].texture.handle) {
+                    return false;
+                }
+            }
+            return true;
+        }
+    };
+
+    static const std::optional<TargetDumpSpec>& target_dump_spec() {
+        static const std::optional<TargetDumpSpec> spec =
+            parse_target_dump_spec(NWII_CACHED_GETENV("NWIIU_TARGET_DUMP"));
+        return spec;
+    }
+
+    // Before the draw is issued. Group mode (no draw range): the previous
+    // group is written now, before this draw can overwrite a shared target.
+    bool target_dump_begin(const Gx2State& state, WwhdGpu::Texture& output,
+                           const std::vector<WwhdGpu::Texture>& mrt,
+                           const WwhdGpu::Raster* raster,
+                           TargetDumpGroup& group) {
+        const auto& spec = target_dump_spec();
+        if (!spec || swap_count_ != spec->swap ||
+            !spec->matches_draw(state.draw_count)) {
+            return false;
+        }
+        group.swap = swap_count_;
+        group.valid = true;
+        group.last_draw = state.draw_count;
+        const auto add = [&](unsigned slot, const WwhdGpu::Texture& texture) {
+            DumpTarget target;
+            target.slot = slot;
+            target.texture = texture;
+            if (slot < state.color_buffers.size() &&
+                state.color_buffers[slot].valid) {
+                const auto value = surface(state.color_buffers[slot].args[0]);
+                target.image = value.image;
+                target.format = value.format;
+            }
+            group.targets.push_back(target);
+        };
+        add(0, output);
+        for (size_t i = 0; i < mrt.size(); ++i) {
+            add(static_cast<unsigned>(i + 1), mrt[i]);
+        }
+        if (raster != nullptr && raster->depth.handle != nullptr) {
+            group.depth = raster->depth;
+            if (state.depth_buffer_address != 0) {
+                group.depth_image = surface(state.depth_buffer_address).image;
+            }
+        }
+        if (!spec->has_range && dump_pending_.valid && !dump_pending_.same_set(group)) {
+            target_dump_flush();
+        }
+        return true;
+    }
+
+    void target_dump_end(const Gx2State& state, TargetDumpGroup& group) {
+        group.last_draw = state.draw_count;
+        const auto& spec = target_dump_spec();
+        if (spec && spec->has_range) {
+            target_dump_write(group);
+            return;
+        }
+        dump_pending_ = group;
+    }
+
+    void target_dump_flush() {
+        if (dump_pending_.valid) {
+            const auto group = std::exchange(dump_pending_, TargetDumpGroup{});
+            target_dump_write(group);
+        }
+    }
+
+    void target_dump_write(const TargetDumpGroup& group) {
+        std::filesystem::path dir;
+        if (const char* d = NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_DIR")) {
+            dir = d;
+        } else if (const char* f = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP")) {
+            dir = std::filesystem::path(f) / "targets";
+        } else {
+            dir = "nwiiu-targets";
+        }
+        std::filesystem::create_directories(dir);
+        const auto save = [&](const std::string& name,
+                              const std::vector<uint8_t>& rgba, uint32_t w,
+                              uint32_t h) {
+            const auto png = png_encode_rgba8(rgba.data(), w, h);
+            std::ofstream out(dir / name, std::ios::binary);
+            out.write(reinterpret_cast<const char*>(png.data()),
+                      static_cast<std::streamsize>(png.size()));
+        };
+        for (const auto& target : group.targets) {
+            try {
+                const auto& t = target.texture;
+                const auto raw = gpu_->download_raw(t);
+                DumpStats stats;
+                const auto rgba = dump_rgba8(
+                    t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
+                    static_cast<size_t>(t.width) * t.height, &stats);
+                const auto name = dump_file_name("t", group.swap, group.last_draw,
+                                                 target.slot, target.image,
+                                                 target.format);
+                save(name, rgba, t.width, t.height);
+                std::fprintf(stderr,
+                             "TDUMP swap=%llu draw=%llu c%u %08X fmt=%X %ux%u "
+                             "min=%g,%g,%g,%g max=%g,%g,%g,%g mean=%.4g,%.4g,%.4g,%.4g "
+                             "nonfinite=%llu file=%s\n",
+                             static_cast<unsigned long long>(group.swap),
+                             static_cast<unsigned long long>(group.last_draw),
+                             target.slot, target.image, target.format, t.width,
+                             t.height, stats.min[0], stats.min[1], stats.min[2],
+                             stats.min[3], stats.max[0], stats.max[1],
+                             stats.max[2], stats.max[3], stats.mean[0],
+                             stats.mean[1], stats.mean[2], stats.mean[3],
+                             static_cast<unsigned long long>(stats.nonfinite),
+                             name.c_str());
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "TDUMP c%u failed: %s\n", target.slot,
+                             error.what());
+            }
+        }
+        if (group.depth.handle != nullptr) {
+            try {
+                static const LatteTranslation view = latte_depth_view_translation();
+                auto scratch = gpu_->create_target(group.depth.width,
+                                                   group.depth.height);
+                WwhdGpu::Raster raster;
+                raster.key = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
+                const std::tuple<uint32_t, uint32_t, uint32_t> key{0xD0D0D0D0u,
+                                                                   0xD0D0D0D1u, 0u};
+                const std::array<uint32_t, 4> zero{};
+                const std::array<uint32_t, 3> indices{0, 1, 2};
+                const std::array<WwhdGpu::Texture, 1> sampled{group.depth};
+                gpu_->draw(key, view, scratch,
+                           std::span<const WwhdGpu::VertexStream>{}, indices,
+                           zero, zero, std::span<const WwhdGpu::Texture>{},
+                           sampled, {}, &raster);
+                const auto view_pixels = gpu_->download(scratch);
+                float range[2];
+                const auto grey = depth_to_grey(
+                    view_pixels.data(),
+                    static_cast<size_t>(scratch.width) * scratch.height, range);
+                const auto name = dump_file_name("d", group.swap, group.last_draw,
+                                                 0, group.depth_image, 0);
+                save(name, grey, scratch.width, scratch.height);
+                gpu_->release(scratch);
+                std::fprintf(stderr,
+                             "TDUMP swap=%llu draw=%llu depth %08X %ux%u "
+                             "min=%g max=%g file=%s\n",
+                             static_cast<unsigned long long>(group.swap),
+                             static_cast<unsigned long long>(group.last_draw),
+                             group.depth_image, group.depth.width,
+                             group.depth.height, range[0], range[1], name.c_str());
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "TDUMP depth failed: %s\n", error.what());
+            }
+        }
+    }
+
+    // ---- pmfix helpers ---------------------------------------------------
+    struct SampleTag {
+        uint32_t slot{};
+        TexSource source{};
+        uint32_t image{};
+    };
+
+    // NWIIU_VISUAL_TRACE=<lo>-<hi> is active for the current swap.
+    bool visual_trace_active() const {
+        const char* vt = NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE");
+        if (vt == nullptr) {
+            return false;
+        }
+        static const std::pair<uint64_t, uint64_t> range = [vt] {
+            char* end = nullptr;
+            const uint64_t lo = std::strtoull(vt, &end, 0);
+            const uint64_t hi = (end && *end == '-')
+                                    ? std::strtoull(end + 1, nullptr, 0)
+                                    : lo;
+            return std::pair{lo, hi};
+        }();
+        return swap_count_ >= range.first && swap_count_ <= range.second;
+    }
+
+    // Colour outputs the current pixel program exports (bit i = colour i),
+    // memoised by shader content hash. Read from guest memory, not from the
+    // translation: cache hits carry no program.
+    uint32_t pixel_export_mask(const Gx2State& state) {
+        if (const auto found = ps_export_masks_.find(current_shader_hash_);
+            found != ps_export_masks_.end()) {
+            return found->second;
+        }
+        const uint32_t size = mem_.read32(state.pixel_shader_address + 0xA4, 0);
+        const uint32_t data = mem_.read32(state.pixel_shader_address + 0xA8, 0);
+        uint32_t mask = 0xFFu;  // unknown program: treat every output as exported
+        if (size != 0 && size <= (1u << 20)) {
+            std::vector<uint8_t> program(size);
+            mem_.read_bytes(data, program, 0);
+            mask = latte_pixel_output_mask(program);
+        }
+        ps_export_masks_.emplace(current_shader_hash_, mask);
+        return mask;
+    }
+
+    // Last GPU write of a surface (swap, draw), for VISUAL_TRACE v2 `w=`.
+    void note_gpu_write(uint32_t image, const Gx2State& state) {
+        if (visual_trace_on_) {
+            gpu_write_stamps_[image] = {swap_count_, state.draw_count};
+        }
+    }
+
+    // Unbound hole below an active colour slot: a same-size scratch target.
+    WwhdGpu::Texture mrt_placeholder(uint32_t width, uint32_t height) {
+        const auto key = std::pair{width, height};
+        auto found = mrt_placeholders_.find(key);
+        if (found == mrt_placeholders_.end()) {
+            found = mrt_placeholders_
+                        .emplace(key, gpu_->create_target(width, height))
+                        .first;
+        }
+        return found->second;
     }
 
     const LatteTranslation& cached_shader(const Gx2State& state) {
@@ -2208,6 +2473,53 @@ private:
         }
         const TargetKey output_key =
             target_key(surface(state.color_buffers[0].args[0]));
+        // pmfix: this draw's depth attachment and active colour set, decided
+        // BEFORE the samplers resolve (F1 sample_outputs_, F2 cur_depth_image_).
+        cur_depth_image_ = 0;
+        if (raster_on_ && gpu_->depth_supported() &&
+            state.depth_buffer_address != 0) {
+            const auto depth_surface = surface(state.depth_buffer_address);
+            if (depth_surface.image != 0 && depth_surface.width != 0 &&
+                depth_surface.height != 0) {
+                const auto decoded = decode_raster_state(
+                    state.depth_stencil.args, state.stencil_mask.args,
+                    state.polygon_control.args, state.cb_target_mask, true);
+                if (decoded.has_depth) {
+                    cur_depth_image_ = depth_surface.image;
+                }
+            }
+        }
+        MrtPlan mrt_plan;
+        uint32_t ps_exports = 0xFFu;
+        if (mrt_active_on_) {
+            ps_exports = pixel_export_mask(state);
+            uint8_t bound = 0;
+            for (size_t i = 0; i < state.color_buffers.size() && i < kMrtMaxTargets;
+                 ++i) {
+                if (state.color_buffers[i].valid &&
+                    state.color_buffers[i].args[0] != 0) {
+                    bound |= static_cast<uint8_t>(1u << i);
+                }
+            }
+            mrt_plan = plan_mrt(bound, static_cast<uint8_t>(ps_exports),
+                                state.cb_target_mask);
+            sample_outputs_.clear();
+            for (unsigned i = 0; i < mrt_plan.count; ++i) {
+                if (((mrt_plan.active >> i) & 1u) != 0) {
+                    sample_outputs_.push_back(
+                        i == 0 ? output_key
+                               : target_key(surface(
+                                     state.color_buffers[i].args[0])));
+                }
+            }
+            // depth-only draw without a depth attachment draws nothing
+            if (mrt_plan.active == 0 && !raster_on_) {
+                return true;
+            }
+        } else if (visual_trace_active()) {
+            ps_exports = pixel_export_mask(state);
+        }
+        std::vector<SampleTag> sample_tags;
         std::vector<WwhdGpu::Texture> vertex_sampled;
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
@@ -2238,6 +2550,9 @@ private:
             try {
                 sampled.push_back(gpu_sampled_texture(
                     state.pixel_texture_addresses[slot], &output_key));
+                sample_tags.push_back(
+                    {slot, last_sample_src_,
+                     surface(state.pixel_texture_addresses[slot]).image});
             } catch (const std::exception& error) {
                 if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                     const auto value =
@@ -2430,9 +2745,12 @@ private:
         }
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
-        surface_cache_.on_gpu_write(
-            target_key(surface(state.color_buffers[0].args[0])), swap_count_,
-            kRoleColor);
+        if (!mrt_active_on_ || (mrt_plan.active & 1u) != 0) {
+            surface_cache_.on_gpu_write(
+                target_key(surface(state.color_buffers[0].args[0])), swap_count_,
+                kRoleColor);
+            note_gpu_write(surface(state.color_buffers[0].args[0]).image, state);
+        }
         if (const auto clear = pending_clears_.find(software_target);
             clear != pending_clears_.end()) {
             gpu_->clear(output, clear->second);
@@ -2440,7 +2758,26 @@ private:
         }
         // pmfmt: extra colour targets (MRT) and per-slot GX2 samplers.
         std::vector<WwhdGpu::Texture> mrt_targets;
-        if (rt_formats_on_) {
+        if (rt_formats_on_ && mrt_active_on_) {
+            // Only the active buffers are written; an inactive slot below the
+            // highest active one stays attached with a zero write mask (an
+            // unbound one gets a same-size placeholder), higher slots drop.
+            for (unsigned i = 1; i < mrt_plan.count; ++i) {
+                const auto& buffer = state.color_buffers[i];
+                if (buffer.valid && buffer.args[0] != 0) {
+                    mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
+                    if (((mrt_plan.active >> i) & 1u) != 0) {
+                        surface_cache_.on_gpu_write(
+                            target_key(surface(buffer.args[0])), swap_count_,
+                            kRoleColor);
+                        note_gpu_write(surface(buffer.args[0]).image, state);
+                    }
+                } else {
+                    mrt_targets.push_back(mrt_placeholder(output.width,
+                                                           output.height));
+                }
+            }
+        } else if (rt_formats_on_) {
             for (size_t i = 1; i < state.color_buffers.size(); ++i) {
                 const auto& buffer = state.color_buffers[i];
                 if (!buffer.valid || buffer.args[0] == 0) {
@@ -2488,15 +2825,33 @@ private:
                 return std::pair{lo, hi};
             }();
             if (swap_count_ >= range.first && swap_count_ <= range.second) {
+                // pmfix: shaders loaded from the shader cache carry no GLSL
+                // (diagnostics only, never cached): re-translate once, bypassing
+                // the cache, for the dump. Keyed by content hash, file name has
+                // the guest addresses.
                 if (const char* dir = NWII_CACHED_GETENV("NWIIU_VISUAL_GLSL");
-                    dir != nullptr && !translated.fragment_glsl.empty() &&
-                    dumped_.insert("vg" + std::to_string(state.pixel_shader_address))
+                    dir != nullptr &&
+                    dumped_.insert("vg" + std::to_string(current_shader_hash_))
                         .second) {
                     std::filesystem::create_directories(dir);
-                    const auto stem = std::filesystem::path(dir) /
-                                      ("ps_" + std::to_string(state.pixel_shader_address));
-                    std::ofstream(stem.string() + ".frag") << translated.fragment_glsl;
-                    std::ofstream(stem.string() + ".vert") << translated.vertex_glsl;
+                    LatteTranslation fresh;
+                    const LatteTranslation* dump_source = &translated;
+                    if (translated.fragment_glsl.empty()) {
+                        try {
+                            fresh = translate_shader(state, true);
+                            dump_source = &fresh;
+                        } catch (const std::exception& error) {
+                            std::fprintf(stderr, "VISUAL-GLSL retranslate failed: %s\n",
+                                         error.what());
+                        }
+                    }
+                    char name[64];
+                    std::snprintf(name, sizeof(name), "ps_%08X_vs_%08X",
+                                  state.pixel_shader_address,
+                                  state.vertex_shader_address);
+                    const auto stem = std::filesystem::path(dir) / name;
+                    std::ofstream(stem.string() + ".frag") << dump_source->fragment_glsl;
+                    std::ofstream(stem.string() + ".vert") << dump_source->vertex_glsl;
                     std::ofstream ub(stem.string() + ".ub", std::ios::binary);
                     ub.write(reinterpret_cast<const char*>(
                                  state.pixel_uniform_registers.data()),
@@ -2518,6 +2873,66 @@ private:
                     state.alpha_test.valid ? 1u : 0u,
                     state.alpha_test.args[0], state.alpha_test.args[1],
                     static_cast<double>(as_float(state.alpha_test.args[2])));
+                // v2 (pmfix): every colour slot, depth binding and state, the
+                // shader export mask, the active set; field names match the
+                // Cemu-side dump (cemudbg) so the two can be diffed per draw.
+                {
+                    uint8_t bound = 0;
+                    std::string mrt;
+                    for (size_t i = 0; i < state.color_buffers.size(); ++i) {
+                        const auto& cb = state.color_buffers[i];
+                        if (!cb.valid || cb.args[0] == 0) {
+                            continue;
+                        }
+                        bound |= static_cast<uint8_t>(1u << i);
+                        const auto cs = surface(cb.args[0]);
+                        char part[96];
+                        std::snprintf(part, sizeof(part), " c%zu=%08X/%X/%ux%u",
+                                      i, cs.image, cs.format, cs.width,
+                                      cs.height);
+                        mrt += part;
+                    }
+                    const auto plan = plan_mrt(
+                        bound, static_cast<uint8_t>(ps_exports),
+                        state.cb_target_mask);
+                    std::fprintf(stderr,
+                                 " exp=%02X bound=%02X act=%02X gate=%d mrt=[%s ]",
+                                 ps_exports, bound, plan.active,
+                                 mrt_active_on_ ? 1 : 0, mrt.c_str());
+                    if (state.depth_buffer_address != 0) {
+                        const auto ds = surface(state.depth_buffer_address);
+                        std::fprintf(stderr, " depth=%08X/%X/%ux%u attached=%d",
+                                     ds.image, ds.format, ds.width, ds.height,
+                                     cur_depth_image_ != 0 ? 1 : 0);
+                    } else {
+                        std::fprintf(stderr, " depth=none attached=0");
+                    }
+                    std::fprintf(stderr, " ds=");
+                    for (size_t i = 0; i < 6; ++i) {
+                        std::fprintf(stderr, "%s%X", i ? "," : "",
+                                     state.depth_stencil.args[i]);
+                    }
+                    std::fprintf(stderr, " pc=%X,%X,%X",
+                                 state.polygon_control.args[0],
+                                 state.polygon_control.args[1],
+                                 state.polygon_control.args[2]);
+                    if (state.viewport.valid) {
+                        std::fprintf(stderr, " vp=%g,%g,%g,%g,%g,%g",
+                                     as_float(state.viewport.args[0]),
+                                     as_float(state.viewport.args[1]),
+                                     as_float(state.viewport.args[2]),
+                                     as_float(state.viewport.args[3]),
+                                     as_float(state.viewport.args[4]),
+                                     as_float(state.viewport.args[5]));
+                    }
+                    if (state.scissor.valid) {
+                        std::fprintf(stderr, " sc=%d,%d,%d,%d",
+                                     static_cast<int32_t>(state.scissor.args[0]),
+                                     static_cast<int32_t>(state.scissor.args[1]),
+                                     static_cast<int32_t>(state.scissor.args[2]),
+                                     static_cast<int32_t>(state.scissor.args[3]));
+                    }
+                }
                 for (const uint32_t slot : translated.ps_sampler_slots) {
                     if (slot >= state.pixel_texture_addresses.size() ||
                         state.pixel_texture_addresses[slot] == 0) {
@@ -2540,6 +2955,21 @@ private:
                         slot, t.image, t.width, t.height, t.format,
                         mem_.read32(d + 0x10, 0), mem_.read32(d + 0x78, 0),
                         t.mode, t.component_map, sw[0], sw[1], sw[2]);
+                    for (const auto& tag : sample_tags) {
+                        if (tag.slot != slot) {
+                            continue;
+                        }
+                        std::fprintf(stderr, " src=%s",
+                                     std::string(tex_source_name(tag.source)).c_str());
+                        if (const auto stamp = gpu_write_stamps_.find(tag.image);
+                            stamp != gpu_write_stamps_.end()) {
+                            std::fprintf(stderr, " w=%llu.%llu",
+                                         static_cast<unsigned long long>(stamp->second.first),
+                                         static_cast<unsigned long long>(stamp->second.second));
+                        } else {
+                            std::fprintf(stderr, " w=-");
+                        }
+                    }
                 }
                 std::fputc('\n', stderr);
             }
@@ -2660,12 +3090,21 @@ private:
             if (!build_raster(state, output, raster_storage)) {
                 return true;  // culled both faces / empty scissor: nothing to draw
             }
+            if (mrt_active_on_) {
+                raster_storage.mrt_masks = pack_mrt_write_masks(mrt_plan);
+                if ((mrt_plan.active & 1u) == 0) {
+                    raster_storage.key &= ~(uint64_t{0xF} << 34);  // colour 0 not written
+                }
+            }
             raster = &raster_storage;
         }
         const auto pipeline_key =
             std::tuple{static_cast<uint32_t>(current_shader_hash_),
                        static_cast<uint32_t>(current_shader_hash_ >> 32),
                        blend_word};
+        TargetDumpGroup dump_group;
+        const bool dumping =
+            target_dump_begin(state, output, mrt_targets, raster, dump_group);
         if (state.last_draw.mode == 0x13 &&
             uses_constant_indexed_rect_shader(translated)) {
             const auto rects = expand_constant_rects(source_indices,
@@ -2734,6 +3173,9 @@ private:
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
         }
+        if (dumping) {
+            target_dump_end(state, dump_group);
+        }
         if ((NWII_CACHED_GETENV("NWIIU_GPU_OUTPUT_TRACE") != nullptr ||
              NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) &&
             state.draw_count <= 40) {
@@ -2779,6 +3221,7 @@ private:
             return false;
         case Gx2SurfaceOp::Kind::copy: return gpu_copy_surface(op);
         case Gx2SurfaceOp::Kind::clear: return gpu_clear_skips_fill(op.a);
+        case Gx2SurfaceOp::Kind::copy_depth: return gpu_copy_depth(op);
         }
         return false;
     }
@@ -2793,6 +3236,43 @@ private:
         const auto* state = surface_cache_.find(target_key(surface(descriptor)));
         return clear_skips_ram_fill(gpu_copy_on_,
                                     state != nullptr && state->gpu_valid);
+    }
+
+    // pmfix NWIIU_DEPTH_COPY=1 (needs RASTER_STATE): GX2ConvertDepthBufferTo-
+    // TextureSurface with a GPU-resident depth source copies GPU depth to the
+    // destination's GPU depth entry (sampled later by the post effects).
+    bool gpu_copy_depth(const Gx2SurfaceOp& op) {
+        if (!depth_copy_on_ || !raster_on_ || op.a == 0 || op.b == 0) {
+            return false;
+        }
+        const auto source = surface(op.a);
+        const auto destination = surface(op.b);
+        DepthEntry* source_entry = nullptr;
+        for (auto& [key, entry] : depth_targets_) {
+            if (std::get<0>(std::get<0>(key)) == source.image &&
+                std::get<1>(std::get<0>(key)) == source.width &&
+                std::get<2>(std::get<0>(key)) == source.height) {
+                source_entry = &entry;
+                break;
+            }
+        }
+        if (!depth_copy_possible(true, source_entry != nullptr, source.width,
+                                 source.height, destination.width,
+                                 destination.height, op.sub_resource_args)) {
+            return false;
+        }
+        if (source_entry->pending.pending()) {
+            gpu_->clear_depth(source_entry->texture, source_entry->pending);
+            source_entry->pending = {};
+        }
+        auto& target = depth_entry(target_key(destination), destination.width,
+                                   destination.height);
+        target.pending = {};
+        gpu_->copy(source_entry->texture, target.texture);
+        if (visual_trace_on_) {
+            gpu_write_stamps_[destination.image] = {swap_count_, 0};
+        }
+        return true;
     }
 
     // GX2CopySurface with a GPU-resident source: copy GPU texture to GPU
@@ -2996,6 +3476,9 @@ private:
         if (decoded.has_depth) {
             auto& entry = depth_entry(depth_key, output.width, output.height);
             out.depth = entry.texture;
+            if (decoded.depth_write && depth_bound) {
+                note_gpu_write(surface(state.depth_buffer_address).image, state);
+            }
             out.clear = entry.pending;
             entry.pending = {};
             bound_depth_ = out.depth.handle;
@@ -3015,15 +3498,47 @@ private:
         }
         for (auto& [key, entry] : depth_targets_) {
             const auto& depth_key = std::get<0>(key);
-            if (std::get<0>(depth_key) != value.image ||
-                entry.texture.handle == bound_depth_) {
+            if (!depth_entry_matches(depth_fix_on_, std::get<0>(depth_key),
+                                     std::get<1>(depth_key),
+                                     std::get<2>(depth_key), value.image,
+                                     value.width, value.height)) {
+                continue;
+            }
+            // pmfix F2 (NWIIU_DEPTH_SAMPLE_FIX): decided from THIS draw's depth
+            // attachment (cur_depth_image_, set before the samplers resolve),
+            // never from the previous draw's bound_depth_, and a surface with
+            // a GPU depth entry never falls back to stale guest RAM.
+            const auto path = depth_sample_path(
+                depth_fix_on_, true,
+                cur_depth_image_ != 0 && cur_depth_image_ == value.image,
+                entry.texture.handle == bound_depth_);
+            if (path == DepthSamplePath::ram_upload) {
                 continue;
             }
             if (entry.pending.pending()) {
                 gpu_->clear_depth(entry.texture, entry.pending);
                 entry.pending = {};
             }
-            return entry.texture;
+            if (path == DepthSamplePath::gpu_bind) {
+                return entry.texture;
+            }
+            auto snapshot = depth_snapshots_.find(key);
+            if (snapshot != depth_snapshots_.end() &&
+                (snapshot->second.width != entry.texture.width ||
+                 snapshot->second.height != entry.texture.height)) {
+                gpu_->release(snapshot->second);
+                depth_snapshots_.erase(snapshot);
+                snapshot = depth_snapshots_.end();
+            }
+            if (snapshot == depth_snapshots_.end()) {
+                snapshot = depth_snapshots_
+                               .emplace(key, gpu_->create_depth_target(
+                                                 entry.texture.width,
+                                                 entry.texture.height))
+                               .first;
+            }
+            gpu_->copy(entry.texture, snapshot->second);
+            return snapshot->second;
         }
         return std::nullopt;
     }
@@ -3761,6 +4276,7 @@ private:
     }
 
     void swap(const Gx2State& state) {
+        target_dump_flush();  // pmfix: last group of the dumped swap
         ++swap_count_;
         flightrec::note_swap(state.draw_count);
         if (native_movie::enabled()) {
@@ -4579,6 +5095,23 @@ private:
             mask_partial{}, half_z{}, viewport{}, scissor{}, clears{};
     } rt_;
     SDL_GPUTexture* bound_depth_{};
+    // pmfix: F1 NWIIU_MRT_ACTIVE (active colour set), F2 NWIIU_DEPTH_SAMPLE_FIX
+    // (depth-as-texture from the current draw's attachment). Both default off.
+    bool mrt_active_on_{mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"))};
+    bool depth_fix_on_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
+    bool depth_copy_on_{rt_direct_sample_enabled(
+        NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
+    bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||
+                          NWII_CACHED_GETENV("NWIIU_TARGET_DUMP") != nullptr};
+    uint32_t cur_depth_image_{};
+    TargetDumpGroup dump_pending_;
+    TexSource last_sample_src_{TexSource::static_upload};
+    std::vector<Gx2RtKey> sample_outputs_;
+    std::map<uint64_t, uint32_t> ps_export_masks_;
+    std::map<uint32_t, std::pair<uint64_t, uint64_t>> gpu_write_stamps_;
+    std::map<std::pair<uint32_t, uint32_t>, WwhdGpu::Texture> mrt_placeholders_;
+    std::map<DepthMapKey, WwhdGpu::Texture> depth_snapshots_;
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;
 };
 

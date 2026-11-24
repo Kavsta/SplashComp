@@ -1,6 +1,9 @@
 #include "runtime/gx2_rt_sample.h"
 #include "test_support.h"
 
+#include <array>
+#include <span>
+
 namespace {
 using nwii::runtime::Gx2RtKey;
 using nwii::runtime::rt_direct_sample_enabled;
@@ -46,6 +49,24 @@ void test_feedback_takes_a_gpu_copy() {
                   "a different surface key is a different host texture");
 }
 
+void test_feedback_on_any_active_mrt_target() {
+    constexpr Gx2RtKey kNormals{0xF4519800, 1280, 720, 0x21A, 0x3A0000, 4, 0, 1280};
+    const std::array<Gx2RtKey, 3> outputs{kScene, kNormals, kBloom};
+    test::require(rt_sample_path(true, kNormals, std::span<const Gx2RtKey>(outputs)) ==
+                      RtSamplePath::gpu_snapshot,
+                  "sampling MRT target 1 while it is active copies");
+    const std::array<Gx2RtKey, 1> only0{kScene};
+    test::require(rt_sample_path(true, kNormals, std::span<const Gx2RtKey>(only0)) ==
+                      RtSamplePath::bind_target,
+                  "an inactive (dropped) target is bound directly");
+    test::require(rt_sample_path(false, kNormals, std::span<const Gx2RtKey>(outputs)) ==
+                      RtSamplePath::cpu_snapshot,
+                  "gate off keeps the CPU snapshot");
+    test::require(rt_sample_path(true, kScene, std::span<const Gx2RtKey>{}) ==
+                      RtSamplePath::bind_target,
+                  "no outputs binds");
+}
+
 void test_view_with_reduced_dimensions_shares_the_backing_image() {
     Gx2RtKey view = kScene;
     std::get<1>(view) = 640;
@@ -81,6 +102,7 @@ int main() {
     test_legacy_path_is_kept_when_the_gate_is_off();
     test_other_target_is_bound_directly();
     test_feedback_takes_a_gpu_copy();
+    test_feedback_on_any_active_mrt_target();
     test_view_with_reduced_dimensions_shares_the_backing_image();
     test_env_gate_defaults_to_off();
     return 0;

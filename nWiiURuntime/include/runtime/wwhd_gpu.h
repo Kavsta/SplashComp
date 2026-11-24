@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/compile_progress.h"
+#include "runtime/gx2_mrt.h"
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/gx2_raster_state.h"
@@ -157,6 +158,9 @@ public:
         std::optional<ViewportDraw> viewport;
         std::optional<ScissorDraw> scissor;
         uint8_t stencil_ref{};
+        // pmfix F1 (NWIIU_MRT_ACTIVE): packed per-target write masks of
+        // attachments 1..7 (gx2_mrt.h pack_mrt_write_masks), 0 = legacy.
+        uint32_t mrt_masks{};
     };
 
     WwhdGpu() {
@@ -659,7 +663,8 @@ public:
               const Raster* raster = nullptr) {
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
-                                           raster ? raster->key : 0);
+                                           raster ? raster->key : 0,
+                                           raster ? raster->mrt_masks : 0);
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -696,8 +701,10 @@ public:
         auto* pass = begin_draw_pass(command, color.data(), color_count, raster);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         apply_raster_dynamic(pass, raster);
-        SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
-                                 vertex_bindings.size());
+        if (!vertex_bindings.empty()) {
+            SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
+                                     vertex_bindings.size());
+        }
         const SDL_GPUBufferBinding index_binding{index_buffer, 0};
         SDL_BindGPUIndexBuffer(pass, &index_binding,
                                SDL_GPU_INDEXELEMENTSIZE_32BIT);
@@ -749,7 +756,8 @@ public:
         }
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
-                                           raster ? raster->key : 0);
+                                           raster ? raster->key : 0,
+                                           raster ? raster->mrt_masks : 0);
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -839,6 +847,38 @@ public:
         for (auto* buffer : buffers) {
             SDL_ReleaseGPUBuffer(device_, buffer);
         }
+    }
+
+    // Raw texel bytes in the texture's own format (pmfix TARGET_DUMP).
+    std::vector<uint8_t> download_raw(Texture texture) {
+        flush();
+        const size_t size = static_cast<size_t>(texture.width) * texture.height *
+                            texel_bytes(texture.format);
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+                                         size);
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureRegion source{texture.handle, 0, 0, 0, 0, 0,
+                                          texture.width, texture.height, 1};
+        const SDL_GPUTextureTransferInfo destination{
+            transfer, 0, texture.width, texture.height};
+        SDL_DownloadFromGPUTexture(copy, &source, &destination);
+        SDL_EndGPUCopyPass(copy);
+        submit(command);
+        if (!SDL_WaitForGPUIdle(device_)) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_WaitForGPUIdle");
+        }
+        void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_MapGPUTransferBuffer download_raw");
+        }
+        std::vector<uint8_t> bytes(size);
+        std::memcpy(bytes.data(), mapped, size);
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        return bytes;
     }
 
     std::vector<uint8_t> download(Texture texture) {
@@ -1165,11 +1205,13 @@ private:
         const std::tuple<uint32_t, uint32_t, uint32_t>& base_key,
         const LatteTranslation& translated,
         std::span<const VertexStream> streams,
-        std::span<const HostFormat> formats, uint64_t raster_key) {
+        std::span<const HostFormat> formats, uint64_t raster_key,
+        uint32_t mrt_masks = 0) {
         const uint64_t format_pack =
             host_format_pack(formats.data(), formats.size());
         const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key),
-                               std::get<2>(base_key), format_pack, raster_key};
+                               std::get<2>(base_key), format_pack, raster_key,
+                               mrt_masks};
         const auto& key = base_key;
         {
             std::lock_guard lock(pipelines_mutex_);
@@ -1284,7 +1326,9 @@ private:
                 sdl_format(formats.empty() ? HostFormat::rgba8 : formats[i]),
                 {latte_factor(c_src), latte_factor(c_dst), latte_op(c_op),
                  latte_factor(a_src), latte_factor(a_dst), latte_op(a_op),
-                 raster ? raster->color_mask : uint8_t{0}, blend_on,
+                 raster ? packed_write_mask(mrt_masks, raster->color_mask, i)
+                        : uint8_t{0},
+                 blend_on,
                  raster.has_value(), 0, 0}};
         }
         SDL_GPUGraphicsPipelineCreateInfo info{};
@@ -1398,7 +1442,7 @@ private:
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
     using PipelineKey =
-        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t>;
+        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t>;
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
     std::mutex sampler_mutex_;
     std::map<uint64_t, SDL_GPUSampler*> samplers_;

@@ -1,0 +1,124 @@
+#include "runtime/gx2_mrt.h"
+#include "test_support.h"
+
+namespace {
+using namespace nwii::runtime;
+
+void test_active_mask_is_the_three_way_intersection() {
+    // bound 0,1,2; shader exports 0,1,2; every nibble non-zero
+    test::require(active_color_mask(0x07, 0x07, 0xFFFFFFFFu) == 0x07, "all active");
+    // stale slot: buffer 1 and 2 still bound, shader exports only colour 0
+    test::require(active_color_mask(0x07, 0x01, 0xFFFFFFFFu) == 0x01,
+                  "stale bound slots are not active");
+    // zero nibble disables target 1 even though it is bound and exported
+    test::require(active_color_mask(0x07, 0x07, 0xFFFFFF0Fu) == 0x05,
+                  "zero nibble disables a target");
+    test::require(active_color_mask(0x07, 0x07, 0x00000111u) == 0x07, "nibbles 1");
+    test::require(active_color_mask(0x07, 0x07, 0x00000101u) == 0x05, "target 1 masked");
+    test::require(active_color_mask(0x00, 0xFF, 0xFFFFFFFFu) == 0, "nothing bound");
+    test::require(active_color_mask(0xFF, 0x00, 0xFFFFFFFFu) == 0, "shader exports nothing");
+    test::require(active_color_mask(0x81, 0x81, 0xF000000Fu) == 0x81, "target 7");
+}
+
+void test_write_mask_per_target() {
+    // trace values seen on the title: tm=FFFFF111, tm=FFFFFFF3
+    test::require(target_write_mask(0xFFFFF111u, 0) == 1, "t0 nibble");
+    test::require(target_write_mask(0xFFFFF111u, 2) == 1, "t2 nibble");
+    test::require(target_write_mask(0xFFFFF111u, 3) == 0xF, "t3 nibble");
+    test::require(target_write_mask(0xFFFFFFF3u, 0) == 3, "t0 = RG");
+    test::require(target_write_mask(0xFFFFFFFFu, 8) == 0, "out of range");
+}
+
+void test_plan_drops_trailing_and_masks_holes() {
+    // shader exports colour 0 only, slots 1,2 stale: single attachment
+    auto plan = plan_mrt(0x07, 0x01, 0xFFFFFFFFu);
+    test::require(plan.count == 1 && plan.active == 0x01 && plan.write_mask[0] == 0xF,
+                  "colour-0 shader -> one attachment");
+    // G-buffer pass 0,1,2
+    plan = plan_mrt(0x07, 0x07, 0xFFFFF111u);
+    test::require(plan.count == 3 && plan.write_mask[0] == 1 &&
+                      plan.write_mask[1] == 1 && plan.write_mask[2] == 1,
+                  "G-buffer pass keeps three attachments");
+    // exports 0 and 2 only: slot 1 kept as a hole with mask 0
+    plan = plan_mrt(0x07, 0x05, 0xFFFFFFFFu);
+    test::require(plan.count == 3 && plan.write_mask[1] == 0 &&
+                      plan.write_mask[2] == 0xF,
+                  "hole below the highest active target is write-masked");
+    // depth-only draw: tm == 0
+    plan = plan_mrt(0x07, 0x07, 0);
+    test::require(plan.active == 0 && plan.count == 1 && plan.write_mask[0] == 0,
+                  "target mask 0 -> depth-only attachment 0 with no writes");
+    // shadow map pass: R32F bound at 0 only
+    plan = plan_mrt(0x01, 0x01, 0xFFFFFFFFu);
+    test::require(plan.count == 1, "shadow pass");
+}
+
+void test_pack_roundtrip() {
+    const auto plan = plan_mrt(0x07, 0x07, 0xFFFFF731u);
+    const uint32_t packed = pack_mrt_write_masks(plan);
+    test::require((packed >> 31) == 1, "flag set");
+    test::require(packed_write_mask(packed, 0xF, 0) == 0xF, "target 0 from raster key");
+    test::require(packed_write_mask(packed, 0xF, 1) == 3, "t1");
+    test::require(packed_write_mask(packed, 0xF, 2) == 7, "t2");
+    test::require(packed_write_mask(0, 0x5, 3) == 5, "legacy: every target uses target 0");
+}
+
+void test_depth_sample_path() {
+    // legacy behaviour: stale bound match -> RAM
+    test::require(depth_sample_path(false, true, false, true) == DepthSamplePath::ram_upload,
+                  "legacy stale match falls back to RAM");
+    test::require(depth_sample_path(false, true, false, false) == DepthSamplePath::gpu_bind,
+                  "legacy bind");
+    // fixed
+    test::require(depth_sample_path(true, true, false, true) == DepthSamplePath::gpu_bind,
+                  "fix: stale legacy match is ignored");
+    test::require(depth_sample_path(true, true, true, false) == DepthSamplePath::gpu_snapshot,
+                  "fix: current attachment is snapshotted");
+    test::require(depth_sample_path(true, false, false, false) == DepthSamplePath::ram_upload,
+                  "fix: no GPU entry at all -> RAM upload is right");
+    test::require(depth_sample_path(true, false, true, true) == DepthSamplePath::ram_upload,
+                  "fix: no GPU entry -> RAM");
+}
+
+void test_depth_entry_match_and_copy() {
+    // shadow depth 1024x1024 and scene depth copy 1280x720 share E1535000
+    test::require(depth_entry_matches(false, 0xE1535000, 1024, 1024, 0xE1535000, 1280, 720),
+                  "legacy: address only");
+    test::require(!depth_entry_matches(true, 0xE1535000, 1024, 1024, 0xE1535000, 1280, 720),
+                  "fix: different size is a different surface");
+    test::require(depth_entry_matches(true, 0xE1535000, 1280, 720, 0xE1535000, 1280, 720),
+                  "fix: same size matches");
+    test::require(!depth_entry_matches(true, 0xE1535000, 1280, 720, 0xE1536000, 1280, 720),
+                  "other address");
+    test::require(depth_copy_possible(true, true, 1280, 720, 1280, 720, 0),
+                  "copy possible");
+    test::require(!depth_copy_possible(false, true, 1280, 720, 1280, 720, 0) &&
+                      !depth_copy_possible(true, false, 1280, 720, 1280, 720, 0) &&
+                      !depth_copy_possible(true, true, 1280, 720, 640, 360, 0) &&
+                      !depth_copy_possible(true, true, 1280, 720, 1280, 720, 3),
+                  "copy refused: gate, no source, size mismatch, sub-resource");
+}
+
+void test_misc() {
+    test::require(!mrt_active_enabled(nullptr) && !mrt_active_enabled("0") &&
+                      !mrt_active_enabled("") && mrt_active_enabled("1"),
+                  "gate parsing");
+    test::require(gx2_is_depth_format(0x11) && gx2_is_depth_format(0x811) &&
+                      !gx2_is_depth_format(0x1A),
+                  "depth format");
+    test::require(tex_source_name(TexSource::depth_ram_fallback) ==
+                      "depth-RAM-FALLBACK",
+                  "source names");
+}
+}  // namespace
+
+int main() {
+    test_active_mask_is_the_three_way_intersection();
+    test_write_mask_per_target();
+    test_plan_drops_trailing_and_masks_holes();
+    test_pack_roundtrip();
+    test_depth_sample_path();
+    test_depth_entry_match_and_copy();
+    test_misc();
+    return 0;
+}
