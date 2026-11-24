@@ -117,3 +117,8 @@ add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_act_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_act_test COMMAND cafe_act_test)
+
+add_executable(gx2_pm4_resource_test tests/gx2_pm4_resource_test.cpp)
+target_link_libraries(gx2_pm4_resource_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_pm4_resource_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_pm4_resource_test COMMAND gx2_pm4_resource_test)
