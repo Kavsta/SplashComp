@@ -1587,6 +1587,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     if (found == recorded_display_lists_.end()) {
         return;
     }
+    found->second.last_used = state_.swap_count;
     const auto& display_list = found->second;
     uint32_t replay_data_offset = 0;
 
@@ -2481,23 +2482,108 @@ runtime.register_handler(
             }
             const uint32_t required = static_cast<uint32_t>(payload_size);
             if (required > replay_capacity) {
-                replay_data_cursor_ =
-                    (replay_data_cursor_ + 15) & ~uint32_t{15};
-                if (required >
-                    kDisplayListReplayScratchSize - replay_data_cursor_) {
-                    throw GuestFault("GX2 display list replay arena exhausted",
-                                     kDisplayListReplayScratch +
-                                         replay_data_cursor_,
-                                     required, cpu.pc, MemoryAccess::write);
+                // A list that outgrew its replay block gives the old block
+                // back so re-recorded lists do not leak the bump arena.
+                if (replay_capacity != 0) {
+                    replay_free_blocks_.emplace_back(replay_address,
+                                                     replay_capacity);
+                    replay_address = 0;
+                    replay_capacity = 0;
                 }
-                replay_address =
-                    kDisplayListReplayScratch + replay_data_cursor_;
-                replay_capacity = required;
-                replay_data_cursor_ += required;
+                bool reused = false;
+                for (auto block = replay_free_blocks_.begin();
+                     block != replay_free_blocks_.end(); ++block) {
+                    if (block->second >= required) {
+                        replay_address = block->first;
+                        replay_capacity = block->second;
+                        replay_free_blocks_.erase(block);
+                        reused = true;
+                        break;
+                    }
+                }
+                if (!reused) {
+                    replay_data_cursor_ =
+                        (replay_data_cursor_ + 15) & ~uint32_t{15};
+                    if (required >
+                        kDisplayListReplayScratchSize - replay_data_cursor_) {
+                        // Arena full: evict lists that have not been called
+                        // for a while (games record per-frame lists at fresh
+                        // addresses), merge the free blocks and retry.
+                        for (auto it = recorded_display_lists_.begin();
+                             it != recorded_display_lists_.end();) {
+                            if (it->first != display_list.address &&
+                                it->second.replay_capacity != 0 &&
+                                it->second.last_used + 120 <
+                                    state_.swap_count) {
+                                replay_free_blocks_.emplace_back(
+                                    it->second.replay_address,
+                                    it->second.replay_capacity);
+                                it = recorded_display_lists_.erase(it);
+                            } else {
+                                ++it;
+                            }
+                        }
+                        std::sort(replay_free_blocks_.begin(),
+                                  replay_free_blocks_.end());
+                        std::vector<std::pair<uint32_t, uint32_t>> merged;
+                        for (const auto& block : replay_free_blocks_) {
+                            if (!merged.empty() &&
+                                merged.back().first + merged.back().second ==
+                                    block.first) {
+                                merged.back().second += block.second;
+                            } else {
+                                merged.push_back(block);
+                            }
+                        }
+                        // A free block ending at the bump cursor lowers it.
+                        while (!merged.empty() &&
+                               merged.back().first + merged.back().second ==
+                                   kDisplayListReplayScratch +
+                                       replay_data_cursor_) {
+                            replay_data_cursor_ =
+                                merged.back().first -
+                                kDisplayListReplayScratch;
+                            merged.pop_back();
+                        }
+                        replay_free_blocks_ = std::move(merged);
+                        for (auto block = replay_free_blocks_.begin();
+                             block != replay_free_blocks_.end(); ++block) {
+                            if (block->second >= required) {
+                                replay_address = block->first;
+                                replay_capacity = block->second;
+                                replay_free_blocks_.erase(block);
+                                reused = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!reused &&
+                        required >
+                            kDisplayListReplayScratchSize -
+                                replay_data_cursor_) {
+                        std::fprintf(stderr,
+                                     "DL-ARENA exhausted: required=%u lists=%zu "
+                                     "free_blocks=%zu\n",
+                                     required, recorded_display_lists_.size(),
+                                     replay_free_blocks_.size());
+                        throw GuestFault(
+                            "GX2 display list replay arena exhausted",
+                            kDisplayListReplayScratch + replay_data_cursor_,
+                            required, cpu.pc, MemoryAccess::write);
+                    }
+                    if (!reused) {
+                        replay_address =
+                            kDisplayListReplayScratch + replay_data_cursor_;
+                        replay_capacity = required;
+                        replay_data_cursor_ += required;
+                    }
+                }
             }
             recorded_display_lists_[display_list.address] = {
                 size, display_list.capacity, replay_address, replay_capacity,
                 std::move(commands)};
+            recorded_display_lists_[display_list.address].last_used =
+                state_.swap_count;
             if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLEND size=%u\n", size);
             }

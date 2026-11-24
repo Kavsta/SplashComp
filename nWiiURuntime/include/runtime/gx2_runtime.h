@@ -269,6 +269,7 @@ private:
         uint32_t replay_address{};
         uint32_t replay_capacity{};
         std::vector<RecordedDisplayListCommand> commands;
+        uint64_t last_used{};  // swap count of the last record/replay
     };
     Gx2DisplayListContext& current_display_list();
     void copy_color_buffer_to_scan(uint32_t descriptor,
@@ -308,5 +309,9 @@ private:
     std::map<uint32_t, RecordedDisplayList> recorded_display_lists_;
     std::vector<std::pair<uint32_t, uint32_t>> pending_texture_invalidates_;
     uint32_t replay_data_cursor_{0x1000};
+    uint64_t stat_last_draws_{0};
+    uint64_t stat_display_list_calls_{0};
+    // Replay blocks released by re-recorded display lists: (address, size).
+    std::vector<std::pair<uint32_t, uint32_t>> replay_free_blocks_;
 };
 } // namespace nwii::runtime
