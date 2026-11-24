@@ -2303,6 +2303,14 @@ private:
             const bool on = state.alpha_test.valid &&
                             state.alpha_test.args[0] != 0 &&
                             state.alpha_test.args[1] <= 7;
+            // `at` sits after c[256], b[max(1,blocks)] and the fb arrays:
+            // pad to exactly that declared offset first.
+            pixel_uniforms.resize(
+                4u * (256u +
+                      std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
+                      static_cast<size_t>(kLatteFetchBlockVectors) *
+                          translated.fragment_fetch_blocks.size()),
+                0u);
             pixel_uniforms.insert(
                 pixel_uniforms.end(),
                 {std::bit_cast<uint32_t>(

@@ -1314,7 +1314,8 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
             fragment << "  R[" << location << "] = v" << location << ";\n";
         }
         fragment << pixel_body.str();
-        if (alpha_test) {
+        if (alpha_test && NWII_CACHED_GETENV("NWIIU_ALPHA_TEST")[0] != '2') {
+            // NWIIU_ALPHA_TEST=2: declare the uniform only (A/B diagnostic)
             fragment << latte_alpha_test_glsl();
         }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
