@@ -181,6 +181,7 @@ void Executor::step(CPUContext& cpu) {
                 unsupported(pc, "reserved paired-single FRB field");
             }
             break;
+        case 18: // ps_div
         case 20: // ps_sub
         case 21: // ps_add
             if (instruction.frc() != 0) {
@@ -207,6 +208,11 @@ void Executor::step(CPUContext& cpu) {
                     unsupported(pc, "reserved paired-single compare bits");
                 }
             } else if (xo == 40) { // ps_neg
+                if (instruction.ra() != 0) {
+                    unsupported(pc, "reserved paired-single FRA field");
+                }
+            } else if (xo == 72 || xo == 136 || xo == 264) {
+                // ps_mr / ps_nabs / ps_abs: FRA is reserved.
                 if (instruction.ra() != 0) {
                     unsupported(pc, "reserved paired-single FRA field");
                 }
@@ -536,6 +542,12 @@ void Executor::step(CPUContext& cpu) {
                             instruction.rb());
         } else if (xo == 40) {
             ppc::ps_neg(cpu, instruction.rt(), instruction.rb());
+        } else if (xo == 72) {
+            ppc::ps_mr(cpu, instruction.rt(), instruction.rb());
+        } else if (xo == 136) {
+            ppc::ps_nabs(cpu, instruction.rt(), instruction.rb());
+        } else if (xo == 264) {
+            ppc::ps_abs(cpu, instruction.rt(), instruction.rb());
         } else if (xo == 32) {
             ppc::ps_cmpo0(cpu, instruction.bf(), instruction.ra(),
                           instruction.rb());
@@ -562,6 +574,9 @@ void Executor::step(CPUContext& cpu) {
         } else if (instruction.xo5() == 23) {
             ppc::ps_sel(cpu, instruction.rt(), instruction.ra(),
                         instruction.frc(), instruction.rb());
+        } else if (instruction.xo5() == 18) {
+            ppc::ps_div(cpu, instruction.rt(), instruction.ra(),
+                        instruction.rb());
         } else if (instruction.xo5() == 21) {
             ppc::ps_add(cpu, instruction.rt(), instruction.ra(),
                         instruction.rb());

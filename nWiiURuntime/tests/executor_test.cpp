@@ -1872,6 +1872,27 @@ void test_startup_float_forms() {
                       std::bit_cast<double>(cpu.fpr[10][1]) == 3.0,
                   "ps_neg toggles the sign bit of both paired-single lanes");
 
+    // ps_mr / ps_abs / ps_nabs / ps_div through the interpreter fallback.
+    cpu.fpr[10] = {double_bits(2.0), double_bits(-3.0)};
+    step_word(x_form(4, 11, 0, 10, 72), cpu, image); // ps_mr f11,f10
+    test::require(lane0(cpu, 11) == 2.0 &&
+                      std::bit_cast<double>(cpu.fpr[11][1]) == -3.0,
+                  "ps_mr copies both paired-single lanes");
+    step_word(x_form(4, 12, 0, 10, 264), cpu, image); // ps_abs f12,f10
+    test::require(lane0(cpu, 12) == 2.0 &&
+                      std::bit_cast<double>(cpu.fpr[12][1]) == 3.0,
+                  "ps_abs clears both lane sign bits");
+    step_word(x_form(4, 13, 0, 10, 136), cpu, image); // ps_nabs f13,f10
+    test::require(lane0(cpu, 13) == -2.0 &&
+                      std::bit_cast<double>(cpu.fpr[13][1]) == -3.0,
+                  "ps_nabs sets both lane sign bits");
+    cpu.fpr[14] = {double_bits(8.0), double_bits(9.0)};
+    cpu.fpr[15] = {double_bits(2.0), double_bits(3.0)};
+    step_word(a_form(4, 16, 14, 15, 0, 18), cpu, image); // ps_div f16,f14,f15
+    test::require(lane0(cpu, 16) == 4.0 &&
+                      std::bit_cast<double>(cpu.fpr[16][1]) == 3.0,
+                  "ps_div divides both paired-single lanes");
+
     cpu.fpr[7] = {double_bits(2.0), double_bits(-3.0)};
     cpu.fpr[22] = {double_bits(1.5), double_bits(99.0)};
     step_word(0x11A70598, cpu, image); // ps_muls0 f13,f7,f22

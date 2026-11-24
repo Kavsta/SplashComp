@@ -1439,6 +1439,18 @@ inline void ps_neg(CPUContext& cpu, uint32_t frt, uint32_t frb) {
     cpu.fpr[frt][1] = cpu.fpr[frb][1] ^ (uint64_t{1} << 63);
     cpu.pc += 4;
 }
+inline void ps_abs(CPUContext& cpu, uint32_t frt, uint32_t frb) {
+    constexpr uint64_t sign = uint64_t{1} << 63;
+    cpu.fpr[frt][0] = cpu.fpr[frb][0] & ~sign;
+    cpu.fpr[frt][1] = cpu.fpr[frb][1] & ~sign;
+    cpu.pc += 4;
+}
+inline void ps_nabs(CPUContext& cpu, uint32_t frt, uint32_t frb) {
+    constexpr uint64_t sign = uint64_t{1} << 63;
+    cpu.fpr[frt][0] = cpu.fpr[frb][0] | sign;
+    cpu.fpr[frt][1] = cpu.fpr[frb][1] | sign;
+    cpu.pc += 4;
+}
 inline void ps_mr(CPUContext& cpu, uint32_t frt, uint32_t frb) {
     cpu.fpr[frt][0] = cpu.fpr[frb][0];
     cpu.fpr[frt][1] = cpu.fpr[frb][1];

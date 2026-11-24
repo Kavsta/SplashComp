@@ -235,6 +235,8 @@ void ps_merge01(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb);
 void ps_merge11(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb);
 void ps_neg(CPUContext& cpu, uint32_t frt, uint32_t frb);
 void ps_mr(CPUContext& cpu, uint32_t frt, uint32_t frb);
+void ps_abs(CPUContext& cpu, uint32_t frt, uint32_t frb);
+void ps_nabs(CPUContext& cpu, uint32_t frt, uint32_t frb);
 void ps_div(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frb);
 void ps_muls0(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc);
 void ps_mul(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc);

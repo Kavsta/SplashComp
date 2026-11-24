@@ -109,7 +109,7 @@ void validate_instruction(const PpcInstruction& instruction) {
 if (instruction.xo5() == 18 && instruction.frc() == 0) {
     return;
 }
-if (xo == 72 && instruction.ra() == 0) {
+if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
     return;
 }
         if (instruction.xo5() == 10 || instruction.xo5() == 11 ||
@@ -494,6 +494,11 @@ void emit_instruction(std::ostringstream& output,
                    << instruction.rb() << ");\n";
         } else if (xo == 72) {
             output << "    nwii::runtime::ppc::ps_mr(cpu, "
+                   << instruction.rt() << ", " << instruction.rb()
+                   << ");\n";
+        } else if (xo == 136 || xo == 264) {
+            output << "    nwii::runtime::ppc::"
+                   << (xo == 136 ? "ps_nabs" : "ps_abs") << "(cpu, "
                    << instruction.rt() << ", " << instruction.rb()
                    << ");\n";
         } else if (instruction.xo5() == 18) {
