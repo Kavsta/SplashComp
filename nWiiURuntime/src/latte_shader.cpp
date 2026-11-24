@@ -58,6 +58,7 @@ uint32_t components(uint32_t format) {
     case 22:
     case 47:
     case 48: return 3;
+    case 25:
     case 26:
     case 27:
     case 31:
@@ -384,8 +385,10 @@ private:
         const uint32_t group_id = group_index_++;
         std::ostringstream writes;
         size_t first_instruction = 0;
-        if (!group.empty() &&
-            ((group.front().w1 >> 7) & 0x7FFu) == 0x50) {
+        const uint32_t group_opcode = group.empty()
+                                          ? 0u
+                                          : (group.front().w1 >> 7) & 0x7FFu;
+        if (group_opcode == 0x50 || group_opcode == 0x51) {
             if (group.size() < 4) {
                 throw std::runtime_error(
                     "Latte DOT4 group must contain four lanes");
@@ -510,8 +513,20 @@ private:
                     expression =
                         "(" + first + " > " + second + " ? 1.0 : 0.0)";
                     break;
+                case 0x0C:
+                    expression = "intBitsToFloat((" + first + " == " + second +
+                                 " ? -1 : 0))";
+                    break;
                 case 0x0D:
                     expression = "intBitsToFloat((" + first + " > " + second +
+                                 " ? -1 : 0))";
+                    break;
+                case 0x0E:
+                    expression = "intBitsToFloat((" + first + " >= " + second +
+                                 " ? -1 : 0))";
+                    break;
+                case 0x0F:
+                    expression = "intBitsToFloat((" + first + " != " + second +
                                  " ? -1 : 0))";
                     break;
                 case 0x0A:
@@ -636,6 +651,14 @@ private:
                     }
                     output << "  if (floatBitsToInt(" << first
                            << ") == floatBitsToInt(" << second
+                           << ")) discard;\n";
+                    continue;
+                case 0x49:
+                    if (std::string_view(stage_) != "pixel") {
+                        throw std::runtime_error("KILLNE_INT outside pixel shader");
+                    }
+                    output << "  if (floatBitsToInt(" << first
+                           << ") != floatBitsToInt(" << second
                            << ")) discard;\n";
                     continue;
                 case 0x34:

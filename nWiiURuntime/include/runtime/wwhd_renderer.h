@@ -1499,7 +1499,8 @@ private:
             }
             // 15 = 16_16 and 31 = 16_16_16_16 (integer, norm/scaled per
             // num_format; Color Splash UI quads), expanded to float4 below.
-            const bool narrow = input.data_format == 32 ||
+            const bool narrow = input.data_format == 25 ||
+                                input.data_format == 32 ||
                                 input.data_format == 16 ||
                                 input.data_format == 26 ||
                                 input.data_format == 7 ||
@@ -1545,6 +1546,24 @@ private:
                     for (uint32_t component = 0; component < 4; ++component) {
                         float value = component == 3 ? 1.0f : 0.0f;
                         if (component >= narrow_n) {
+                        } else if (input.data_format == 25) {
+                            const uint32_t packed = decode_latte_vertex_word(
+                                mem_.read32(base, 0), input.endian);
+                            const uint32_t bits = component == 3 ? 2u : 10u;
+                            const uint32_t shift = component * 10u;
+                            const uint32_t mask = (1u << bits) - 1u;
+                            const uint32_t raw = (packed >> shift) & mask;
+                            const int32_t signed_value =
+                                static_cast<int32_t>(raw ^ (1u << (bits - 1))) -
+                                static_cast<int32_t>(1u << (bits - 1));
+                            value = input.is_signed
+                                ? (input.num_format == 0
+                                       ? std::max(-1.0f, static_cast<float>(signed_value) /
+                                                             static_cast<float>((1u << (bits - 1)) - 1u))
+                                       : static_cast<float>(signed_value))
+                                : (input.num_format == 0
+                                       ? static_cast<float>(raw) / static_cast<float>(mask)
+                                       : static_cast<float>(raw));
                         } else if (input.data_format == 32 ||
                                    input.data_format == 16) {
                             value = half_to_float(

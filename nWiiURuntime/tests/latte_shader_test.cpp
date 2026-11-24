@@ -298,6 +298,22 @@ void test_reached_literal_and_dot4_forms_translate() {
                   "literal and DOT4 vertex shader compiles to SPIR-V");
 }
 
+void test_dot4_ieee_translates() {
+    auto vs = dot_vertex_program();
+    for (uint32_t channel = 0; channel < 4; ++channel) {
+        put_word(vs, 44 + channel * 8,
+                 alu_dot_word1(channel, channel == 0) | (1u << 7));
+    }
+    const auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto result = translate_latte(LatteShaderInput{
+        no_registers, vs, no_registers, ps, fs});
+    test::require(result.vertex_glsl.find("float dotResult1") != std::string::npos &&
+                      result.vertex_spirv.front() == 0x07230203u,
+                  "DOT4_IEEE translates and compiles");
+}
+
 void test_reached_alu_nop_continues_to_program_end() {
     const auto vs = nop_vertex_program();
     const auto ps = pixel_program();
@@ -511,6 +527,29 @@ void test_float_kill_discards_matching_fragments() {
                   "KILLE compares floating point values and discards");
 }
 
+void test_dx10_comparisons_and_integer_kill_translate() {
+    const auto vs = vertex_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    for (const uint32_t opcode : {0x0Cu, 0x0Eu, 0x0Fu, 0x49u}) {
+        auto ps = conversion_vertex_program();
+        put_word(ps, 8, cf_export(1, 0, 0));
+        put_word(ps, 20, opcode << 7);
+        const auto result = translate_latte(LatteShaderInput{
+            no_registers, vs, no_registers, ps, fs});
+        test::require(!result.fragment_spirv.empty() &&
+                          result.fragment_spirv.front() == 0x07230203u,
+                      "comparison and kill instructions compile to SPIR-V");
+        if (opcode == 0x49u) {
+            test::require(result.fragment_glsl.find("!= floatBitsToInt") !=
+                              std::string::npos &&
+                              result.fragment_glsl.find("discard") !=
+                                  std::string::npos,
+                          "KILLNE_INT discards unequal integer values");
+        }
+    }
+}
+
 void test_uniform_block_source_records_compact_binding() {
     const auto vs = uniform_block_vertex_program();
     const auto ps = pixel_program();
@@ -607,6 +646,7 @@ void test_vertex_fetch_endian_modes_match_cemu() {
 int main() {
     test_reached_mov_sample_pipeline_translates_to_spirv();
     test_reached_literal_and_dot4_forms_translate();
+    test_dot4_ieee_translates();
     test_reached_alu_nop_continues_to_program_end();
     test_reached_title_arithmetic_and_fetch4_translate();
     test_reached_integer_alu_forms_translate();
@@ -619,6 +659,7 @@ int main() {
     test_sample_l_translates();
     test_integer_kill_discards_fragment();
     test_float_kill_discards_matching_fragments();
+    test_dx10_comparisons_and_integer_kill_translate();
     test_execute_mask_control_flow_translates();
     test_vertex_semantic_table_maps_semantic_to_gpr_plus_one();
     test_unmapped_fetch_semantics_are_ignored();
