@@ -193,6 +193,10 @@ struct Gx2State {
     Gx2DrawState last_draw;
     std::array<uint32_t, 18> pixel_sampler_addresses{};
     Gx2InvalidateState last_invalidate;
+    // Cumulative GX2Invalidate calls whose mode had the SHADER (8) /
+    // ATTRIBUTE_BUFFER (1) bit; draw-prep memo/cache invalidation (pmr2b).
+    uint64_t shader_invalidates{};
+    uint64_t attribute_invalidates{};
 
     bool operator==(const Gx2State&) const = default;
 };

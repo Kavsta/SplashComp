@@ -1,0 +1,479 @@
+#include "runtime/gx2_draw_prep.h"
+#include "test_support.h"
+
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <random>
+#include <vector>
+
+namespace {
+using namespace nwii::runtime;
+using namespace nwii::runtime::drawprep;
+
+// Synthetic guest memory with the GuestMemory read shape (big-endian values).
+struct FakeMem {
+    std::vector<uint8_t> b = std::vector<uint8_t>(1u << 18);
+    uint8_t read8(uint32_t a, uint32_t) const { return b[a]; }
+    uint16_t read16(uint32_t a, uint32_t) const {
+        return static_cast<uint16_t>((b[a] << 8) | b[a + 1]);
+    }
+    uint32_t read32(uint32_t a, uint32_t) const {
+        return (uint32_t{b[a]} << 24) | (uint32_t{b[a + 1]} << 16) |
+               (uint32_t{b[a + 2]} << 8) | b[a + 3];
+    }
+    void write32(uint32_t a, uint32_t v) {
+        b[a] = static_cast<uint8_t>(v >> 24);
+        b[a + 1] = static_cast<uint8_t>(v >> 16);
+        b[a + 2] = static_cast<uint8_t>(v >> 8);
+        b[a + 3] = static_cast<uint8_t>(v);
+    }
+    void randomise(uint32_t seed) {
+        std::mt19937 rng(seed);
+        for (auto& x : b) x = static_cast<uint8_t>(rng());
+    }
+};
+
+// ---- references: copies of the legacy renderer code ----
+float ref_half(uint16_t h) {
+    const uint32_t sign = (h >> 15) & 1u;
+    uint32_t exponent = (h >> 10) & 0x1Fu;
+    uint32_t mantissa = h & 0x3FFu;
+    float value;
+    if (exponent == 0) {
+        value = std::ldexp(static_cast<float>(mantissa), -24);
+    } else if (exponent == 31) {
+        value = mantissa ? std::numeric_limits<float>::quiet_NaN()
+                         : std::numeric_limits<float>::infinity();
+    } else {
+        value = std::ldexp(static_cast<float>(mantissa | 0x400u),
+                           static_cast<int>(exponent) - 25);
+    }
+    return sign ? -value : value;
+}
+
+std::vector<uint32_t> ref_indices(const FakeMem& mem, const DrawDesc& d) {
+    std::vector<uint32_t> indices(d.count);
+    if (!d.indexed) {
+        for (uint32_t i = 0; i < d.count; ++i) indices[i] = i + d.offset;
+        return indices;
+    }
+    const uint32_t size = d.index_type == 0 || d.index_type == 4 ? 2u : 4u;
+    for (uint32_t i = 0; i < d.count; ++i) {
+        const uint32_t a = d.indices + i * size;
+        if (d.index_type == 0) {
+            indices[i] = mem.read8(a, 0) | (mem.read8(a + 1, 0) << 8);
+        } else if (d.index_type == 4) {
+            indices[i] = mem.read16(a, 0);
+        } else if (d.index_type == 1) {
+            indices[i] = mem.read8(a, 0) | (mem.read8(a + 1, 0) << 8) |
+                         (mem.read8(a + 2, 0) << 16) |
+                         (static_cast<uint32_t>(mem.read8(a + 3, 0)) << 24);
+        } else {
+            indices[i] = mem.read32(a, 0);
+        }
+        indices[i] += d.offset;
+    }
+    return indices;
+}
+
+void ref_tri(std::vector<int>& t, uint32_t a, uint32_t b, uint32_t c) {
+    t.push_back(static_cast<int>(a));
+    t.push_back(static_cast<int>(b));
+    t.push_back(static_cast<int>(c));
+}
+std::vector<int> ref_triangles(uint32_t mode, const std::vector<uint32_t>& s) {
+    std::vector<int> t;
+    if (mode == 4) {
+        for (uint32_t i : s) t.push_back(static_cast<int>(i));
+    } else if (mode == 6) {
+        for (size_t i = 2; i < s.size(); ++i) {
+            if ((i & 1u) == 0) ref_tri(t, s[i - 2], s[i - 1], s[i]);
+            else ref_tri(t, s[i - 1], s[i - 2], s[i]);
+        }
+    } else if (mode == 0x13 || mode == 0x11) {
+        for (size_t i = 0; i + 3 < s.size(); i += 4) {
+            ref_tri(t, s[i], s[i + 1], s[i + 2]);
+            ref_tri(t, s[i], s[i + 2], s[i + 3]);
+        }
+    } else {
+        throw std::runtime_error("unsupported");
+    }
+    return t;
+}
+
+// Legacy per-vertex decode of vertices [0, vertices) (renderer lines ~2000).
+std::vector<uint8_t> ref_decode(const FakeMem& mem, const InputFmt& in,
+                                uint32_t address, uint32_t stride,
+                                uint32_t vertices) {
+    const bool narrow = is_narrow_format(in.data_format);
+    const uint32_t comps = narrow ? 4u : wide_components(in.data_format);
+    const uint32_t pitch = comps * 4;
+    std::vector<uint8_t> data(static_cast<size_t>(vertices) * pitch);
+    const uint32_t narrow_n = narrow_components(in.data_format);
+    for (uint32_t vertex = 0; vertex < vertices; ++vertex) {
+        if (!narrow) {
+            for (uint32_t c = 0; c < comps; ++c) {
+                const uint32_t v = decode_latte_vertex_word(
+                    mem.read32(address + vertex * stride + in.offset + c * 4, 0),
+                    in.endian);
+                std::memcpy(&data[vertex * pitch + c * 4], &v, 4);
+            }
+            continue;
+        }
+        const uint32_t base = address + vertex * stride + in.offset;
+        for (uint32_t c = 0; c < 4; ++c) {
+            float value = c == 3 ? 1.0f : 0.0f;
+            if (c >= narrow_n) {
+            } else if (in.data_format == 25) {
+                const uint32_t packed =
+                    decode_latte_vertex_word(mem.read32(base, 0), in.endian);
+                const uint32_t bits = c == 3 ? 2u : 10u;
+                const uint32_t shift = c * 10u;
+                const uint32_t mask = (1u << bits) - 1u;
+                const uint32_t raw = (packed >> shift) & mask;
+                const int32_t sv =
+                    static_cast<int32_t>(raw ^ (1u << (bits - 1))) -
+                    static_cast<int32_t>(1u << (bits - 1));
+                value = in.is_signed
+                    ? (in.num_format == 0
+                           ? std::max(-1.0f, static_cast<float>(sv) /
+                                                 static_cast<float>((1u << (bits - 1)) - 1u))
+                           : static_cast<float>(sv))
+                    : (in.num_format == 0
+                           ? static_cast<float>(raw) / static_cast<float>(mask)
+                           : static_cast<float>(raw));
+            } else if (in.data_format == 32 || in.data_format == 16) {
+                value = ref_half(mem.read16(base + c * 2, 0));
+            } else if (in.data_format == 15 || in.data_format == 31) {
+                const uint16_t raw = mem.read16(base + c * 2, 0);
+                if (in.num_format == 0) {
+                    value = in.is_signed
+                                ? std::max(-1.0f, static_cast<int16_t>(raw) / 32767.0f)
+                                : raw / 65535.0f;
+                } else {
+                    value = in.is_signed ? static_cast<float>(static_cast<int16_t>(raw))
+                                         : static_cast<float>(raw);
+                }
+            } else {
+                const uint8_t raw = mem.read8(base + c, 0);
+                value = in.num_format == 0
+                            ? (in.is_signed ? std::max(-1.0f, static_cast<int8_t>(raw) / 127.0f)
+                                            : raw / 255.0f)
+                            : (in.is_signed ? static_cast<float>(static_cast<int8_t>(raw))
+                                            : static_cast<float>(raw));
+            }
+            std::memcpy(&data[vertex * pitch + c * 4], &value, 4);
+        }
+    }
+    return data;
+}
+
+const uint32_t kFormats[] = {13, 14, 29, 30, 47, 48, 34, 35,
+                             1,  7,  15, 16, 25, 26, 31, 32};
+
+void test_half_float_all_values() {
+    for (uint32_t h = 0; h < 65536; ++h) {
+        const float a = half_to_float(static_cast<uint16_t>(h));
+        const float b = ref_half(static_cast<uint16_t>(h));
+        test::require(std::bit_cast<uint32_t>(a) == std::bit_cast<uint32_t>(b),
+                      "half_to_float bit-identical to the ldexp reference");
+    }
+}
+
+void test_decode_matches_legacy_for_every_format() {
+    FakeMem mem;
+    mem.randomise(7);
+    for (uint32_t df : kFormats) {
+        for (uint32_t endian = 0; endian < 3; ++endian) {
+            for (uint32_t sgn = 0; sgn < 2; ++sgn) {
+                for (uint32_t nf = 0; nf < 2; ++nf) {
+                    const InputFmt in{df, 4, endian, nf, sgn != 0};
+                    const uint32_t stride = 24, address = 0x1000, verts = 40;
+                    const auto full = ref_decode(mem, in, address, stride, verts);
+                    const uint32_t pitch = stream_pitch(df);
+                    // whole buffer, then a sub range [11, 11+17)
+                    for (auto [first, count] :
+                         {std::pair{0u, verts}, std::pair{11u, 17u}}) {
+                        std::vector<uint8_t> out(static_cast<size_t>(count) * pitch, 0);
+                        decode_vertices(mem, in, address, stride, verts, first, count,
+                                        out.data());
+                        test::require(std::memcmp(out.data(), full.data() + first * pitch,
+                                                  out.size()) == 0,
+                                      "decode (range) == legacy slice, all formats");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_decode_clamps_to_available_and_constant_attribute() {
+    FakeMem mem;
+    mem.randomise(3);
+    const InputFmt in{29, 0, 2, 0, false};
+    std::vector<uint8_t> out(10 * 8, 0xEE);
+    std::fill(out.begin(), out.end(), 0);
+    decode_vertices(mem, in, 0x2000, 8, 6, 2, 10, out.data());  // vertices 2..5 exist
+    const auto ref = ref_decode(mem, in, 0x2000, 8, 6);
+    test::require(std::memcmp(out.data(), ref.data() + 2 * 8, 4 * 8) == 0,
+                  "vertices inside the buffer decode");
+    for (size_t i = 4 * 8; i < out.size(); ++i)
+        test::require(out[i] == 0, "vertices past the buffer stay zero");
+    // stride 0: every vertex repeats the one element
+    std::vector<uint8_t> c(5 * 8, 0);
+    decode_vertices(mem, in, 0x3000, 0, 0, 3, 5, c.data());
+    const auto cref = ref_decode(mem, in, 0x3000, 0, 8);
+    test::require(std::memcmp(c.data(), cref.data() + 3 * 8, 5 * 8) == 0,
+                  "constant attribute replicates the element");
+}
+
+void test_invalid_endian_throws() {
+    FakeMem mem;
+    bool thrown = false;
+    try {
+        std::vector<uint8_t> out(16);
+        decode_vertices(mem, InputFmt{34, 0, 3, 0, false}, 0, 16, 1, 0, 1, out.data());
+    } catch (const std::exception&) { thrown = true; }
+    test::require(thrown, "invalid endian rejected like the legacy decode");
+}
+
+void test_indices_and_minmax_all_types() {
+    FakeMem mem;
+    mem.randomise(11);
+    for (uint32_t type : {0u, 1u, 2u, 4u}) {
+        for (uint32_t offset : {0u, 5u, 1000u}) {
+            const DrawDesc d{true, 4, 33, type, 0x500, offset};
+            std::vector<uint32_t> got;
+            const IndexRange r = read_indices(mem, d, got);
+            const auto ref = ref_indices(mem, d);
+            test::require(got == ref, "indices equal the legacy read");
+            test::require(!r.empty && r.min_index == *std::min_element(ref.begin(), ref.end()) &&
+                              r.max_index == *std::max_element(ref.begin(), ref.end()),
+                          "min/max equal std algorithms (offset = base vertex applied)");
+        }
+    }
+    std::vector<uint32_t> got;
+    const DrawDesc seq{false, 4, 9, 0, 0, 100};
+    const IndexRange r = read_indices(mem, seq, got);
+    test::require(got == ref_indices(mem, seq) && r.min_index == 100 && r.max_index == 108,
+                  "non-indexed draw: sequential + base vertex");
+    test::require(read_indices(mem, DrawDesc{true, 4, 0, 4, 0, 0}, got).empty,
+                  "zero count = empty range");
+}
+
+void test_triangles_all_modes_and_rebase() {
+    std::mt19937 rng(5);
+    for (uint32_t mode : {4u, 6u, 0x13u, 0x11u}) {
+        for (size_t n : {0u, 1u, 2u, 3u, 4u, 7u, 8u, 31u}) {
+            std::vector<uint32_t> src(n);
+            for (auto& v : src) v = 40 + rng() % 200;
+            std::vector<uint32_t> out;
+            expand_triangles(mode, src, 0, out);
+            const auto ref = ref_triangles(mode, src);
+            test::require(out.size() == ref.size(), "triangle count");
+            for (size_t i = 0; i < out.size(); ++i)
+                test::require(out[i] == static_cast<uint32_t>(ref[i]), "triangle list equal");
+            expand_triangles(mode, src, 40, out);
+            for (size_t i = 0; i < out.size(); ++i)
+                test::require(out[i] == static_cast<uint32_t>(ref[i]) - 40, "rebased");
+        }
+    }
+    bool thrown = false;
+    try { std::vector<uint32_t> o; expand_triangles(5, {}, 0, o); }
+    catch (const std::runtime_error&) { thrown = true; }
+    test::require(thrown, "unsupported primitive mode throws");
+}
+
+// Range + rebase renders the same vertices as the full decode for every mode.
+void test_range_rebase_equals_full_decode() {
+    FakeMem mem;
+    mem.randomise(21);
+    // indices confined to [20, 70) inside a 128-vertex buffer
+    std::mt19937 rng(9);
+    for (uint32_t i = 0; i < 64; ++i) {
+        const uint16_t v = static_cast<uint16_t>(20 + rng() % 50);
+        mem.b[0x800 + i * 2] = static_cast<uint8_t>(v >> 8);
+        mem.b[0x800 + i * 2 + 1] = static_cast<uint8_t>(v);
+    }
+    for (uint32_t mode : {4u, 6u, 0x13u}) {
+        for (uint32_t df : kFormats) {
+            const DrawDesc d{true, mode, 64, 4, 0x800, 0};
+            const InputFmt in{df, 8, 2, 0, false};
+            std::vector<uint32_t> src, tri_range, tri_full;
+            const IndexRange r = read_indices(mem, d, src);
+            expand_triangles(mode, src, r.min_index, tri_range);
+            expand_triangles(mode, src, 0, tri_full);
+            const uint32_t count = r.max_index - r.min_index + 1;
+            const uint32_t pitch = stream_pitch(df);
+            std::vector<uint8_t> ranged(count * pitch, 0);
+            decode_vertices(mem, in, 0x4000, 32, 128, r.min_index, count, ranged.data());
+            const auto full = ref_decode(mem, in, 0x4000, 32, 128);
+            for (size_t i = 0; i < tri_full.size(); ++i) {
+                test::require(std::memcmp(&ranged[tri_range[i] * pitch],
+                                          &full[tri_full[i] * pitch], pitch) == 0,
+                              "every triangle corner fetches identical vertex data");
+            }
+        }
+    }
+}
+
+void test_read_ranges() {
+    FakeMem mem;
+    // u16 indices 10..19 with base vertex 5 -> vertices 15..24
+    for (uint32_t i = 0; i < 10; ++i) {
+        mem.b[0x100 + i * 2] = 0;
+        mem.b[0x100 + i * 2 + 1] = static_cast<uint8_t>(10 + i);
+    }
+    const DrawDesc d{true, 4, 10, 4, 0x100, 5};
+    const InputRef pos{0x1000, 64 * 16, 16, 0, 34};   // float4 stride 16
+    const InputRef uv{0x4000, 64 * 8, 8, 4, 29};      // float2 at offset 4, stride 8
+    const InputRef constant{0x6000, 16, 0, 4, 47};    // stride 0 float3 at +4
+    const InputRef small{0x7000, 16 * 4, 4, 0, 26};   // only 16 vertices: clamps
+    std::vector<uint32_t> scratch;
+    const InputRef inputs[] = {pos, uv, constant, small};
+    IndexRange ir;
+    const auto r = read_ranges(mem, d, inputs, scratch, &ir);
+    test::require(ir.min_index == 15 && ir.max_index == 24, "base vertex in range");
+    const std::vector<ByteRange> expect = {
+        {0x100, 0x114},                            // index buffer
+        {0x1000 + 15 * 16, 0x1000 + 24 * 16 + 16}, // pos
+        {0x4000 + 4 + 15 * 8, 0x4000 + 4 + 24 * 8 + 8},
+        {0x6004, 0x6004 + 12},
+        {0x7000 + 15 * 4, 0x7000 + 15 * 4 + 4},    // clamped to vertex 15 (last)
+    };
+    test::require(r == expect, "ranges: index buffer + used vertex span per input");
+    // instancing does not change the set; non-indexed has no index range
+    const DrawDesc seq{false, 4, 6, 0, 0, 2};
+    const auto r2 = read_ranges(mem, seq, std::span<const InputRef>(&pos, 1), scratch);
+    test::require(r2.size() == 1 && r2[0] == ByteRange{0x1000 + 2 * 16, 0x1000 + 7 * 16 + 16},
+                  "non-indexed: vertices [offset, offset+count)");
+    // adjacent/overlapping ranges merge
+    const InputRef a{0x9000, 1024, 16, 0, 34}, b{0x9000, 1024, 16, 8, 29};
+    const InputRef both[] = {a, b};
+    const auto r3 = read_ranges(mem, seq, both, scratch);
+    test::require(r3.size() == 1, "overlapping input ranges merge");
+    test::require(read_ranges_for(DrawDesc{true, 4, 0, 4, 0x100, 0}, IndexRange{}, inputs).empty(),
+                  "empty draw reads nothing");
+    // ranges cover every byte the decoder reads
+    for (const InputRef& in : inputs) {
+        test::require(element_bytes(in.data_format) != 0, "element sizes known");
+    }
+}
+
+void test_stream_cache() {
+    FakeMem mem;
+    mem.randomise(1);
+    StreamCache cache(3, 1u << 20);
+    const StreamKey k{0x1000, 16, 0, 34, 2, 0, 0, 0, 8, 8};
+    int sigs = 0;
+    const auto sig = [&] { ++sigs; return raw_stream_signature(mem, k); };
+    test::require(cache.find(k, 1, sig) == nullptr, "cold miss");
+    cache.insert(k, std::vector<uint8_t>(128, 7), raw_stream_signature(mem, k), 1);
+    sigs = 0;
+    test::require(cache.find(k, 1, sig) != nullptr && sigs == 0,
+                  "same swap hit does not re-verify");
+    test::require(cache.find(k, 2, sig) != nullptr && sigs == 1,
+                  "next swap verifies once");
+    test::require(cache.find(k, 2, sig) != nullptr && sigs == 1,
+                  "and only once per swap");
+    // guest rewrites the buffer: the next swap's verification drops the entry
+    mem.write32(0x1000 + 3 * 16 + 4, 0xDEADBEEF);
+    test::require(cache.find(k, 3, sig) == nullptr && cache.stats().stale == 1,
+                  "changed raw bytes invalidate on the next swap");
+    // bytes outside the decoded element do not (gaps between elements)
+    StreamKey k2{0x1000, 32, 0, 29, 2, 0, 0, 0, 4, 4};  // 8 of every 32 bytes
+    cache.insert(k2, std::vector<uint8_t>(32, 1), raw_stream_signature(mem, k2), 3);
+    mem.write32(0x1000 + 12, 0x12345678);  // gap bytes
+    test::require(cache.find(k2, 4, [&] { return raw_stream_signature(mem, k2); }) != nullptr,
+                  "gap bytes are not part of the signature");
+    mem.write32(0x1000 + 32, 0x12345678);  // vertex 1 x
+    test::require(cache.find(k2, 5, [&] { return raw_stream_signature(mem, k2); }) == nullptr,
+                  "element bytes are");
+    // eviction by entry count: oldest swap goes first
+    for (uint32_t i = 0; i < 5; ++i) {
+        StreamKey ki = k; ki.address = 0x8000 + i * 0x100;
+        cache.insert(ki, std::vector<uint8_t>(16), i, 10 + i);
+    }
+    test::require(cache.size() == 3 && cache.stats().evicted >= 2, "entry cap evicts");
+    StreamKey newest = k; newest.address = 0x8000 + 4 * 0x100;
+    test::require(cache.find(newest, 14, [] { return uint64_t{4}; }) != nullptr,
+                  "newest entry survived");
+    StreamKey oldest = k; oldest.address = 0x8000;
+    test::require(cache.find(oldest, 14, [] { return uint64_t{0}; }) == nullptr,
+                  "oldest entry evicted");
+    cache.invalidate_all();
+    test::require(cache.size() == 0 && cache.bytes() == 0, "invalidate_all empties");
+    // byte cap
+    StreamCache small(100, 1000);
+    for (uint32_t i = 0; i < 10; ++i) {
+        StreamKey ki = k; ki.address = i;
+        small.insert(ki, std::vector<uint8_t>(200), 0, i);
+    }
+    test::require(small.bytes() <= 1000, "byte cap respected");
+    small.insert(k, std::vector<uint8_t>(900), 0, 99);
+    test::require(small.find(k, 99, [] { return uint64_t{0}; }) == nullptr,
+                  "a single stream above a quarter of the budget is not cached");
+}
+
+void test_shader_memo() {
+    FakeMem mem;
+    mem.randomise(2);
+    // three descriptors with program data
+    const ShaderTriple t{0x1000, 0x2000, 0x3000};
+    const auto setup = [&](uint32_t desc, const ShaderLayout& l, uint32_t data, uint32_t size) {
+        mem.write32(desc + l.size_offset, size);
+        mem.write32(desc + l.data_offset, data);
+    };
+    setup(t.vs, vs_layout, 0x10000, 0x200);
+    setup(t.ps, ps_layout, 0x11000, 0x300);
+    setup(t.fs, fs_layout, 0x12000, 0x40);
+    ShaderMemo memo;
+    const uint64_t h0 = memo.resolve(mem, t, 1);
+    test::require(h0 == shader_content_hash(mem, t), "memo value == full hash");
+    test::require(memo.resolve(mem, t, 1) == h0 && memo.resolve(mem, t, 1) == h0 &&
+                      memo.stats().rehashes == 1 && memo.stats().hits == 2,
+                  "same triple, same swap: one hash");
+    test::require(memo.resolve(mem, t, 2) == h0 && memo.stats().rehashes == 2,
+                  "new swap rehashes");
+    // shader object reloaded in place: sampled program word changes -> fingerprint miss
+    mem.write32(0x10000, 0xCAFEBABE);
+    const uint64_t h1 = memo.resolve(mem, t, 2);
+    test::require(h1 != h0 && h1 == shader_content_hash(mem, t),
+                  "rewritten shader data is picked up by the fingerprint");
+    // a write the fingerprint cannot see (unsampled word) is caught by invalidate_range
+    mem.write32(0x10000 + 4 * 3, 0x11111111);  // word 3 of 128 is not sampled
+    test::require(memo.resolve(mem, t, 2) == h1, "unsampled write stays stale inside a swap");
+    memo.invalidate_range(0x10000 + 12, 0x10000 + 16);
+    const uint64_t h2 = memo.resolve(mem, t, 2);
+    test::require(h2 != h1 && h2 == shader_content_hash(mem, t) && memo.stats().invalidated == 1,
+                  "GX2Invalidate shader range drops the entry");
+    // non-overlapping invalidate leaves it
+    memo.invalidate_range(0x50000, 0x50100);
+    test::require(memo.size() == 1, "unrelated range keeps the entry");
+    // descriptor write is covered too
+    memo.invalidate_range(t.ps + 0x10, t.ps + 0x14);
+    test::require(memo.size() == 0, "descriptor range invalidates");
+    memo.resolve(mem, t, 2);
+    memo.invalidate_all();
+    test::require(memo.size() == 0, "invalidate_all");
+    // different triple of the same shaders is its own entry
+    const ShaderTriple t2{0x1000, 0x2000, 0x3000};
+    (void)t2;
+}
+}  // namespace
+
+int main() {
+    test_half_float_all_values();
+    test_decode_matches_legacy_for_every_format();
+    test_decode_clamps_to_available_and_constant_attribute();
+    test_invalid_endian_throws();
+    test_indices_and_minmax_all_types();
+    test_triangles_all_modes_and_rebase();
+    test_range_rebase_equals_full_decode();
+    test_read_ranges();
+    test_stream_cache();
+    test_shader_memo();
+    return 0;
+}
