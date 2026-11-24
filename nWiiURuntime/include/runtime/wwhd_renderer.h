@@ -3491,7 +3491,11 @@ private:
         info.target_image = target_surface.image;
         movie_sampled_.clear();
         try {
-            const auto& translated = cached_shader(state);
+            const auto* translated_ptr = cached_shader_or_null(state);
+            if (translated_ptr == nullptr) {
+                return false;  // NWIIU_SHADER_ASYNC: translating; gpu_draw skips
+            }
+            const auto& translated = *translated_ptr;
             for (const uint32_t slot : translated.ps_sampler_slots) {
                 if (slot >= state.pixel_texture_addresses.size() ||
                     state.pixel_texture_addresses[slot] == 0) {
