@@ -6,6 +6,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_surface_cache.h"
+#include "runtime/gx2_surface_copy.h"
 #include "runtime/gx2_surface_readback.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
@@ -1316,6 +1317,11 @@ private:
                 surface_cache_.touch(*cached_source).roles |= kRoleSampled;
             }
         }
+        if (gpu_copy_on_) {
+            if (const auto found = surface_cache_.gpu_source(target_key_value)) {
+                flush_gpu_clear(*found);
+            }
+        }
         if (const auto target = gpu_targets_.find(target_key_value);
             target != gpu_targets_.end() &&
             (!surface_cache_on_ || cached_source == target_key_value)) {
@@ -2354,8 +2360,77 @@ private:
         case Gx2SurfaceOp::Kind::invalidate:
             readback_for_invalidate(op.mode, op.a, op.b);
             return false;
-        default: return false;
+        case Gx2SurfaceOp::Kind::copy: return gpu_copy_surface(op);
+        case Gx2SurfaceOp::Kind::clear: return gpu_clear_skips_fill(op.a);
         }
+        return false;
+    }
+
+    // GX2ClearColor / ClearBuffersEx on a GPU-resident surface: the clear is
+    // already a deferred GPU clear (clear()), so the guest RAM fill (5 % of
+    // the main thread) is skipped.
+    bool gpu_clear_skips_fill(uint32_t descriptor) {
+        if (!gpu_copy_on_ || descriptor == 0) {
+            return false;
+        }
+        const auto* state = surface_cache_.find(target_key(surface(descriptor)));
+        return clear_skips_ram_fill(gpu_copy_on_,
+                                    state != nullptr && state->gpu_valid);
+    }
+
+    // GX2CopySurface with a GPU-resident source: copy GPU texture to GPU
+    // texture, create / refresh the destination entry, skip the RAM copy.
+    bool gpu_copy_surface(const Gx2SurfaceOp& op) {
+        if (!gpu_copy_on_ || op.a == 0 || op.b == 0) {
+            return false;
+        }
+        const auto source = surface(op.a);
+        const auto destination = surface(op.b);
+        const auto source_key = target_key(source);
+        const auto destination_key = target_key(destination);
+        const auto gpu_source = surface_cache_.gpu_source(source_key);
+        CopyRequest request;
+        request.enabled = gpu_copy_on_;
+        request.source_gpu_valid = gpu_source.has_value();
+        request.source_format = source.format;
+        request.destination_format = destination.format;
+        request.source_width = source.width;
+        request.source_height = source.height;
+        request.destination_width = destination.width;
+        request.destination_height = destination.height;
+        request.source_aa = mem_.read32(op.a + 0x18, 0);
+        request.destination_aa = mem_.read32(op.b + 0x18, 0);
+        request.sub_resource_args = op.sub_resource_args;
+        if (route_copy(request) != CopyRoute::gpu_copy) {
+            return false;
+        }
+        const auto source_texture = gpu_targets_.find(*gpu_source);
+        if (source_texture == gpu_targets_.end()) {
+            return false;
+        }
+        flush_gpu_clear(*gpu_source);
+        auto destination_texture = gpu_targets_.find(destination_key);
+        if (destination_texture == gpu_targets_.end()) {
+            destination_texture =
+                gpu_targets_
+                    .emplace(destination_key,
+                             gpu_->create_target(destination.width,
+                                                 destination.height))
+                    .first;
+        }
+        // The copy overwrites everything a deferred clear would have cleared.
+        if (const auto software = targets_.find(destination_key);
+            software != targets_.end()) {
+            pending_clears_.erase(software->second.texture);
+        }
+        gpu_->copy(source_texture->second, destination_texture->second);
+        surface_cache_.on_gpu_write(destination_key, swap_count_,
+                                    kRoleSampled);
+        flightrec::rec_verbose(flightrec::EvTexture, destination.image,
+                               uint64_t{destination.width} << 32 |
+                                   destination.height,
+                               destination.format, 7);
+        return true;
     }
 
     // NWIIU_RT_READBACK=invalidate|always: write GPU-resident surfaces back
@@ -2723,6 +2798,9 @@ private:
             return;
         }
         const auto value = surface(descriptor);
+        if (gpu_copy_on_) {
+            flush_gpu_clear(target_key(value));
+        }
         if (const auto gpu_source = gpu_targets_.find(target_key(value));
             gpu_source != gpu_targets_.end()) {
             auto& destination = scan_targets_[scan_target];
@@ -2801,6 +2879,9 @@ private:
                                              SDL_BLENDMODE_NONE)) {
                     fail("SDL GPU scan view");
                 }
+            }
+            if (gpu_copy_on_) {
+                flush_gpu_clear(candidate_key);
             }
             const auto pixels = gpu_->download(candidate);
             destination.pixels = pixels;
@@ -3628,6 +3709,10 @@ private:
     // NWIIU_SURFACE_CACHE=1 (default off): surface state machine
     // (gx2_surface_cache.h) decides which GPU surface backs a sample.
     SurfaceCache surface_cache_;
+    // NWIIU_GPU_COPY=1: GX2CopySurface / clears of GPU-resident surfaces stay
+    // on the GPU (gx2_surface_copy.h). Needs the surface cache bookkeeping,
+    // which is always maintained.
+    bool gpu_copy_on_{gpu_copy_enabled(NWII_CACHED_GETENV("NWIIU_GPU_COPY"))};
     // NWIIU_RT_READBACK=never|invalidate|always (default never).
     ReadbackPolicy readback_policy_{
         parse_readback_policy(NWII_CACHED_GETENV("NWIIU_RT_READBACK"))};

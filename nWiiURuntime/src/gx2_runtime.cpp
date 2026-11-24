@@ -2802,6 +2802,14 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2CopySurface", [this](CPUContext& cpu, GuestMemory&) {
+            // GPU-resident source: the renderer copies on the GPU and the
+            // guest-memory copy (8-10 ms/swap in Color Splash) is skipped.
+            if (surface_op({Gx2SurfaceOp::Kind::copy, cpu.gpr[3], cpu.gpr[6],
+                            0,
+                            cpu.gpr[4] | cpu.gpr[5] | cpu.gpr[7] |
+                                cpu.gpr[8]})) {
+                return HleAction::return_to_lr;
+            }
             copy_surface(memory_, cpu);
             return HleAction::return_to_lr;
         });
@@ -3560,7 +3568,9 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], kColorBufferSize, cpu.pc,
                                    MemoryAccess::read);
             const auto color = float_arguments<4>(cpu);
-            clear_color_surface(memory_, cpu.gpr[3], color, cpu.pc);
+            if (!surface_op({Gx2SurfaceOp::Kind::clear, cpu.gpr[3], 0, 0, 0})) {
+                clear_color_surface(memory_, cpu.gpr[3], color, cpu.pc);
+            }
             state_.last_color_clear =
                 {true, {cpu.gpr[3], color[0], color[1], color[2], color[3]}};
             ++state_.color_clear_count;
@@ -3575,9 +3585,11 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[4], kDepthBufferSize, cpu.pc,
                                    MemoryAccess::read);
             const auto values = float_arguments<5>(cpu);
-            clear_color_surface(
-                memory_, cpu.gpr[3],
-                {values[0], values[1], values[2], values[3]}, cpu.pc);
+            if (!surface_op({Gx2SurfaceOp::Kind::clear, cpu.gpr[3], 0, 0, 0})) {
+                clear_color_surface(
+                    memory_, cpu.gpr[3],
+                    {values[0], values[1], values[2], values[3]}, cpu.pc);
+            }
             state_.last_color_clear =
                 {true,
                  {cpu.gpr[3], values[0], values[1], values[2], values[3]}};
