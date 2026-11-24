@@ -5,6 +5,7 @@
 #include "runtime/gx2_sampler.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/latte_shader.h"
+#include "runtime/msl_convert.h"
 #include "runtime/shader_cache.h"
 
 #include <SDL3/SDL.h>
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <mutex>
 #include <optional>
@@ -141,8 +143,12 @@ public:
     };
 
     WwhdGpu() {
-        device_ = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true,
-                                      "vulkan");
+        backend_ = msl::selected_backend();
+        device_ = backend_ == msl::Backend::metal
+                      ? SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, true,
+                                            "metal")
+                      : SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_SPIRV, true,
+                                            "vulkan");
         if (device_ == nullptr) {
             fail("SDL_CreateGPUDevice");
         }
@@ -744,16 +750,41 @@ private:
         // Miss: a live compile when this is the render thread (progress card /
         // stall counters); prewarm threads are excluded by t_replay_thread.
         progress::LiveScope live_compile;
+        const bool metal = backend_ == msl::Backend::metal;
+        std::string vertex_msl, fragment_msl;
+        if (metal) {
+            std::filesystem::path dir;
+            if (auto* cache = shcache::ShaderCache::instance();
+                cache != nullptr && !cache->read_only()) {
+                dir = cache->disk().dir();
+            }
+            vertex_msl = msl::convert_cached(
+                dir, translated.vertex_spirv, msl::Stage::vertex,
+                static_cast<uint32_t>(translated.vs_sampler_slots.size()));
+            fragment_msl = msl::convert_cached(
+                dir, translated.fragment_spirv, msl::Stage::fragment,
+                static_cast<uint32_t>(translated.ps_sampler_slots.size()));
+        }
         const SDL_GPUShaderCreateInfo vertex_info{
-            translated.vertex_spirv.size() * sizeof(uint32_t),
-            reinterpret_cast<const uint8_t*>(translated.vertex_spirv.data()),
-            "main", SDL_GPU_SHADERFORMAT_SPIRV, SDL_GPU_SHADERSTAGE_VERTEX,
+            metal ? vertex_msl.size()
+                  : translated.vertex_spirv.size() * sizeof(uint32_t),
+            metal ? reinterpret_cast<const uint8_t*>(vertex_msl.data())
+                  : reinterpret_cast<const uint8_t*>(
+                        translated.vertex_spirv.data()),
+            metal ? msl::kEntryPoint : "main",
+            metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
+            SDL_GPU_SHADERSTAGE_VERTEX,
             static_cast<uint32_t>(translated.vs_sampler_slots.size()), 0, 0, 1,
             0};
         const SDL_GPUShaderCreateInfo fragment_info{
-            translated.fragment_spirv.size() * sizeof(uint32_t),
-            reinterpret_cast<const uint8_t*>(translated.fragment_spirv.data()),
-            "main", SDL_GPU_SHADERFORMAT_SPIRV, SDL_GPU_SHADERSTAGE_FRAGMENT,
+            metal ? fragment_msl.size()
+                  : translated.fragment_spirv.size() * sizeof(uint32_t),
+            metal ? reinterpret_cast<const uint8_t*>(fragment_msl.data())
+                  : reinterpret_cast<const uint8_t*>(
+                        translated.fragment_spirv.data()),
+            metal ? msl::kEntryPoint : "main",
+            metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
+            SDL_GPU_SHADERSTAGE_FRAGMENT,
             static_cast<uint32_t>(translated.ps_sampler_slots.size()),
             0, 0, 1, 0};
         auto* vertex = SDL_CreateGPUShader(device_, &vertex_info);
@@ -931,6 +962,7 @@ private:
         return result;
     }
 
+    msl::Backend backend_{msl::Backend::vulkan};
     SDL_GPUDevice* device_{};
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently

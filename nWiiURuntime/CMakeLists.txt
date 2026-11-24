@@ -1,5 +1,14 @@
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SHADERC REQUIRED IMPORTED_TARGET shaderc)
+# SPIRV-Cross (Apache-2.0): SPIR-V -> MSL for the Metal GPU backend.
+find_path(SPIRV_CROSS_INCLUDE_DIR spirv_cross_c.h
+          PATH_SUFFIXES spirv_cross REQUIRED)
+set(SPIRV_CROSS_LIBS "")
+foreach(lib spirv-cross-c spirv-cross-msl spirv-cross-glsl spirv-cross-hlsl spirv-cross-cpp
+            spirv-cross-reflect spirv-cross-core)
+    find_library(SPVX_${lib} ${lib} REQUIRED)
+    list(APPEND SPIRV_CROSS_LIBS ${SPVX_${lib}})
+endforeach()
 
 add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/ppc_semantics.cpp src/executor.cpp
@@ -14,7 +23,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/patch_guard.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/lz.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
-                                  src/shader_scan.cpp)
+                                  src/shader_scan.cpp src/msl_convert.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Shader cache translator stamp: a hash of the translator sources, so a changed
 # translator invalidates every cached translation (re-configure is triggered
@@ -29,7 +38,9 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set_source_files_properties(src/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NWIIU_LATTE_CPP_SHA}-${NWIIU_LATTE_H_SHA}\"")
 target_include_directories(nwiiu_runtime PUBLIC include)
-target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC)
+target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR})
+target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC
+                                           ${SPIRV_CROSS_LIBS})
 if(APPLE)
     target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
 endif()
@@ -207,6 +218,11 @@ add_executable(nw4f_bfsha_test tests/nw4f_bfsha_test.cpp)
 target_link_libraries(nw4f_bfsha_test PRIVATE nwiiu_runtime)
 target_include_directories(nw4f_bfsha_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME nw4f_bfsha_test COMMAND nw4f_bfsha_test)
+
+add_executable(msl_convert_test tests/msl_convert_test.cpp)
+target_link_libraries(msl_convert_test PRIVATE nwiiu_runtime)
+target_include_directories(msl_convert_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME msl_convert_test COMMAND msl_convert_test)
 
 add_executable(shader_stage_test tests/shader_stage_test.cpp)
 target_link_libraries(shader_stage_test PRIVATE nwiiu_runtime)
