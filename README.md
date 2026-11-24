@@ -1,191 +1,140 @@
-<p align="center">
-  <img src="media/logo_wide.jpeg" alt="nWiiURecomp" width="700"/>
-</p>
+# Paper Mario: Color Splash Recomp
 
-<p align="center">
-  Static recompilation and runtime toolkit for Nintendo Wii U executables.
-</p>
+This repository contains an experimental native recompilation of **Paper
+Mario: Color Splash** for macOS, built on the nWiiURecomp Wii U analysis,
+recompilation, and runtime toolchain. The project translates Wii U PowerPC
+code into C++ and supplies the Cafe OS, GX2 graphics, input, filesystem, and
+other runtime services the game expects.
 
-<p align="center">
-(The first recompiler that really works)
-</p>
+The game is **not yet a complete or reliably playable native port**. The
+current build has reached and rendered the title screen. After input, the
+transition/movie rendering path still has a GX2 uniform-block issue. This
+project is under active reverse engineering; a successful build does not mean
+the game is fully working.
 
-<p align="center">
-  <a href="https://discord.gg/wp7zdxyqT">
-    <img src="https://img.shields.io/badge/Discord-nWiiURecomp-5865F2?style=for-the-badge&logo=discord&logoColor=white" alt="nWiiURecomp Discord"/>
-  </a>
-  <br><br>
-  <a href="https://youtube.com/@blacklineinteractive">
-    <img src="https://img.shields.io/badge/YouTube-Blackline_Interactive-FF0000?style=flat-square&logo=youtube&logoColor=white" alt="Blackline Interactive YouTube"/>
-  </a>
-</p>
+## Current status
 
----
+As of 24 November 2026:
 
-## What is this?
+- The native Color Splash runner builds and starts on the development Mac.
+- The title screen has rendered coherently in a recorded run.
+- The VideoToolbox H.264 path decoded 607 frames during a game run, but visible
+  movie playback has not been verified.
+- Around draw 53,501, the renderer falls back because pixel uniform block 0
+  is unbound. The leading investigation is whether uniform-resource state in
+  raw PM4 display lists is missing from the native GX2 state; that cause has
+  not yet been confirmed.
+- A diagnostic run reached its configured instruction limit without the
+  earlier guest-memory fault. Gameplay beyond the title/transition remains
+  unverified.
 
-nWiiURecomp translates Nintendo Wii U (`.rpx`, `.rpl`) executables into native C++ code backed by a Cafe OS runtime. The output is a standalone executable that runs natively without instruction-level emulation. Hardware interactions are handled by a High-Level Emulation (HLE) runtime layer.
+See [`TODO.md`](TODO.md) for the active backlog and
+[`RENDERING-HANDOFF.md`](RENDERING-HANDOFF.md) for the evidence and next steps
+for the rendering issue. The macOS collaborator setup is in
+[`MACOS_BUILD.txt`](MACOS_BUILD.txt).
 
-> **Note on Our Approach:** Unlike some recompilation projects that rely heavily on shader generation or existing emulator pipelines, nWiiURecomp translates the original PowerPC machine code statically and builds upon a customized, checked Cafe OS runtime to provide the native execution environment.
+## How the toolchain works
 
-> **Latest Update:** The current milestone authenticates the Wind Waker HD EU v0 executable, maps its sections and relocations, initializes Cafe ABI state, and runs deterministically through cooperative startup. The static recompiler is achieving near-native speeds natively alongside a standalone headless runner or Cemu-derived windowed host.
-> 
-> **Note on Universality:** The target is no longer compiled in. Every per-game fact — which build to authenticate, which routines to serve natively, what the generated project is called — lives in a `.toml` profile under [`configs/`](configs/), passed with `--config`. WWHD remains the one *validated* title; adding another game is a new profile, not a patch to the tree.
-
----
-
-## Project Structure
-
+```text
+Wii U RPX/RPL
+    │
+    ▼
+nWiiUAnalyzer ── parses files, relocations, functions, and control flow
+    │
+    ▼
+nWiiURecomp ──── emits C++ PowerPC instruction implementations and project files
+    │
+    ▼
+nWiiURuntime ─── provides guest memory, Cafe OS services, GX2/Latte graphics,
+    │             input, filesystem support, and the Espresso interpreter
+    ▼
+Color Splash native executable (SDL3 + Vulkan; MoltenVK on macOS)
 ```
-nWiiURecomp/
-├── configs/         — Per-game profiles (.toml): the only place a title is named
-├── nWiiUAnalyzer/   — RPX/RPL parser and function boundary analyzer
-│   └── Ghidra/      — ExportWiiUProfile.java: generates a profile + symbol CSV
-├── nWiiURecomp/     — Offline static recompiler (PPC → C++)
-├── nWiiURuntime/    — Checked Cafe runtime foundation
-└── nWiiUStudio/     — GUI debugging and inspection tool (Raylib + ImGui)
+
+The interpreter is also used as a fallback and debugging reference. The
+recompiler and runtime are general-purpose components; game-specific settings
+are kept in profiles under [`configs/`](configs/). The checked-in
+[`configs/color-splash.toml`](configs/color-splash.toml) identifies the Color
+Splash target. The same upstream toolchain has a separate Wind Waker HD
+development path; that does not mean Color Splash has the same compatibility
+or validation status.
+
+## Repository layout
+
+| Directory or file | Purpose |
+| --- | --- |
+| `nWiiUAnalyzer/` | Parses RPX/RPL files and recovers executable structure. |
+| `nWiiURecomp/` | PowerPC-to-C++ lifter, generated-project writer, analyzer tools, and shader asset tools. |
+| `nWiiURuntime/` | Guest memory, interpreter, Cafe OS HLE, GX2/Latte renderer, input, and platform services. |
+| `configs/` | Per-game profiles; includes the Color Splash profile. |
+| `tools/` | Build and Cemu-port helper scripts. |
+| `MACOS_BUILD.txt` | macOS setup and Color Splash build guide for collaborators. |
+| `TODO.md` | Known issues and planned work. |
+| `RENDERING-HANDOFF.md` | Current uniform-block investigation notes. |
+
+`nWiiUStudio/` contains an imported GUI prototype. It is off by default and is
+not currently a supported build target.
+
+## Build on macOS
+
+You need Xcode Command Line Tools, Homebrew, CMake, a C++20 compiler, OpenSSL,
+zlib, shaderc, SDL3, and Vulkan/MoltenVK for the graphical runner. The
+collaborator guide has setup and troubleshooting details.
+
+Install the Homebrew dependencies:
+
+```sh
+brew install cmake pkgconf openssl@3 zlib shaderc sdl3 molten-vk
 ```
 
----
+Configure and build the analyzer, runtime, recompiler, and test executables:
 
-## What Works
+```sh
+export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cmake -S . -B build \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+cmake --build build -j4
+```
 
-### Analyzer (`nWiiUAnalyzer`)
+These commands build the toolchain; they do not include a game executable.
+Game files and title keys are not included in this repository. To generate and
+build the experimental Color Splash runner, use your own legally obtained
+dump and follow the complete steps in [`MACOS_BUILD.txt`](MACOS_BUILD.txt).
+Keep game files, keys, generated shards, and build output outside version
+control.
 
-- Validates executable fingerprint.
-- Writes a deterministic JSON manifest containing control-flow records and basic blocks.
-- Currently authenticates WWHD EU v0, but the architecture is designed to scale universally.
+The general CTest suite can be run with:
 
-### Recompiler (`nWiiURecomp`)
-
-- Translates PowerPC instructions to C++ source text per instruction.
-- Generates a standalone C++ project (`program.cmake`) wrapping up the generated `shard` files.
-- Generates a module ready for compilation via the native host toolchain.
-
-### Runtime (`nWiiURuntime`)
-
-- **Interpreter fallback**: Contains an Espresso interpreter for sections not statically compiled or for testing purposes.
-- **Hardware & Memory**: Maps guest sections, loader-backed data imports, mounts Cafe content/save storage.
-- **HLE (High-Level Emulation)**: Recompilation stops and seamlessly calls host implementations for Cafe OS APIs.
-- **Windowed Port**: Dispatches guest PPC blocks natively through `libwwhd-module.so`, achieving significantly lower latency per access compared to traditional callbacks. 
-
-### Studio (`nWiiUStudio`)
-
-- GUI debugging and inspection tool via Raylib and ImGui.
-- Assists in inspecting memory, assembly, and recompilation metadata.
-
----
-
-> **A Note on Development:** To ensure maximum code quality and preserve the integrity of the architecture, AI is used **exclusively** for generating commit message titles and translating code comments to English—nothing more. All core reverse-engineering, recompilation logic, and architectural design are entirely human-driven.
-
----
-
-## Building
-
-**Requirements:** CMake 3.20+, a C++20 compiler, OpenSSL 3.0, ZLIB, shaderc, and SDL3. Wayland protocols and zip are highly recommended for Linux/host environments.
-
-```bash
-# Build host libs, CLIs and unit tests.
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j8
+```sh
 ctest --test-dir build --output-on-failure
 ```
 
-`nWiiUStudio` is off by default (`-DNWIIU_BUILD_STUDIO=ON` to include it): it
-clones six projects at configure time, so building it needs the network.
+## Scope and limitations
 
----
+- This is an experimental recompilation project, not a drop-in Wii U emulator.
+- Native game compatibility is incomplete. Graphics, movie playback, audio,
+  controller configuration, and later gameplay still need validation.
+- macOS H.264 decoding uses VideoToolbox; the current implementation does not
+  provide an equivalent decoder on other operating systems.
+- A Cemu installation is not needed to build or launch the native Color Splash
+  runner. Cemu is a separate host path used by the upstream WWHD port.
+- Do not commit or distribute game dumps, title keys, copyrighted assets, or
+  generated game code. Users must provide their own game files.
 
-## Usage
+## Related work
 
-```bash
-# 1. Analyze an RPX into a deterministic manifest
-./build/nWiiUAnalyzer/nwiiu-analyze --config configs/wwhd-eu-v0.toml \
-  /path/to/code/cking.rpx build/wwhd-eu-v0.json
+This project builds on [nWiiURecomp](https://github.com/BlackLineInteractive/nWiiURecomp).
+The runtime and graphics investigation also refer to
+[Cemu](https://github.com/cemu-project/Cemu),
+[Decaf-emu](https://github.com/decaf-emu/decaf-emu),
+[WiiUBrew](https://wiiubrew.org/wiki/Hardware/GX2), and
+[CafeGLSL](https://github.com/Exzap/CafeGLSL).
 
-# 2. Headless interpreter-only runner (for validation)
-./build/nWiiURecomp/nwiiu-run /path/to/code/cking.rpx \
-  --config configs/wwhd-eu-v0.toml \
-  --max-instructions 50000000 --save-root /tmp/wwhd-recomp-save --trace
+## License and attribution
 
-# 3. Emit the standalone C++ project
-./build/nWiiURecomp/nwiiu-recompile --config configs/wwhd-eu-v0.toml \
-  /path/to/code/cking.rpx export/wwhd
-
-# 4. Full windowed port (uses Cemu)
-tools/build-wwhd-port.sh /absolute/path/to/WWHD
-```
-
-Omitting `--config` falls back to the built-in WWHD profile, so every command
-above behaves as it did before profiles existed.
-
----
-
-## Adding a game
-
-Nothing in the tree names a title. A new game is a new profile.
-
-```bash
-# 1. Start from the permissive profile — it authenticates nothing, so any RPX
-#    that parses is accepted and the entry point comes from the image.
-cp configs/generic.toml configs/my-game.toml
-
-# 2. Learn what you have. The analyzer prints the digest and entry point;
-#    paste them into [target] to pin the build.
-./build/nWiiUAnalyzer/nwiiu-analyze --config configs/my-game.toml \
-  /path/to/code/game.rpx build/my-game.json
-```
-
-For a profile with real function names, run
-[`nWiiUAnalyzer/Ghidra/ExportWiiUProfile.java`](nWiiUAnalyzer/Ghidra/ExportWiiUProfile.java)
-on the RPX in Ghidra (loaded with GhidraRPXLoader). It writes a ready-to-use
-`.toml` — target gates filled from the loaded program — plus a
-`Name,Start,End,Size` symbol CSV, and comments out any native-hook candidate the
-runtime does not yet implement.
-
-### What a profile controls
-
-| key | effect |
-| --- | --- |
-| `project_name` | human-readable title; also the default target prefix |
-| `target_prefix` | names the generated CMake targets (`<prefix>-native`, `<prefix>-module`) |
-| `[target] sha256` | authenticates the exact build. Omit and any RPX is accepted |
-| `[target] entry_point` | pins the entry point. Omit and the image's own is used |
-| `[target] title_id` | reported by the static module to the host |
-| `[hle_hooks]` | guest address → native routine. `nwiiu-run --list-hooks` lists the accepted names |
-
-An unknown hook name fails at startup rather than silently never firing.
-
-Output lands in `build-wwhd-port/package` as `wwhd-recompiled`, `libwwhd-module.so`, and a `game` symlink to the dump.
-
-Useful environment variables:
-
-```bash
-NWIIU_HOST_JIT=1         # Re-enable Cemu's recompiler (off by default)
-NWIIU_STATIC_DISABLE=1   # Disable the static module entirely
-NWIIU_DIFF=1             # Differential-test every block against the interpreter
-NWIIU_AUTOSHOT=<dir>     # Dump presented frames from the renderer
-```
-
----
-
-- [PS2Recomp](https://github.com/ran-j/PS2Recomp) — Project structure and early inspiration from friend Ran-J.
-- [N64Recomp](https://github.com/N64Recomp/N64Recomp) — Inspiration for the static recompilation approach.
-- [NWiiRecomp](https://github.com/BlackLineInteractive/NWiiRecomp) — Our sister project for GameCube and Wii recompilation.
-
-- [Dolphin Emulator](https://github.com/dolphin-emu/dolphin) — Hardware documentation and general inspiration.
-- [Cemu Emulator](https://github.com/cemu-project/Cemu) — Host runtime environment for the windowed port execution.
-- [Decaf-emu](https://github.com/decaf-emu/decaf-emu.git) — Great resource for RPX/RPL loaders and Cafe OS kernel/syscalls.
-- [WiiUBrew](https://wiiubrew.org/wiki/Hardware/GX2) — Excellent Wii U GX2 and Cafe OS documentation.
-- [CafeGLSL](https://github.com/Exzap/CafeGLSL.git) — Open-source shader compiler alternative, crucial for understanding GX2 shaders.
-- [rpl2elf](https://github.com/Relys/rpl2elf.git) — Useful for RPX/RPL to ELF conversion and parsing.
-- [GhidraRPXLoader](https://github.com/decaf-emu/GhidraRPXLoader.git) — RPX loader logic.
-
----
-
-## License
-
-This project is licensed under the **GNU General Public License v3.0**. See [LICENSE](LICENSE) for details.  
-© 2026 Volodymyr Vovchok (BlackLine Interactive).
-
-> **Disclaimer:** This project contains no copyrighted Nintendo code, SDKs, or game data. You must provide your own legally obtained game executables.
+The repository's current `LICENSE` file is an invalid placeholder rather than
+a usable license text. Confirm and replace it with the intended license before
+redistributing this project. This repository does not include Nintendo game
+data or SDK files.
