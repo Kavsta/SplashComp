@@ -99,6 +99,10 @@ target_link_libraries(latte_surface_test PRIVATE nwiiu_runtime)
 target_include_directories(latte_surface_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME latte_surface_test COMMAND latte_surface_test)
 
+add_executable(gx2_bcn_test tests/gx2_bcn_test.cpp)
+target_include_directories(gx2_bcn_test PRIVATE include)
+add_test(NAME gx2_bcn_test COMMAND gx2_bcn_test)
+
 add_executable(latte_shader_test tests/latte_shader_test.cpp)
 target_link_libraries(latte_shader_test PRIVATE nwiiu_runtime)
 target_include_directories(latte_shader_test PRIVATE ../nWiiUAnalyzer/tests)

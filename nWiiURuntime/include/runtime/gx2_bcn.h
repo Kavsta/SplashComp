@@ -1,0 +1,54 @@
+#pragma once
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+
+namespace nwii::runtime {
+
+// pmvisual: one BC4-style alpha/single-channel block (8 bytes: two
+// endpoints + 16 x 3-bit indices), decoded to 16 per-pixel bytes (row-major
+// inside the 4x4 block). Unsigned = BC4_UNORM / one BC5 channel. Signed =
+// BC4_SNORM / BC5_SNORM (GX2 number format 0x200): endpoints are int8, the
+// 8-step / 6-step interpolation is done on signed values, the 6-step mode's
+// extra entries are -127 and 127, and the output bytes hold int8 values
+// (-128 clamps to -127), ready for an R8G8B8A8_SNORM upload.
+inline std::array<uint8_t, 16> decode_bcn_channel(const uint8_t* block,
+                                                  bool is_signed) {
+    std::array<int32_t, 8> v{};
+    if (is_signed) {
+        const int32_t e0 = std::max<int32_t>(static_cast<int8_t>(block[0]), -127);
+        const int32_t e1 = std::max<int32_t>(static_cast<int8_t>(block[1]), -127);
+        v[0] = e0;
+        v[1] = e1;
+        if (e0 > e1) {
+            for (int32_t i = 1; i <= 6; ++i) v[i + 1] = ((7 - i) * e0 + i * e1) / 7;
+        } else {
+            for (int32_t i = 1; i <= 4; ++i) v[i + 1] = ((5 - i) * e0 + i * e1) / 5;
+            v[6] = -127;
+            v[7] = 127;
+        }
+    } else {
+        const int32_t e0 = block[0], e1 = block[1];
+        v[0] = e0;
+        v[1] = e1;
+        if (e0 > e1) {
+            for (int32_t i = 1; i <= 6; ++i) v[i + 1] = ((7 - i) * e0 + i * e1) / 7;
+        } else {
+            for (int32_t i = 1; i <= 4; ++i) v[i + 1] = ((5 - i) * e0 + i * e1) / 5;
+            v[6] = 0;
+            v[7] = 255;
+        }
+    }
+    uint64_t indices = 0;
+    for (uint32_t i = 0; i < 6; ++i) {
+        indices |= static_cast<uint64_t>(block[2 + i]) << (8u * i);
+    }
+    std::array<uint8_t, 16> out{};
+    for (uint32_t p = 0; p < 16; ++p) {
+        out[p] = static_cast<uint8_t>(v[(indices >> (3u * p)) & 7u]);
+    }
+    return out;
+}
+
+}  // namespace nwii::runtime

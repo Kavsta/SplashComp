@@ -5,6 +5,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
+#include "runtime/gx2_bcn.h"
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_sampler.h"
@@ -514,6 +515,13 @@ private:
         }
     }
 
+    // pmvisual NWIIU_TEX_SNORM=1: BC5 with the GX2 snorm number format (0x200).
+    static bool snorm_bc5(const Surface& surface) {
+        static const bool on = NWII_CACHED_GETENV("NWIIU_TEX_SNORM") != nullptr;
+        return on && (surface.format & 0x3Fu) == 0x35 &&
+               (surface.format & 0x200u) != 0;
+    }
+
     void decode_bc5(const Surface& surface, std::vector<uint8_t>& pixels) const {
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
@@ -552,6 +560,28 @@ private:
                     }
                     return std::pair{values, indices};
                 };
+                if (snorm_bc5(surface)) {
+                    // pmvisual NWIIU_TEX_SNORM: BC5_SNORM normal map -> int8
+                    // bytes for an R8G8B8A8_SNORM upload.
+                    const auto r = decode_bcn_channel(block.data(), true);
+                    const auto g = decode_bcn_channel(block.data() + 8, true);
+                    for (uint32_t y = 0; y < 4; ++y) {
+                        for (uint32_t x = 0; x < 4; ++x) {
+                            const uint32_t px = bx * 4 + x;
+                            const uint32_t py = by * 4 + y;
+                            if (px >= surface.width || py >= surface.height) {
+                                continue;
+                            }
+                            const size_t d =
+                                (static_cast<size_t>(py) * surface.width + px) * 4;
+                            pixels[d + 0] = r[y * 4 + x];
+                            pixels[d + 1] = g[y * 4 + x];
+                            pixels[d + 2] = 0;
+                            pixels[d + 3] = 127;
+                        }
+                    }
+                    continue;
+                }
                 const auto [red, red_indices] = channel(0);
                 const auto [green, green_indices] = channel(8);
                 for (uint32_t y = 0; y < 4; ++y) {
@@ -792,7 +822,8 @@ private:
     }
 
     static void apply_component_map(uint32_t component_map,
-                                    std::vector<uint8_t>& pixels) {
+                                    std::vector<uint8_t>& pixels,
+                                    uint8_t one = 255) {
         const std::array<uint32_t, 4> selectors{
             (component_map >> 24) & 0xFFu,
             (component_map >> 16) & 0xFFu,
@@ -802,7 +833,7 @@ private:
         for (size_t pixel = 0; pixel < pixels.size(); pixel += 4) {
             const std::array<uint8_t, 6> source{
                 pixels[pixel + 0], pixels[pixel + 1], pixels[pixel + 2],
-                pixels[pixel + 3], 0, 255};
+                pixels[pixel + 3], 0, one};
             for (uint32_t component = 0; component < 4; ++component) {
                 pixels[pixel + component] =
                     selectors[component] < source.size()
@@ -1361,7 +1392,8 @@ private:
                 "unsupported sampled GX2 texture format " +
                 std::to_string(value.format));
         }
-        apply_component_map(value.component_map, pixels);
+        apply_component_map(value.component_map, pixels,
+                            snorm_bc5(value) ? 127 : 255);
         return pixels;
     }
 
@@ -1581,6 +1613,9 @@ private:
             if (hw == 0x1A || hw == 0x31 || hw == 0x32 || hw == 0x33) {
                 tex_format = HostFormat::rgba8_srgb;
             }
+        }
+        if (snorm_bc5(value)) {
+            tex_format = HostFormat::rgba8_snorm;
         }
         return gpu_textures_
             .emplace(key, gpu_->create_texture(

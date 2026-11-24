@@ -33,6 +33,7 @@ enum class HostFormat : uint8_t {
     r11g11b10f,
     rgb10a2,
     bc1, bc1_srgb, bc2, bc2_srgb, bc3, bc3_srgb, bc4, bc5,
+    rgba8_snorm,  // pmvisual: BC5_SNORM normal maps decoded to int8 RGBA
 };
 
 struct Gx2FormatInfo {

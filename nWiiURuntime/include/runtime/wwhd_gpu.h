@@ -48,6 +48,7 @@ public:
     static SDL_GPUTextureFormat sdl_format(HostFormat f) {
         switch (f) {
         case HostFormat::rgba8_srgb: return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+        case HostFormat::rgba8_snorm: return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_SNORM;
         case HostFormat::r8: return SDL_GPU_TEXTUREFORMAT_R8_UNORM;
         case HostFormat::rg8: return SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
         case HostFormat::r16: return SDL_GPU_TEXTUREFORMAT_R16_UNORM;
@@ -85,7 +86,8 @@ public:
         return levels;
     }
     static bool is_rgba8_family(HostFormat f) {
-        return f == HostFormat::rgba8 || f == HostFormat::rgba8_srgb;
+        return f == HostFormat::rgba8 || f == HostFormat::rgba8_srgb ||
+               f == HostFormat::rgba8_snorm;
     }
 
     // Sampler for a decoded GX2 sampler (cached per distinct state).
@@ -324,7 +326,10 @@ public:
         info.height = height;
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
-        if (levels > 1 && is_rgba8_family(format)) {
+        if (levels > 1 && is_rgba8_family(format) &&
+            SDL_GPUTextureSupportsFormat(device_, info.format, info.type,
+                                         SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                                             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)) {
             // pmvisual NWIIU_TEX_MIPS: level 0 is uploaded, the rest is
             // generated on the GPU (needs the colour-target usage).
             levels = std::min<uint32_t>(levels, mip_levels_for(width, height));
