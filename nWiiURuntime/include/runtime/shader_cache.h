@@ -1,0 +1,215 @@
+#pragma once
+
+// Persistent shader cache + pipeline journal + prewarm (nativeps5 design:
+// shader cache standard, pipeline journal, startup prewarm, offline prepare).
+//
+//  * Translation cache: translate_latte (Latte -> GLSL -> shaderc SPIR-V, the
+//    expensive CPU step) is keyed by a 128-bit content hash of everything the
+//    translator reads plus a translator stamp, and stored one file per key
+//    (`<dir>/tr/<key>.nwtr`). Entries carry a format version, the key and a
+//    payload checksum; any mismatch or damage counts as a miss and the entry
+//    is replaced (corrupted-entry recovery).
+//  * Source blobs (`<dir>/src/<key>.nwsrc`): the translator input, so the
+//    journal can be replayed with no game running (offline prepare).
+//  * Pipeline journal (`<dir>/pipelines.nwj`): append-only records of every
+//    pipeline built during play (shader key, renderer pipeline hash, blend
+//    word, vertex stream layout). A damaged or truncated tail is dropped.
+//  * Prewarm: replays the journal on worker threads (translation load or
+//    translate, then a caller supplied build callback creates the GPU
+//    pipeline) feeding progress::counters() for the card.
+//
+// Local only: caches hold translated shaders derived from game code and must
+// never be committed or shipped.
+//
+//   NWIIU_SHADER_CACHE=1          enable translation cache + journal recording
+//                                 (default off; implied by NWIIU_SHADER_CACHE_DIR)
+//   NWIIU_SHADER_CACHE_DIR=<dir>  cache directory (default
+//                                 $HOME/.cache/nwiiu/shaders/<profile>)
+//   NWIIU_SHADER_PROFILE=<name>   per-title profile subdirectory (default "default")
+//   NWIIU_SHADER_PREWARM=0|1      replay the journal at start (default 1; a no-op
+//                                 when no journal exists; with the cache
+//                                 otherwise off it replays read-only)
+//   NWIIU_SHADER_PREWARM_HOLD=0|1 hold game start behind the card until the
+//                                 replay is done (default 1), max
+//                                 NWIIU_SHADER_PREWARM_MAX_S (default 180)
+//   NWIIU_SHADER_PREWARM_THREADS=n worker threads (default min(4, cores-2))
+
+#include "runtime/latte_shader.h"
+
+#include <array>
+#include <atomic>
+#include <memory>
+#include <thread>
+#include <cstdint>
+#include <filesystem>
+#include <functional>
+#include <mutex>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace nwii::runtime::shcache {
+
+inline constexpr uint32_t kFormatVersion = 1;
+
+struct ShaderKey {
+    uint64_t lo{};
+    uint64_t hi{};
+    bool operator==(const ShaderKey&) const = default;
+    bool operator<(const ShaderKey& o) const {
+        return hi != o.hi ? hi < o.hi : lo < o.lo;
+    }
+    std::string hex() const;
+};
+
+// 64-bit FNV-1a over bytes (also the payload checksum).
+uint64_t fnv64(const void* data, size_t size,
+               uint64_t seed = 14695981039346656037ull);
+
+// Owned copy of the translator input.
+struct ShaderSource {
+    std::vector<uint32_t> vs_regs, ps_regs;
+    std::vector<uint8_t> vs_program, ps_program, fetch_program;
+    static ShaderSource from(const LatteShaderInput& input);
+    LatteShaderInput input() const;
+};
+
+// Content key: all translator inputs, the cache format, `stamp` (translator
+// version, from the build) and the debug env flags that change the output.
+ShaderKey content_key(const LatteShaderInput& input, std::string_view stamp);
+
+// --- serialisation (exposed for tests) ---
+std::vector<uint8_t> serialize_translation(const LatteTranslation& t);
+bool deserialize_translation(std::span<const uint8_t> bytes, LatteTranslation& t);
+std::vector<uint8_t> serialize_source(const ShaderSource& s);
+bool deserialize_source(std::span<const uint8_t> bytes, ShaderSource& s);
+
+struct StreamDesc {
+    uint32_t location{};
+    uint32_t format{};  // SDL_GPUVertexElementFormat value
+    uint32_t pitch{};
+    bool operator==(const StreamDesc&) const = default;
+};
+
+struct PipelineRecord {
+    ShaderKey key;               // translation cache key
+    uint64_t pipeline_hash{};    // renderer's content hash (pipeline map key)
+    uint32_t blend_word{};
+    std::vector<StreamDesc> streams;
+    bool operator==(const PipelineRecord&) const = default;
+};
+
+struct CacheStats {
+    uint64_t hits = 0, misses = 0, corrupt = 0, stores = 0;
+};
+
+class ShaderDiskCache {
+public:
+    explicit ShaderDiskCache(std::filesystem::path dir);
+    enum class Load { hit, miss, corrupt };
+    Load load(const ShaderKey& key, LatteTranslation& out);
+    bool store(const ShaderKey& key, const LatteTranslation& t);
+    bool has_source(const ShaderKey& key) const;
+    bool store_source(const ShaderKey& key, const ShaderSource& s);
+    bool load_source(const ShaderKey& key, ShaderSource& out);
+    const std::filesystem::path& dir() const { return dir_; }
+    CacheStats stats() const;
+
+private:
+    std::filesystem::path path(const char* sub, const ShaderKey& key,
+                               const char* ext) const;
+    std::filesystem::path dir_;
+    mutable std::mutex mutex_;
+    CacheStats stats_;
+};
+
+class PipelineJournal {
+public:
+    explicit PipelineJournal(std::filesystem::path file);
+    // Reads every valid record; a bad record ends the read (truncated tail);
+    // `dropped` counts bytes ignored at the end.
+    std::vector<PipelineRecord> read(uint64_t* dropped = nullptr) const;
+    // Appends unless an identical record was read/appended already.
+    bool append(const PipelineRecord& record);
+    size_t known() const;
+    const std::filesystem::path& file() const { return file_; }
+
+private:
+    void load_known();
+    std::filesystem::path file_;
+    mutable std::mutex mutex_;
+    std::set<std::vector<uint8_t>> known_;
+    bool loaded_ = false;
+};
+
+using Translator = LatteTranslation (*)(const LatteShaderInput&);
+
+struct PrewarmResult {
+    uint64_t entries = 0, built = 0, skipped = 0, failed = 0;
+};
+
+// Callback that builds the GPU pipeline for one record (the translation is
+// already loaded/produced). Return false when it could not be built.
+using BuildFn = std::function<bool(const PipelineRecord&, const LatteTranslation&)>;
+
+// A prewarm running on a coordinator thread (the caller keeps pumping the
+// window / card). Destruction waits for the job.
+class PrewarmJob {
+public:
+    explicit PrewarmJob(std::function<PrewarmResult()> fn);
+    ~PrewarmJob();
+    bool done() const { return done_.load(std::memory_order_acquire); }
+    PrewarmResult wait();
+
+private:
+    std::atomic<bool> done_{false};
+    PrewarmResult result_;
+    std::thread thread_;
+};
+
+class ShaderCache {
+public:
+    ShaderCache(std::filesystem::path dir, std::string stamp,
+                Translator translator = nullptr, bool read_only = false);
+    // Read-only: never writes translations, sources or journal (prewarm of an
+    // existing journal with the cache otherwise off).
+    bool read_only() const { return read_only_; }
+
+    // Process-wide instance from the environment, nullptr when the cache is
+    // disabled (NWIIU_SHADER_CACHE unset/0 and no NWIIU_SHADER_CACHE_DIR).
+    static ShaderCache* instance();
+    static std::filesystem::path default_dir();
+
+    // Cache hit -> stored translation; miss -> translate (counted as a live
+    // compile on non-prewarm threads), store, remember the source.
+    LatteTranslation translate(const LatteShaderInput& input);
+    // Journal a built pipeline (deduplicated).
+    void note_pipeline(const LatteTranslation& t, uint64_t pipeline_hash,
+                       uint32_t blend_word, std::span<const StreamDesc> streams);
+
+    // Replay the journal: each entry is loaded (or translated from its source
+    // blob) and handed to `build`. Fills progress::counters(). `threads` = 0
+    // picks the default. Blocks until done or `deadline_ms` (0 = no limit)
+    // elapsed; returns what happened. build may be empty (translation only).
+    PrewarmResult prewarm(const BuildFn& build, unsigned threads = 0,
+                          uint64_t deadline_ms = 0);
+
+    std::unique_ptr<PrewarmJob> prewarm_async(BuildFn build, unsigned threads = 0,
+                                              uint64_t deadline_ms = 0);
+
+    ShaderDiskCache& disk() { return disk_; }
+    PipelineJournal& journal() { return journal_; }
+    const std::string& stamp() const { return stamp_; }
+
+private:
+    ShaderDiskCache disk_;
+    PipelineJournal journal_;
+    std::string stamp_;
+    Translator translator_;
+    bool read_only_;
+};
+
+// Translator stamp compiled into the build (hash of latte_shader.cpp).
+std::string build_stamp();
+
+}  // namespace nwii::runtime::shcache

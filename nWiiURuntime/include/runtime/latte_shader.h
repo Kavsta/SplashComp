@@ -55,6 +55,9 @@ struct LatteTranslation {
     std::vector<LatteUniformBlockRef> fragment_uniform_blocks;
     std::vector<uint32_t> vertex_fetch_blocks;    // GX2 uniform block ids (fb0..)
     std::vector<uint32_t> fragment_fetch_blocks;
+    // Content key of the translator input (set by the shader cache; the
+    // pipeline journal refers to translations by it).
+    std::array<uint64_t, 2> cache_key{};
     std::string vertex_glsl;    // diagnostics / tests
     std::string fragment_glsl;  // diagnostics / tests
 };
