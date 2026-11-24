@@ -1,6 +1,8 @@
 #pragma once
 
 #include "runtime/compile_progress.h"
+#include "runtime/gx2_format.h"
+#include "runtime/gx2_sampler.h"
 #include "runtime/latte_shader.h"
 #include "runtime/shader_cache.h"
 
@@ -26,7 +28,89 @@ public:
         SDL_GPUTexture* handle{};
         uint32_t width{};
         uint32_t height{};
+        HostFormat format{HostFormat::rgba8};
     };
+
+    // Optional per-draw extras (pmfmt): colour targets 1..N for MRT passes
+    // and one sampler per pixel sampler slot (nullptr = the default one).
+    struct DrawExtras {
+        std::span<const Texture> mrt;
+        std::span<SDL_GPUSampler* const> ps_samplers;
+    };
+
+    static SDL_GPUTextureFormat sdl_format(HostFormat f) {
+        switch (f) {
+        case HostFormat::rgba8_srgb: return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB;
+        case HostFormat::r8: return SDL_GPU_TEXTUREFORMAT_R8_UNORM;
+        case HostFormat::rg8: return SDL_GPU_TEXTUREFORMAT_R8G8_UNORM;
+        case HostFormat::r16: return SDL_GPU_TEXTUREFORMAT_R16_UNORM;
+        case HostFormat::rg16: return SDL_GPU_TEXTUREFORMAT_R16G16_UNORM;
+        case HostFormat::rgba16: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_UNORM;
+        case HostFormat::r16f: return SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
+        case HostFormat::rg16f: return SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT;
+        case HostFormat::rgba16f: return SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT;
+        case HostFormat::r32f: return SDL_GPU_TEXTUREFORMAT_R32_FLOAT;
+        case HostFormat::rg32f: return SDL_GPU_TEXTUREFORMAT_R32G32_FLOAT;
+        case HostFormat::rgba32f: return SDL_GPU_TEXTUREFORMAT_R32G32B32A32_FLOAT;
+        case HostFormat::r11g11b10f: return SDL_GPU_TEXTUREFORMAT_R11G11B10_UFLOAT;
+        case HostFormat::rgb10a2: return SDL_GPU_TEXTUREFORMAT_R10G10B10A2_UNORM;
+        default: return SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        }
+    }
+    static uint8_t texel_bytes(HostFormat f) {
+        switch (f) {
+        case HostFormat::r8: return 1;
+        case HostFormat::rg8: case HostFormat::r16: case HostFormat::r16f: return 2;
+        case HostFormat::rg16: case HostFormat::rg16f: case HostFormat::r32f:
+        case HostFormat::r11g11b10f: case HostFormat::rgb10a2: return 4;
+        case HostFormat::rgba16: case HostFormat::rgba16f:
+        case HostFormat::rg32f: return 8;
+        case HostFormat::rgba32f: return 16;
+        default: return 4;
+        }
+    }
+    static bool is_rgba8_family(HostFormat f) {
+        return f == HostFormat::rgba8 || f == HostFormat::rgba8_srgb;
+    }
+
+    // Sampler for a decoded GX2 sampler (cached per distinct state).
+    SDL_GPUSampler* sampler_for(const Gx2SamplerDesc& d) {
+        const uint64_t key = sampler_key(d);
+        std::lock_guard lock(sampler_mutex_);
+        if (const auto found = samplers_.find(key); found != samplers_.end()) {
+            return found->second;
+        }
+        const auto address = [](SamplerClamp c) {
+            switch (sampler_address(c)) {
+            case SamplerAddress::repeat: return SDL_GPU_SAMPLERADDRESSMODE_REPEAT;
+            case SamplerAddress::mirrored_repeat:
+                return SDL_GPU_SAMPLERADDRESSMODE_MIRRORED_REPEAT;
+            default: return SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE;
+            }
+        };
+        SDL_GPUSamplerCreateInfo info{};
+        info.min_filter = d.min_linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        info.mag_filter = d.mag_linear ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
+        info.mipmap_mode = d.mip_filter == 2 ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR
+                                             : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
+        info.address_mode_u = address(d.clamp_x);
+        info.address_mode_v = address(d.clamp_y);
+        info.address_mode_w = address(d.clamp_z);
+        info.mip_lod_bias = d.lod_bias;
+        info.min_lod = d.min_lod;
+        info.max_lod = d.mip_filter == 0 ? d.min_lod : d.max_lod;
+        if (d.max_aniso != 0) {
+            info.enable_anisotropy = true;
+            info.max_anisotropy =
+                static_cast<float>(1u << std::min<uint32_t>(d.max_aniso, 4u));
+        }
+        auto* sampler = SDL_CreateGPUSampler(device_, &info);
+        if (sampler == nullptr) {
+            return nullptr;  // caller keeps the default sampler
+        }
+        samplers_.emplace(key, sampler);
+        return sampler;
+    }
 
     struct VertexStream {
         uint32_t location{};
@@ -102,6 +186,10 @@ public:
             static_cast<void>(key);
             SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
         }
+        for (const auto& [key, sampler] : samplers_) {
+            static_cast<void>(key);
+            SDL_ReleaseGPUSampler(device_, sampler);
+        }
         SDL_ReleaseGPUSampler(device_, sampler_);
         SDL_DestroyGPUDevice(device_);
     }
@@ -110,10 +198,11 @@ public:
     WwhdGpu& operator=(const WwhdGpu&) = delete;
 
     Texture create_target(uint32_t width, uint32_t height,
-                          std::span<const uint8_t> pixels = {}) {
+                          std::span<const uint8_t> pixels = {},
+                          HostFormat format = HostFormat::rgba8) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET |
                      SDL_GPU_TEXTUREUSAGE_SAMPLER;
         info.width = width;
@@ -125,18 +214,19 @@ public:
         if (texture == nullptr) {
             fail("SDL_CreateGPUTexture target");
         }
-        Texture result{texture, width, height};
-        if (!pixels.empty()) {
+        Texture result{texture, width, height, format};
+        if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
         return result;
     }
 
     Texture create_texture(uint32_t width, uint32_t height,
-                           std::span<const uint8_t> pixels) {
+                           std::span<const uint8_t> pixels,
+                           HostFormat format = HostFormat::rgba8) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
-        info.format = SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM;
+        info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         info.width = width;
         info.height = height;
@@ -147,8 +237,8 @@ public:
         if (texture == nullptr) {
             fail("SDL_CreateGPUTexture sampled");
         }
-        Texture result{texture, width, height};
-        if (!pixels.empty()) {
+        Texture result{texture, width, height, format};
+        if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }
         return result;
@@ -220,8 +310,10 @@ public:
               std::span<const uint32_t> vertex_uniforms,
               std::span<const uint32_t> fragment_uniforms,
               std::span<const Texture> vertex_sampled,
-              std::span<const Texture> sampled) {
-        auto* pipeline = graphics_pipeline(key, translated, streams);
+              std::span<const Texture> sampled,
+              const DrawExtras& extras = {}) {
+        auto* pipeline = graphics_pipeline(key, translated, streams,
+                                           target_formats(target, extras));
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -253,10 +345,10 @@ public:
         SDL_PushGPUFragmentUniformData(
             command, 0, fragment_uniforms.data(),
             static_cast<uint32_t>(fragment_uniforms.size_bytes()));
-        const SDL_GPUColorTargetInfo color{
-            target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
-            SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
-        auto* pass = SDL_BeginGPURenderPass(command, &color, 1, nullptr);
+        std::array<SDL_GPUColorTargetInfo, 8> color{};
+        const uint32_t color_count = fill_color_targets(color, target, extras);
+        auto* pass = SDL_BeginGPURenderPass(command, color.data(), color_count,
+                                            nullptr);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
                                  vertex_bindings.size());
@@ -274,8 +366,11 @@ public:
         }
         std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
         sampler_bindings.reserve(sampled.size());
-        for (const auto texture : sampled) {
-            sampler_bindings.push_back({texture.handle, sampler_});
+        for (size_t i = 0; i < sampled.size(); ++i) {
+            auto* custom = i < extras.ps_samplers.size() ? extras.ps_samplers[i]
+                                                         : nullptr;
+            sampler_bindings.push_back(
+                {sampled[i].handle, custom != nullptr ? custom : sampler_});
         }
         if (!sampler_bindings.empty()) {
             SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
@@ -300,11 +395,13 @@ public:
         std::span<const uint32_t> base_vertex_uniforms,
         std::span<const uint32_t> fragment_uniforms,
         std::span<const Texture> vertex_sampled,
-        std::span<const Texture> sampled) {
+        std::span<const Texture> sampled,
+        const DrawExtras& extras = {}) {
         if (base_vertex_uniforms.size() < 8 * 4) {
             throw std::runtime_error("short GX2 rect vertex uniform table");
         }
-        auto* pipeline = graphics_pipeline(key, translated, streams);
+        auto* pipeline = graphics_pipeline(key, translated, streams,
+                                           target_formats(target, extras));
         std::vector<SDL_GPUBuffer*> buffers;
         std::vector<SDL_GPUTransferBuffer*> transfers;
         std::vector<SDL_GPUBufferBinding> vertex_bindings;
@@ -334,10 +431,10 @@ public:
         SDL_PushGPUFragmentUniformData(
             command, 0, fragment_uniforms.data(),
             static_cast<uint32_t>(fragment_uniforms.size_bytes()));
-        const SDL_GPUColorTargetInfo color{
-            target.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD,
-            SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
-        auto* pass = SDL_BeginGPURenderPass(command, &color, 1, nullptr);
+        std::array<SDL_GPUColorTargetInfo, 8> color{};
+        const uint32_t color_count = fill_color_targets(color, target, extras);
+        auto* pass = SDL_BeginGPURenderPass(command, color.data(), color_count,
+                                            nullptr);
         SDL_BindGPUGraphicsPipeline(pass, pipeline);
         if (!vertex_bindings.empty()) {
             SDL_BindGPUVertexBuffers(pass, 0, vertex_bindings.data(),
@@ -357,8 +454,11 @@ public:
         }
         std::vector<SDL_GPUTextureSamplerBinding> sampler_bindings;
         sampler_bindings.reserve(sampled.size());
-        for (const auto texture : sampled) {
-            sampler_bindings.push_back({texture.handle, sampler_});
+        for (size_t i = 0; i < sampled.size(); ++i) {
+            auto* custom = i < extras.ps_samplers.size() ? extras.ps_samplers[i]
+                                                         : nullptr;
+            sampler_bindings.push_back(
+                {sampled[i].handle, custom != nullptr ? custom : sampler_});
         }
         if (!sampler_bindings.empty()) {
             SDL_BindGPUFragmentSamplers(pass, 0, sampler_bindings.data(),
@@ -394,8 +494,8 @@ public:
     }
 
     std::vector<uint8_t> download(Texture texture) {
-        const size_t size = static_cast<size_t>(texture.width) *
-                            texture.height * 4;
+        const size_t texels = static_cast<size_t>(texture.width) * texture.height;
+        const size_t size = texels * texel_bytes(texture.format);
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
                                          size);
         auto* command = command_buffer();
@@ -416,8 +516,15 @@ public:
             SDL_ReleaseGPUTransferBuffer(device_, transfer);
             fail("SDL_MapGPUTransferBuffer download");
         }
-        std::vector<uint8_t> pixels(size);
-        std::memcpy(pixels.data(), mapped, size);
+        std::vector<uint8_t> pixels;
+        if (is_rgba8_family(texture.format)) {
+            pixels.resize(size);
+            std::memcpy(pixels.data(), mapped, size);
+        } else {  // callers expect RGBA8 bytes
+            pixels = texels_to_rgba8(texture.format,
+                                     texel_bytes(texture.format),
+                                     static_cast<const uint8_t*>(mapped), texels);
+        }
         SDL_UnmapGPUTransferBuffer(device_, transfer);
         SDL_ReleaseGPUTransferBuffer(device_, transfer);
         return pixels;
@@ -427,6 +534,31 @@ private:
     [[noreturn]] static void fail(const char* operation) {
         throw std::runtime_error(std::string{operation} + ": " +
                                  SDL_GetError());
+    }
+
+    static std::vector<HostFormat> target_formats(const Texture& target,
+                                                  const DrawExtras& extras) {
+        std::vector<HostFormat> formats{target.format};
+        for (const auto& t : extras.mrt) {
+            formats.push_back(t.format);
+        }
+        return formats;
+    }
+
+    static uint32_t fill_color_targets(std::array<SDL_GPUColorTargetInfo, 8>& out,
+                                       const Texture& target,
+                                       const DrawExtras& extras) {
+        uint32_t count = 0;
+        const auto add = [&](const Texture& t) {
+            out[count++] = SDL_GPUColorTargetInfo{
+                t.handle, 0, 0, {}, SDL_GPU_LOADOP_LOAD, SDL_GPU_STOREOP_STORE,
+                nullptr, 0, 0, false, false, 0, 0};
+        };
+        add(target);
+        for (const auto& t : extras.mrt) {
+            if (count < out.size()) add(t);
+        }
+        return count;
     }
 
     SDL_GPUCommandBuffer* command_buffer() {
@@ -485,10 +617,15 @@ private:
     SDL_GPUGraphicsPipeline* graphics_pipeline(
         const std::tuple<uint32_t, uint32_t, uint32_t>& key,
         const LatteTranslation& translated,
-        std::span<const VertexStream> streams) {
+        std::span<const VertexStream> streams,
+        std::span<const HostFormat> formats = {}) {
+        const uint64_t format_pack =
+            host_format_pack(formats.data(), formats.size());
+        const PipelineKey pkey{std::get<0>(key), std::get<1>(key),
+                               std::get<2>(key), format_pack};
         {
             std::lock_guard lock(pipelines_mutex_);
-            if (const auto found = pipelines_.find(key);
+            if (const auto found = pipelines_.find(pkey);
                 found != pipelines_.end()) {
                 return found->second;
             }
@@ -563,11 +700,18 @@ private:
         const uint32_t a_src = separate ? (blend_word >> 16) & 0x1F : c_src,
                        a_op = separate ? (blend_word >> 21) & 7 : c_op,
                        a_dst = separate ? (blend_word >> 24) & 0x1F : c_dst;
-        const SDL_GPUColorTargetDescription color{
-            SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM,
-            {latte_factor(c_src), latte_factor(c_dst), latte_op(c_op),
-             latte_factor(a_src), latte_factor(a_dst), latte_op(a_op),
-             0, blend_on, false, 0, 0}};
+        // Every colour target gets the draw's blend state (Latte has one
+        // blend control per target; targets 1+ reuse target 0's here).
+        std::array<SDL_GPUColorTargetDescription, 8> color{};
+        const uint32_t color_count = static_cast<uint32_t>(
+            std::clamp<size_t>(formats.size(), 1, color.size()));
+        for (uint32_t i = 0; i < color_count; ++i) {
+            color[i] = SDL_GPUColorTargetDescription{
+                sdl_format(formats.empty() ? HostFormat::rgba8 : formats[i]),
+                {latte_factor(c_src), latte_factor(c_dst), latte_op(c_op),
+                 latte_factor(a_src), latte_factor(a_dst), latte_op(a_op),
+                 0, blend_on, false, 0, 0}};
+        }
         SDL_GPUGraphicsPipelineCreateInfo info{};
         info.vertex_shader = vertex;
         info.fragment_shader = fragment;
@@ -581,7 +725,7 @@ private:
         info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
         info.rasterizer_state.enable_depth_clip = true;
         info.multisample_state.sample_count = SDL_GPU_SAMPLECOUNT_1;
-        info.target_info = {&color, 1, SDL_GPU_TEXTUREFORMAT_INVALID,
+        info.target_info = {color.data(), color_count, SDL_GPU_TEXTUREFORMAT_INVALID,
                             false, 0, 0, 0};
         auto* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
         SDL_ReleaseGPUShader(device_, vertex);
@@ -592,7 +736,7 @@ private:
         SDL_GPUGraphicsPipeline* result = pipeline;
         {
             std::lock_guard lock(pipelines_mutex_);
-            const auto inserted = pipelines_.emplace(key, pipeline);
+            const auto inserted = pipelines_.emplace(pkey, pipeline);
             if (!inserted.second) {  // prewarm and the draw raced: keep the first
                 result = inserted.first->second;
             }
@@ -625,9 +769,10 @@ private:
     SDL_GPUDevice* device_{};
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
-             SDL_GPUGraphicsPipeline*>
-        pipelines_;
+    using PipelineKey = std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>;
+    std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
+    std::mutex sampler_mutex_;
+    std::map<uint64_t, SDL_GPUSampler*> samplers_;
 };
 
 } // namespace nwii::runtime
