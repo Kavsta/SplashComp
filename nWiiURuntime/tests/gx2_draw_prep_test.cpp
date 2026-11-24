@@ -421,7 +421,6 @@ void test_stream_cache() {
 void test_shader_memo() {
     FakeMem mem;
     mem.randomise(2);
-    // three descriptors with program data
     const ShaderTriple t{0x1000, 0x2000, 0x3000};
     const auto setup = [&](uint32_t desc, const ShaderLayout& l, uint32_t data, uint32_t size) {
         mem.write32(desc + l.size_offset, size);
@@ -432,36 +431,38 @@ void test_shader_memo() {
     setup(t.fs, fs_layout, 0x12000, 0x40);
     ShaderMemo memo;
     const uint64_t h0 = memo.resolve(mem, t, 1);
-    test::require(h0 == shader_content_hash(mem, t), "memo value == full hash");
+    test::require(h0 == shader_combined_hash(mem, t), "memo value == uncached combined hash");
+    test::require(memo.stats().rehashes == 3 && memo.stats().hits == 0, "first draw hashes 3 programs");
     test::require(memo.resolve(mem, t, 1) == h0 && memo.resolve(mem, t, 1) == h0 &&
-                      memo.stats().rehashes == 1 && memo.stats().hits == 2,
-                  "same triple, same swap: one hash");
-    test::require(memo.resolve(mem, t, 2) == h0 && memo.stats().rehashes == 2,
-                  "new swap rehashes");
+                      memo.stats().rehashes == 3 && memo.stats().hits == 6,
+                  "same programs, same swap: no more hashing");
+    // a triple sharing vs/ps with a different fetch shader rehashes only the fetch shader
+    const ShaderTriple t2{0x1000, 0x2000, 0x4000};
+    setup(t2.fs, fs_layout, 0x13000, 0x40);
+    const uint64_t h2 = memo.resolve(mem, t2, 1);
+    test::require(memo.stats().rehashes == 4 && h2 == shader_combined_hash(mem, t2) && h2 != h0,
+                  "shared programs are reused across triples");
+    test::require(memo.resolve(mem, t, 2) == h0 && memo.stats().rehashes == 7,
+                  "new swap rehashes once per program");
     // shader object reloaded in place: sampled program word changes -> fingerprint miss
     mem.write32(0x10000, 0xCAFEBABE);
     const uint64_t h1 = memo.resolve(mem, t, 2);
-    test::require(h1 != h0 && h1 == shader_content_hash(mem, t),
+    test::require(h1 != h0 && h1 == shader_combined_hash(mem, t),
                   "rewritten shader data is picked up by the fingerprint");
     // a write the fingerprint cannot see (unsampled word) is caught by invalidate_range
     mem.write32(0x10000 + 4 * 3, 0x11111111);  // word 3 of 128 is not sampled
     test::require(memo.resolve(mem, t, 2) == h1, "unsampled write stays stale inside a swap");
     memo.invalidate_range(0x10000 + 12, 0x10000 + 16);
-    const uint64_t h2 = memo.resolve(mem, t, 2);
-    test::require(h2 != h1 && h2 == shader_content_hash(mem, t) && memo.stats().invalidated == 1,
+    const uint64_t h3 = memo.resolve(mem, t, 2);
+    test::require(h3 != h1 && h3 == shader_combined_hash(mem, t) && memo.stats().invalidated == 1,
                   "GX2Invalidate shader range drops the entry");
-    // non-overlapping invalidate leaves it
+    const size_t before = memo.size();
     memo.invalidate_range(0x50000, 0x50100);
-    test::require(memo.size() == 1, "unrelated range keeps the entry");
-    // descriptor write is covered too
+    test::require(memo.size() == before, "unrelated range keeps the entries");
     memo.invalidate_range(t.ps + 0x10, t.ps + 0x14);
-    test::require(memo.size() == 0, "descriptor range invalidates");
-    memo.resolve(mem, t, 2);
+    test::require(memo.size() == before - 1, "descriptor range invalidates that program");
     memo.invalidate_all();
     test::require(memo.size() == 0, "invalidate_all");
-    // different triple of the same shaders is its own entry
-    const ShaderTriple t2{0x1000, 0x2000, 0x3000};
-    (void)t2;
 }
 
 struct Rec { uint32_t mode, buffer, size; };

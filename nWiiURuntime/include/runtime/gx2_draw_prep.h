@@ -674,79 +674,87 @@ uint64_t shader_content_hash(const Mem& mem, const ShaderTriple& t) {
     return h;
 }
 
-// Cheap identity check of the three programs: sizes, data pointers, a few
-// register words and a spread of program words. Equal fingerprint within the
-// same swap + no shader invalidate = same content hash.
+// FNV over one program (descriptor register words, size, program words): the
+// per-component piece of shader_content_hash.
 template <class Mem>
-uint64_t shader_fingerprint(const Mem& mem, const ShaderTriple& t) {
-    uint64_t h = 0x84222325CBF29CE4ull;
-    const auto one = [&](uint32_t descriptor, const ShaderLayout& l) {
-        const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
-        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
-        h = mix64(h, size);
-        h = mix64(h, data);
-        const uint32_t regs = l.regs_bytes / 4;
-        for (uint32_t i = 0; i < 4 && regs != 0; ++i) {
-            h = mix64(h, mem.read32(descriptor + (i * (regs - 1) / 3) * 4, 0));
-        }
-        const uint32_t words = std::min<uint32_t>(size, 0x10000) / 4;
-        if (words != 0) {
-            for (uint32_t i = 0; i < 8; ++i) {
-                h = mix64(h, mem.read32(data + (i * (words - 1) / 7) * 4, 0));
-            }
-        }
+uint64_t shader_component_hash(const Mem& mem, uint32_t descriptor,
+                               const ShaderLayout& l) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint32_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
     };
-    one(t.vs, vs_layout);
-    one(t.ps, ps_layout);
-    one(t.fs, fs_layout);
+    for (uint32_t i = 0; i < l.regs_bytes / 4; ++i) {
+        mix(mem.read32(descriptor + i * 4, 0));
+    }
+    const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+    const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+    mix(size);
+    for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
+        mix(mem.read32(data + i, 0));
+    }
+    return h;
+}
+
+inline uint64_t combine_shader_hashes(uint64_t vs, uint64_t ps, uint64_t fs) {
+    uint64_t h = 0x9AE16A3B2F90404Full;
+    h = mix64(h, vs);
+    h = mix64(h, ps);
+    h = mix64(h, fs);
+    return h;
+}
+
+// Uncached reference of what ShaderMemo returns (NOT equal to the legacy
+// whole-triple FNV: each program is hashed on its own so it can be memoised
+// independently; only used as an in-memory identity).
+template <class Mem>
+uint64_t shader_combined_hash(const Mem& mem, const ShaderTriple& t) {
+    return combine_shader_hashes(
+        shader_component_hash(mem, t.vs, vs_layout),
+        shader_component_hash(mem, t.ps, ps_layout),
+        shader_component_hash(mem, t.fs, fs_layout));
+}
+
+// Cheap identity check of one program: size, data pointer, a few register
+// words and a spread of program words. Equal fingerprint within the same swap
+// and no overlapping GX2Invalidate = same component hash.
+template <class Mem>
+uint64_t shader_fingerprint(const Mem& mem, uint32_t descriptor,
+                            const ShaderLayout& l) {
+    uint64_t h = 0x84222325CBF29CE4ull;
+    const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+    const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+    h = mix64(h, size);
+    h = mix64(h, data);
+    const uint32_t regs = l.regs_bytes / 4;
+    for (uint32_t i = 0; i < 4 && regs != 0; ++i) {
+        h = mix64(h, mem.read32(descriptor + (i * (regs - 1) / 3) * 4, 0));
+    }
+    const uint32_t words = std::min<uint32_t>(size, 0x10000) / 4;
+    if (words != 0) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            h = mix64(h, mem.read32(data + (i * (words - 1) / 7) * 4, 0));
+        }
+    }
     return h;
 }
 
 struct ShaderMemoStats {
-    uint64_t hits{};
-    uint64_t rehashes{};
+    uint64_t hits{};      // component lookups answered from the memo
+    uint64_t rehashes{};  // component hashes computed
     uint64_t invalidated{};
 };
 
+// Memo of per-program content hashes keyed by descriptor address. Every draw
+// re-checks a cheap fingerprint; a full hash is taken at most once per
+// program per swap (and again after an overlapping GX2Invalidate).
 class ShaderMemo {
 public:
-    // Returns true and sets `hash` when the memo can answer for this draw.
-    bool lookup(const ShaderTriple& t, uint64_t fingerprint, uint64_t swap,
-                uint64_t& hash) {
-        const auto it = map_.find(t);
-        if (it == map_.end() || it->second.swap != swap ||
-            it->second.fingerprint != fingerprint) {
-            return false;
-        }
-        ++stats_.hits;
-        hash = it->second.hash;
-        return true;
-    }
     template <class Mem>
     uint64_t resolve(const Mem& mem, const ShaderTriple& t, uint64_t swap) {
-        const uint64_t fp = shader_fingerprint(mem, t);
-        uint64_t hash{};
-        if (lookup(t, fp, swap, hash)) {
-            return hash;
-        }
-        hash = shader_content_hash(mem, t);
-        ++stats_.rehashes;
-        Entry e;
-        e.fingerprint = fp;
-        e.hash = hash;
-        e.swap = swap;
-        const auto prog = [&](uint32_t descriptor, const ShaderLayout& l) {
-            e.ranges.push_back({descriptor, descriptor + l.regs_bytes +
-                                                std::max(l.size_offset, l.data_offset) + 4});
-            const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
-            const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
-            e.ranges.push_back({data, data + std::min<uint32_t>(size, 0x10000)});
-        };
-        prog(t.vs, vs_layout);
-        prog(t.ps, ps_layout);
-        prog(t.fs, fs_layout);
-        map_[t] = std::move(e);
-        return hash;
+        return combine_shader_hashes(component(mem, t.vs, vs_layout, 0, swap),
+                                     component(mem, t.ps, ps_layout, 1, swap),
+                                     component(mem, t.fs, fs_layout, 2, swap));
     }
     // A guest write (GX2Invalidate shader mode) to [begin, end): drops every
     // entry whose descriptor or program overlaps it.
@@ -779,9 +787,33 @@ private:
         uint64_t fingerprint{};
         uint64_t hash{};
         uint64_t swap{};
-        std::vector<ByteRange> ranges;
+        ByteRange ranges[2]{};
     };
-    std::map<ShaderTriple, Entry> map_;
+    template <class Mem>
+    uint64_t component(const Mem& mem, uint32_t descriptor,
+                       const ShaderLayout& l, uint32_t kind, uint64_t swap) {
+        const uint64_t fp = shader_fingerprint(mem, descriptor, l);
+        const auto key = std::pair{descriptor, kind};
+        const auto it = map_.find(key);
+        if (it != map_.end() && it->second.swap == swap &&
+            it->second.fingerprint == fp) {
+            ++stats_.hits;
+            return it->second.hash;
+        }
+        Entry e;
+        e.fingerprint = fp;
+        e.hash = shader_component_hash(mem, descriptor, l);
+        e.swap = swap;
+        ++stats_.rehashes;
+        const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+        e.ranges[0] = {descriptor, descriptor + l.regs_bytes +
+                                       std::max(l.size_offset, l.data_offset) + 4};
+        e.ranges[1] = {data, data + std::min<uint32_t>(size, 0x10000)};
+        map_[key] = e;
+        return e.hash;
+    }
+    std::map<std::pair<uint32_t, uint32_t>, Entry> map_;
     ShaderMemoStats stats_;
 };
 
