@@ -376,6 +376,8 @@ private:
     int64_t pace_stat_wall_{};
     uint64_t pace_stat_flips_{};
     uint64_t pace_stat_vsyncs_{};
+    int64_t pace_last_flip_wall_{};
+    std::array<uint64_t, 5> pace_hist_{};
     uint64_t pace_stat_ticks_{};
     void* event_context_{};
     Gx2EventCallback event_callback_{};

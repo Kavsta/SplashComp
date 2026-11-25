@@ -4265,6 +4265,14 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
                             std::chrono::steady_clock::now().time_since_epoch())
                             .count();
+    // Flip-to-flip wall interval histogram (ms): <20 / 20-28 / 28-38 / 38-52 /
+    // >=52. At interval 2 nearly everything must land in 28-38; a short
+    // bucket would be a 2-frame burst.
+    if (pace_last_flip_wall_ != 0) {
+        const double ms = static_cast<double>(now - pace_last_flip_wall_) / 1e6;
+        ++pace_hist_[ms < 20 ? 0 : ms < 28 ? 1 : ms < 38 ? 2 : ms < 52 ? 3 : 4];
+    }
+    pace_last_flip_wall_ = now;
     if (pace_stat_wall_ == 0) {
         pace_stat_wall_ = now;
         pace_stat_flips_ = flips;
@@ -4278,13 +4286,19 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     const double wall = static_cast<double>(now - pace_stat_wall_) / 1e9;
     std::fprintf(stderr,
                  "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
-                 "guest_time_ratio=%.3f\n",
+                 "guest_time_ratio=%.3f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,
                  static_cast<double>(state_.vsync_wait_count -
                                      pace_stat_vsyncs_) / wall,
                  state_.swap_interval,
                  static_cast<double>(ticks - pace_stat_ticks_) /
-                     (wall * (abi::kBusClockSpeed / 4.0)));
+                     (wall * (abi::kBusClockSpeed / 4.0)),
+                 static_cast<unsigned long long>(pace_hist_[0]),
+                 static_cast<unsigned long long>(pace_hist_[1]),
+                 static_cast<unsigned long long>(pace_hist_[2]),
+                 static_cast<unsigned long long>(pace_hist_[3]),
+                 static_cast<unsigned long long>(pace_hist_[4]));
+    pace_hist_.fill(0);
     pace_stat_wall_ = now;
     pace_stat_flips_ = flips;
     pace_stat_vsyncs_ = state_.vsync_wait_count;
