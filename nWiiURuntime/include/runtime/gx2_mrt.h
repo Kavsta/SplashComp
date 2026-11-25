@@ -184,4 +184,15 @@ constexpr bool gx2_is_depth_format(uint32_t format) {
     return (format & 0x3Fu) == 0x11;
 }
 
+
+// wwhd2 NWIIU_TEX_R16=1: GX2 surface format 0x05 (UNORM_R16) sampled textures
+// (Wind Waker HD title backdrop/cloud) are decoded to the R8 -> red path
+// instead of a fallback draw. 16-bit big-endian value -> nearest 8-bit.
+inline bool tex_r16_enabled(const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+constexpr uint8_t unorm16_to_8(uint8_t hi, uint8_t lo) {
+    const uint32_t v = (static_cast<uint32_t>(hi) << 8) | lo;
+    return static_cast<uint8_t>((v * 255u + 32767u) / 65535u);
+}
 }  // namespace nwii::runtime

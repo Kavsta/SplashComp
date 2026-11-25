@@ -660,6 +660,27 @@ private:
         }
     }
 
+    void decode_r16(const Surface& surface,
+                    std::vector<uint8_t>& pixels) const {
+        for (uint32_t y = 0; y < surface.height; ++y) {
+            for (uint32_t x = 0; x < surface.width; ++x) {
+                const uint32_t source = tiled_offset(
+                    x, y, surface.pitch, surface.mode, surface.swizzle, 2);
+                if (source + 2 > surface.image_size) {
+                    throw std::runtime_error("R16 pixel exceeds GX2 surface");
+                }
+                const size_t destination =
+                    (static_cast<size_t>(y) * surface.width + x) * 4;
+                pixels[destination + 0] = unorm16_to_8(
+                    mem_.read8(surface.image + source, 0),
+                    mem_.read8(surface.image + source + 1, 0));
+                pixels[destination + 1] = 0;
+                pixels[destination + 2] = 0;
+                pixels[destination + 3] = 255;
+            }
+        }
+    }
+
     void decode_r8(const Surface& surface,
                    std::vector<uint8_t>& pixels) const {
         for (uint32_t y = 0; y < surface.height; ++y) {
@@ -869,6 +890,12 @@ private:
             break;
         case 0x07:
             decode_rg8(value, pixels);
+            break;
+        case 0x05:
+            if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
+                throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
+            }
+            decode_r16(value, pixels);
             break;
         case 0x19:
         case 0x1A:
@@ -1381,6 +1408,12 @@ private:
         switch (value.format & 0x3Fu) {
         case 0x01: decode_r8(value, pixels); break;
         case 0x07: decode_rg8(value, pixels); break;
+        case 0x05:
+            if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
+                throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
+            }
+            decode_r16(value, pixels);
+            break;
         case 0x19:
         case 0x1A: decode_rgba8(value, pixels); break;
         case 0x0E: decode_r32_float(value, pixels); break;
@@ -5312,6 +5345,7 @@ private:
     bool mrt_active_on_{mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"))};
     bool depth_fix_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
+    bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
     bool vtx_int_on_{vtx_int_enabled(NWII_CACHED_GETENV("NWIIU_VTX_INT"))};
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};

@@ -118,9 +118,17 @@ void test_misc() {
                       "depth-RAM-FALLBACK",
                   "source names");
 }
+void test_r16() {
+    test::require(unorm16_to_8(0, 0) == 0 && unorm16_to_8(0xFF, 0xFF) == 255 &&
+                      unorm16_to_8(0x80, 0x00) == 128 && unorm16_to_8(0x00, 0x80) == 0,
+                  "unorm16 -> 8");
+    test::require(!tex_r16_enabled(nullptr) && !tex_r16_enabled("0") && tex_r16_enabled("1"),
+                  "tex_r16 gate");
+}
 }  // namespace
 
 int main() {
+    test_r16();
     test_active_mask_is_the_three_way_intersection();
     test_write_mask_per_target();
     test_plan_drops_trailing_and_masks_holes();
