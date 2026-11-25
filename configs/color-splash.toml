@@ -56,6 +56,12 @@ title_id = "000500001F600B00"
 #   NWIIU_VTX_CACHE=1      cache decoded vertex streams across draws/swaps
 #   NWIIU_SYNTH_FAST=1     front cache for the PM4 display-list shader synth
 #   NWIIU_SCAN_COPY_TABLE=1  per-surface tiled offset table for the guest scan copy
+# pmspeed3 additions (frame-identical; harbour 31.6 -> ~34.8 swaps/s on an M5):
+#   NWIIU_HEAP_MIRROR_DELTA=1  expanded-heap mirror rewrites only the touched block headers
+#   NWIIU_VTX_CACHE_FAST=1     vertex-stream signature = zero-copy hash of the interleaved
+#                              span, shared by all attributes of a buffer per swap
+#   NWIIU_TEX_SIG_FAST=1       (optional, ~neutral on paged memory) texture signature reads
+#                              the sampled words in place instead of copying the texture
 
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
