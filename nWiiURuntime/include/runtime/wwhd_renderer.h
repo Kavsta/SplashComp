@@ -2001,6 +2001,7 @@ private:
         uint64_t swap{};
         uint64_t swap_index{};
         uint64_t last_draw{};
+        uint32_t ps{};
         bool files{};  // write PNG/TDUMP
         bool range{};  // per-draw (range) mode
         bool probe{};  // TPROBE lines
@@ -2094,6 +2095,7 @@ private:
         group.range = file_spec != nullptr && file_spec->has_range;
         group.probe = probe_here;
         group.last_draw = state.draw_count;
+        group.ps = state.pixel_shader_address;
         const auto add = [&](unsigned slot, const WwhdGpu::Texture& texture) {
             DumpTarget target;
             target.slot = slot;
@@ -2191,7 +2193,8 @@ private:
                     std::fprintf(stderr, "%s\n",
                                  format_probe_line(group.swap, group.swap_index,
                                                    group.last_draw, target.slot, pre, point,
-                                                   target.format, rgba).c_str());
+                                                   target.format, rgba,
+                                                   group.ps).c_str());
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "TPROBE c%u failed: %s\n", target.slot, error.what());
                 }
@@ -4382,6 +4385,10 @@ private:
         }
     }
 
+    static bool swap_log_on() {
+        static const bool on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_LOG"));
+        return on;
+    }
     static uint64_t exit_swap_target() {
         static const uint64_t value = parse_exit_swap(NWII_CACHED_GETENV("NWIIU_EXIT_SWAP"));
         return value;
@@ -4855,6 +4862,11 @@ private:
 
     void swap(const Gx2State& state) {
         target_dump_flush();  // pmfix: last group of the dumped swap
+        if (swap_log_on()) {  // pmfix3 NWIIU_SWAP_LOG=1: draws per swap
+            std::fprintf(stderr, "SWAPLOG swap=%llu draws=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(state.draw_count - swap_base_draw_));
+        }
         ++swap_count_;
         swap_base_draw_ = state.draw_count;
         flightrec::note_swap(state.draw_count);

@@ -25,10 +25,12 @@ namespace nwii::runtime {
 
 struct TargetDumpSpec {
     uint64_t swap{};
+    uint64_t swap_hi{};  // inclusive end of a swap range "lo-hi" (== swap otherwise)
     bool has_range{};
     bool in_swap{};  // range = index inside the swap ('@', Cemu's idx), else global draw (':')
     uint64_t draw_lo{};
     uint64_t draw_hi{};
+    bool has_swap(uint64_t s) const { return s >= swap && s <= swap_hi; }
     bool matches_draw(uint64_t draw) const {
         return !has_range || (draw >= draw_lo && draw <= draw_hi);
     }
@@ -52,6 +54,14 @@ inline std::optional<TargetDumpSpec> parse_target_dump_spec(const char* text) {
     spec.swap = std::strtoull(text, &end, 0);
     if (end == text) {
         return std::nullopt;
+    }
+    spec.swap_hi = spec.swap;
+    if (*end == '-') {  // swap range lo-hi
+        const char* hi_text = end + 1;
+        spec.swap_hi = std::strtoull(hi_text, &end, 0);
+        if (end == hi_text || spec.swap_hi < spec.swap) {
+            return std::nullopt;
+        }
     }
     if (*end == '\0') {
         return spec;
@@ -81,7 +91,7 @@ struct TargetDumpList {
     const TargetDumpSpec* match(uint64_t swap, uint64_t global_draw,
                                 uint64_t swap_index) const {
         for (const auto& e : entries) {
-            if (e.swap == swap && e.matches(global_draw, swap_index)) {
+            if (e.has_swap(swap) && e.matches(global_draw, swap_index)) {
                 return &e;
             }
         }
@@ -89,7 +99,7 @@ struct TargetDumpList {
     }
     bool has_swap(uint64_t swap) const {
         for (const auto& e : entries) {
-            if (e.swap == swap) {
+            if (e.has_swap(swap)) {
                 return true;
             }
         }
@@ -468,15 +478,16 @@ inline std::string dump_file_name_indexed(const char* prefix, uint64_t swap,
 // One TPROBE line: float RGBA of one pixel of one attached colour slot.
 inline std::string format_probe_line(uint64_t swap, uint64_t swap_index, uint64_t draw,
                                      unsigned slot, bool pre, ProbePoint at,
-                                     uint32_t fmt, const float rgba[4]) {
-    char buffer[200];
+                                     uint32_t fmt, const float rgba[4],
+                                     uint32_t ps = 0) {
+    char buffer[220];
     std::snprintf(buffer, sizeof(buffer),
                   "TPROBE swap=%llu i=%llu d=%llu c%u %s x=%u y=%u fmt=%X "
-                  "rgba=%.6g,%.6g,%.6g,%.6g",
+                  "rgba=%.6g,%.6g,%.6g,%.6g ps=%08X",
                   static_cast<unsigned long long>(swap),
                   static_cast<unsigned long long>(swap_index),
                   static_cast<unsigned long long>(draw), slot, pre ? "pre" : "post",
-                  at.x, at.y, fmt, rgba[0], rgba[1], rgba[2], rgba[3]);
+                  at.x, at.y, fmt, rgba[0], rgba[1], rgba[2], rgba[3], ps);
     return buffer;
 }
 

@@ -123,6 +123,12 @@ void test_list_and_in_swap_specs() {
     test::require(!parse_target_dump_list("600@0-26,bad") && !parse_target_dump_list("600,") &&
                       !parse_target_dump_list(""),
                   "one bad entry rejects the list");
+    const auto ranged = parse_target_dump_list("5300-5460@545-557,10");
+    test::require(ranged && ranged->match(5300, 0, 545) && ranged->match(5460, 0, 557) &&
+                      !ranged->match(5461, 0, 545) && !ranged->match(5299, 0, 545) &&
+                      ranged->match(10, 0, 99) && !parse_target_dump_spec("5460-5300@1-2") &&
+                      !parse_target_dump_spec("5-"),
+                  "swap ranges lo-hi");
     test::require(parse_exit_swap("5410") == 5410 && parse_exit_swap(nullptr) == 0 &&
                       parse_exit_swap("x") == 0 && parse_exit_swap("12y") == 0,
                   "exit swap");
@@ -175,7 +181,9 @@ void test_indexed_names_probe_line_hash() {
     const float rgba[4] = {0.5f, 0.25f, 0.0f, 1.0f};
     test::require(format_probe_line(5200, 551, 630985, 0, false, {128, 662}, 0x816, rgba) ==
                       "TPROBE swap=5200 i=551 d=630985 c0 post x=128 y=662 fmt=816 "
-                      "rgba=0.5,0.25,0,1",
+                      "rgba=0.5,0.25,0,1 ps=00000000" &&
+                      format_probe_line(1, 2, 3, 0, true, {1, 2}, 0x816, rgba, 0x6000BFF0u)
+                              .find(" pre ") != std::string::npos,
                   "probe line");
     const uint8_t abc[] = {'a', 'b', 'c'};
     test::require(hex_bytes(abc, 3) == "616263" && hex_bytes(abc, 0).empty(), "hex_bytes");
