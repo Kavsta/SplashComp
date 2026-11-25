@@ -360,6 +360,65 @@ public:
         return result;
     }
 
+    // pmfix2 NWIIU_CUBE: `layers` RGBA8 images of width x height (layer-major
+    // in `pixels`) as a 2D array texture; mips generated on the GPU.
+    Texture create_texture_array(uint32_t width, uint32_t height, uint32_t layers,
+                                 std::span<const uint8_t> pixels,
+                                 uint32_t levels = 1) {
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+        info.format = sdl_format(HostFormat::rgba8);
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = layers;
+        info.num_levels = 1;
+        if (levels > 1 &&
+            SDL_GPUTextureSupportsFormat(device_, info.format, info.type,
+                                         SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                                             SDL_GPU_TEXTUREUSAGE_COLOR_TARGET)) {
+            levels = std::min<uint32_t>(levels, mip_levels_for(width, height));
+            info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER |
+                         SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+            info.num_levels = levels;
+        } else {
+            levels = 1;
+        }
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        auto* texture = SDL_CreateGPUTexture(device_, &info);
+        if (texture == nullptr) {
+            fail("SDL_CreateGPUTexture array");
+        }
+        Texture result{texture, width, height, HostFormat::rgba8,
+                       static_cast<uint8_t>(levels)};
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
+                                         pixels.size());
+        void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_MapGPUTransferBuffer array");
+        }
+        std::memcpy(mapped, pixels.data(), pixels.size());
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const size_t layer_bytes = static_cast<size_t>(width) * height * 4;
+        for (uint32_t layer = 0; layer < layers; ++layer) {
+            const SDL_GPUTextureTransferInfo source{
+                transfer, static_cast<uint32_t>(layer_bytes * layer), width, height};
+            const SDL_GPUTextureRegion destination{
+                texture, 0, layer, 0, 0, 0, width, height, 1};
+            SDL_UploadToGPUTexture(copy, &source, &destination, false);
+        }
+        SDL_EndGPUCopyPass(copy);
+        if (levels > 1) {
+            SDL_GenerateMipmapsForGPUTexture(command, texture);
+        }
+        submit(command);
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        return result;
+    }
+
     // GPU-to-GPU copy (same format, top-left region common to both). Used
     // to sample a render target that is also the draw's output without a
     // CPU round trip; the queue orders it before the following draw.

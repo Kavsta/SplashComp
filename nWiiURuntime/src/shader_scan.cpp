@@ -653,7 +653,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             return;
         }
         try {
-            st = opt.stages.pixel(ps_list[i].program, {});
+            st = opt.stages.pixel(ps_list[i].program, {}, 0);
             disk.store_stage(key, st);
             note_write();
             ps_res[i].status = "ok";

@@ -31,6 +31,8 @@ struct LatteShaderInput {
     std::span<const uint32_t> ps_regs;
     std::span<const uint8_t> ps_program;
     std::span<const uint8_t> fetch_program;
+    // pmfix2 NWIIU_CUBE: bit n = PS texture slot n is a cube map (GX2 dim 3)
+    uint32_t ps_cube_mask{};
 };
 
 struct LatteUniformBlockRef {
@@ -86,7 +88,17 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
 // output whose SPI_VS_OUT_ID semantic equals the entry's semantic; entries
 // without a VS counterpart (semantic >= 30, e.g. 0xFE) take DEFAULT_VAL.
 LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
-                                 std::span<const uint32_t> ps_regs = {});
+                                 std::span<const uint32_t> ps_regs = {},
+                                 uint32_t cube_mask = 0);
+
+// pmfix2 NWIIU_CUBE=1 (default off, salted): cube maps are uploaded as a
+// 6-layer 2D array (faces in R600 order +x -x +y -y +z -z) and sampled with
+// the post-CUBE coordinates the game already computes: (s - 1, t - 1, face).
+// The CUBE ALU op then returns the face id as a float like the hardware.
+bool latte_cube_enabled();
+// pmfix2 NWIIU_FETCH4=1 (default off, salted): TEX opcode 0x0F is FETCH4
+// (4-texel gather of the red channel) instead of a filtered sample.
+bool latte_fetch4_enabled();
 // Pure helper: per PS input i the interpolant location (-1: constant default).
 uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30],
                                uint32_t defaults[30]);
@@ -112,6 +124,14 @@ bool latte_export_burst_enabled();
 // (3D scene: ids 2,4,0,1,3,5,6,7). out[j] = interpolant location for VS
 // parameter j, or -1 when unused / duplicate / >= 30. Pure helper.
 bool latte_spi_map_enabled();
+
+// pmfix2 NWIIU_SHADER_MASK=1 (default off, salted): CB_SHADER_MASK (PS reg
+// word 37) lists the colour slots the shader writes; the PS colour exports
+// 0,1,2.. go to the enabled slots in order (mask 000F000F: export 0 -> slot 0,
+// export 1 -> slot 4). Identity when the mask is 0 or fully contiguous from 0.
+// Cemu: pixel colour output mask vs CB_SHADER_MASK.
+bool latte_shader_mask_enabled();
+void latte_color_slot_map(uint32_t cb_shader_mask, uint8_t slot[8]);
 void latte_vs_out_locations(std::span<const uint32_t> vs_regs, int32_t out[30]);
 std::string latte_alpha_test_glsl();
 LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
@@ -125,7 +145,8 @@ uint32_t latte_format_components(uint32_t data_format);
 // safe on any byte span (stops at the end or at the first truncated word).
 // Needed because translations loaded from the shader cache carry no program.
 uint32_t latte_pixel_output_mask(std::span<const uint8_t> program,
-                                 bool burst = latte_export_burst_enabled());
+                                 bool burst = latte_export_burst_enabled(),
+                                 const uint8_t* slot_map = nullptr);
 
 // pmfix NWIIU_TARGET_DUMP: a fixed full-screen-triangle translation (no vertex
 // inputs, 3 indices) that samples tex0 (a depth texture) and writes
