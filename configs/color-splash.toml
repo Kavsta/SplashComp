@@ -63,7 +63,9 @@ title_id = "000500001F600B00"
 #   NWIIU_TEX_SIG_FAST=1       (optional, ~neutral on paged memory) texture signature reads
 #                              the sampled words in place instead of copying the texture
 
-# pmgame (gameplay; frame-correct, fixes scribbled/hatched Mario, Peach, Toad):
+# pmgame (gameplay; frame-correct, fixes scribbled/hatched Mario, Peach, Toad). REQUIRED in the
+# recommended set: without it characters flicker (z-fight hatching changes every frame, pmflick).
+# Dump tools: NWIIU_FRAME_DUMP_FROM/_TO swap window, NWIIU_FRAME_DUMP_CROP=x,y,w,h.
 #   NWIIU_POS_INVARIANT=2  invariant gl_Position + invariant FP math in VERTEX shaders only.
 #                          The depth pre-pass and the G-buffer pass (depth EQUAL/LEQUAL) use two
 #                          vertex shaders whose position must round bit-identically; without it

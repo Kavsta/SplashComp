@@ -4909,6 +4909,42 @@ private:
     }
     uint32_t scan_formats_logged_{};
 
+    // pmflick: NWIIU_FRAME_DUMP_FROM / _TO restrict dumps to a swap window (the
+    // skip-to-swap region otherwise dumps thousands of empty frames), and
+    // NWIIU_FRAME_DUMP_CROP=x,y,w,h writes only that rectangle of the scan frame.
+    static bool frame_dump_window_open(uint64_t swap) {
+        static const uint64_t from = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_FROM");
+            return v ? std::strtoull(v, nullptr, 10) : uint64_t{0};
+        }();
+        static const uint64_t to = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_TO");
+            return v ? std::strtoull(v, nullptr, 10) : ~uint64_t{0};
+        }();
+        return swap >= from && swap <= to;
+    }
+    struct FrameDumpCrop {
+        bool valid{};
+        uint32_t x{}, y{}, w{}, h{};
+    };
+    static FrameDumpCrop frame_dump_crop(uint32_t width, uint32_t height) {
+        static const FrameDumpCrop parsed = [] {
+            FrameDumpCrop c;
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_CROP");
+            unsigned x = 0, y = 0, w = 0, h = 0;
+            if (v && std::sscanf(v, "%u,%u,%u,%u", &x, &y, &w, &h) == 4 &&
+                w > 0 && h > 0) {
+                c.valid = true;
+                c.x = x; c.y = y; c.w = w; c.h = h;
+            }
+            return c;
+        }();
+        FrameDumpCrop c = parsed;
+        if (c.valid && (c.x + c.w > width || c.y + c.h > height)) {
+            c.valid = false;
+        }
+        return c;
+    }
     static bool scan_async_on() {
         static const bool on =
             scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_ASYNC"));
@@ -5495,7 +5531,8 @@ private:
                                                            value, nullptr, 10)));
         }();
         if (const char* dir = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP");
-            dir != nullptr && swap_count_ % dump_interval == 0) {
+            dir != nullptr && swap_count_ % dump_interval == 0 &&
+            frame_dump_window_open(swap_count_)) {
             scan_async_drain();  // dumps always show the current swap's frame
             std::filesystem::create_directories(dir);
             std::fprintf(stderr,
@@ -5517,7 +5554,17 @@ private:
                     return;
                 }
                 SDL_Surface* shot = nullptr;
-                if (target.static_texture && !target.pixels.empty()) {
+                const auto crop = frame_dump_crop(target.width, target.height);
+                if (name == "frame" && crop.valid && target.static_texture &&
+                    !target.pixels.empty()) {
+                    // pmflick NWIIU_FRAME_DUMP_CROP=x,y,w,h: dump only a sub-rectangle.
+                    shot = SDL_CreateSurfaceFrom(
+                        static_cast<int>(crop.w), static_cast<int>(crop.h),
+                        SDL_PIXELFORMAT_RGBA32,
+                        target.pixels.data() +
+                            (static_cast<size_t>(crop.y) * target.width + crop.x) * 4,
+                        static_cast<int>(target.width * 4));
+                } else if (target.static_texture && !target.pixels.empty()) {
                     shot = SDL_CreateSurfaceFrom(
                         static_cast<int>(target.width),
                         static_cast<int>(target.height),
