@@ -14,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <vector>
 
 namespace nwii::runtime {
@@ -101,6 +102,50 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
                                                      const uint8_t* raw,
                                                      size_t texels) {
     std::vector<uint8_t> out(texels * 4);
+    // pmspeed fast paths: the per-texel decode + powf cost ~20 % of the Color
+    // Splash harbour main thread. Tables are built from the same scalar
+    // functions, so the output is bit-identical to the generic loop below.
+    if (f == HostFormat::r11g11b10f && bytes_per_texel == 4) {
+        static const auto tables = [] {
+            struct T {
+                std::array<uint8_t, 2048> rg;
+                std::array<uint8_t, 1024> b;
+            };
+            T t{};
+            for (uint32_t c = 0; c < 2048; ++c)
+                t.rg[c] = linear_to_srgb8(unpack_small_float(c, 6));
+            for (uint32_t c = 0; c < 1024; ++c)
+                t.b[c] = linear_to_srgb8(unpack_small_float(c, 5));
+            return t;
+        }();
+        const uint8_t alpha = unorm8(1.0f);
+        for (size_t i = 0; i < texels; ++i) {
+            uint32_t w;
+            std::memcpy(&w, raw + i * 4, 4);
+            out[i * 4] = tables.rg[w & 0x7FFu];
+            out[i * 4 + 1] = tables.rg[(w >> 11) & 0x7FFu];
+            out[i * 4 + 2] = tables.b[(w >> 22) & 0x3FFu];
+            out[i * 4 + 3] = alpha;
+        }
+        return out;
+    }
+    if (f == HostFormat::rgba16f && bytes_per_texel == 8) {
+        static const auto table = [] {
+            std::vector<uint8_t> t(65536);
+            for (uint32_t c = 0; c < 65536; ++c)
+                t[c] = linear_to_srgb8(half_to_float(static_cast<uint16_t>(c)));
+            return t;
+        }();
+        for (size_t i = 0; i < texels; ++i) {
+            const uint8_t* p = raw + i * 8;
+            out[i * 4] = table[p[0] | (p[1] << 8)];
+            out[i * 4 + 1] = table[p[2] | (p[3] << 8)];
+            out[i * 4 + 2] = table[p[4] | (p[5] << 8)];
+            out[i * 4 + 3] = unorm8(half_to_float(
+                static_cast<uint16_t>(p[6] | (p[7] << 8))));
+        }
+        return out;
+    }
     for (size_t i = 0; i < texels; ++i) {
         float v[4];
         texel_to_float4(f, raw + i * bytes_per_texel, v);
