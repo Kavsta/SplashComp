@@ -1,0 +1,75 @@
+#include "runtime/env_profile.h"
+#include "test_support.h"
+
+#include <map>
+#include <string>
+
+namespace {
+using namespace nwii::runtime::envprofile;
+
+struct Env {
+    std::map<std::string, std::string> m;
+    const char* get(const char* k) const {
+        auto it = m.find(k);
+        return it == m.end() ? nullptr : it->second.c_str();
+    }
+    void set(const char* k, const char* v) { m[k] = v; }
+};
+
+bool has(const Vars& v, const char* k, const char* val) {
+    for (const auto& [a, b] : v) {
+        if (a == k && b == val) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void test_unknown_and_empty() {
+    Env e;
+    auto g = [&](const char* k) { return e.get(k); };
+    auto s = [&](const char* k, const char* v) { e.set(k, v); };
+    test::require(apply(nullptr, g, s) == 0 && e.m.empty(), "null profile does nothing");
+    test::require(apply("", g, s) == 0 && e.m.empty(), "empty profile does nothing");
+    test::require(apply("zelda", g, s) == 0 && e.m.empty(), "unknown profile does nothing");
+    test::require(profile_vars("Color-Splash").empty(), "names are case sensitive");
+}
+
+void test_color_splash() {
+    const auto v = profile_vars("color-splash");
+    test::require(has(v, "NWIIU_DL_PATCH_SHADERS", "1"), "DL_PATCH_SHADERS is in the set (the UI fix)");
+    test::require(has(v, "NWIIU_POS_INVARIANT", "2"), "POS_INVARIANT=2");
+    test::require(!has(v, "NWIIU_GMEM_FAST", "1"), "no speed gates in the plain profile");
+    const auto f = profile_vars("color-splash-fast");
+    test::require(f.size() > v.size() && has(f, "NWIIU_GMEM_FAST", "1") &&
+                      has(f, "NWIIU_GPU_BATCH", "2") && has(f, "NWIIU_DL_PATCH_SHADERS", "1"),
+                  "fast = plain + speed set");
+    // no duplicates
+    for (size_t i = 0; i < f.size(); ++i) {
+        for (size_t j = i + 1; j < f.size(); ++j) {
+            test::require(f[i].first != f[j].first, "no duplicate variable");
+        }
+    }
+}
+
+void test_user_values_win() {
+    Env e;
+    e.m["NWIIU_DL_PATCH_SHADERS"] = "0";
+    e.m["NWIIU_POS_INVARIANT"] = "1";
+    auto g = [&](const char* k) { return e.get(k); };
+    auto s = [&](const char* k, const char* v) { e.set(k, v); };
+    const size_t n = apply("color-splash", g, s);
+    test::require(n == profile_vars("color-splash").size() - 2, "two preset vars skipped");
+    test::require(e.m["NWIIU_DL_PATCH_SHADERS"] == "0" && e.m["NWIIU_POS_INVARIANT"] == "1",
+                  "explicit values are kept");
+    test::require(e.m["NWIIU_TEX_SRGB"] == "1", "others set");
+    test::require(apply("color-splash", g, s) == 0, "second apply is a no-op");
+}
+}  // namespace
+
+int main() {
+    test_unknown_and_empty();
+    test_color_splash();
+    test_user_values_win();
+    return 0;
+}

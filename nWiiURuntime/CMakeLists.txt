@@ -351,6 +351,11 @@ target_link_libraries(metalfx_upscale_test PRIVATE nwiiu_runtime)
 target_include_directories(metalfx_upscale_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME metalfx_upscale_test COMMAND metalfx_upscale_test)
 
+add_executable(env_profile_test tests/env_profile_test.cpp)
+target_link_libraries(env_profile_test PRIVATE nwiiu_runtime)
+target_include_directories(env_profile_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME env_profile_test COMMAND env_profile_test)
+
 add_executable(env_parse_test tests/env_parse_test.cpp)
 target_link_libraries(env_parse_test PRIVATE nwiiu_runtime)
 target_include_directories(env_parse_test PRIVATE ../nWiiUAnalyzer/tests)

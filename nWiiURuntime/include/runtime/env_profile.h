@@ -1,0 +1,73 @@
+#pragma once
+
+// pmload NWIIU_PROFILE=<name>: one switch that exports a game's recommended
+// gate set (the "Runtime environment" comment block of configs/<game>.toml),
+// for users who start the native binary without a launcher script. Without it
+// Color Splash draws its UI through PM4 display-list shaders that stay
+// untranslated (NWIIU_DL_PATCH_SHADERS unset) and every UI draw falls to the
+// 2D software path: a full-screen glyph atlas / GamePad icon (pmload doc).
+// Variables the user already set are never overridden (an explicit
+// NWIIU_X=0 wins). Default: no profile, nothing happens.
+//
+//   NWIIU_PROFILE=color-splash        correctness set
+//   NWIIU_PROFILE=color-splash-fast   + speed set (GMEM_FAST, async scan, ...)
+
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace nwii::runtime::envprofile {
+
+using Vars = std::vector<std::pair<std::string, std::string>>;
+
+inline Vars profile_vars(std::string_view name) {
+    Vars v;
+    const bool fast = name == "color-splash-fast";
+    if (name != "color-splash" && !fast) {
+        return v;
+    }
+    for (const char* k :
+         {"NWIIU_DL_PATCH_SHADERS", "NWIIU_IDLE_SKIP", "NWIIU_RT_DIRECT_SAMPLE",
+          "NWIIU_SURFACE_CACHE", "NWIIU_GPU_COPY", "NWIIU_RT_FORMATS", "NWIIU_SAMPLER_STATE",
+          "NWIIU_TEX_SNORM", "NWIIU_RASTER_STATE", "NWIIU_STATE_REGS", "NWIIU_MRT_ACTIVE",
+          "NWIIU_DEPTH_SAMPLE_FIX", "NWIIU_EXPORT_BURST", "NWIIU_DEPTH_COPY",
+          "NWIIU_ALPHA_TEST", "NWIIU_VTX_INT", "NWIIU_SPI_MAP", "NWIIU_SHADER_MASK",
+          "NWIIU_CUBE", "NWIIU_FETCH4", "NWIIU_TEX_SRGB", "NWIIU_TEX_MIPS",
+          "NWIIU_SCAN_SRGB", "NWIIU_COMP_REPLICATE", "NWIIU_MRT_BLEND",
+          "NWIIU_MUL_NONIEEE"}) {
+        v.emplace_back(k, "1");
+    }
+    v.emplace_back("NWIIU_POS_INVARIANT", "2");
+    if (fast) {
+        for (const char* k :
+             {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
+              "NWIIU_VTX_RANGE", "NWIIU_VTX_CACHE", "NWIIU_SYNTH_FAST",
+              "NWIIU_SCAN_COPY_TABLE", "NWIIU_HEAP_MIRROR_DELTA", "NWIIU_VTX_CACHE_FAST",
+              "NWIIU_GMEM_FAST"}) {
+            v.emplace_back(k, "1");
+        }
+        v.emplace_back("NWIIU_GPU_BATCH", "2");
+        v.emplace_back("NWIIU_TRANSLATION_CAP", "8192");
+        v.emplace_back("NWIIU_BATCH_FLUSH", "128");
+    }
+    return v;
+}
+
+// Returns how many variables were set. `get` = getenv-like, `set` = setenv-like.
+template <class Get, class Set>
+inline size_t apply(const char* profile, Get&& get, Set&& set) {
+    if (profile == nullptr || profile[0] == '\0') {
+        return 0;
+    }
+    size_t n = 0;
+    for (const auto& [k, val] : profile_vars(profile)) {
+        if (get(k.c_str()) == nullptr) {
+            set(k.c_str(), val.c_str());
+            ++n;
+        }
+    }
+    return n;
+}
+
+}  // namespace nwii::runtime::envprofile

@@ -4,6 +4,7 @@
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/env_profile.h"
 #include "runtime/gx2_state_regs.h"
 
 #include "runtime/cafe_abi.h"
@@ -4212,3 +4213,13 @@ runtime.register_handler(
     }
 }
 } // namespace nwii::runtime
+
+// pmload NWIIU_PROFILE=<name>: export the game's recommended gate set before
+// any gate is read (this TU is always linked into a game binary).
+namespace {
+__attribute__((constructor)) void nwiiu_apply_env_profile() {
+    nwii::runtime::envprofile::apply(
+        std::getenv("NWIIU_PROFILE"), [](const char* k) { return std::getenv(k); },
+        [](const char* k, const char* v) { setenv(k, v, 0); });
+}
+}  // namespace
