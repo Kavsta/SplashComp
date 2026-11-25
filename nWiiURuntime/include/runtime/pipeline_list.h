@@ -39,7 +39,7 @@ namespace nwii::runtime::plist {
 using shcache::PipelineRecord;
 
 inline constexpr uint32_t kListVersion = 1;
-inline constexpr uint32_t kPipelineKeyVersion = 1;  // base+format_pack+raster_key
+inline constexpr uint32_t kPipelineKeyVersion = 2;  // base+format_pack+raster_key+mrt masks/blend
 inline constexpr uint32_t kSigVersion = 1;
 
 // Gate configuration a record is valid under.

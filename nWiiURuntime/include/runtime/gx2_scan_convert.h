@@ -11,6 +11,7 @@
 #include "runtime/target_dump.h"
 
 #include <array>
+#include <cstdlib>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -95,6 +96,21 @@ inline void scan_convert_rgba8(ScanTransfer transfer, uint8_t* rgba, size_t texe
     }
 }
 
+inline int& scan_rgb10_table_override() {
+    static int v = -1;
+    return v;
+}
+inline void set_scan_rgb10_table_for_test(bool on) {
+    scan_rgb10_table_override() = on ? 1 : 0;
+}
+inline bool scan_rgb10_table_on() {
+    if (scan_rgb10_table_override() >= 0) {
+        return scan_rgb10_table_override() == 1;
+    }
+    static const bool on = std::getenv("NWIIU_SCAN_RGB10_TABLE") != nullptr;
+    return on;
+}
+
 // Raw host texels (any colour format; floats keep full range up to the clamp)
 // -> RGBA8 with the sRGB encode applied to RGB (alpha = clamped linear alpha).
 inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
@@ -126,6 +142,35 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
             out[i * 4 + 1] = tables.rg[(w >> 11) & 0x7FFu];
             out[i * 4 + 2] = tables.b[(w >> 22) & 0x3FFu];
             out[i * 4 + 3] = alpha;
+        }
+        return out;
+    }
+    // wwhd8: WWHD's TV scan target is RGB10A2 (GX2 format 0x19); the generic
+    // loop below spent ~15 % of the cutscene main thread in powf for it. The
+    // table is built from the same scalar functions (bit-identical output).
+    // Gate NWIIU_SCAN_RGB10_TABLE=1 (default off); the test forces it via
+    // set_scan_rgb10_table_for_test.
+    if (f == HostFormat::rgb10a2 && bytes_per_texel == 4 &&
+        scan_rgb10_table_on()) {
+        static const auto tables = [] {
+            struct T {
+                std::array<uint8_t, 1024> c;
+                std::array<uint8_t, 4> a;
+            };
+            T t{};
+            for (uint32_t i = 0; i < 1024; ++i)
+                t.c[i] = linear_to_srgb8(static_cast<float>(i) / 1023.0f);
+            for (uint32_t i = 0; i < 4; ++i)
+                t.a[i] = unorm8(static_cast<float>(i) / 3.0f);
+            return t;
+        }();
+        for (size_t i = 0; i < texels; ++i) {
+            uint32_t w;
+            std::memcpy(&w, raw + i * 4, 4);
+            out[i * 4] = tables.c[w & 0x3FFu];
+            out[i * 4 + 1] = tables.c[(w >> 10) & 0x3FFu];
+            out[i * 4 + 2] = tables.c[(w >> 20) & 0x3FFu];
+            out[i * 4 + 3] = tables.a[(w >> 30) & 3u];
         }
         return out;
     }

@@ -3,6 +3,8 @@
 // Lines "<swap> <buttons> <frames>"; buttons = hex/decimal mask or names joined by '+':
 // A B X Y L R ZL ZR PLUS START MINUS HOME UP DOWN LEFT RIGHT, plus left-stick deflection
 // LSU LSD LSL LSR and right-stick RSU RSD RSL RSR (full deflection, +-1.0).
+// Analog left stick: "<swap> LS:<x>:<y> <frames>" holds lStick at (x, y) in [-1,1]
+// (overrides the digital LS* bits; last matching line wins).
 // Held from swap <swap> for <frames> swaps. '#' starts a comment line.
 #include <cstdint>
 #include <cstdio>
@@ -27,6 +29,12 @@ public:
         unsigned s = 0, frames = 0;
         if (std::sscanf(line, "%u %127s %u", &s, names, &frames) != 3) return false;
         uint32_t mask = 0;
+        if (std::strncmp(names, "LS:", 3) == 0) {
+            float sx = 0.f, sy = 0.f;
+            if (std::sscanf(names + 3, "%f:%f", &sx, &sy) != 2) return false;
+            entries_.push_back({s, 0, frames, sx, sy, true});
+            return true;
+        }
         if (names[0] >= '0' && names[0] <= '9') {
             mask = static_cast<uint32_t>(std::strtoul(names, nullptr, 0));
         } else {
@@ -49,7 +57,7 @@ public:
                 at = plus + 1;
             }
         }
-        entries_.push_back({s, mask, frames});
+        entries_.push_back({s, mask, frames, 0.f, 0.f, false});
         return true;
     }
     void load_file(const char* path) {
@@ -63,7 +71,7 @@ public:
     uint32_t mask(uint32_t swap) const {
         uint32_t held = 0;
         for (const auto& e : entries_)
-            if (swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
+            if (!e.stick && swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
         return held;
     }
     // VPAD button word (stick bits stripped).
@@ -75,10 +83,21 @@ public:
         rx = ((mask & kRSR) ? 1.f : 0.f) - ((mask & kRSL) ? 1.f : 0.f);
         ry = ((mask & kRSU) ? 1.f : 0.f) - ((mask & kRSD) ? 1.f : 0.f);
     }
+    // Analog LS:x:y override active at `swap`; false when none.
+    bool left_stick(uint32_t swap, float& lx, float& ly) const {
+        bool any = false;
+        for (const auto& e : entries_)
+            if (e.stick && swap >= e.swap && swap < e.swap + e.frames) {
+                lx = e.sx;
+                ly = e.sy;
+                any = true;
+            }
+        return any;
+    }
     size_t size() const { return entries_.size(); }
 
 private:
-    struct Entry { uint32_t swap, buttons, frames; };
+    struct Entry { uint32_t swap, buttons, frames; float sx, sy; bool stick; };
     std::vector<Entry> entries_;
 };
 

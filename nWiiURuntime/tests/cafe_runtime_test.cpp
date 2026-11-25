@@ -3,6 +3,8 @@
 #include "test_support.h"
 
 #include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 
 namespace {
 using nwii::runtime::CPUContext;
@@ -476,7 +478,35 @@ void test_ax_voice_mixes_pcm16_into_final_output() {
 
 } // namespace
 
+// wwhd8: NWIIU_PAD_SCRIPT "LS:<x>:<y>" lines drive the VPAD left stick (the
+// script is parsed once per process, so main() writes it before any VPADRead).
+void test_vpad_scripted_left_stick() {
+    auto image = make_image();
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    CPUContext cpu;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = 0;
+    cpu.gpr[4] = kData;
+    cpu.gpr[5] = 1;
+    cpu.gpr[6] = kData + 0x100;
+    cpu.pc = kVpadRead;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kData + 0x0C, 0) == 0x3F000000u &&
+                      image.memory.read32(kData + 0x10, 0) == 0xBF800000u,
+                  "scripted LS:0.5:-1 sets lStick (0.5, -1.0), no buttons");
+    test::require(image.memory.read32(kData, 0) == 0,
+                  "stick line does not press buttons; later button line not yet active");
+}
+
 int main() {
+    {
+        std::FILE* f = std::fopen("cafe_runtime_pad_script.tmp", "w");
+        std::fputs("0 LS:0.5:-1.0 1000000\n7 A 4\n", f);
+        std::fclose(f);
+        setenv("NWIIU_PAD_SCRIPT", "cafe_runtime_pad_script.tmp", 1);
+    }
     test_exact_routing_and_captured_state();
     test_exact_mismatches_and_missing_import();
     test_duplicate_registration_rejected();
@@ -485,6 +515,7 @@ int main() {
     test_ax_user_protection_tracks_nesting();
     test_vpad_read_reports_disconnected_controller();
     test_vpad_read_reports_host_button_transitions();
+    test_vpad_scripted_left_stick();
     test_vpad_touch_calibration_matches_drc_resolution();
     test_final_mix_capture_interleaves_guest_stereo();
     test_ax_voice_mixes_pcm16_into_final_output();

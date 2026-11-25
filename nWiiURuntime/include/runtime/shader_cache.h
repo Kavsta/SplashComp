@@ -124,6 +124,10 @@ struct PipelineRecord {
     // state, so a v1 record is an extended one with these all zero.
     uint64_t format_pack{};      // host_format_pack of the colour targets
     uint64_t raster_key{};       // pack_raster_key word (bit 63 = active)
+    // wwhd7: the rest of PipelineKey (MRT write masks + per-target blend words).
+    // Zero = single target; older ext records lack the tail and parse as zero.
+    uint32_t mrt_masks{};
+    std::array<uint32_t, 7> mrt_blend{};
     // Stamp-free shader identities (zero = unknown), so a record can be
     // resolved against the scan's stage index without a src/ blob or a
     // translator-stamped key: see shader_id functions below.
@@ -137,7 +141,8 @@ struct PipelineRecord {
 inline bool same_pipeline(const PipelineRecord& a, const PipelineRecord& b) {
     return a.key == b.key && a.pipeline_hash == b.pipeline_hash &&
            a.blend_word == b.blend_word && a.streams == b.streams &&
-           a.format_pack == b.format_pack && a.raster_key == b.raster_key;
+           a.format_pack == b.format_pack && a.raster_key == b.raster_key &&
+           a.mrt_masks == b.mrt_masks && a.mrt_blend == b.mrt_blend;
 }
 
 // --- stamp-free shader ids (kFormatVersion only; no translator stamp, no env) ---
@@ -265,7 +270,9 @@ public:
     void note_pipeline_ext(const LatteTranslation& t, uint64_t pipeline_hash,
                            uint32_t blend_word,
                            std::span<const StreamDesc> streams,
-                           uint64_t format_pack, uint64_t raster_key);
+                           uint64_t format_pack, uint64_t raster_key,
+                           uint32_t mrt_masks = 0,
+                           const std::array<uint32_t, 7>& mrt_blend = {});
     // Records the prewarm replays: legacy journal + extended journal, plus the
     // list named by NWIIU_PREWARM_LIST (default off) when it loads, deduped and
     // filtered by the active gates (a record needing a gate that is off is not

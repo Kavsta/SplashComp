@@ -1148,6 +1148,66 @@ void test_copy_color_buffer_records_scan_target() {
         "GX2CopyColorBufferToScanBuffer accepts the DRC target");
 }
 
+// wwhd8: NWIIU_SCAN_SKIP_DRC_GUEST=1 leaves the GamePad scan buffer untouched
+// (TV is still written) while the copy is still counted and recorded.
+void test_skip_drc_guest_scan_copy() {
+    auto image = make_image();
+    map_rgba8_color_buffer(image);
+    image.memory.write32(kColorBuffer + 0x14, 0x19, 0);
+    image.memory.write_bytes(
+        kColorImage,
+        std::array<uint8_t, 16>{0, 0, 255, 255, 0, 255, 0, 255,
+                                255, 0, 0, 255, 255, 255, 255, 255},
+        0);
+    image.memory.map(kTvBuffer, 0x0012C000, {true, true, false});
+    image.memory.map(kDrcBuffer, 0x00195000, {true, true, false});
+    image.imports.emplace(kSetTvBufferImport,
+                          nwii::runtime::ImportTarget{"gx2", "GX2SetTVBuffer"});
+    image.imports.emplace(kSetDrcBufferImport,
+                          nwii::runtime::ImportTarget{"gx2", "GX2SetDRCBuffer"});
+    image.imports.emplace(
+        kCopyColorToScanImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CopyColorBufferToScanBuffer"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext set_tv;
+    set_tv.pc = kSetTvBufferImport;
+    set_tv.lr = kReturn;
+    set_tv.gpr[3] = kTvBuffer;
+    set_tv.gpr[4] = 0x0012C000;
+    set_tv.gpr[5] = 1;
+    set_tv.gpr[6] = 0x1A;
+    set_tv.gpr[7] = 1;
+    executor.run(set_tv, 1);
+    CPUContext set_drc = set_tv;
+    set_drc.pc = kSetDrcBufferImport;
+    set_drc.gpr[3] = kDrcBuffer;
+    set_drc.gpr[4] = 0x00195000;
+    executor.run(set_drc, 1);
+
+    setenv("NWIIU_SCAN_SKIP_DRC_GUEST", "1", 1);
+    CPUContext cpu;
+    cpu.pc = kCopyColorToScanImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kColorBuffer;
+    cpu.gpr[4] = 4;
+    executor.run(cpu, 1);
+    const bool drc_untouched = image.memory.read32(kDrcBuffer, 0) == 0;
+    cpu.pc = kCopyColorToScanImport;
+    cpu.gpr[3] = kColorBuffer;
+    cpu.gpr[4] = 1;
+    executor.run(cpu, 2);
+    unsetenv("NWIIU_SCAN_SKIP_DRC_GUEST");
+    test::require(drc_untouched, "SKIP_DRC_GUEST leaves the DRC scan buffer");
+    std::vector<uint8_t> frame(640 * 480 * 4);
+    test::require(runtime.gx2().copy_scan_buffer(1, frame) &&
+                      (frame[0] | frame[1] | frame[2]) != 0,
+                  "SKIP_DRC_GUEST: TV still written");
+    test::require(runtime.gx2().state().scan_copy_count == 2,
+                  "SKIP_DRC_GUEST: copies still counted");
+}
+
 void test_set_tv_scale_records_observed_dimensions() {
     auto image = make_image();
     image.imports.emplace(
@@ -3885,6 +3945,7 @@ int main() {
     test_set_drc_buffer_records_observed_scan_buffer();
     test_set_scan_buffer_enable_state();
     test_copy_color_buffer_records_scan_target();
+    test_skip_drc_guest_scan_copy();
     test_set_tv_scale_records_observed_dimensions();
     test_set_drc_scale_records_observed_dimensions();
     test_set_swap_interval_records_observed_interval();

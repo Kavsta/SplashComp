@@ -24,6 +24,12 @@ int main() {
     assert(lx == -1.f && ly == 0.f);
     PadScript::sticks(p.mask(300), lx, ly, rx, ry);
     assert(lx == 0.f && ly == 0.f);
+    // analog LS:x:y lines override the digital stick and never press buttons
+    assert(p.add_line("400 LS:0.5:-1.0 10\n"));
+    assert(!p.add_line("400 LS:bad 10\n"));
+    assert(p.buttons(405) == 0 && p.mask(405) == 0);
+    assert(p.left_stick(405, lx, ly) && lx == 0.5f && ly == -1.f);
+    assert(!p.left_stick(399, lx, ly) && !p.left_stick(410, lx, ly));
     std::puts("pad_script_test ok");
     return 0;
 }

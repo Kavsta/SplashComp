@@ -510,22 +510,44 @@ std::vector<uint8_t> serialize_record_ext(const PipelineRecord& r) {
     w.put<uint64_t>(r.vs_id.hi);
     w.put<uint64_t>(r.ps_id.lo);
     w.put<uint64_t>(r.ps_id.hi);
+    w.put<uint32_t>(r.mrt_masks);
+    for (const uint32_t word : r.mrt_blend) {
+        w.put<uint32_t>(word);
+    }
     return std::move(w.out);
 }
 
 bool parse_record_ext(std::span<const uint8_t> bytes, PipelineRecord& r) {
-    constexpr size_t kTail = 6 * 8;
-    if (bytes.size() < kTail || !parse_record(bytes.first(bytes.size() - kTail), r)) {
-        return false;
+    // Newest layout first (ids + mrt tail), then the pre-wwhd7 one (ids only).
+    constexpr size_t kIdTail = 6 * 8;
+    constexpr size_t kMrtTail = 8 * 4;
+    for (const size_t tail : {kIdTail + kMrtTail, kIdTail}) {
+        if (bytes.size() < tail) {
+            continue;
+        }
+        PipelineRecord candidate;
+        if (!parse_record(bytes.first(bytes.size() - tail), candidate)) {
+            continue;
+        }
+        Reader rd(bytes.last(tail));
+        candidate.format_pack = rd.get<uint64_t>();
+        candidate.raster_key = rd.get<uint64_t>();
+        candidate.vs_id.lo = rd.get<uint64_t>();
+        candidate.vs_id.hi = rd.get<uint64_t>();
+        candidate.ps_id.lo = rd.get<uint64_t>();
+        candidate.ps_id.hi = rd.get<uint64_t>();
+        if (tail == kIdTail + kMrtTail) {
+            candidate.mrt_masks = rd.get<uint32_t>();
+            for (auto& word : candidate.mrt_blend) {
+                word = rd.get<uint32_t>();
+            }
+        }
+        if (rd.at_end()) {
+            r = std::move(candidate);
+            return true;
+        }
     }
-    Reader rd(bytes.last(kTail));
-    r.format_pack = rd.get<uint64_t>();
-    r.raster_key = rd.get<uint64_t>();
-    r.vs_id.lo = rd.get<uint64_t>();
-    r.vs_id.hi = rd.get<uint64_t>();
-    r.ps_id.lo = rd.get<uint64_t>();
-    r.ps_id.hi = rd.get<uint64_t>();
-    return rd.at_end();
+    return false;
 }
 
 std::vector<uint8_t> serialize_stage(const LatteStage& st) {
@@ -1048,7 +1070,9 @@ void ShaderCache::note_pipeline(const LatteTranslation& t, uint64_t pipeline_has
 void ShaderCache::note_pipeline_ext(const LatteTranslation& t,
                                     uint64_t pipeline_hash, uint32_t blend_word,
                                     std::span<const StreamDesc> streams,
-                                    uint64_t format_pack, uint64_t raster_key) {
+                                    uint64_t format_pack, uint64_t raster_key,
+                                    uint32_t mrt_masks,
+                                    const std::array<uint32_t, 7>& mrt_blend) {
     if (read_only_ || (t.cache_key[0] == 0 && t.cache_key[1] == 0)) {
         return;
     }
@@ -1059,6 +1083,8 @@ void ShaderCache::note_pipeline_ext(const LatteTranslation& t,
     r.streams.assign(streams.begin(), streams.end());
     r.format_pack = format_pack;
     r.raster_key = raster_key;
+    r.mrt_masks = mrt_masks;
+    r.mrt_blend = mrt_blend;
     plist::fill_ids(disk_.dir(), r);  // best effort; zero ids = unknown
     journal_ext_.append(r);
 }
