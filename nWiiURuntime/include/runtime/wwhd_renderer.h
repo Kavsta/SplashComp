@@ -1395,8 +1395,11 @@ private:
                 "unsupported sampled GX2 texture format " +
                 std::to_string(value.format));
         }
-        apply_component_map(value.component_map, pixels,
-                            snorm_bc5(value) ? 127 : 255);
+        apply_component_map(comp_replicate_on()
+                                ? comp_map_replicate(value.format & 0x3Fu,
+                                                     value.component_map)
+                                : value.component_map,
+                            pixels, snorm_bc5(value) ? 127 : 255);
         return pixels;
     }
 
@@ -4426,6 +4429,10 @@ private:
     static uint64_t exit_swap_target() {
         static const uint64_t value = parse_exit_swap(NWII_CACHED_GETENV("NWIIU_EXIT_SWAP"));
         return value;
+    }
+    static bool comp_replicate_on() {
+        static const bool on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_COMP_REPLICATE"));
+        return on;
     }
     static bool mrt_blend_on() {
         static const bool on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_BLEND"));

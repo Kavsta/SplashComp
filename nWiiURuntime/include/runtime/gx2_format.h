@@ -222,4 +222,29 @@ inline uint32_t gx2_array_slice_swizzle(uint32_t swizzle, uint32_t slice) {
     return (swizzle & ~(7u << 8)) | (bank_pipe << 8);
 }
 
+// pmfix3 NWIIU_COMP_REPLICATE (gate default off): Latte single-channel formats
+// replicate their one channel on the other selectors. R8 (0x01) and BC4 (0x34):
+// component selectors 1..3 (G, B, A) read R; BC5 (0x35): selector 3 (A) reads G.
+// Selectors 0 (R), 4 (constant 0) and 5 (constant 1) are unchanged.
+constexpr uint32_t comp_sel_replicate(uint32_t hw_format, uint32_t sel) {
+    switch (hw_format) {
+    case 0x01:
+    case 0x34:
+        return (sel >= 1 && sel <= 3) ? 0u : sel;
+    case 0x35:
+        return sel == 3 ? 1u : sel;
+    default:
+        return sel;
+    }
+}
+
+// Whole SQ_TEX_RESOURCE dest-select word (4 selector bytes, X in the top byte).
+constexpr uint32_t comp_map_replicate(uint32_t hw_format, uint32_t component_map) {
+    uint32_t out = 0;
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        out |= comp_sel_replicate(hw_format, (component_map >> shift) & 0xFFu) << shift;
+    }
+    return out;
+}
+
 } // namespace nwii::runtime

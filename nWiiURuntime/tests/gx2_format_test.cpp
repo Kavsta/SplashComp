@@ -133,7 +133,35 @@ void test_array_slice_swizzle() {
                   "other swizzle bits are preserved, base bank/pipe is added");
 }
 
+void test_comp_sel_replicate() {
+    // BC4 (0x34) and R8 (0x01): selectors 1..3 read R; 0, 4, 5 unchanged
+    for (const uint32_t fmt : {0x34u, 0x01u}) {
+        test::require(comp_sel_replicate(fmt, 0) == 0 && comp_sel_replicate(fmt, 1) == 0 &&
+                          comp_sel_replicate(fmt, 2) == 0 && comp_sel_replicate(fmt, 3) == 0 &&
+                          comp_sel_replicate(fmt, 4) == 4 && comp_sel_replicate(fmt, 5) == 5,
+                      "single-channel formats replicate R");
+    }
+    // BC5: alpha reads green, the rest unchanged
+    test::require(comp_sel_replicate(0x35, 3) == 1 && comp_sel_replicate(0x35, 0) == 0 &&
+                      comp_sel_replicate(0x35, 1) == 1 && comp_sel_replicate(0x35, 2) == 2 &&
+                      comp_sel_replicate(0x35, 5) == 5,
+                  "BC5 alpha reads G");
+    // other formats never change (BC1, RGBA8, RG8)
+    for (const uint32_t fmt : {0x31u, 0x1Au, 0x07u}) {
+        for (uint32_t sel = 0; sel < 6; ++sel) {
+            test::require(comp_sel_replicate(fmt, sel) == sel, "other formats unchanged");
+        }
+    }
+    // whole word: identity map 00010203 of a BC4 texture becomes 00000000; (X,0,0,1) = 00040405 keeps constants
+    test::require(comp_map_replicate(0x34, 0x00010203u) == 0x00000000u &&
+                      comp_map_replicate(0x34, 0x00040405u) == 0x00040405u &&
+                      comp_map_replicate(0x35, 0x00010203u) == 0x00010201u &&
+                      comp_map_replicate(0x31, 0x00010203u) == 0x00010203u,
+                  "component word replicate");
+}
+
 int main() {
+    test_comp_sel_replicate();
     test_array_slice_swizzle();
     test_format_table();
     test_pack_is_zero_for_legacy();
