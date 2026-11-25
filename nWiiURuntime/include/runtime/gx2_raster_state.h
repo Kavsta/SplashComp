@@ -195,6 +195,19 @@ inline std::optional<ViewportDraw> decode_viewport(
     if (!(f >= 0.0f && f <= 1.0f)) f = 1.0f;
     v.min_depth = std::min(n, f);
     v.max_depth = std::max(n, f);
+    // pmfix2: SDL_GPU asserts when the viewport leaves the render target
+    // (Latte just clips). Clamp the rectangle to the target.
+    {
+        const float tw = static_cast<float>(target_w);
+        const float th = static_cast<float>(target_h);
+        float x0 = std::max(v.rect.x, 0.0f), y0 = std::max(v.rect.y, 0.0f);
+        float x1 = std::min(v.rect.x + v.rect.w, tw);
+        float y1 = std::min(v.rect.y + v.rect.h, th);
+        if (!(x1 > x0) || !(y1 > y0)) {
+            return std::nullopt;
+        }
+        v.rect = {x0, y0, x1 - x0, y1 - y0};
+    }
     if (v.rect.x == 0.0f && v.rect.y == 0.0f &&
         v.rect.w == static_cast<float>(target_w) &&
         v.rect.h == static_cast<float>(target_h) && v.min_depth == 0.0f &&

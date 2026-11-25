@@ -103,6 +103,19 @@ void test_viewport_scissor() {
     depth[5] = std::bit_cast<uint32_t>(0.75f);
     const auto vd = decode_viewport(true, depth, 1280, 720);
     test::require(vd && vd->min_depth == 0.25f && vd->max_depth == 0.75f, "depth range");
+    // pmfix2: viewport larger than / offset outside the target is clamped
+    auto big = full;
+    big[2] = std::bit_cast<uint32_t>(2048.0f);
+    big[3] = std::bit_cast<uint32_t>(1024.0f);
+    test::require(!decode_viewport(true, big, 1280, 720).has_value(),
+                  "oversize viewport clamps to the full target");
+    auto off = full;
+    off[0] = std::bit_cast<uint32_t>(-100.0f);
+    off[2] = std::bit_cast<uint32_t>(1000.0f);
+    const auto vo = decode_viewport(true, off, 1280, 720);
+    test::require(vo && vo->rect.x == 0.0f && vo->rect.w == 900.0f &&
+                      vo->rect.x + vo->rect.w <= 1280.0f,
+                  "negative-origin viewport is clipped to the target");
     auto bad = full;
     bad[3] = std::bit_cast<uint32_t>(0.0f);
     test::require(!decode_viewport(true, bad, 1280, 720).has_value(), "zero height ignored");
