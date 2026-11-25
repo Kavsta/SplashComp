@@ -65,10 +65,19 @@ struct GuestMemoryCallbacks {
     uint64_t flat_size{};
 };
 
+// pmgmem NWIIU_GMEM_FAST: legacy = paged store (default); arena = one
+// contiguous 4 GiB mapping as backing store, accessors unchanged; fast =
+// arena + inline checked fast path (per-page attribute byte).
+enum class GmemMode { legacy, arena, fast };
+
 class GuestMemory {
 public:
-    GuestMemory() = default;
+    GuestMemory();
+    explicit GuestMemory(GmemMode mode);
     explicit GuestMemory(GuestMemoryCallbacks callbacks);
+    static GmemMode mode_from_env();
+    GmemMode mode() const { return mode_; }
+    bool has_arena() const { return arena_active(); }
     void map(uint32_t address, uint32_t size, MemoryPermissions permissions,
              std::span<const uint8_t> initial = {});
     uint64_t mapped_bytes() const;
@@ -78,12 +87,20 @@ public:
     uint8_t read8(uint32_t address, uint32_t pc) const {
         if (flat_base_ != nullptr)
             return flat_base_[address];
+        if (fast_attr_[address >> 12] & kFastRead)
+            return (fast_attr_ + kAttrBytes)[address];
         return read8_slow(address, pc);
     }
     uint16_t read16(uint32_t address, uint32_t pc) const {
         if (flat_base_ != nullptr) {
             uint16_t raw;
             std::memcpy(&raw, flat_base_ + address, sizeof raw);
+            return NWII_BSWAP16(raw);
+        }
+        if ((fast_attr_[address >> 12] & kFastRead) &&
+            (address & (kPageSize - 1)) <= kPageSize - 2) {
+            uint16_t raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
             return NWII_BSWAP16(raw);
         }
         return read16_slow(address, pc);
@@ -94,6 +111,12 @@ public:
             std::memcpy(&raw, flat_base_ + address, sizeof raw);
             return NWII_BSWAP32(raw);
         }
+        if ((fast_attr_[address >> 12] & kFastRead) &&
+            (address & (kPageSize - 1)) <= kPageSize - 4) {
+            uint32_t raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+            return NWII_BSWAP32(raw);
+        }
         return read32_slow(address, pc);
     }
     uint64_t read64(uint32_t address, uint32_t pc) const {
@@ -102,43 +125,81 @@ public:
             std::memcpy(&raw, flat_base_ + address, sizeof raw);
             return NWII_BSWAP64(raw);
         }
+        if ((fast_attr_[address >> 12] & kFastRead) &&
+            (address & (kPageSize - 1)) <= kPageSize - 8) {
+            uint64_t raw;
+            std::memcpy(&raw, fast_attr_ + kAttrBytes + address, sizeof raw);
+            return NWII_BSWAP64(raw);
+        }
         return read64_slow(address, pc);
     }
     void write8(uint32_t address, uint8_t value, uint32_t pc) {
-        trace_sync_write(address, 1, value, pc);
         if (flat_base_ != nullptr) {
             mutable_flat()[address] = value;
+            return;
+        }
+        if (fast_attr_[address >> 12] & kFastWrite) {
+            (fast_attr_ + kAttrBytes)[address] = value;
             return;
         }
         write8_slow(address, value, pc);
     }
     void write16(uint32_t address, uint16_t value, uint32_t pc) {
-        trace_sync_write(address, 2, value, pc);
         if (flat_base_ != nullptr) {
             const uint16_t raw = NWII_BSWAP16(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
             return;
         }
+        if ((fast_attr_[address >> 12] & kFastWrite) &&
+            (address & (kPageSize - 1)) <= kPageSize - 2) {
+            const uint16_t raw = NWII_BSWAP16(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
         write16_slow(address, value, pc);
     }
     void write32(uint32_t address, uint32_t value, uint32_t pc) {
-        trace_sync_write(address, 4, value, pc);
         if (flat_base_ != nullptr) {
             const uint32_t raw = NWII_BSWAP32(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
             return;
         }
+        if ((fast_attr_[address >> 12] & kFastWrite) &&
+            (address & (kPageSize - 1)) <= kPageSize - 4) {
+            const uint32_t raw = NWII_BSWAP32(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
         write32_slow(address, value, pc);
     }
     void write64(uint32_t address, uint64_t value, uint32_t pc) {
-        trace_sync_write(address, 8, value, pc);
         if (flat_base_ != nullptr) {
             const uint64_t raw = NWII_BSWAP64(value);
             std::memcpy(mutable_flat() + address, &raw, sizeof raw);
             return;
         }
+        if ((fast_attr_[address >> 12] & kFastWrite) &&
+            (address & (kPageSize - 1)) <= kPageSize - 8) {
+            const uint64_t raw = NWII_BSWAP64(value);
+            std::memcpy(fast_attr_ + kAttrBytes + address, &raw, sizeof raw);
+            return;
+        }
         write64_slow(address, value, pc);
     }
+    // pmgmem: pointer to `size` contiguous guest bytes (raw big-endian) after
+    // a full validate_range with `access`, or null when the memory has no
+    // arena. Read spans of never-written pages see zeros, like read_bytes.
+    // A write span must be followed by mark_written(address, size).
+    uint8_t* checked_span(uint32_t address, uint32_t size, uint32_t pc,
+                          MemoryAccess access) {
+        if (!arena_active()) {
+            return nullptr;
+        }
+        validate_range(address, size, pc, access);
+        return fast_attr_ + kAttrBytes + address;
+    }
+    // Marks the pages of a span written through checked_span as resident.
+    void mark_written(uint32_t address, uint32_t size);
     // pmspeed3: direct view of `size` guest bytes (raw big-endian bytes) when
     // the flat mapping is active, else null. Same bytes read_bytes copies,
     // without the copy; the caller must not write through it.
@@ -167,6 +228,13 @@ public:
         }
         validate_range(address, static_cast<uint32_t>(size), pc,
                        MemoryAccess::read);
+        if (arena_active()) {
+            if (size != 0) {
+                fn(fast_attr_ + kAttrBytes + address,
+                   static_cast<size_t>(size));
+            }
+            return true;
+        }
         static const uint8_t zeros[kPageSize] = {};
         for (uint64_t done = 0; done < size;) {
             const uint32_t at = address + static_cast<uint32_t>(done);
@@ -185,6 +253,8 @@ public:
         uint8_t bytes[8];
         if (flat_base_ != nullptr) {
             std::memcpy(bytes, flat_base_ + address, 8);
+        } else if (arena_active() && address <= 0xFFFFFFF8u) {
+            std::memcpy(bytes, fast_attr_ + kAttrBytes + address, 8);
         } else {
             for (uint32_t i = 0; i < 8; ++i) {
                 const uint8_t* p = page(address + i);
@@ -202,9 +272,25 @@ public:
     void fill(uint32_t address, uint32_t size,
               std::span<const uint8_t> pattern, uint32_t pc);
     void validate(uint32_t address, uint32_t width, uint32_t pc,
-                  MemoryAccess access) const;
+                  MemoryAccess access) const {
+        if (width != 0 && access != MemoryAccess::execute &&
+            (fast_attr_[address >> 12] &
+             (access == MemoryAccess::read ? kFastRead : kFastWrite)) &&
+            (address & (kPageSize - 1)) + uint64_t{width} <= kPageSize) {
+            return;
+        }
+        validate_slow(address, width, pc, access);
+    }
     void validate_range(uint32_t address, uint32_t size, uint32_t pc,
-                        MemoryAccess access) const;
+                        MemoryAccess access) const {
+        if (size != 0 && access != MemoryAccess::execute &&
+            (fast_attr_[address >> 12] &
+             (access == MemoryAccess::read ? kFastRead : kFastWrite)) &&
+            (address & (kPageSize - 1)) + uint64_t{size} <= kPageSize) {
+            return;
+        }
+        validate_range_slow(address, size, pc, access);
+    }
     uint32_t fetch32(uint32_t address) const;
     void patch16(uint32_t address, uint16_t value);
     void patch32(uint32_t address, uint32_t value);
@@ -217,27 +303,22 @@ public:
 private:
     static constexpr uint32_t kPageSize = 0x1000;
 
+    static constexpr uint32_t kAttrBytes = uint32_t{1} << 20;
+    static constexpr uint8_t kFastRead = 1;
+    static constexpr uint8_t kFastWrite = 2;
+    static constexpr uint8_t kTouched = 4;
+
+    bool arena_active() const { return arena_ != nullptr; }
+    void touch_page(uint32_t page_index);
+    void validate_slow(uint32_t address, uint32_t width, uint32_t pc,
+                       MemoryAccess access) const;
+    void validate_range_slow(uint32_t address, uint32_t size, uint32_t pc,
+                             MemoryAccess access) const;
+    void init_store(GmemMode mode);
+    // pmgmem: moved here from the inline stores (Color Splash sync-bug trace,
+    // env NWIIU_CS_SYNC_TRACE). Called first in every write*_slow.
     static void trace_sync_write(uint32_t address, uint32_t width,
-                                 uint64_t value, uint32_t pc) {
-        static const bool enabled =
-            NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
-        if (!enabled) {
-            return;
-        }
-        static uint32_t count = 0;
-        const bool watched =
-            (address >= 0x4DEA63E8u && address < 0x4DEA6490u) ||
-            (address >= 0x1054CA80u && address < 0x1054CA90u) ||
-            (address >= 0x2C5A234Cu && address < 0x2C5A2360u) ||
-            (address >= 0x2C5A23C0u && address < 0x2C5A23D0u);
-        if (enabled && watched && count++ < 512) {
-            std::fprintf(stderr,
-                         "CS_SYNC_WRITE pc=%08X address=%08X width=%u "
-                         "value=%016llX\n",
-                         pc, address, width,
-                         static_cast<unsigned long long>(value));
-        }
-    }
+                                 uint64_t value, uint32_t pc);
 
     struct Mapping {
         uint32_t address;
@@ -267,6 +348,13 @@ private:
     void write32_slow(uint32_t address, uint32_t value, uint32_t pc);
     void write64_slow(uint32_t address, uint64_t value, uint32_t pc);
 
+    // pmgmem fast path: attribute byte per 4 KiB page followed directly by the
+    // 4 GiB guest arena (one mapping) when the arena is active; otherwise the
+    // shared all-zero table so the inline test always fails.
+    uint8_t* fast_attr_{};
+    uint8_t* arena_{};  // base of the mapping (attribute table), or null
+    GmemMode mode_{GmemMode::legacy};
+    bool fast_bits_{};
     GuestMemoryCallbacks callbacks_{};
     const uint8_t* flat_base_{};
     std::vector<Mapping> mappings_;
@@ -274,8 +362,7 @@ private:
     // of atomic pointers (8 MiB) replaces the old hash map: lookups are one
     // load, and pages can be created concurrently from several host threads
     // (install by CAS) without a lock on the read path.
-    std::unique_ptr<std::atomic<uint8_t*>[]> page_table_{
-        new std::atomic<uint8_t*>[uint64_t{1} << 20]()};
+    std::unique_ptr<std::atomic<uint8_t*>[]> page_table_;
     // one permission byte per 4 KiB page (bit0 R, bit1 W, bit2 X;
     // 0x80 = page only partly covered by a mapping, use the slow check).
     // Atomic because map() may publish a page while another host thread checks
