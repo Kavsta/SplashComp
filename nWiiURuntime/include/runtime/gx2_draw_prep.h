@@ -490,7 +490,11 @@ public:
         // pmspeed: a stream that was ever found stale is rewritten by the CPU
         // (skinned characters, ring buffers), possibly several times inside one
         // swap, so its bytes are re-verified on every use, not once per swap.
-        const bool dynamic = dynamic_.count(key) != 0;
+        static const bool verify_all = [] {
+            const char* v = std::getenv("NWIIU_VTX_CACHE_VERIFY");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();  // diagnostic: re-verify every use
+        const bool dynamic = verify_all || dynamic_.count(key) != 0;
         if (dynamic || e.verified_swap != swap) {
             if (signature() != e.signature) {
                 ++stats_.stale;
