@@ -365,11 +365,11 @@ void test_exact_import_registration() {
     auto image = make_image();
     image.imports.emplace(kImportBase,
                           nwii::runtime::ImportTarget{"coreinit",
-                                                       "OSWaitEventWithTimeout"});
+                                                       "OSNotAnImplementedImport"});
     Machine machine(image);
     test::require(invoke(machine, kImportBase).category ==
                       StopCategory::missing_hle,
-                  "unimplemented timed event waits stay hidden");
+                  "unimplemented imports stay hidden");
 }
 
 void test_default_heap_data_import_handlers() {
