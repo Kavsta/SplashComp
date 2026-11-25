@@ -385,7 +385,7 @@ LatteStage stub_vertex(std::span<const uint8_t> program, std::span<const uint32_
     return s;
 }
 
-LatteStage stub_pixel(std::span<const uint8_t> program, std::span<const uint32_t> = {}) {
+LatteStage stub_pixel(std::span<const uint8_t> program, std::span<const uint32_t> = {}, uint32_t = 0) {
     ++g_ps_calls;
     LatteStage s;
     s.spirv = {0x07230203u, static_cast<uint32_t>(program.size()), program.empty() ? 0u : program[0]};

@@ -1598,6 +1598,58 @@ private:
                 std::fputc('\n', stderr);
             }
         }
+        if (latte_cube_enabled() && mem_.read32(descriptor, 0) == 3u &&
+            mem_.read32(descriptor + 0x0C, 0) == 6u && value.image != 0) {
+            // pmfix2: cube map = 6-layer array, static content, cached by key
+            const auto key = texture_key(value);
+            if (const auto found = gpu_cube_textures_.find(key);
+                found != gpu_cube_textures_.end()) {
+                last_sample_src_ = TexSource::static_upload;
+                return found->second;
+            }
+            const uint32_t slice = value.image_size / 6u;
+            std::vector<uint8_t> all;
+            for (uint32_t face = 0; face < 6; ++face) {
+                Surface s = value;
+                s.image = value.image + face * slice;
+                s.image_size = slice;
+                auto px = decoded_pixels(s);
+                px.resize(static_cast<size_t>(value.width) * value.height * 4, 0);
+                all.insert(all.end(), px.begin(), px.end());
+            }
+            const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+            if (NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr) {
+                uint64_t sum = 0;
+                for (const uint8_t b : all) sum += b;
+                std::fprintf(stderr, "CUBE tex image=%08X %ux%u fmt=%X slice=%u mips=%u mean=%.1f\n",
+                             value.image, value.width, value.height, value.format,
+                             slice, guest_mips,
+                             all.empty() ? 0.0 : double(sum) / double(all.size()));
+            }
+            if (const char* d = NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_DIR");
+                d != nullptr && NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr) {
+                std::filesystem::create_directories(d);
+                for (uint32_t face = 0; face < 6; ++face) {
+                    const auto png = png_encode_rgba8(
+                        all.data() + static_cast<size_t>(face) * value.width *
+                                         value.height * 4,
+                        value.width, value.height);
+                    char name[96];
+                    std::snprintf(name, sizeof(name), "cube_%08X_f%u.png",
+                                  value.image, face);
+                    std::ofstream out(std::filesystem::path(d) / name,
+                                      std::ios::binary);
+                    out.write(reinterpret_cast<const char*>(png.data()),
+                              static_cast<std::streamsize>(png.size()));
+                }
+            }
+            last_sample_src_ = TexSource::static_upload;
+            return gpu_cube_textures_
+                .emplace(key, gpu_->create_texture_array(
+                                  value.width, value.height, 6, all,
+                                  guest_mips > 1 ? guest_mips : 1u))
+                .first->second;
+        }
         if (const auto depth = gpu_sampled_depth(value)) {
             last_sample_src_ = TexSource::depth_gpu;
             return *depth;
@@ -1797,8 +1849,11 @@ private:
     struct OwnedShaderInput {
         std::vector<uint32_t> vs_regs, ps_regs;
         std::vector<uint8_t> vs, ps, fs;
+        uint32_t ps_cube_mask{};
         LatteShaderInput view() const {
-            return LatteShaderInput{vs_regs, vs, ps_regs, ps, fs};
+            LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
+            input.ps_cube_mask = ps_cube_mask;
+            return input;
         }
     };
 
@@ -1826,6 +1881,7 @@ private:
         in.vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
         in.ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
         in.fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
+        in.ps_cube_mask = ps_cube_mask(state);
         return in;
     }
 
@@ -1920,8 +1976,26 @@ private:
     // shader objects are re-loaded at recycled guest addresses
     // (Color Splash text/effect shaders), so the translation and pipeline
     // caches must be keyed by program content, not only by address.
+    // pmfix2 NWIIU_CUBE: bit n = pixel texture slot n holds a GX2 cube map.
+    uint32_t ps_cube_mask(const Gx2State& state) const {
+        if (!latte_cube_enabled()) {
+            return 0;
+        }
+        uint32_t mask = 0;
+        for (size_t slot = 0; slot < state.pixel_texture_addresses.size() && slot < 32;
+             ++slot) {
+            const uint32_t d = state.pixel_texture_addresses[slot];
+            if (d != 0 && mem_.read32(d, 0) == 3u) {
+                mask |= 1u << slot;
+            }
+        }
+        return mask;
+    }
+
     uint64_t shader_content_hash(const Gx2State& state) {
         uint64_t h = 1469598103934665603ull;
+        h ^= ps_cube_mask(state);
+        h *= 1099511628211ull;
         const auto mix = [&h](uint32_t v) {
             h ^= v;
             h *= 1099511628211ull;
@@ -2174,7 +2248,15 @@ private:
         if (size != 0 && size <= (1u << 20)) {
             std::vector<uint8_t> program(size);
             mem_.read_bytes(data, program, 0);
-            mask = latte_pixel_output_mask(program);
+            if (latte_shader_mask_enabled()) {
+                uint8_t slots[8];
+                latte_color_slot_map(
+                    mem_.read32(state.pixel_shader_address + 0x94, 0), slots);
+                mask = latte_pixel_output_mask(program, latte_export_burst_enabled(),
+                                               slots);
+            } else {
+                mask = latte_pixel_output_mask(program);
+            }
         }
         ps_export_masks_.emplace(current_shader_hash_, mask);
         return mask;
@@ -3106,6 +3188,24 @@ private:
                             std::fprintf(stderr, "%s%X", i ? "," : "",
                                          mem_.read32(state.pixel_shader_address +
                                                          20 + i * 4, 0));
+                        }
+                        if (dumped_.insert("pcf" + std::to_string(
+                                               state.pixel_shader_address)).second) {
+                            // pmfix2: raw CF words of the PS (first sight)
+                            const uint32_t sz = mem_.read32(
+                                state.pixel_shader_address + 0xA4, 0);
+                            const uint32_t pd = mem_.read32(
+                                state.pixel_shader_address + 0xA8, 0);
+                            std::fprintf(stderr, " pcf=");
+                            for (uint32_t o = 0; o < std::min<uint32_t>(sz, 256);
+                                 o += 4) {
+                                const uint32_t b0 = mem_.read8(pd + o, 0),
+                                               b1 = mem_.read8(pd + o + 1, 0),
+                                               b2 = mem_.read8(pd + o + 2, 0),
+                                               b3 = mem_.read8(pd + o + 3, 0);
+                                std::fprintf(stderr, "%08X,",
+                                             b0 | b1 << 8 | b2 << 16 | b3 << 24);
+                            }
                         }
                         const uint32_t nvs = std::min<uint32_t>(
                             mem_.read32(state.vertex_shader_address + 12, 0), 10);
@@ -5282,6 +5382,7 @@ private:
     WwhdGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
     std::map<TextureKey, WwhdGpu::Texture> gpu_textures_;
+    std::map<TextureKey, WwhdGpu::Texture> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;

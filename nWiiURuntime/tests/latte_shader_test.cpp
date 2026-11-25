@@ -446,7 +446,7 @@ void test_reached_title_arithmetic_and_fetch4_translate() {
     test::require(result.vertex_glsl.find("R[1].w * c[0].w + 1.0") !=
                       std::string::npos,
                   "title MULADD translates");
-    test::require(result.fragment_glsl.find("texture(tex0") !=
+    test::require(result.fragment_glsl.find("textureGather(tex0") !=  // NWIIU_FETCH4 on in main
                           std::string::npos &&
                       result.vertex_spirv.front() == 0x07230203u &&
                       result.fragment_spirv.front() == 0x07230203u,
@@ -972,6 +972,26 @@ void test_sample_c_gate() {
     unsetenv("NWIIU_TEX_SAMPLE_C");
 }
 
+void test_fetch4_gathers() {
+    auto ps = pixel_program();
+    put_word(ps, 16, 0x0Fu);
+    const auto glsl = nwii::runtime::translate_pixel_stage(ps).glsl;
+    test::require(has(glsl, "textureGather(tex0, vec2(0.0001) + vec2("),
+                  "FETCH4 (TEX 0x0F) is a textureGather (NWIIU_FETCH4)");
+}
+
+void test_cube_slot_samples_as_array() {
+    auto ps = pixel_program();
+    put_word(ps, 16, 0x11u);  // SAMPLE_L from slot 0
+    const auto cube = nwii::runtime::translate_pixel_stage(ps, {}, 1u).glsl;
+    test::require(has(cube, "uniform sampler2DArray tex0;") &&
+                      has(cube, "textureLod(tex0, vec3(") && has(cube, " - 1.0, floor("),
+                  "cube slot is a sampler2DArray sampled at (s-1, t-1, face)");
+    const auto flat = nwii::runtime::translate_pixel_stage(ps, {}, 0u).glsl;
+    test::require(has(flat, "uniform sampler2D tex0;") && has(flat, "textureLod(tex0, vec2("),
+                  "non-cube slot unchanged");
+}
+
 void test_program_extent_covers_trailing_fetch_clauses() {
     // CF0: TEX clause at 64-bit address 0x70 (byte 896), 1 fetch; CF1: export + end.
     std::vector<uint8_t> prog(40);
@@ -1130,6 +1150,33 @@ void test_spi_map_pixel_inputs() {
     test::require(!has(glsl, "R[5] = "), "inputs past the entry count are not set");
 }
 
+void test_shader_mask_slots() {
+    uint8_t slot[8];
+    nwii::runtime::latte_color_slot_map(0x000F000Fu, slot);
+    test::require(slot[0] == 0 && slot[1] == 4, "mask 000F000F: export 1 goes to slot 4");
+    nwii::runtime::latte_color_slot_map(0x000FFFFFu, slot);
+    test::require(slot[0] == 0 && slot[4] == 4, "contiguous mask is identity");
+    nwii::runtime::latte_color_slot_map(0, slot);
+    test::require(slot[1] == 1 && slot[7] == 7, "zero mask is identity");
+    nwii::runtime::latte_color_slot_map(0x00000F00u, slot);
+    test::require(slot[0] == 2, "single enabled slot 2 takes export 0");
+    // burst export base 0 count 2 (Color Splash lighting shader)
+    std::vector<uint8_t> prog(16);
+    put_word(prog, 0, cf_export(4, 0, 0));
+    put_word(prog, 4, cf_export_word(true) | (1u << 17));
+    nwii::runtime::latte_color_slot_map(0x000F000Fu, slot);
+    test::require(nwii::runtime::latte_pixel_output_mask(prog, true, slot) == 0x11,
+                  "exports 0,1 land on slots 0 and 4");
+    test::require(nwii::runtime::latte_pixel_output_mask(prog, true) == 0x03,
+                  "no slot map: identity");
+    std::vector<uint32_t> regs(41, 0);
+    regs[37] = 0x000F000Fu;
+    const auto glsl = nwii::runtime::translate_pixel_stage(prog, regs).glsl;
+    test::require(has(glsl, "outColor0 = vec4(R[4].x") && has(glsl, "outColor4 = vec4(R[5].x") &&
+                      !has(glsl, "outColor1 = vec4(R[5]"),
+                  "pixel stage writes the remapped colour slot (NWIIU_SHADER_MASK)");
+}
+
 void test_depth_view_translation_compiles() {
     const auto t = nwii::runtime::latte_depth_view_translation();
     test::require(!t.vertex_spirv.empty() && t.vertex_spirv[0] == 0x07230203u &&
@@ -1173,6 +1220,9 @@ int main() {
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
     setenv("NWIIU_SPI_MAP", "1", 1);
+    setenv("NWIIU_CUBE", "1", 1);
+    setenv("NWIIU_FETCH4", "1", 1);
+    setenv("NWIIU_SHADER_MASK", "1", 1);
     test_mova_int_loads_address_register();
     test_kill_comparison_family();
     test_integer_logic_and_minmax_ops();
@@ -1186,6 +1236,9 @@ int main() {
     test_depth_view_translation_compiles();
     test_export_burst();
     test_spi_map_locations();
+    test_cube_slot_samples_as_array();
+    test_fetch4_gathers();
+    test_shader_mask_slots();
     test_spi_map_pixel_inputs();
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();

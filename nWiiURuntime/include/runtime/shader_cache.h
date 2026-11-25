@@ -92,7 +92,8 @@ struct VertexSigEntry {
 // The canonical vertex signature of the (already semantic-filtered) inputs.
 std::vector<VertexSigEntry> vertex_signature(std::span<const LatteVertexInput> inputs);
 ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view stamp,
-                       std::span<const uint32_t> ps_regs = {});
+                       std::span<const uint32_t> ps_regs = {},
+                       uint32_t cube_mask = 0);
 ShaderKey vs_stage_key(std::span<const uint8_t> vs_program,
                        std::span<const uint32_t> vs_regs,
                        std::span<const VertexSigEntry> signature,
@@ -214,8 +215,8 @@ struct StageTranslators {
                                             std::span<const uint32_t>) = &latte_vertex_inputs;
     LatteStage (*vertex)(std::span<const uint8_t>, std::span<const uint32_t>,
                          std::span<const LatteVertexInput>) = &translate_vertex_stage;
-    LatteStage (*pixel)(std::span<const uint8_t>, std::span<const uint32_t>) =
-        &translate_pixel_stage;
+    LatteStage (*pixel)(std::span<const uint8_t>, std::span<const uint32_t>,
+                        uint32_t) = &translate_pixel_stage;
 };
 
 struct PrewarmResult {

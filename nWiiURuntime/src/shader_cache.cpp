@@ -297,6 +297,16 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_spi_map_enabled()) {
         field("spi-map", 8);
     }
+    if (latte_shader_mask_enabled()) {
+        field("shader-mask", 12);
+    }
+    if (latte_fetch4_enabled()) {
+        field("fetch4", 7);
+    }
+    if (latte_cube_enabled()) {
+        field("cube", 5);
+        field(&in.ps_cube_mask, sizeof in.ps_cube_mask);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
@@ -358,6 +368,15 @@ public:
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
         }
+        if (latte_shader_mask_enabled()) {
+            field("shader-mask", 12);
+        }
+        if (latte_cube_enabled()) {
+            field("cube", 5);
+        }
+        if (latte_fetch4_enabled()) {
+            field("fetch4", 7);
+        }
         field(stage, std::strlen(stage));
     }
     ShaderKey key() const { return ShaderKey{a_, b_}; }
@@ -378,10 +397,18 @@ std::vector<VertexSigEntry> vertex_signature(std::span<const LatteVertexInput> i
 }
 
 ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view stamp,
-                       std::span<const uint32_t> ps_regs) {
+                       std::span<const uint32_t> ps_regs, uint32_t cube_mask) {
     KeyHasher h;
     h.header(stamp, "PS");
     h.field(ps_program.data(), ps_program.size_bytes());
+    if (latte_cube_enabled()) {
+        h.u32(0x43554245u);
+        h.u32(cube_mask);
+    }
+    if (latte_shader_mask_enabled() && ps_regs.size() > 37) {
+        h.u32(0x5348u);
+        h.u32(ps_regs[37]);
+    }
     if (latte_spi_map_enabled() && ps_regs.size() >= 5) {
         int32_t loc[30];
         uint32_t def[30];
@@ -929,7 +956,7 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
     auto inputs = stages_.inputs(input.fetch_program, input.vs_regs);
     const auto sig = vertex_signature(inputs);
     const ShaderKey vkey = vs_stage_key(input.vs_program, input.vs_regs, sig, stamp_);
-    const ShaderKey pkey = ps_stage_key(input.ps_program, stamp_, input.ps_regs);
+    const ShaderKey pkey = ps_stage_key(input.ps_program, stamp_, input.ps_regs, input.ps_cube_mask);
     LatteStage vs, ps;
     const bool vhit = disk_.load_stage(vkey, vs) == ShaderDiskCache::Load::hit;
     const bool phit = disk_.load_stage(pkey, ps) == ShaderDiskCache::Load::hit;
@@ -945,7 +972,7 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
             }
         }
         if (!phit) {
-            ps = stages_.pixel(input.ps_program, input.ps_regs);
+            ps = stages_.pixel(input.ps_program, input.ps_regs, input.ps_cube_mask);
             if (!read_only_) {
                 disk_.store_stage(pkey, ps);
             }

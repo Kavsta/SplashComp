@@ -259,6 +259,14 @@ public:
     Emitter(const char* stage, std::span<const uint8_t> program)
         : stage_(stage), program_(program) {}
 
+    void set_cube_mask(uint32_t mask) { cube_mask_ = mask; }
+
+    void set_color_slots(const uint8_t* slots) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            color_slot_[i] = slots[i];
+        }
+    }
+
     void emit(std::ostringstream& output) {
         for (size_t cf_offset = 0; cf_offset + 8 <= program_.size();
              cf_offset += 8) {
@@ -403,11 +411,11 @@ private:
                    << "  vec3 cubeAbs" << group_id << " = abs(cubeDir" << group_id << ");\n"
                    << "  vec4 cubeResult" << group_id << ";\n"
                    << "  if (cubeAbs" << group_id << ".z >= max(cubeAbs" << group_id << ".x, cubeAbs" << group_id << ".y)) {\n"
-                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".z < 0.0 ? -cubeDir" << group_id << ".x : cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".z, intBitsToFloat(cubeDir" << group_id << ".z < 0.0 ? 5 : 4));\n"
+                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".z < 0.0 ? -cubeDir" << group_id << ".x : cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".z, " << (latte_cube_enabled() ? "float(" : "intBitsToFloat(") << "cubeDir" << group_id << ".z < 0.0 ? 5 : 4));\n"
                    << "  } else if (cubeAbs" << group_id << ".y >= cubeAbs" << group_id << ".x) {\n"
-                   << "    cubeResult" << group_id << " = vec4(cubeDir" << group_id << ".y < 0.0 ? -cubeDir" << group_id << ".z : cubeDir" << group_id << ".z, cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".y, intBitsToFloat(cubeDir" << group_id << ".y < 0.0 ? 3 : 2));\n"
+                   << "    cubeResult" << group_id << " = vec4(cubeDir" << group_id << ".y < 0.0 ? -cubeDir" << group_id << ".z : cubeDir" << group_id << ".z, cubeDir" << group_id << ".x, 2.0 * cubeDir" << group_id << ".y, " << (latte_cube_enabled() ? "float(" : "intBitsToFloat(") << "cubeDir" << group_id << ".y < 0.0 ? 3 : 2));\n"
                    << "  } else {\n"
-                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".x < 0.0 ? cubeDir" << group_id << ".z : -cubeDir" << group_id << ".z, 2.0 * cubeDir" << group_id << ".x, intBitsToFloat(cubeDir" << group_id << ".x < 0.0 ? 1 : 0));\n  }\n";
+                   << "    cubeResult" << group_id << " = vec4(-cubeDir" << group_id << ".y, cubeDir" << group_id << ".x < 0.0 ? cubeDir" << group_id << ".z : -cubeDir" << group_id << ".z, 2.0 * cubeDir" << group_id << ".x, " << (latte_cube_enabled() ? "float(" : "intBitsToFloat(") << "cubeDir" << group_id << ".x < 0.0 ? 1 : 0));\n  }\n";
             for (size_t i = 0; i < 4; ++i) {
                 const auto& instruction = group[i];
                 const uint32_t channel = (instruction.w1 >> 29) & 3u;
@@ -994,6 +1002,25 @@ private:
                        << selected(rs, (w2 >> 23) & 7u) << ")).r;\n"
                        << "    vec4 texel = vec4(" << rs
                        << ".w <= cmpd ? 1.0 : 0.0);\n";
+            } else if (opcode == 0x0F && latte_fetch4_enabled()) {
+                // FETCH4: the red channel of the 2x2 footprint, (x,y,z,w) =
+                // texels (i-,j+) (i+,j+) (i+,j-) (i-,j-) = textureGather order.
+                const uint32_t sampler = (w2 >> 15) & 0x1Fu;
+                if (resource != sampler) {
+                    throw std::runtime_error("separate Latte resource/sampler slots unsupported");
+                }
+                record_sampler();
+                output << "  { vec4 texel = textureGather(tex" << resource
+                       << ", vec2(0.0001) + vec2("
+                       << selected("R[" + std::to_string(source_gpr) + "]",
+                                   (w2 >> 20) & 7u)
+                       << ", "
+                       << selected("R[" + std::to_string(source_gpr) + "]",
+                                   (w2 >> 23) & 7u)
+                       << "));\n";
+            }
+            if ((opcode == 0x18 && latte_sample_c_enabled()) ||
+                (opcode == 0x0F && latte_fetch4_enabled())) {
                 emit_tex_result("texel", "float");
                 output << "  }\n";
                 continue;
@@ -1008,15 +1035,20 @@ private:
                 throw std::runtime_error("separate Latte resource/sampler slots unsupported");
             }
             record_sampler();
+            const bool is_cube = ((cube_mask_ >> resource) & 1u) != 0;
             output << "  { vec4 texel = "
                    << (opcode == 0x11 || opcode == 0x13 ? "textureLod(tex"
                                                        : "texture(tex")
-                   << resource << ", vec2("
+                   << resource << (is_cube ? ", vec3(" : ", vec2(")
                    << selected("R[" + std::to_string(source_gpr) + "]",
                                (w2 >> 20) & 7u)
-                   << ", "
+                   << (is_cube ? " - 1.0, " : ", ")
                    << selected("R[" + std::to_string(source_gpr) + "]",
                                (w2 >> 23) & 7u)
+                   << (is_cube ? " - 1.0, floor(" : "")
+                   << (is_cube ? selected("R[" + std::to_string(source_gpr) + "]",
+                                          (w2 >> 26) & 7u) + " + 0.5)"
+                               : std::string{})
                    << ")";
             if (opcode == 0x12) {  // SAMPLE_LB: bias = src.w + lod_bias (1.3.3 fixed)
                 int32_t lod_bias = static_cast<int32_t>((w1 >> 21) & 0x7Fu);
@@ -1074,7 +1106,8 @@ private:
                 throw std::runtime_error("unsupported Latte vertex export");
             }
         } else if (type == 0 && base < 8) {
-            output << "  outColor" << base << " = " << value << ";\n";
+            output << "  outColor" << static_cast<uint32_t>(color_slot_[base])
+                   << " = " << value << ";\n";
         } else if ((type == 0 || type == 1) && base == 61) {
             // pixel export array base 61 = Z (Cemu: depth export; R600 ISA SQ_EXPORT_PIXEL)
             output << "  gl_FragDepth = " << selected("R[" + std::to_string(gpr) + "]", w1 & 7u)
@@ -1088,6 +1121,8 @@ private:
 
     const char* stage_;
     std::span<const uint8_t> program_;
+    uint8_t color_slot_[8] = {0, 1, 2, 3, 4, 5, 6, 7};
+    uint32_t cube_mask_{};
     std::vector<uint32_t> samplers_;
     std::array<uint32_t, 2> kcache_{};
     std::array<uint32_t, 2> kcache_banks_{};
@@ -1146,7 +1181,8 @@ size_t latte_program_extent(std::span<const uint8_t> program) {
     return extent;
 }
 
-uint32_t latte_pixel_output_mask(std::span<const uint8_t> program, bool burst) {
+uint32_t latte_pixel_output_mask(std::span<const uint8_t> program, bool burst,
+                                 const uint8_t* slot_map) {
     uint32_t mask = 0;
     for (size_t cf = 0; cf + 8 <= program.size(); cf += 8) {
         const auto read = [&](size_t offset) {
@@ -1165,7 +1201,8 @@ uint32_t latte_pixel_output_mask(std::span<const uint8_t> program, bool burst) {
             const uint32_t count = burst ? ((w1 >> 17) & 0xFu) + 1u : 1u;
             for (uint32_t step = 0; step < count; ++step) {
                 if (export_type == 0 && base + step < 8) {
-                    mask |= 1u << (base + step);
+                    mask |= 1u << (slot_map != nullptr ? slot_map[base + step]
+                                                       : base + step);
                 }
             }
         }
@@ -1377,6 +1414,42 @@ bool latte_sample_c_enabled() {
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
+bool latte_cube_enabled() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_CUBE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+bool latte_fetch4_enabled() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_FETCH4");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+bool latte_shader_mask_enabled() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_SHADER_MASK");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+void latte_color_slot_map(uint32_t cb_shader_mask, uint8_t slot[8]) {
+    for (uint32_t i = 0; i < 8; ++i) {
+        slot[i] = static_cast<uint8_t>(i);
+    }
+    uint32_t k = 0;
+    for (uint32_t j = 0; j < 8 && cb_shader_mask != 0; ++j) {
+        if (((cb_shader_mask >> (4 * j)) & 0xFu) != 0) {
+            slot[k++] = static_cast<uint8_t>(j);
+        }
+    }
+}
+
 bool latte_spi_map_enabled() {
     static const bool on = [] {
         const char* v = NWII_CACHED_GETENV("NWIIU_SPI_MAP");
@@ -1448,9 +1521,18 @@ uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30
 }
 
 LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
-                                 std::span<const uint32_t> ps_regs) {
+                                 std::span<const uint32_t> ps_regs,
+                                 uint32_t cube_mask) {
     LatteStage result;
     Emitter pixel_emitter("pixel", ps_program);
+    if (latte_cube_enabled()) {
+        pixel_emitter.set_cube_mask(cube_mask);
+    }
+    if (latte_shader_mask_enabled() && ps_regs.size() > 37) {
+        uint8_t slots[8];
+        latte_color_slot_map(ps_regs[37], slots);
+        pixel_emitter.set_color_slots(slots);
+    }
     std::ostringstream pixel_body;
     pixel_emitter.emit(pixel_body);
     result.sampler_slots = pixel_emitter.samplers();
@@ -1493,9 +1575,12 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
     }
     fragment << "};\n";
     for (size_t i = 0; i < result.sampler_slots.size(); ++i) {
+        const bool cube = latte_cube_enabled() &&
+                          ((cube_mask >> result.sampler_slots[i]) & 1u) != 0;
         fragment << "layout(set=2, binding=" << i
-                 << ") uniform sampler2D tex" << result.sampler_slots[i]
-                 << ";\n";
+                 << (cube ? ") uniform sampler2DArray tex"
+                          : ") uniform sampler2D tex")
+                 << result.sampler_slots[i] << ";\n";
     }
     fragment << kMulHiHelpers << "void main() {\n";
     if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
@@ -1555,7 +1640,8 @@ LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
 LatteTranslation translate_latte(const LatteShaderInput& input) {
     auto inputs = latte_vertex_inputs(input.fetch_program, input.vs_regs);
     LatteStage vertex = translate_vertex_stage(input.vs_program, input.vs_regs, inputs);
-    LatteStage pixel = translate_pixel_stage(input.ps_program, input.ps_regs);
+    LatteStage pixel = translate_pixel_stage(input.ps_program, input.ps_regs,
+                                            input.ps_cube_mask);
     return assemble_latte(std::move(vertex), std::move(pixel), std::move(inputs));
 }
 
