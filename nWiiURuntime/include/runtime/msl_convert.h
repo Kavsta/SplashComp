@@ -64,6 +64,8 @@ inline constexpr uint32_t kConverterVersion = 1;
 inline constexpr const char* kSafeMathPrologue =
     "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n";
 bool safe_math_enabled();
+// NWIIU_POS_INVARIANT mode (0 off, 1 all stages, 2 vertex stage only) -> invariant FP math?
+bool invariant_fp_math_for(int mode, Stage stage);
 std::string with_safe_math(std::string msl, bool enabled);
 std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
                       uint32_t sampler_count, Backend backend = Backend::metal);

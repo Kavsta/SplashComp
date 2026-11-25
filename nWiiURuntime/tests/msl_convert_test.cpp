@@ -124,5 +124,12 @@ int main() {
                       safe.find("math_mode(safe)") != std::string::npos &&
                       safe.find("contract(off)") != std::string::npos,
                   "safe math prologue prefixed");
+    // NWIIU_POS_INVARIANT modes: 2 = vertex stage only, 1 = every stage, 0 = none.
+    test::require(!invariant_fp_math_for(0, Stage::vertex) && !invariant_fp_math_for(0, Stage::fragment),
+                  "pos invariant 0");
+    test::require(invariant_fp_math_for(1, Stage::vertex) && invariant_fp_math_for(1, Stage::fragment),
+                  "pos invariant 1 all stages");
+    test::require(invariant_fp_math_for(2, Stage::vertex) && !invariant_fp_math_for(2, Stage::fragment),
+                  "pos invariant 2 vertex only");
     return 0;
 }
