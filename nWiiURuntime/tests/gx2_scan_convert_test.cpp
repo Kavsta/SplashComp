@@ -1,3 +1,4 @@
+#include <random>
 #include "runtime/gx2_scan_convert.h"
 #include "test_support.h"
 
@@ -112,7 +113,31 @@ void test_fast_paths_match_generic() {
 }
 }  // namespace
 
+void test_scan_apply_offsets() {
+    std::mt19937 rng(5);
+    std::vector<uint8_t> src(4096);
+    for (auto& b : src) b = static_cast<uint8_t>(rng());
+    const uint32_t w = 13, h = 7, pitch = 16;
+    std::vector<uint32_t> table(w * h);
+    for (auto& o : table) o = (rng() % (src.size() / 4)) * 4;
+    for (bool bgra : {false, true}) {
+        std::vector<uint8_t> got(pitch * h * 4, 0xEE), want(pitch * h * 4, 0xEE);
+        scan_apply_offsets(table.data(), src.data(), got.data(), w, h, pitch, bgra);
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint8_t* q = &src[table[y * w + x]];
+                uint8_t* d = &want[(y * pitch + x) * 4];
+                d[0] = bgra ? q[2] : q[0];
+                d[1] = q[1];
+                d[2] = bgra ? q[0] : q[2];
+                d[3] = q[3];
+            }
+        test::require(got == want, "scan_apply_offsets == per-pixel reference");
+    }
+}
+
 int main() {
+    test_scan_apply_offsets();
     test_fast_paths_match_generic();
     test_transfer_table();
     test_curve_points();

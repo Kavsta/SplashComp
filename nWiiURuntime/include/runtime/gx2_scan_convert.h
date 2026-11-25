@@ -157,4 +157,30 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
     return out;
 }
 
+
+// pmspeed2 NWIIU_SCAN_COPY_TABLE: copies w x h RGBA8 pixels from `src` using a
+// per-pixel byte-offset table (row-major w*h) into rows of `dst_pitch_px`
+// pixels. bgra (GX2 format 0x19) swaps R and B like the legacy loop.
+inline void scan_apply_offsets(const uint32_t* table, const uint8_t* src,
+                               uint8_t* dst, uint32_t w, uint32_t h,
+                               uint32_t dst_pitch_px, bool bgra) {
+    for (uint32_t y = 0; y < h; ++y) {
+        uint8_t* d = dst + static_cast<size_t>(y) * dst_pitch_px * 4;
+        const uint32_t* row = table + static_cast<size_t>(y) * w;
+        if (bgra) {
+            for (uint32_t x = 0; x < w; ++x, d += 4) {
+                const uint8_t* q = src + row[x];
+                d[0] = q[2];
+                d[1] = q[1];
+                d[2] = q[0];
+                d[3] = q[3];
+            }
+        } else {
+            for (uint32_t x = 0; x < w; ++x, d += 4) {
+                std::memcpy(d, src + row[x], 4);
+            }
+        }
+    }
+}
+
 }  // namespace nwii::runtime

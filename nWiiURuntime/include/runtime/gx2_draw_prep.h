@@ -534,7 +534,7 @@ inline uint64_t mix64(uint64_t h, uint64_t v) {
 
 // Signature of exactly the guest bytes a StreamKey decodes from.
 template <class Mem>
-uint64_t raw_stream_signature(const Mem& mem, const StreamKey& k) {
+uint64_t raw_stream_signature_impl(const Mem& mem, const StreamKey& k) {
     const uint32_t eb = element_bytes(k.data_format);
     const uint32_t limit =
         k.stride == 0 ? k.first + k.count : std::min(k.first + k.count, k.available);
@@ -555,6 +555,74 @@ uint64_t raw_stream_signature(const Mem& mem, const StreamKey& k) {
         }
     }
     return h;
+}
+
+// pmspeed2: signature over a bulk copy (p[0] = first element byte): 64-bit
+// loads and four interleaved lanes (the per-word serial multiply chain of the
+// slow signature was ~8 % of the harbour main thread). Not equal to
+// raw_stream_signature_impl by design; insert and find both use the wrapper,
+// and a bulk-read failure at worst costs one spurious re-decode.
+inline uint64_t bulk_stream_signature(const uint8_t* p, const StreamKey& k,
+                                      uint32_t eb, uint32_t vertices) {
+    constexpr uint64_t K = 0x9E3779B97F4A7C15ull;
+    const auto elem = [&](uint64_t h, const uint8_t* q) {
+        uint32_t i = 0;
+        for (; i + 8 <= eb; i += 8) {
+            uint64_t w;
+            std::memcpy(&w, q + i, 8);
+            h = (h ^ w) * K;
+        }
+        if (i + 4 <= eb) {
+            uint32_t w;
+            std::memcpy(&w, q + i, 4);
+            h = (h ^ w) * K;
+            i += 4;
+        }
+        for (; i < eb; ++i) {
+            h = (h ^ q[i]) * K;
+        }
+        return h;
+    };
+    const size_t step = k.stride == 0 ? 0 : k.stride;
+    uint64_t h0 = 0xCBF29CE484222325ull, h1 = h0 ^ 1, h2 = h0 ^ 2, h3 = h0 ^ 3;
+    uint32_t v = 0;
+    for (; v + 4 <= vertices; v += 4) {
+        h0 = elem(h0, p + step * v);
+        h1 = elem(h1, p + step * (v + 1));
+        h2 = elem(h2, p + step * (v + 2));
+        h3 = elem(h3, p + step * (v + 3));
+    }
+    for (; v < vertices; ++v) {
+        h0 = elem(h0, p + step * v);
+    }
+    uint64_t h = h0;
+    h = (h ^ (h >> 29) ^ h1) * K;
+    h = (h ^ (h >> 29) ^ h2) * K;
+    h = (h ^ (h >> 29) ^ h3) * K;
+    return h ^ (h >> 32);
+}
+
+// pmspeed2: same signature over one bulk copy of the byte range (the per-word
+// slow guest reads were ~9 % of the harbour main thread with VTX_CACHE on).
+template <class Mem>
+uint64_t raw_stream_signature(const Mem& mem, const StreamKey& k) {
+    const uint32_t eb = element_bytes(k.data_format);
+    const uint32_t limit =
+        k.stride == 0 ? k.first + k.count : std::min(k.first + k.count, k.available);
+    if (eb != 0 && limit > k.first) {
+        static thread_local std::vector<uint8_t> scratch;
+        const uint64_t lo = uint64_t{k.address} + k.offset +
+                            (k.stride == 0 ? 0 : uint64_t{k.first} * k.stride);
+        const uint64_t hi = k.stride == 0
+                                ? lo + eb
+                                : uint64_t{k.address} + k.offset +
+                                      uint64_t{limit - 1} * k.stride + eb;
+        if (hi > lo && bulk_read(mem, lo, hi - lo, scratch)) {
+            return bulk_stream_signature(scratch.data(), k, eb,
+                                         k.stride == 0 ? 1u : limit - k.first);
+        }
+    }
+    return raw_stream_signature_impl(mem, k);
 }
 
 struct StreamCacheStats {

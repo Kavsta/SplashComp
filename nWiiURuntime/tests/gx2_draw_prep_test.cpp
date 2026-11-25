@@ -647,6 +647,27 @@ void test_bulk_path_matches_per_access() {
             }
         }
     }
+    for (uint32_t df : kFormats) {
+        for (uint32_t stride : {0u, 20u}) {
+            const StreamKey k{0x1000, stride, 4, df, 2, 0, 0, 3, 9, 10};
+            const uint64_t base = raw_stream_signature(mem, k);
+            test::require(base == raw_stream_signature(mem, k),
+                          "bulk stream signature is stable");
+            // flip one byte inside the first and the last element it covers
+            const uint32_t eb = element_bytes(df);
+            const uint32_t first = 0x1000 + 4 + (stride == 0 ? 0 : 3 * stride);
+            const uint32_t last =
+                stride == 0 ? first : 0x1000 + 4 + 9 * stride;  // limit-1 = 9
+            for (uint32_t at : {first, first + eb - 1, last, last + eb - 1}) {
+                mem.b[at] ^= 0x5A;
+                test::require(raw_stream_signature(mem, k) != base,
+                              "bulk stream signature sees a changed byte");
+                mem.b[at] ^= 0x5A;
+            }
+            test::require(raw_stream_signature(mem, k) == base,
+                          "bulk stream signature restored");
+        }
+    }
     // faulting range: bulk read fails, per-access path still decodes
     std::vector<uint8_t> out(4 * 16, 0);
     decode_vertices(mem, InputFmt{32, 0, 0, 0, false}, (1u << 18) - 20, 8, 3, 0, 2,

@@ -1,4 +1,5 @@
 #include "runtime/env_cache.h"
+#include "runtime/gx2_scan_convert.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_state_regs.h"
@@ -1456,6 +1457,46 @@ void Gx2Runtime::copy_color_buffer_to_scan(
     surface_scratch_.resize(image_size);
     memory_.read_bytes(image, surface_scratch_, pc);
     scan_scratch_.assign(static_cast<std::size_t>(scan_size), 0);
+    // pmspeed2 NWIIU_SCAN_COPY_TABLE=1: the per-pixel tiling arithmetic
+    // (surface_pixel_offset) is identical every frame for one surface/scan
+    // layout, so it is computed once into an offset table.
+    static const bool copy_table_on =
+        NWII_CACHED_GETENV("NWIIU_SCAN_COPY_TABLE") != nullptr;
+    if (copy_table_on) {
+        using Key = std::array<uint32_t, 10>;
+        static Key table_key{};
+        static std::vector<uint32_t> table;
+        const Key key{width, height, pitch,      mode,       swizzle,
+                      scan.width, scan.height, scan.pitch, image_size, 1};
+        if (key != table_key || table.empty()) {
+            table.assign(static_cast<std::size_t>(scan.width) * scan.height,
+                         0);
+            for (uint32_t y = 0; y < scan.height; ++y) {
+                const uint32_t source_y = static_cast<uint32_t>(
+                    static_cast<uint64_t>(height) * y / scan.height);
+                for (uint32_t x = 0; x < scan.width; ++x) {
+                    const uint32_t source_x = static_cast<uint32_t>(
+                        static_cast<uint64_t>(width) * x / scan.width);
+                    const uint32_t source_offset = surface_pixel_offset(
+                        source_x, source_y, pitch, mode, swizzle, 4);
+                    if (source_offset > image_size - 4) {
+                        table.clear();
+                        throw GuestFault(
+                            "invalid GX2 color surface image size", image,
+                            image_size, pc, MemoryAccess::read);
+                    }
+                    table[static_cast<std::size_t>(y) * scan.width + x] =
+                        source_offset;
+                }
+            }
+            table_key = key;
+        }
+        scan_apply_offsets(table.data(), surface_scratch_.data(),
+                           scan_scratch_.data(), scan.width, scan.height,
+                           scan.pitch, format == 0x19);
+        memory_.write_bytes(scan.address, scan_scratch_, pc);
+        return;
+    }
     for (uint32_t y = 0; y < scan.height; ++y) {
         const uint32_t source_y =
             static_cast<uint32_t>(static_cast<uint64_t>(height) * y /
