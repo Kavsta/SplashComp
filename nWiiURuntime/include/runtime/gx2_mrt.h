@@ -148,6 +148,18 @@ constexpr bool depth_copy_possible(bool gate_on, bool has_gpu_source,
            sub_resource_args == 0;
 }
 
+// pmfix NWIIU_VTX_INT=1: Latte vertex fetch NUM_FORMAT 1 = INT delivers the
+// integer itself in the register (shaders then use integer ALU ops on it,
+// e.g. skinning bone indices), 0 = NORM and 2 = SCALED deliver a float.
+// The renderer expands narrow formats to float4 on the CPU; for INT it must
+// store the int32 bit pattern, not float(value).
+inline bool vtx_int_enabled(const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+constexpr bool vertex_attr_is_int(bool gate_on, uint32_t num_format) {
+    return gate_on && num_format == 1;
+}
+
 // Source tag printed by NWIIU_VISUAL_TRACE per sampler.
 enum class TexSource : uint8_t {
     static_upload, rt_bind, rt_gpucopy, rt_cpucopy, depth_gpu,
