@@ -230,7 +230,8 @@ public:
             // raster word, so gate-on pipelines are rebuilt too.
             const auto formats = unpack_host_format_pack(record.format_pack);
             graphics_pipeline(key, translated, streams, formats,
-                              record.raster_key);
+                              record.raster_key, record.mrt_masks,
+                              record.mrt_blend);
             return true;
         } catch (const std::exception& error) {
             std::fprintf(stderr, "SHADER-PREWARM pipeline failed: %s\n",
@@ -2144,7 +2145,8 @@ private:
                 translated,
                 (static_cast<uint64_t>(std::get<1>(key)) << 32) |
                     std::get<0>(key),
-                std::get<2>(key), descs, format_pack, raster_key);
+                std::get<2>(key), descs, format_pack, raster_key, mrt_masks,
+                mrt_blend);
         }
         return result;
     }

@@ -45,6 +45,34 @@ void test_record_ext_roundtrip() {
     test::require(!parse_record_ext(extra, y), "trailing byte rejected");
 }
 
+void test_record_mrt_tail_and_legacy_compat() {
+    auto r = rec(9, 5, 0x41, (1ull << 63) | 3);
+    r.mrt_masks = 0x00F0u;
+    r.mrt_blend = {1, 2, 3, 4, 5, 6, 7};
+    PipelineRecord back;
+    test::require(parse_record_ext(serialize_record_ext(r), back) && back == r &&
+                      back.mrt_masks == 0x00F0u && back.mrt_blend[6] == 7,
+                  "mrt masks/blend round-trip");
+    auto q = r;
+    q.mrt_masks = 0;
+    test::require(!same_pipeline(r, q), "mrt masks are part of the pipeline identity");
+    q = r;
+    q.mrt_blend[3] = 99;
+    test::require(!same_pipeline(r, q), "mrt blend words are part of the pipeline identity");
+    // pre-wwhd7 ext payload (no mrt tail) still parses, mrt fields zero
+    auto bytes = serialize_record_ext(r);
+    bytes.resize(bytes.size() - 8 * 4);
+    PipelineRecord old;
+    test::require(parse_record_ext(bytes, old) && old.mrt_masks == 0 &&
+                      old.mrt_blend == std::array<uint32_t, 7>{} &&
+                      old.pipeline_hash == r.pipeline_hash && old.raster_key == r.raster_key,
+                  "legacy ext record parses with zero mrt fields");
+    // journal keeps records that differ only in mrt state
+    test::TempDir tmp;
+    PipelineJournal ext(tmp.path() / "pipelines2.nwj", true);
+    test::require(ext.append(r) && ext.append(q) && !ext.append(r), "mrt variants journal separately");
+}
+
 void test_ext_journal_separate_and_legacy_untouched() {
     test::TempDir tmp;
     PipelineJournal legacy(tmp.path() / "pipelines.nwj");
@@ -398,6 +426,7 @@ void test_note_pipeline_ext_records_full_key() {
 
 int main() {
     test_record_ext_roundtrip();
+    test_record_mrt_tail_and_legacy_compat();
     test_ext_journal_separate_and_legacy_untouched();
     test_merge_dedup();
     test_gates();
