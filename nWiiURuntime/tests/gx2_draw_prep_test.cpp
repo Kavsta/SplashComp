@@ -547,7 +547,18 @@ void test_invalidate_log_drain() {
 }
 }  // namespace
 
+static void test_translation_cap() {
+    test::require(drawprep::parse_translation_cap(nullptr) == 512, "translation cap");
+    test::require(drawprep::parse_translation_cap("") == 512, "translation cap");
+    test::require(drawprep::parse_translation_cap("abc") == 512, "translation cap");
+    test::require(drawprep::parse_translation_cap("100") == 512, "translation cap");
+    test::require(drawprep::parse_translation_cap("512") == 512, "translation cap");
+    test::require(drawprep::parse_translation_cap("8192") == 8192, "translation cap");
+    test::require(drawprep::parse_translation_cap("8192x") == 512, "translation cap");
+}
+
 int main() {
+    test_translation_cap();
     test_half_float_all_values();
     test_decode_matches_legacy_for_every_format();
     test_decode_clamps_to_available_and_constant_attribute();

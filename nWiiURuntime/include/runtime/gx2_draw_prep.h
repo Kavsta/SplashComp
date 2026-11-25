@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -816,5 +817,15 @@ private:
     std::map<std::pair<uint32_t, uint32_t>, Entry> map_;
     ShaderMemoStats stats_;
 };
+
+// NWIIU_TRANSLATION_CAP: in-memory translation memo size. Unset, invalid or
+// below `legacy` gives `legacy` (the pre-pmspeed fixed cap).
+inline size_t parse_translation_cap(const char* text, size_t legacy = 512) {
+    if (text == nullptr || text[0] == '\0') return legacy;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(text, &end, 10);
+    if (end == text || *end != '\0' || n < legacy) return legacy;
+    return static_cast<size_t>(n);
+}
 
 }  // namespace nwii::runtime::drawprep

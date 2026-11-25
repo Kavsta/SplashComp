@@ -2801,6 +2801,18 @@ private:
             });
     }
 
+    // pmspeed: in-memory translation memo size. Default 512 (legacy). Color
+    // Splash draws ~500+ distinct programs per frame; over the cap every draw
+    // re-reads its translation from the disk cache (10 % of the main thread).
+    // NWIIU_TRANSLATION_CAP=<n> raises it (default off = 512).
+    static size_t translation_cap() {
+        static const size_t cap = [] {
+            return drawprep::parse_translation_cap(
+                NWII_CACHED_GETENV("NWIIU_TRANSLATION_CAP"));
+        }();
+        return cap;
+    }
+
     const LatteTranslation& cached_shader(const Gx2State& state) {
         prep_drain_invalidates(state);
         const uint64_t content = shader_content_hash(state);
@@ -2812,7 +2824,7 @@ private:
             found != shader_translations_.end()) {
             return found->second;
         }
-        if (shader_translations_.size() >= 512) {
+        if (shader_translations_.size() >= translation_cap()) {
             uncached_shader_ = translate_shader(state);
             return uncached_shader_;
         }
