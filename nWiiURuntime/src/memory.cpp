@@ -9,6 +9,8 @@
 #include <new>
 #include <utility>
 
+#include <sys/mman.h>
+
 namespace nwii::runtime {
 namespace {
 bool permits(MemoryPermissions permissions, MemoryAccess access) {
@@ -79,8 +81,67 @@ GuestFault::GuestFault(std::string reason, uint32_t address, uint32_t width,
     : std::runtime_error(std::move(reason)), address(address), width(width),
       pc(pc), access(access) {}
 
+namespace {
+// Shared never-written, all-zero attribute table for memories without an arena.
+const uint8_t* zero_attr_table() {
+    static const std::vector<uint8_t> table(uint64_t{1} << 20, 0);
+    return table.data();
+}
+bool trace_env_set() {
+    // Read at construction (not cached) so a test can toggle it per memory.
+    return std::getenv("NWIIU_CS_SYNC_TRACE") != nullptr ||
+           std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr ||
+           std::getenv("NWIIU_FS_TRACE") != nullptr ||
+           std::getenv("NWIIU_POOL_TRACE") != nullptr ||
+           std::getenv("NWIIU_MATRIX_TRACE") != nullptr;
+}
+constexpr uint64_t kArenaBytes = (uint64_t{1} << 32) + (uint64_t{1} << 20);
+}  // namespace
+
+GmemMode GuestMemory::mode_from_env() {
+    const char* v = std::getenv("NWIIU_GMEM_FAST");
+    if (v == nullptr || v[0] == '\0' || std::strcmp(v, "0") == 0) {
+        return GmemMode::legacy;
+    }
+    if (std::strcmp(v, "arena") == 0) {
+        return GmemMode::arena;
+    }
+    return GmemMode::fast;
+}
+
+void GuestMemory::init_store(GmemMode mode) {
+    mode_ = mode;
+    fast_attr_ = const_cast<uint8_t*>(zero_attr_table());
+    if (mode != GmemMode::legacy) {
+        void* base = ::mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE,
+                            MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+        if (base != MAP_FAILED) {
+            arena_ = static_cast<uint8_t*>(base);
+            fast_attr_ = arena_;
+            fast_bits_ = mode == GmemMode::fast && !trace_env_set();
+        }
+    }
+    if (arena_ == nullptr) {
+        mode_ = GmemMode::legacy;
+        page_table_.reset(new std::atomic<uint8_t*>[uint64_t{1} << 20]());
+    }
+}
+
+GuestMemory::GuestMemory() {
+    init_store(mode_from_env());
+    page_perm_.reset(new std::atomic<uint8_t>[uint64_t{1} << 20]());
+}
+
+GuestMemory::GuestMemory(GmemMode mode) {
+    init_store(mode);
+    page_perm_.reset(new std::atomic<uint8_t>[uint64_t{1} << 20]());
+}
+
 GuestMemory::GuestMemory(GuestMemoryCallbacks callbacks)
     : callbacks_(callbacks) {
+    fast_attr_ = const_cast<uint8_t*>(zero_attr_table());
+    page_table_.reset(new std::atomic<uint8_t*>[uint64_t{1} << 20]());
+    page_perm_.reset(new std::atomic<uint8_t>[uint64_t{1} << 20]());
     if (callbacks.read8 == nullptr || callbacks.read16 == nullptr ||
         callbacks.read32 == nullptr || callbacks.read64 == nullptr ||
         callbacks.write8 == nullptr || callbacks.write16 == nullptr ||
@@ -90,8 +151,11 @@ GuestMemory::GuestMemory(GuestMemoryCallbacks callbacks)
     }
     // Only adopt a mapping that spans the whole 32-bit guest space; a partial
     // one would need a per-access bounds check and defeat the fast path.
+    // pmgmem: with the Color Splash sync trace on, the flat mapping is not
+    // adopted so every store reaches write*_slow (which carries the trace).
     if (callbacks.flat_base != nullptr &&
-        callbacks.flat_size >= (uint64_t{1} << 32)) {
+        callbacks.flat_size >= (uint64_t{1} << 32) &&
+        std::getenv("NWIIU_CS_SYNC_TRACE") == nullptr) {
         flat_base_ = callbacks.flat_base;
     }
 }
@@ -152,6 +216,11 @@ void GuestMemory::map(uint32_t address, uint32_t size,
                               ((pg + 1) << 12) <= end;
             page_perm_[pg].store(full ? bits : uint8_t{0x80},
                                  std::memory_order_relaxed);
+            if (!full && arena_active()) {
+                __atomic_fetch_and(&arena_[pg],
+                                   static_cast<uint8_t>(~(kFastRead | kFastWrite)),
+                                   __ATOMIC_RELAXED);
+            }
         }
     }
     for (std::size_t copied = 0; copied < initial.size();) {
@@ -243,13 +312,13 @@ void GuestMemory::check_mapping(uint32_t address, uint32_t width, uint32_t pc,
     }
 }
 
-void GuestMemory::validate(uint32_t address, uint32_t width, uint32_t pc,
-                           MemoryAccess access) const {
+void GuestMemory::validate_slow(uint32_t address, uint32_t width, uint32_t pc,
+                                MemoryAccess access) const {
     check(address, width, pc, access);
 }
 
-void GuestMemory::validate_range(uint32_t address, uint32_t size, uint32_t pc,
-                                 MemoryAccess access) const {
+void GuestMemory::validate_range_slow(uint32_t address, uint32_t size,
+                                      uint32_t pc, MemoryAccess access) const {
     if (external()) {
         return;
     }
@@ -300,6 +369,12 @@ void GuestMemory::validate_range(uint32_t address, uint32_t size, uint32_t pc,
 }
 
 const uint8_t* GuestMemory::page(uint32_t address) const {
+    if (arena_ != nullptr) {
+        if ((arena_[address >> 12] & kTouched) == 0) {
+            return nullptr;
+        }
+        return arena_ + kAttrBytes + address;
+    }
     const uint8_t* base =
         page_table_[address >> 12].load(std::memory_order_acquire);
     if (base == nullptr) {
@@ -308,7 +383,38 @@ const uint8_t* GuestMemory::page(uint32_t address) const {
     return base + (address & (kPageSize - 1));
 }
 
+void GuestMemory::touch_page(uint32_t page_index) {
+    uint8_t bits = kTouched;
+    if (fast_bits_) {
+        const uint8_t perm = page_perm_[page_index].load(std::memory_order_relaxed);
+        if ((perm & 0x80u) == 0) {
+            bits |= ((perm & 1u) ? kFastRead : 0) | ((perm & 2u) ? kFastWrite : 0);
+        }
+    }
+    const uint8_t old = __atomic_fetch_or(&arena_[page_index], bits,
+                                          __ATOMIC_RELEASE);
+    if ((old & kTouched) == 0) {
+        resident_pages_.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+
+void GuestMemory::mark_written(uint32_t address, uint32_t size) {
+    if (arena_ == nullptr || size == 0) {
+        return;
+    }
+    const uint64_t last = (uint64_t{address} + size - 1) >> 12;
+    for (uint64_t pg = address >> 12; pg <= last; ++pg) {
+        touch_page(static_cast<uint32_t>(pg));
+    }
+}
+
 uint8_t* GuestMemory::page(uint32_t address) {
+    if (arena_ != nullptr) {
+        if ((arena_[address >> 12] & kTouched) == 0) {
+            touch_page(address >> 12);
+        }
+        return arena_ + kAttrBytes + address;
+    }
     auto& slot = page_table_[address >> 12];
     uint8_t* base = slot.load(std::memory_order_acquire);
     if (base == nullptr) {
@@ -326,6 +432,11 @@ uint8_t* GuestMemory::page(uint32_t address) {
 }
 
 GuestMemory::~GuestMemory() {
+    if (arena_ != nullptr) {
+        ::munmap(arena_, kArenaBytes);
+        arena_ = nullptr;
+        return;
+    }
     if (page_table_ == nullptr) {
         return;
     }
@@ -337,12 +448,17 @@ GuestMemory::~GuestMemory() {
 }
 
 GuestMemory::GuestMemory(GuestMemory&& other) noexcept
-    : callbacks_(other.callbacks_), flat_base_(other.flat_base_),
+    : fast_attr_(other.fast_attr_), arena_(other.arena_), mode_(other.mode_),
+      fast_bits_(other.fast_bits_), callbacks_(other.callbacks_),
+      flat_base_(other.flat_base_),
       mappings_(std::move(other.mappings_)),
       page_table_(std::move(other.page_table_)),
       page_perm_(std::move(other.page_perm_)),
       resident_pages_(other.resident_pages_.load()) {
     other.resident_pages_ = 0;
+    other.arena_ = nullptr;
+    other.fast_attr_ = const_cast<uint8_t*>(zero_attr_table());
+    other.fast_bits_ = false;
 }
 
 GuestMemory& GuestMemory::operator=(GuestMemory&& other) noexcept {
@@ -376,6 +492,28 @@ bool GuestMemory::compare_exchange32(uint32_t address, uint32_t expected,
     return __atomic_compare_exchange_n(word, &want, NWII_BSWAP32(desired),
                                        false, __ATOMIC_SEQ_CST,
                                        __ATOMIC_SEQ_CST);
+}
+
+void GuestMemory::trace_sync_write(uint32_t address, uint32_t width,
+                                   uint64_t value, uint32_t pc) {
+    static const bool enabled =
+        NWII_CACHED_GETENV("NWIIU_CS_SYNC_TRACE") != nullptr;
+    if (!enabled) {
+        return;
+    }
+    static uint32_t count = 0;
+    const bool watched =
+        (address >= 0x4DEA63E8u && address < 0x4DEA6490u) ||
+        (address >= 0x1054CA80u && address < 0x1054CA90u) ||
+        (address >= 0x2C5A234Cu && address < 0x2C5A2360u) ||
+        (address >= 0x2C5A23C0u && address < 0x2C5A23D0u);
+    if (watched && count++ < 512) {
+        std::fprintf(stderr,
+                     "CS_SYNC_WRITE pc=%08X address=%08X width=%u "
+                     "value=%016llX\n",
+                     pc, address, width,
+                     static_cast<unsigned long long>(value));
+    }
 }
 
 uint8_t GuestMemory::read8_slow(uint32_t address, uint32_t pc) const {
@@ -456,6 +594,7 @@ uint64_t GuestMemory::read64_slow(uint32_t address, uint32_t pc) const {
 }
 
 void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
+    trace_sync_write(address, 1, value, pc);
     if (external()) {
         callbacks_.write8(callbacks_.context, address, value);
         return;
@@ -484,6 +623,7 @@ void GuestMemory::write8_slow(uint32_t address, uint8_t value, uint32_t pc) {
 }
 
 void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
+    trace_sync_write(address, 2, value, pc);
     if (external()) {
         callbacks_.write16(callbacks_.context, address, value);
         return;
@@ -513,6 +653,7 @@ void GuestMemory::write16_slow(uint32_t address, uint16_t value, uint32_t pc) {
 }
 
 void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
+    trace_sync_write(address, 4, value, pc);
     if (external()) {
         callbacks_.write32(callbacks_.context, address, value);
         return;
@@ -555,6 +696,7 @@ void GuestMemory::write32_slow(uint32_t address, uint32_t value, uint32_t pc) {
 }
 
 void GuestMemory::write64_slow(uint32_t address, uint64_t value, uint32_t pc) {
+    trace_sync_write(address, 8, value, pc);
     if (external()) {
         callbacks_.write64(callbacks_.context, address, value);
         return;
@@ -602,6 +744,13 @@ void GuestMemory::read_bytes(uint32_t address, std::span<uint8_t> output,
     }
     validate_range(address, static_cast<uint32_t>(output.size()), pc,
                    MemoryAccess::read);
+    if (arena_ != nullptr) {
+        if (!output.empty()) {
+            std::memcpy(output.data(), arena_ + kAttrBytes + address,
+                        output.size());
+        }
+        return;
+    }
     for (std::size_t copied = 0; copied < output.size();) {
         const uint32_t current = address + static_cast<uint32_t>(copied);
         const auto count = std::min<std::size_t>(
@@ -643,6 +792,14 @@ void GuestMemory::write_bytes(uint32_t address,
         std::fprintf(stderr, "MATRIXBYTES pc=%08X address=%08X size=%zu\n",
                      pc, address, input.size());
     }
+    if (arena_ != nullptr) {
+        if (!input.empty()) {
+            mark_written(address, static_cast<uint32_t>(input.size()));
+            std::memcpy(arena_ + kAttrBytes + address, input.data(),
+                        input.size());
+        }
+        return;
+    }
     for (std::size_t copied = 0; copied < input.size();) {
         const uint32_t current = address + static_cast<uint32_t>(copied);
         const auto count = std::min<std::size_t>(
@@ -682,6 +839,18 @@ void GuestMemory::fill(uint32_t address, uint32_t size,
         overlaps_matrix_trace(address, size)) {
         std::fprintf(stderr, "MATRIXFILL pc=%08X address=%08X size=%u\n",
                      pc, address, size);
+    }
+    if (arena_ != nullptr) {
+        mark_written(address, size);
+        uint8_t* destination = arena_ + kAttrBytes + address;
+        if (pattern.size() == 1) {
+            std::memset(destination, pattern.front(), size);
+        } else {
+            for (uint32_t index = 0; index < size; ++index) {
+                destination[index] = pattern[index % pattern.size()];
+            }
+        }
+        return;
     }
     for (uint32_t written = 0; written < size;) {
         const uint32_t current = address + written;

@@ -16,6 +16,7 @@
 // thread capture calls the same function (see NOTES "pmr2b:").
 #include "runtime/latte_shader.h"
 
+#include <memory>
 #include <algorithm>
 #include <bit>
 #include <cstdint>
@@ -776,7 +777,7 @@ public:
                 ++stats_.stale;
                 ++stats_.misses;
                 dynamic_.insert(key);
-                bytes_ -= e.data.size();
+                bytes_ -= e.data->size();
                 map_.erase(it);
                 return nullptr;
             }
@@ -785,7 +786,19 @@ public:
         e.used_swap = swap;
         e.tick = ++tick_;
         ++stats_.hits;
-        return &e.data;
+        return e.data.get();
+    }
+
+    // pmgmem NWIIU_VTX_VIEW: same lookup, returns the shared entry bytes so
+    // the draw can reference them instead of copying.
+    template <class SigFn>
+    std::shared_ptr<const std::vector<uint8_t>> find_shared(
+        const StreamKey& key, uint64_t swap, SigFn&& signature) {
+        const auto* hit = find(key, swap, std::forward<SigFn>(signature));
+        if (hit == nullptr) {
+            return nullptr;
+        }
+        return map_.find(key)->second.data;
     }
 
     // pmspeed3: per-swap memo of span signatures (see span_hash). Entries are
@@ -821,7 +834,17 @@ public:
 
     void insert(const StreamKey& key, std::vector<uint8_t> data, uint64_t signature,
                 uint64_t swap) {
+        insert_impl(key,
+                    std::make_shared<const std::vector<uint8_t>>(std::move(data)),
+                    signature, swap);
+    }
+    // pmgmem: insert already-shared bytes (no copy); the caller keeps a
+    // reference as the draw's view. Returns false when the cache refused it.
+    bool insert_shared(const StreamKey& key,
+                       std::shared_ptr<const std::vector<uint8_t>> data,
+                       uint64_t signature, uint64_t swap) {
         insert_impl(key, std::move(data), signature, swap);
+        return map_.count(key) != 0;
     }
 
     // Guest wrote [begin, end): drops every stream decoded from an overlapping
@@ -831,7 +854,7 @@ public:
         for (auto it = map_.begin(); it != map_.end();) {
             const ByteRange r = source_range(it->first);
             if (r.begin < end && begin < r.end) {
-                bytes_ -= it->second.data.size();
+                bytes_ -= it->second.data->size();
                 it = map_.erase(it);
                 ++stats_.invalidated;
             } else {
@@ -854,16 +877,17 @@ public:
     }
 
 private:
-    void insert_impl(const StreamKey& key, std::vector<uint8_t> data,
+    void insert_impl(const StreamKey& key,
+                     std::shared_ptr<const std::vector<uint8_t>> data,
                      uint64_t signature, uint64_t swap) {
-        if (data.size() > max_bytes_ / 4) {
+        if (data->size() > max_bytes_ / 4) {
             return;  // never let one stream flush the cache
         }
         if (const auto old = map_.find(key); old != map_.end()) {
-            bytes_ -= old->second.data.size();
+            bytes_ -= old->second.data->size();
             map_.erase(old);
         }
-        bytes_ += data.size();
+        bytes_ += data->size();
         Entry e;
         e.data = std::move(data);
         e.signature = signature;
@@ -890,7 +914,7 @@ public:
 
 private:
     struct Entry {
-        std::vector<uint8_t> data;
+        std::shared_ptr<const std::vector<uint8_t>> data;
         uint64_t signature{};
         uint64_t verified_swap{};
         uint64_t used_swap{};
@@ -904,7 +928,7 @@ private:
                 victim = it;
             }
         }
-        bytes_ -= victim->second.data.size();
+        bytes_ -= victim->second.data->size();
         map_.erase(victim);
         ++stats_.evicted;
     }

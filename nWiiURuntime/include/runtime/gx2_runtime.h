@@ -3,6 +3,7 @@
 #include "runtime/executor.h"
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <map>
 
 #include <span>
@@ -289,6 +290,12 @@ public:
                                      const CPUContext& cpu);
     bool copy_scan_buffer(uint32_t target, std::span<uint8_t> output) const;
     const Gx2State& state() const { return state_; }
+    // pmgmem NWIIU_SCAN_GUEST_LAZY=1: deferred guest scan-buffer writes are
+    // applied before any host write/read that could observe them.
+    void flush_lazy_scan_all();
+    void flush_lazy_scan_overlapping(uint32_t address, uint32_t size);
+    uint64_t lazy_scan_deferred() const { return lazy_scan_deferred_; }
+    uint64_t lazy_scan_flushes() const { return lazy_scan_flushes_; }
     std::vector<std::pair<uint32_t, uint32_t>> take_texture_invalidates() {
         return std::exchange(pending_texture_invalidates_, {});
     }
@@ -318,7 +325,12 @@ private:
     Gx2DisplayListContext& current_display_list();
     void copy_color_buffer_to_scan(uint32_t descriptor,
                                    const Gx2ScanBufferState& scan,
-                                   uint32_t pc);
+                                   uint32_t pc, int scan_target = -1);
+    void apply_scan_copy(uint32_t image, uint32_t image_size,
+                         const Gx2ScanBufferState& scan, bool bgra,
+                         const std::vector<uint32_t>& table, uint32_t pc);
+    void flush_lazy_scan_target(int index);
+    static int scan_guest_lazy_level();
     void replay_display_list(uint32_t address, uint32_t size, uint32_t pc);
     void notify(Gx2Event event) const {
         if (event_callback_ != nullptr) {
@@ -355,6 +367,23 @@ private:
     Gx2State state_;
     std::vector<uint8_t> surface_scratch_;
     std::vector<uint8_t> scan_scratch_;
+    using ScanKey = std::array<uint32_t, 10>;
+    std::array<std::pair<ScanKey, std::shared_ptr<const std::vector<uint32_t>>>, 2>
+        scan_tables_{};
+    int scan_tables_next_{0};
+    struct LazyScan {
+        bool active{};
+        uint32_t image{};
+        uint32_t image_size{};
+        bool bgra{};
+        Gx2ScanBufferState scan;
+        std::shared_ptr<const std::vector<uint32_t>> table;
+        uint32_t pc{};
+    };
+    std::array<LazyScan, 2> lazy_scan_{};
+    std::array<bool, 2> lazy_scan_sticky_{};
+    uint64_t lazy_scan_deferred_{};
+    uint64_t lazy_scan_flushes_{};
     std::vector<HleHandler> display_list_handlers_;
     std::vector<std::string> display_list_handler_names_;
     std::vector<uint8_t> display_list_stack_words_;

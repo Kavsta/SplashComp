@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "runtime/env_cache.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/flightrec.h"
@@ -1415,7 +1417,8 @@ bool Gx2Runtime::copy_scan_buffer(uint32_t target,
 }
 
 void Gx2Runtime::copy_color_buffer_to_scan(
-    uint32_t descriptor, const Gx2ScanBufferState& scan, uint32_t pc) {
+    uint32_t descriptor, const Gx2ScanBufferState& scan, uint32_t pc,
+    int scan_target) {
     if (!scan.valid) {
         throw GuestFault("GX2 scan target is not configured", descriptor,
                          kColorBufferSize, pc, MemoryAccess::read);
@@ -1454,23 +1457,24 @@ void Gx2Runtime::copy_color_buffer_to_scan(
                          scan.size, pc, MemoryAccess::write);
     }
 
-    surface_scratch_.resize(image_size);
-    memory_.read_bytes(image, surface_scratch_, pc);
-    scan_scratch_.assign(static_cast<std::size_t>(scan_size), 0);
     // pmspeed2 NWIIU_SCAN_COPY_TABLE=1: the per-pixel tiling arithmetic
     // (surface_pixel_offset) is identical every frame for one surface/scan
     // layout, so it is computed once into an offset table.
     static const bool copy_table_on =
         NWII_CACHED_GETENV("NWIIU_SCAN_COPY_TABLE") != nullptr;
     if (copy_table_on) {
-        using Key = std::array<uint32_t, 10>;
-        static Key table_key{};
-        static std::vector<uint32_t> table;
-        const Key key{width, height, pitch,      mode,       swizzle,
-                      scan.width, scan.height, scan.pitch, image_size, 1};
-        if (key != table_key || table.empty()) {
-            table.assign(static_cast<std::size_t>(scan.width) * scan.height,
-                         0);
+        const ScanKey key{width, height, pitch,      mode,       swizzle,
+                          scan.width, scan.height, scan.pitch, image_size, 1};
+        std::shared_ptr<const std::vector<uint32_t>> table;
+        for (const auto& entry : scan_tables_) {
+            if (entry.second != nullptr && entry.first == key &&
+                !entry.second->empty()) {
+                table = entry.second;
+            }
+        }
+        if (table == nullptr) {
+            auto built = std::make_shared<std::vector<uint32_t>>(
+                static_cast<std::size_t>(scan.width) * scan.height, 0);
             for (uint32_t y = 0; y < scan.height; ++y) {
                 const uint32_t source_y = static_cast<uint32_t>(
                     static_cast<uint64_t>(height) * y / scan.height);
@@ -1480,23 +1484,48 @@ void Gx2Runtime::copy_color_buffer_to_scan(
                     const uint32_t source_offset = surface_pixel_offset(
                         source_x, source_y, pitch, mode, swizzle, 4);
                     if (source_offset > image_size - 4) {
-                        table.clear();
+                        for (auto& entry : scan_tables_) {
+                            entry.second.reset();
+                        }
                         throw GuestFault(
                             "invalid GX2 color surface image size", image,
                             image_size, pc, MemoryAccess::read);
                     }
-                    table[static_cast<std::size_t>(y) * scan.width + x] =
+                    (*built)[static_cast<std::size_t>(y) * scan.width + x] =
                         source_offset;
                 }
             }
-            table_key = key;
+            scan_tables_[scan_tables_next_] = {key, built};
+            scan_tables_next_ ^= 1;
+            table = built;
         }
-        scan_apply_offsets(table.data(), surface_scratch_.data(),
-                           scan_scratch_.data(), scan.width, scan.height,
-                           scan.pitch, format == 0x19);
-        memory_.write_bytes(scan.address, scan_scratch_, pc);
+        // pmgmem NWIIU_SCAN_GUEST_LAZY=1: every check above (descriptor,
+        // ranges, layout, table / image-size fault) already ran; only the
+        // read + de-tile + write of the whole image is deferred. A newer copy
+        // to the same target replaces the pending one (it rewrites the same
+        // pitch*height*4 area completely).
+        if (scan_guest_lazy_level() >= 1 && !async_render_ && scan_target >= 0 &&
+            !lazy_scan_sticky_[scan_target]) {
+            memory_.validate_range(scan.address,
+                                   static_cast<uint32_t>(scan_size), pc,
+                                   MemoryAccess::write);
+            auto& pending = lazy_scan_[scan_target];
+            pending.active = true;
+            pending.image = image;
+            pending.image_size = image_size;
+            pending.bgra = format == 0x19;
+            pending.scan = scan;
+            pending.table = std::move(table);
+            pending.pc = pc;
+            ++lazy_scan_deferred_;
+            return;
+        }
+        apply_scan_copy(image, image_size, scan, format == 0x19, *table, pc);
         return;
     }
+    surface_scratch_.resize(image_size);
+    memory_.read_bytes(image, surface_scratch_, pc);
+    scan_scratch_.assign(static_cast<std::size_t>(scan_size), 0);
     for (uint32_t y = 0; y < scan.height; ++y) {
         const uint32_t source_y =
             static_cast<uint32_t>(static_cast<uint64_t>(height) * y /
@@ -1529,6 +1558,64 @@ void Gx2Runtime::copy_color_buffer_to_scan(
         }
     }
     memory_.write_bytes(scan.address, scan_scratch_, pc);
+}
+
+
+void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
+                                 const Gx2ScanBufferState& scan, bool bgra,
+                                 const std::vector<uint32_t>& table,
+                                 uint32_t pc) {
+    const uint64_t scan_size =
+        static_cast<uint64_t>(scan.pitch) * scan.height * 4;
+    surface_scratch_.resize(image_size);
+    memory_.read_bytes(image, surface_scratch_, pc);
+    scan_scratch_.assign(static_cast<std::size_t>(scan_size), 0);
+    scan_apply_offsets(table.data(), surface_scratch_.data(),
+                       scan_scratch_.data(), scan.width, scan.height,
+                       scan.pitch, bgra);
+    memory_.write_bytes(scan.address, scan_scratch_, pc);
+}
+
+int Gx2Runtime::scan_guest_lazy_level() {
+    static const int level = [] {
+        const char* value = NWII_CACHED_GETENV("NWIIU_SCAN_GUEST_LAZY");
+        return value == nullptr ? 0 : std::atoi(value);
+    }();
+    return level;
+}
+
+void Gx2Runtime::flush_lazy_scan_target(int index) {
+    auto& pending = lazy_scan_[index];
+    if (!pending.active) {
+        return;
+    }
+    pending.active = false;
+    ++lazy_scan_flushes_;
+    apply_scan_copy(pending.image, pending.image_size, pending.scan,
+                    pending.bgra, *pending.table, pending.pc);
+    pending.table.reset();
+}
+
+void Gx2Runtime::flush_lazy_scan_all() {
+    flush_lazy_scan_target(0);
+    flush_lazy_scan_target(1);
+}
+
+void Gx2Runtime::flush_lazy_scan_overlapping(uint32_t address, uint32_t size) {
+    const auto overlaps = [&](uint32_t base, uint64_t length) {
+        return static_cast<uint64_t>(address) < base + length &&
+               base < static_cast<uint64_t>(address) + size;
+    };
+    for (int index = 0; index < 2; ++index) {
+        const auto& pending = lazy_scan_[index];
+        if (pending.active &&
+            (overlaps(pending.image, pending.image_size) ||
+             overlaps(pending.scan.address,
+                      static_cast<uint64_t>(pending.scan.pitch) *
+                          pending.scan.height * 4))) {
+            flush_lazy_scan_target(index);
+        }
+    }
 }
 
 Gx2DisplayListContext& Gx2Runtime::current_display_list() {
@@ -2900,6 +2987,7 @@ runtime.register_handler(
                                 cpu.gpr[8]})) {
                 return HleAction::return_to_lr;
             }
+            flush_lazy_scan_all();
             copy_surface(memory_, cpu);
             return HleAction::return_to_lr;
         });
@@ -2912,6 +3000,7 @@ runtime.register_handler(
                             cpu.gpr[4], 0, cpu.gpr[5] | cpu.gpr[6]})) {
                 return HleAction::return_to_lr;
             }
+            flush_lazy_scan_all();
             convert_depth_buffer_to_texture_surface(memory_, cpu);
             return HleAction::return_to_lr;
         });
@@ -3011,6 +3100,7 @@ runtime.register_handler(
             }
             memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                    MemoryAccess::write);
+            flush_lazy_scan_target(0);
             state_.tv_scan_buffer = {
                 true,         cpu.gpr[3],   cpu.gpr[4],
                 cpu.gpr[5],   cpu.gpr[6],   cpu.gpr[7],
@@ -3033,6 +3123,7 @@ runtime.register_handler(
             }
             memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                    MemoryAccess::write);
+            flush_lazy_scan_target(1);
             state_.drc_scan_buffer = {
                 true,       cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6],
                 cpu.gpr[7], 854,        480,        layout.width,
@@ -3067,7 +3158,7 @@ runtime.register_handler(
             copy_color_buffer_to_scan(
                 cpu.gpr[3],
                 target == 1 ? state_.tv_scan_buffer : state_.drc_scan_buffer,
-                cpu.pc);
+                cpu.pc, target == 1 ? 0 : 1);
             state_.last_scan_copy = {true, {cpu.gpr[3], target}};
             ++state_.scan_copy_count;
             notify(Gx2Event::copy_scan_buffer);
@@ -3096,6 +3187,21 @@ runtime.register_handler(
                                  MemoryAccess::read);
             }
 
+            // pmgmem: the returned texture points at the guest scan bytes;
+            // flush, and keep this target eager from now on (the title may
+            // hold the texture and expect fresh bytes every frame).
+            if (lazy_scan_[target == 1 ? 0 : 1].active ||
+                !lazy_scan_sticky_[target == 1 ? 0 : 1]) {
+                flush_lazy_scan_target(target == 1 ? 0 : 1);
+                if (scan_guest_lazy_level() >= 1 &&
+                    !lazy_scan_sticky_[target == 1 ? 0 : 1]) {
+                    lazy_scan_sticky_[target == 1 ? 0 : 1] = true;
+                    std::fprintf(stderr,
+                                 "[gx2] GX2GetLastFrame(%u): scan target now "
+                                 "eager (NWIIU_SCAN_GUEST_LAZY)\n",
+                                 target);
+                }
+            }
             const uint32_t texture = cpu.gpr[4];
             memory_.validate_range(texture, kTextureSize, cpu.pc,
                                    MemoryAccess::write);
