@@ -1,3 +1,5 @@
+// pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
+#undef NDEBUG
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/executor.h"
 #include "runtime/ppc_semantics.h"

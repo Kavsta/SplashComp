@@ -1,3 +1,5 @@
+// pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
+#undef NDEBUG
 #include "runtime/pad_script.h"
 #include <cassert>
 #include <cstdio>

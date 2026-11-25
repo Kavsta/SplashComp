@@ -1,3 +1,5 @@
+// pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
+#undef NDEBUG
 #include "runtime/cafe_olv.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
