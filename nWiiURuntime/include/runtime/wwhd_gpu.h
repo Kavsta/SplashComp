@@ -459,8 +459,22 @@ public:
         submit(command);
     }
 
+    // NWIIU_GPU_SYNC bit0: wait for idle after each stream flush; bit1: wait
+    // for idle before each texture upload (diagnostics for CPU/GPU ordering).
+    static uint32_t gpu_sync_bits() {
+        static const uint32_t bits = [] {
+            const char* v = std::getenv("NWIIU_GPU_SYNC");
+            return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
+        }();
+        return bits;
+    }
+
     void upload(Texture texture, std::span<const uint8_t> pixels) {
         flush_if_used(texture.handle);
+        if ((gpu_sync_bits() & 2u) != 0) {
+            flush();
+            SDL_WaitForGPUIdle(device_);
+        }
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                                          pixels.size());
         void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
@@ -1060,6 +1074,9 @@ public:
             }
         }
         submit(command);
+        if ((gpu_sync_bits() & 1u) != 0) {
+            SDL_WaitForGPUIdle(device_);  // NWIIU_GPU_SYNC=1 diagnostic
+        }
         ++stat_submits_;
         stat_draws_ += stats.draws;
         timing_draws_ += stats.draws;
@@ -1597,8 +1614,13 @@ private:
 
     void maybe_full() {
         if (gpu_batch_mode() == 2) {
+            static const size_t limit = [] {
+                const char* v = std::getenv("NWIIU_GPU_BATCH_LIMIT");
+                return v != nullptr ? static_cast<size_t>(std::strtoul(v, nullptr, 10)) : size_t{0};
+            }();
             if (batch_full(arena_.used(), stream_.size(),
-                           BatchLimits{24u << 20, batch_flush_entries()})) {
+                           BatchLimits{24u << 20, batch_flush_entries()}) ||
+                (limit != 0 && stream_.size() >= limit)) {
                 flush();
             }
             return;
@@ -2059,8 +2081,16 @@ private:
                     return op;
                 };
                 auto& ds = info.depth_stencil_state;
+                uint8_t depth_func = raster->depth_func;
+                {   // NWIIU_DEPTH_RELAX=1 diagnostic: EQUAL/LEQUAL -> ALWAYS
+                    static const bool relax = [] {
+                        const char* v = std::getenv("NWIIU_DEPTH_RELAX");
+                        return v != nullptr && v[0] == '1';
+                    }();
+                    if (relax && (depth_func == 2 || depth_func == 3)) depth_func = 7;
+                }
                 ds.compare_op = static_cast<SDL_GPUCompareOp>(
-                    sdl_compare_op_value(raster->depth_func));
+                    sdl_compare_op_value(depth_func));
                 ds.front_stencil_state = face(raster->front);
                 ds.back_stencil_state = face(raster->back);
                 ds.compare_mask = raster->stencil_compare_mask;

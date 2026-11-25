@@ -55,6 +55,19 @@ std::vector<Binding> binding_table(Stage stage, uint32_t sampler_count) {
     return t;
 }
 
+bool safe_math_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_MSL_SAFE_MATH");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+std::string with_safe_math(std::string msl, bool enabled) {
+    if (!enabled) return msl;
+    return std::string(kSafeMathPrologue) + msl;
+}
+
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                          uint32_t sampler_count) {
     Ctx c;
@@ -77,6 +90,11 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                                    SPVC_MAKE_MSL_VERSION(2, 1, 0));
     spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_PLATFORM,
                                    SPVC_MSL_PLATFORM_MACOS);
+    if (const char* inv = std::getenv("NWIIU_POS_INVARIANT");
+        inv != nullptr && inv[0] != '\0' && inv[0] != '0') {
+        spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_MSL_INVARIANT_FP_MATH,
+                                       SPVC_TRUE);
+    }
     spvc_compiler_install_compiler_options(comp, opts);
     const auto model = stage == Stage::vertex ? SpvExecutionModelVertex
                                               : SpvExecutionModelFragment;
@@ -98,14 +116,16 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
         throw std::runtime_error(std::string("spirv-cross compile: ") +
                                  spvc_context_get_last_error_string(c.ctx));
     }
-    return source;
+    return with_safe_math(source, safe_math_enabled());
 }
 
 std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
                       uint32_t sampler_count, Backend backend) {
     uint64_t h = fnv(spirv.data(), spirv.size() * sizeof(uint32_t));
     const uint32_t meta[4] = {static_cast<uint32_t>(stage), sampler_count,
-                              static_cast<uint32_t>(backend), kConverterVersion};
+                              static_cast<uint32_t>(backend),
+                              kConverterVersion + (safe_math_enabled() ? 0x10000u : 0u) +
+                                  (std::getenv("NWIIU_POS_INVARIANT") != nullptr ? 0x20000u : 0u)};
     const uint64_t h2 = fnv(meta, sizeof meta, h ^ 0x9e3779b97f4a7c15ull);
     return std::string(backend_name(backend)) + "-" + hex64(h) + hex64(h2);
 }

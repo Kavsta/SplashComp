@@ -1302,6 +1302,9 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
 
     std::ostringstream vertex;
     vertex << "#version 450\n";
+    if (latte_pos_invariant_enabled()) {
+        vertex << "invariant gl_Position;\n";
+    }
     for (const auto& value : vertex_inputs) {
         vertex << "layout(location=" << value.semantic << ") in "
                << vector_type(components(value.data_format)) << " a"
@@ -1456,6 +1459,21 @@ bool latte_mul_nonieee_op(unsigned bit) {
 const char* latte_mul0_helper_text() {
     return "float latte_mul0(float a, float b) { return (a == 0.0 || b == 0.0)"
            " ? 0.0 : a * b; }\n";
+}
+
+namespace {
+std::atomic<int> g_pos_invariant_override{-1};
+}
+
+void latte_set_pos_invariant_for_test(int value) { g_pos_invariant_override = value; }
+
+bool latte_pos_invariant_enabled() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_POS_INVARIANT");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int o = g_pos_invariant_override.load();
+    return o >= 0 ? o != 0 : on;
 }
 
 bool latte_cube_enabled() {

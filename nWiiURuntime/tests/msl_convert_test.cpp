@@ -108,5 +108,21 @@ int main() {
     test::require(load_cached(dir, k).has_value(), "repaired");
     test::require(convert_cached({}, ps, Stage::fragment, 2) == pmsl, "no-dir convert");
     std::filesystem::remove_all(dir);
+    // invariant gl_Position survives into the MSL position attribute.
+    {
+        const auto inv = compile("#version 450\ninvariant gl_Position;\nlayout(location=0) in vec4 a0;\n"
+                                 "void main() { gl_Position = a0 * 2.0; }",
+                                 shaderc_vertex_shader);
+        const auto text = spirv_to_msl(inv, Stage::vertex, 0);
+        test::require(text.find("invariant") != std::string::npos,
+                      "invariant gl_Position -> MSL invariant position");
+    }
+    // NWIIU_MSL_SAFE_MATH prologue: prefix only when enabled, text otherwise untouched.
+    test::require(with_safe_math(vmsl, false) == vmsl, "safe math off: unchanged");
+    const auto safe = with_safe_math(vmsl, true);
+    test::require(safe.rfind(kSafeMathPrologue, 0) == 0 && safe.size() == vmsl.size() + std::string(kSafeMathPrologue).size() &&
+                      safe.find("math_mode(safe)") != std::string::npos &&
+                      safe.find("contract(off)") != std::string::npos,
+                  "safe math prologue prefixed");
     return 0;
 }

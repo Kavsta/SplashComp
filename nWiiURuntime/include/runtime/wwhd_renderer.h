@@ -1995,9 +1995,32 @@ private:
         return translate_latte(input);
     }
 
+    // NWIIU_GLSL_DUMP_PS=<hex,hex>: write the translated GLSL of these pixel
+    // shader addresses (cache hits do not keep GLSL). Diagnostics only.
+    static void glsl_dump_ps(uint32_t ps_address, const LatteShaderInput& input) {
+        const char* list = NWII_CACHED_GETENV("NWIIU_GLSL_DUMP_PS");
+        if (list == nullptr) {
+            return;
+        }
+        char needle[16];
+        std::snprintf(needle, sizeof(needle), "%X", ps_address);
+        if ((std::string(",") + list + ",").find(std::string(",") + needle + ",") ==
+            std::string::npos) {
+            return;
+        }
+        const auto t = translate_latte(input);
+        const char* dir = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP");
+        const auto stem = std::filesystem::path(dir != nullptr ? dir : ".") /
+                          (std::string("glsl_") + needle);
+        std::filesystem::create_directories(stem.parent_path());
+        std::ofstream(stem.string() + ".vert.glsl") << t.vertex_glsl;
+        std::ofstream(stem.string() + ".frag.glsl") << t.fragment_glsl;
+    }
+
     LatteTranslation translate_shader(const Gx2State& state,
                                       bool bypass_cache = false) {
         const auto owned = read_shader_input(state);
+        glsl_dump_ps(state.pixel_shader_address, owned.view());
         return translate_input(owned.view(), bypass_cache);
     }
 
@@ -2922,8 +2945,10 @@ private:
                 static_cast<uint64_t>(state.pixel_shader_address) << 32,
             state.fetch_shader_address, content, 0};
         auto owned = std::make_shared<OwnedShaderInput>(read_shader_input(state));
-        auto job = [this, key, owned] {
+        const uint32_t pixel_address = state.pixel_shader_address;
+        auto job = [this, key, owned, pixel_address] {
             progress::t_replay_thread = true;  // not a render-thread stall
+            glsl_dump_ps(pixel_address, owned->view());
             auto translated = translate_input(owned->view());
             std::lock_guard lock(ready_translations_mutex_);
             ready_translations_.emplace(key, std::move(translated));

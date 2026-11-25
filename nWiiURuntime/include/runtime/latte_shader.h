@@ -100,6 +100,12 @@ bool latte_cube_enabled();
 // non-IEEE MULADD forms (0x10-0x13) and DOT4 (0x50) return 0 when either
 // operand is 0 (even for inf/NaN); MUL_IEEE / IEEE forms are unchanged. The
 // emitted GLSL calls latte_mul0(a, b), defined by latte_mul0_helper_text().
+// NWIIU_POS_INVARIANT=1 (default off, salted): vertex GLSL declares
+// `invariant gl_Position;` (and SPIRV-Cross is asked for invariant FP math in
+// MSL) so two shaders computing the same Latte position get the same bits;
+// games that re-draw a depth pre-pass with EQUAL/LEQUAL (WWHD) need it.
+bool latte_pos_invariant_enabled();
+void latte_set_pos_invariant_for_test(int value);  // -1 = follow the env gate
 bool latte_mul_nonieee_enabled();
 void latte_set_mul_nonieee_for_test(int value);  // -1 = follow the env gate
 const char* latte_mul0_helper_text();
