@@ -72,4 +72,57 @@ private:
     uint64_t resolve_seq_{};
 };
 
+// pmharden: the renderer's policy around the ring, as pure functions over
+// callbacks so it can be tested without a GPU.
+//
+// Whether a scan copy goes through the async ring at all: gate on, TV target,
+// sRGB-encoding copy from a non-RGBA8 source. Everything else is the old sync
+// path (which first drains the ring so older frames never overtake it).
+constexpr bool scan_async_eligible(bool gate_on, uint32_t scan_target,
+                                   bool encode_transfer, bool source_rgba8) {
+    return gate_on && scan_target == 1 && encode_transfer && !source_rgba8;
+}
+
+// Resolves the oldest in-flight slot: `ready(slot)` (only asked when !wait)
+// says whether the GPU finished, `resolve(slot)` consumes it. false = nothing
+// resolved (empty ring, or not ready and !wait).
+template <std::size_t N, class Ready, class Resolve>
+bool scan_async_resolve_oldest(ScanAsyncRing<N>& ring, bool wait, Ready&& ready,
+                               Resolve&& resolve) {
+    const auto index = ring.oldest();
+    if (!index) {
+        return false;
+    }
+    if (!wait && !ready(*index)) {
+        return false;
+    }
+    resolve(*index);
+    ring.resolved();
+    return true;
+}
+
+// Waits for and resolves every in-flight slot, oldest first (frame dumps,
+// shutdown, any synchronous scan writer).
+template <std::size_t N, class Ready, class Resolve>
+void scan_async_drain(ScanAsyncRing<N>& ring, Ready&& ready, Resolve&& resolve) {
+    while (!ring.empty()) {
+        scan_async_resolve_oldest(ring, true, ready, resolve);
+    }
+}
+
+// Slot for the next submit: resolves what the GPU has already finished, and
+// blocks on the oldest slot (counting it in `blocked`) only when every slot is
+// still in flight. The caller fills the slot and calls ring.submitted().
+template <std::size_t N, class Ready, class Resolve>
+std::size_t scan_async_acquire(ScanAsyncRing<N>& ring, uint64_t& blocked,
+                               Ready&& ready, Resolve&& resolve) {
+    while (scan_async_resolve_oldest(ring, false, ready, resolve)) {
+    }
+    if (!ring.free_slot()) {
+        ++blocked;
+        scan_async_resolve_oldest(ring, true, ready, resolve);
+    }
+    return *ring.free_slot();
+}
+
 }  // namespace nwii::runtime

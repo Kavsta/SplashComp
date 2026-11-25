@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/compile_progress.h"
+#include "runtime/env_parse.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_sampler.h"
@@ -1604,11 +1605,8 @@ private:
     // keeps recording the rest of the frame (without it the whole frame is
     // submitted at the scan copy and the GPU idles until then).
     static size_t batch_flush_entries() {
-        static const size_t n = [] {
-            const char* v = std::getenv("NWIIU_BATCH_FLUSH");
-            const unsigned long long x = v != nullptr ? std::strtoull(v, nullptr, 10) : 0;
-            return x >= 8 ? static_cast<size_t>(x) : BatchLimits{}.max_records;
-        }();
+        static const size_t n = envparse::count_at_least(
+            std::getenv("NWIIU_BATCH_FLUSH"), 8, BatchLimits{}.max_records);
         return n;
     }
 

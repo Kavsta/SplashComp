@@ -1,4 +1,5 @@
 #pragma once
+#include "runtime/env_parse.h"
 // Pure draw-preparation helpers for the GX2 -> SDL_GPU path (pmrender2
 // package B). Nothing here touches SDL, the GPU or renderer state; guest
 // memory is reached through a `Mem` template parameter with the same
@@ -1142,11 +1143,26 @@ private:
 // NWIIU_TRANSLATION_CAP: in-memory translation memo size. Unset, invalid or
 // below `legacy` gives `legacy` (the pre-pmspeed fixed cap).
 inline size_t parse_translation_cap(const char* text, size_t legacy = 512) {
-    if (text == nullptr || text[0] == '\0') return legacy;
-    char* end = nullptr;
-    const unsigned long long n = std::strtoull(text, &end, 10);
-    if (end == text || *end != '\0' || n < legacy) return legacy;
-    return static_cast<size_t>(n);
+    // pmharden: strict parse ("-1" used to wrap to SIZE_MAX = unbounded memo)
+    return envparse::count_at_least(text, legacy, legacy);
+}
+
+// Translation memo policy (NWIIU_TRANSLATION_CAP): a hit returns the stored
+// value; a miss below `cap` entries stores make() and returns it; a miss at or
+// above `cap` never evicts or grows the map, it builds into `overflow` and
+// returns that (valid until the next over-cap miss). Never invalidates
+// references to stored entries (std::map semantics).
+template <class Map, class Key, class V, class Make>
+const V& memo_get_capped(Map& map, const Key& key, size_t cap, V& overflow,
+                         Make&& make) {
+    if (const auto found = map.find(key); found != map.end()) {
+        return found->second;
+    }
+    if (map.size() >= cap) {
+        overflow = make();
+        return overflow;
+    }
+    return map.emplace(key, make()).first->second;
 }
 
 }  // namespace nwii::runtime::drawprep

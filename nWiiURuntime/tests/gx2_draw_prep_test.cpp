@@ -2,10 +2,12 @@
 #include "test_support.h"
 
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <random>
 #include <span>
 #include <stdexcept>
@@ -760,12 +762,177 @@ void test_span_signature_and_memo() {
                   "changed stream is stale through the span signature");
 }
 
+
+// ---- pmharden ----
+
+// Memory whose bulk read always faults: decode/index/signature must fall back
+// to the per-access reads and give identical output.
+struct FaultBulkMem : FakeMem {
+    mutable int bulk_calls = 0;
+    void read_bytes(uint32_t, std::span<uint8_t>, uint32_t) const {
+        ++bulk_calls;
+        throw std::runtime_error("synthetic fault");
+    }
+};
+
+// Procedural memory (no storage): counts bulk reads so the size limit is observable.
+struct ProcMem {
+    mutable int bulk_calls = 0;
+    static uint8_t at(uint32_t a) { return static_cast<uint8_t>((a * 2654435761u) >> 24); }
+    uint8_t read8(uint32_t a, uint32_t) const { return at(a); }
+    uint16_t read16(uint32_t a, uint32_t) const { return static_cast<uint16_t>(at(a) << 8 | at(a + 1)); }
+    uint32_t read32(uint32_t a, uint32_t) const {
+        return uint32_t{at(a)} << 24 | uint32_t{at(a + 1)} << 16 | uint32_t{at(a + 2)} << 8 | at(a + 3);
+    }
+    void read_bytes(uint32_t a, std::span<uint8_t> o, uint32_t) const {
+        ++bulk_calls;
+        for (size_t i = 0; i < o.size(); ++i) o[i] = at(a + static_cast<uint32_t>(i));
+    }
+};
+struct ProcNoBulk {
+    const ProcMem& m;
+    uint8_t read8(uint32_t a, uint32_t p) const { return m.read8(a, p); }
+    uint16_t read16(uint32_t a, uint32_t p) const { return m.read16(a, p); }
+    uint32_t read32(uint32_t a, uint32_t p) const { return m.read32(a, p); }
+};
+
+void test_memo_get_capped() {
+    std::map<int, int> memo;
+    int overflow = -1, built = 0;
+    auto make = [&](int v) { return [&, v] { ++built; return v; }; };
+    test::require(memo_get_capped(memo, 1, 2, overflow, make(10)) == 10 && memo.size() == 1, "below cap stores");
+    test::require(memo_get_capped(memo, 2, 2, overflow, make(20)) == 20 && memo.size() == 2, "fills to cap");
+    const int* stored = &memo.at(1);
+    test::require(memo_get_capped(memo, 3, 2, overflow, make(30)) == 30 && memo.size() == 2,
+                  "at cap: value built, map not grown");
+    test::require(&memo_get_capped(memo, 3, 2, overflow, make(31)) == &overflow && overflow == 31 && built == 4,
+                  "over-cap miss rebuilds into the overflow slot every time");
+    const int before = built;
+    test::require(&memo_get_capped(memo, 1, 2, overflow, make(99)) == stored && built == before,
+                  "hit at cap returns the stored entry without building and keeps references valid");
+    test::require(memo.count(3) == 0, "no eviction and no insertion past the cap");
+    // cap 0 caches nothing at all
+    std::map<int, int> none;
+    test::require(memo_get_capped(none, 5, 0, overflow, make(5)) == 5 && none.empty(), "cap 0 never stores");
+}
+
+void test_int_bits_signed_every_format_through_range_and_cache() {
+    FakeMem mem;
+    mem.randomise(31);
+    for (uint32_t df : kFormats) {
+        if (!is_narrow_format(df)) continue;
+        for (uint32_t sgn = 0; sgn < 2; ++sgn) {
+            for (uint32_t numfmt : {1u, 2u}) {  // 1 = INT, 2 = SCALED: both decode un-normalised
+                InputFmt plain{df, 4, 2, numfmt, sgn != 0, false};
+                InputFmt ints = plain;
+                ints.int_bits = true;
+                const uint32_t pitch = stream_pitch(df), verts = 12, first = 3, count = 7;
+                std::vector<uint8_t> whole_p(verts * pitch), whole_i(verts * pitch);
+                decode_vertices(mem, plain, 0x1000, 20, verts, 0, verts, whole_p.data());
+                decode_vertices(mem, ints, 0x1000, 20, verts, 0, verts, whole_i.data());
+                // range decode (VTX_RANGE) must equal the same slice of the whole decode
+                std::vector<uint8_t> rng_i(count * pitch);
+                decode_vertices(mem, ints, 0x1000, 20, verts, first, count, rng_i.data());
+                test::require(std::memcmp(rng_i.data(), whole_i.data() + first * pitch, count * pitch) == 0,
+                              "int range decode == slice of whole decode");
+                const uint32_t n = narrow_components(df);
+                for (uint32_t v = 0; v < verts; ++v) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        float f;
+                        std::memcpy(&f, &whole_p[v * pitch + c * 4], 4);
+                        uint32_t want = std::bit_cast<uint32_t>(f), got;
+                        if (c < n && df != 32 && df != 16) {
+                            // value is already integral for INT/SCALED formats
+                            test::require(f == std::floor(f), "non-normalised narrow component is integral");
+                            want = static_cast<uint32_t>(static_cast<int32_t>(f));
+                        }
+                        std::memcpy(&got, &whole_i[v * pitch + c * 4], 4);
+                        test::require(got == want, "int_bits: integer register bits for every int format");
+                    }
+                }
+            }
+        }
+    }
+}
+
+void test_bulk_fault_falls_back_identically() {
+    FaultBulkMem bad;
+    bad.randomise(41);
+    const FakeMem& good = bad;
+    const NoBulkMem slow{good};
+    for (uint32_t df : kFormats) {
+        const InputFmt in{df, 4, 0, 1, true, true};
+        const uint32_t pitch = stream_pitch(df);
+        std::vector<uint8_t> a(10 * pitch), b(10 * pitch);
+        decode_vertices(bad, in, 0x800, 24, 40, 5, 10, a.data());
+        decode_vertices(slow, in, 0x800, 24, 40, 5, 10, b.data());
+        test::require(a == b, "faulting bulk read falls back to per-access decode");
+    }
+    test::require(bad.bulk_calls > 0, "the bulk path was attempted first");
+    for (uint32_t type : {0u, 1u, 4u, 5u}) {
+        DrawDesc d{true, 4, 40, type, 0x3000, 3};
+        std::vector<uint32_t> x, y;
+        const IndexRange r1 = read_indices(bad, d, x);
+        const IndexRange r2 = read_indices(slow, d, y);
+        test::require(x == y && r1.min_index == r2.min_index && r1.max_index == r2.max_index && !r1.empty,
+                      "faulting bulk index read falls back to per-access");
+    }
+    const StreamKey k{0x1000, 16, 4, 32, 2, 0, 0, 2, 9, 12};
+    test::require(raw_stream_signature(bad, k) == raw_stream_signature(slow, k),
+                  "signature survives a faulting bulk read");
+}
+
+void test_bulk_size_limit_and_edges() {
+    ProcMem pm;
+    const ProcNoBulk slow{pm};
+    // small decode uses exactly one bulk read
+    const InputFmt in{13, 0, 0, 0, false};
+    std::vector<uint8_t> a(16 * 4), b(16 * 4);
+    decode_vertices(pm, in, 0x1000, 8, 16, 0, 16, a.data());
+    test::require(pm.bulk_calls == 1, "one bulk read per decode");
+    decode_vertices(slow, in, 0x1000, 8, 16, 0, 16, b.data());
+    test::require(a == b, "bulk == per-access on procedural memory");
+    // above bulk_max_bytes: no bulk read at all
+    pm.bulk_calls = 0;
+    const uint32_t big = static_cast<uint32_t>(bulk_max_bytes / 16) + 8;
+    std::vector<uint8_t> c(static_cast<size_t>(big) * 4), d(static_cast<size_t>(big) * 4);
+    decode_vertices(pm, in, 0, 16, big, 0, big, c.data());
+    test::require(pm.bulk_calls == 0, "ranges above bulk_max_bytes stay per-access");
+    decode_vertices(slow, in, 0, 16, big, 0, big, d.data());
+    test::require(c == d, "oversize decode identical");
+    // range running off the end of the address space is never bulk-copied
+    pm.bulk_calls = 0;
+    std::vector<uint8_t> e(4 * 4), f(4 * 4);
+    decode_vertices(pm, in, 0xFFFFFFF0u, 4, 4, 0, 4, e.data());
+    decode_vertices(slow, in, 0xFFFFFFF0u, 4, 4, 0, 4, f.data());
+    test::require(pm.bulk_calls == 1 && e == f, "range ending exactly at 2^32 is fine");
+    pm.bulk_calls = 0;
+    decode_vertices(pm, in, 0xFFFFFFF8u, 8, 3, 0, 2, e.data());
+    test::require(pm.bulk_calls == 0, "range crossing 2^32 skips the bulk copy");
+    // zero count: nothing read
+    pm.bulk_calls = 0;
+    decode_vertices(pm, in, 0x1000, 8, 16, 4, 0, e.data());
+    test::require(pm.bulk_calls == 0, "empty decode reads nothing");
+    // indexed draw with count 0 / non-indexed: no index reads
+    std::vector<uint32_t> idx;
+    DrawDesc dd{true, 4, 0, 4, 0x1000, 0};
+    test::require(read_indices(pm, dd, idx).empty && pm.bulk_calls == 0, "0 indices -> empty range");
+    DrawDesc ni{false, 4, 6, 0, 0, 0};
+    const IndexRange r = read_indices(pm, ni, idx);
+    test::require(!r.empty && r.min_index == 0 && r.max_index == 5 && pm.bulk_calls == 0,
+                  "non-indexed draw covers 0..count-1 without reading");
+}
+
 int main() {
     test_span_signature_and_memo();
     test_bulk_path_matches_per_access();
     test_int_bits_matches_legacy_vtx_int();
     test_stream_cache_dynamic_reverify();
     test_translation_cap();
+    test_memo_get_capped();
+    test_int_bits_signed_every_format_through_range_and_cache();
+    test_bulk_fault_falls_back_identically();
+    test_bulk_size_limit_and_edges();
     test_half_float_all_values();
     test_decode_matches_legacy_for_every_format();
     test_decode_clamps_to_available_and_constant_attribute();

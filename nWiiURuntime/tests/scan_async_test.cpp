@@ -3,7 +3,9 @@
 
 #include <cstdint>
 #include <deque>
+#include <algorithm>
 #include <random>
+#include <vector>
 
 namespace {
 using namespace nwii::runtime;
@@ -63,11 +65,93 @@ void test_random_matches_queue_model() {
     }
     test::require(ring.submits() == ring.resolves(), "ring.submits() == ring.resolves()");
 }
+
+// ---- pmharden: policy around the ring ----
+struct Model {
+    ScanAsyncRing<3> ring;
+    std::vector<bool> ready = std::vector<bool>(3, false);
+    std::vector<uint64_t> frame_in_slot = std::vector<uint64_t>(3, 0);
+    std::vector<uint64_t> presented;  // frames in the order they reached the screen
+    uint64_t blocked = 0, next = 1;
+    auto ready_fn() { return [this](std::size_t i) { return ready[i]; }; }
+    auto resolve_fn() {
+        return [this](std::size_t i) { presented.push_back(frame_in_slot[i]); ready[i] = false; };
+    }
+    void submit(bool first_frame_sync) {
+        const auto slot = scan_async_acquire(ring, blocked, ready_fn(), resolve_fn());
+        frame_in_slot[slot] = next++;
+        ring.submitted();
+        if (first_frame_sync) scan_async_drain(ring, ready_fn(), resolve_fn());
+    }
+};
+
+void test_eligibility() {
+    test::require(scan_async_eligible(true, 1, true, false), "TV encode non-rgba8 goes async");
+    test::require(!scan_async_eligible(false, 1, true, false), "gate off = legacy sync path");
+    test::require(!scan_async_eligible(true, 4, true, false), "GamePad target stays sync");
+    test::require(!scan_async_eligible(true, 0, true, false), "other scan targets stay sync");
+    test::require(!scan_async_eligible(true, 1, false, false), "no sRGB encode = sync");
+    test::require(!scan_async_eligible(true, 1, true, true), "rgba8 source = sync");
+}
+
+void test_first_frame_is_synchronous() {
+    Model m;
+    m.submit(true);  // nothing to show yet: the renderer drains right away
+    test::require(m.ring.empty() && m.presented == std::vector<uint64_t>{1}, "first frame drained on submit");
+    test::require(m.blocked == 0, "draining the first frame is not a ring-full block");
+}
+
+void test_ring_full_blocks_and_keeps_order() {
+    Model m;
+    for (int i = 0; i < 3; ++i) m.submit(false);  // GPU never finishes: ring fills
+    test::require(m.ring.in_flight() == 3 && m.presented.empty() && m.blocked == 0, "three in flight, no block yet");
+    m.submit(false);  // fourth: must wait for the oldest
+    test::require(m.blocked == 1 && m.presented == std::vector<uint64_t>{1}, "ring full blocks once, oldest first");
+    test::require(m.ring.in_flight() == 3, "still three in flight afterwards");
+    // GPU catches up on everything: non-blocking acquire resolves in order and never blocks
+    std::fill(m.ready.begin(), m.ready.end(), true);
+    m.submit(false);
+    test::require(m.blocked == 1, "ready slots resolve without blocking");
+    test::require((m.presented == std::vector<uint64_t>{1, 2, 3, 4}), "frames reach the screen in submit order");
+}
+
+void test_not_ready_stops_at_oldest() {
+    Model m;
+    for (int i = 0; i < 3; ++i) m.submit(false);
+    m.ready[1] = m.ready[2] = true;  // newer ones done, oldest not
+    test::require(!scan_async_resolve_oldest(m.ring, false, m.ready_fn(), m.resolve_fn()),
+                  "an unfinished oldest slot holds back newer finished ones");
+    test::require(m.presented.empty(), "nothing overtakes the oldest");
+    test::require(scan_async_resolve_oldest(m.ring, true, m.ready_fn(), m.resolve_fn()) && m.presented.size() == 1,
+                  "wait=true resolves regardless of readiness");
+}
+
+void test_dump_and_sync_writer_drain() {
+    Model m;
+    for (int i = 0; i < 3; ++i) m.submit(false);
+    scan_async_drain(m.ring, m.ready_fn(), m.resolve_fn());  // frame dump / shutdown / sync scan writer
+    test::require(m.ring.empty() && m.ring.lag() == 0, "drain leaves nothing in flight (dump shows the current swap)");
+    test::require((m.presented == std::vector<uint64_t>{1, 2, 3}), "drain resolves oldest to newest");
+    scan_async_drain(m.ring, m.ready_fn(), m.resolve_fn());
+    test::require(m.presented.size() == 3, "draining an empty ring is a no-op");
+    test::require(!scan_async_resolve_oldest(m.ring, true, m.ready_fn(), m.resolve_fn()), "resolve on empty ring = false");
+}
+
+void test_malformed_gate_values() {
+    for (const char* v : {"", "0", "00", "0x1"}) test::require(!scan_async_enabled(v), "off value");
+    for (const char* v : {"1", "2", "yes", " 1", "-1"}) test::require(scan_async_enabled(v), "on value");
+}
 }  // namespace
 
 int main() {
     test_parse();
     test_fill_and_resolve_in_order();
     test_random_matches_queue_model();
+    test_eligibility();
+    test_first_frame_is_synchronous();
+    test_ring_full_blocks_and_keeps_order();
+    test_not_ready_stops_at_oldest();
+    test_dump_and_sync_writer_drain();
+    test_malformed_gate_values();
     return 0;
 }

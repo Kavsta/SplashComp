@@ -318,3 +318,13 @@ add_test(NAME cafe_fs_trace_off COMMAND cafe_fs_trace_test off)
 add_executable(pad_script_test tests/pad_script_test.cpp)
 target_include_directories(pad_script_test PRIVATE include)
 add_test(NAME pad_script_test COMMAND pad_script_test)
+
+add_executable(env_parse_test tests/env_parse_test.cpp)
+target_link_libraries(env_parse_test PRIVATE nwiiu_runtime)
+target_include_directories(env_parse_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME env_parse_test COMMAND env_parse_test)
+
+add_executable(memory_bulk_test tests/memory_bulk_test.cpp)
+target_link_libraries(memory_bulk_test PRIVATE nwiiu_runtime)
+target_include_directories(memory_bulk_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME memory_bulk_test COMMAND memory_bulk_test)
