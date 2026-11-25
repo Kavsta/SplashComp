@@ -493,8 +493,8 @@ void test_vpad_scripted_left_stick() {
     cpu.gpr[6] = kData + 0x100;
     cpu.pc = kVpadRead;
     executor.run(cpu, 1);
-    test::require(image.memory.read32(kData + 0x1C, 0) == 0x3F000000u &&
-                      image.memory.read32(kData + 0x20, 0) == 0xBF800000u,
+    test::require(image.memory.read32(kData + 0x0C, 0) == 0x3F000000u &&
+                      image.memory.read32(kData + 0x10, 0) == 0xBF800000u,
                   "scripted LS:0.5:-1 sets lStick (0.5, -1.0), no buttons");
     test::require(image.memory.read32(kData, 0) == 0,
                   "stick line does not press buttons; later button line not yet active");
