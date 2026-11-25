@@ -99,6 +99,14 @@ void test_depth_entry_match_and_copy() {
                   "copy refused: gate, no source, size mismatch, sub-resource");
 }
 
+void test_vertex_int() {
+    test::require(vertex_attr_is_int(true, 1) && !vertex_attr_is_int(true, 0) &&
+                      !vertex_attr_is_int(true, 2) && !vertex_attr_is_int(false, 1),
+                  "only NUM_FORMAT INT with the gate on delivers integer bits");
+    test::require(!vtx_int_enabled(nullptr) && !vtx_int_enabled("0") && vtx_int_enabled("1"),
+                  "gate parsing");
+}
+
 void test_misc() {
     test::require(!mrt_active_enabled(nullptr) && !mrt_active_enabled("0") &&
                       !mrt_active_enabled("") && mrt_active_enabled("1"),
@@ -119,6 +127,7 @@ int main() {
     test_pack_roundtrip();
     test_depth_sample_path();
     test_depth_entry_match_and_copy();
+    test_vertex_int();
     test_misc();
     return 0;
 }

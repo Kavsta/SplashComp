@@ -2025,7 +2025,17 @@ private:
             out.write(reinterpret_cast<const char*>(png.data()),
                       static_cast<std::streamsize>(png.size()));
         };
+        // NWIIU_TARGET_DUMP_SLOTS=<hex mask>: bit i = colour slot i, bit 8 = depth
+        // (default all); keeps range dumps small.
+        static const uint32_t slot_mask = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_SLOTS");
+            return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 16))
+                                : 0x1FFu;
+        }();
         for (const auto& target : group.targets) {
+            if (((slot_mask >> target.slot) & 1u) == 0) {
+                continue;
+            }
             try {
                 const auto& t = target.texture;
                 const auto raw = gpu_->download_raw(t);
@@ -2055,7 +2065,7 @@ private:
                              error.what());
             }
         }
-        if (group.depth.handle != nullptr) {
+        if (group.depth.handle != nullptr && (slot_mask & 0x100u) != 0) {
             try {
                 static const LatteTranslation view = latte_depth_view_translation();
                 auto scratch = gpu_->create_target(group.depth.width,
@@ -2511,6 +2521,13 @@ private:
                                         : (input.is_signed
                                                ? static_cast<float>(static_cast<int8_t>(b))
                                                : static_cast<float>(b));
+                        }
+                        if (vtx_int_on_ && component < narrow_n &&
+                            vertex_attr_is_int(true, input.num_format) &&
+                            input.data_format != 32 && input.data_format != 16) {
+                            // integer register contents (see gx2_mrt.h)
+                            const int32_t as_int = static_cast<int32_t>(value);
+                            std::memcpy(&value, &as_int, 4);
                         }
                         std::memcpy(stream.data.data() +
                                         static_cast<size_t>(vertex) * stream.pitch +
@@ -3007,6 +3024,36 @@ private:
                     } else {
                         std::fprintf(stderr, " depth=none attached=0");
                     }
+                    std::fprintf(stderr, " vin=");
+                    for (const auto& vi : translated.vertex_inputs) {
+                        std::fprintf(stderr, "%u:%u/%u%c@b%u+%u;", vi.semantic,
+                                     vi.data_format, vi.num_format,
+                                     vi.is_signed ? 's' : 'u', vi.buffer,
+                                     vi.offset);
+                    }
+                    for (const uint32_t block : translated.vertex_fetch_blocks) {
+                        if (block < state.vertex_uniform_blocks.size()) {
+                            std::fprintf(stderr, " vfb%u=%08X+%u", block,
+                                         state.vertex_uniform_blocks[block].address,
+                                         state.vertex_uniform_blocks[block].size);
+                        }
+                    }
+                    for (const auto& ref : translated.vertex_uniform_blocks) {
+                        if (ref.block < state.vertex_uniform_blocks.size()) {
+                            std::fprintf(stderr, " vub%u=%08X+%u:v%u", ref.block,
+                                         state.vertex_uniform_blocks[ref.block].address,
+                                         state.vertex_uniform_blocks[ref.block].size,
+                                         ref.vector);
+                        }
+                    }
+                    for (const auto& ref : translated.fragment_uniform_blocks) {
+                        if (ref.block < state.pixel_uniform_blocks.size()) {
+                            std::fprintf(stderr, " pub%u=%08X+%u:v%u", ref.block,
+                                         state.pixel_uniform_blocks[ref.block].address,
+                                         state.pixel_uniform_blocks[ref.block].size,
+                                         ref.vector);
+                        }
+                    }
                     std::fprintf(stderr, " ds=");
                     for (size_t i = 0; i < 6; ++i) {
                         std::fprintf(stderr, "%s%X", i ? "," : "",
@@ -3378,6 +3425,12 @@ private:
     // GX2CopySurface with a GPU-resident source: copy GPU texture to GPU
     // texture, create / refresh the destination entry, skip the RAM copy.
     bool gpu_copy_surface(const Gx2SurfaceOp& op) {
+        // pmfix NWIIU_DEPTH_COPY: GX2CopySurface of a depth surface (Cemu
+        // reference: scene depth -> the texture the lighting pass samples).
+        if (depth_copy_on_ && op.a != 0 && op.b != 0 &&
+            gx2_is_depth_format(surface(op.a).format) && gpu_copy_depth(op)) {
+            return true;
+        }
         if (!gpu_copy_on_ || op.a == 0 || op.b == 0) {
             return false;
         }
@@ -5239,6 +5292,7 @@ private:
     bool mrt_active_on_{mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"))};
     bool depth_fix_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
+    bool vtx_int_on_{vtx_int_enabled(NWII_CACHED_GETENV("NWIIU_VTX_INT"))};
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
     bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||
