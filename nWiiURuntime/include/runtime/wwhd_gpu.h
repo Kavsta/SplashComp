@@ -358,13 +358,13 @@ public:
     Texture create_texture(uint32_t width, uint32_t height,
                            std::span<const uint8_t> pixels,
                            HostFormat format = HostFormat::rgba8,
-                           uint32_t levels = 1) {
+                           uint32_t levels = 1, uint32_t scale = 1) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D;
         info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
-        info.width = width;
-        info.height = height;
+        info.width = width * scale;
+        info.height = height * scale;
         info.layer_count_or_depth = 1;
         info.num_levels = 1;
         if (levels > 1 && is_rgba8_family(format) &&
@@ -386,7 +386,7 @@ public:
             fail("SDL_CreateGPUTexture sampled");
         }
         Texture result{texture, width, height, format,
-                       static_cast<uint8_t>(levels)};
+                       static_cast<uint8_t>(levels), static_cast<uint8_t>(scale)};
         if (!pixels.empty() && is_rgba8_family(format)) {
             upload(result, pixels);
         }

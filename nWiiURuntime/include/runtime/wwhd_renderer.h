@@ -1516,6 +1516,7 @@ private:
         if (snapshot != gpu_sample_copies_.end() &&
             (snapshot->second.width != live.width ||
              snapshot->second.height != live.height ||
+             snapshot->second.scale != live.scale ||
              snapshot->second.format != live.format)) {
             gpu_->release(snapshot->second);
             gpu_sample_copies_.erase(snapshot);
@@ -1526,7 +1527,8 @@ private:
                            .emplace(sampled_key,
                                     gpu_->create_texture(live.width,
                                                          live.height, {},
-                                                         live.format))
+                                                         live.format, 1,
+                                                         live.scale))
                            .first;
         }
         gpu_->copy(live, snapshot->second);
