@@ -58,12 +58,13 @@ std::vector<Binding> binding_table(Stage stage, uint32_t sampler_count) {
 // NWIIU_POS_INVARIANT: 0/unset off, 1 = invariant FP math in every stage (WWHD),
 // 2 = invariant FP math in the vertex stage only (position must match between a depth
 // pre-pass and the colour pass; fragment shaders keep fast math, ~10% cheaper on PM).
+int parse_pos_invariant_mode(const char* v) {
+    if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+    return v[0] == '2' ? 2 : 1;
+}
+
 int pos_invariant_mode() {
-    static const int mode = [] {
-        const char* v = std::getenv("NWIIU_POS_INVARIANT");
-        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
-        return v[0] == '2' ? 2 : 1;
-    }();
+    static const int mode = parse_pos_invariant_mode(std::getenv("NWIIU_POS_INVARIANT"));
     return mode;
 }
 

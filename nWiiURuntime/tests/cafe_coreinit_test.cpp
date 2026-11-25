@@ -1,3 +1,5 @@
+// pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
+#undef NDEBUG
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_coreinit.h"
 #include "runtime/machine.h"
@@ -2036,7 +2038,9 @@ void test_os_create_thread_abi_and_atomic_validation() {
                 abi::kOsThreadTag &&
             image.memory.read8(thread + abi::kOsThreadStateOffset, 0) ==
                 abi::kThreadReady &&
-            image.memory.read8(thread + abi::kOsThreadAttrOffset, 0) == 7 &&
+            // affinity inherited from the creating (main) thread, which the
+            // runtime pins to core 1 (attr 2) like Cafe's RPX entry thread
+            image.memory.read8(thread + abi::kOsThreadAttrOffset, 0) == 2 &&
             image.memory.read16(thread + abi::kOsThreadIdOffset, 0) == 2 &&
             image.memory.read32(thread + 0x328, 0) == 1 &&
             image.memory.read32(thread + abi::kOsThreadPriorityOffset, 0) ==

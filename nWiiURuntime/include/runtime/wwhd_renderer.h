@@ -2,6 +2,7 @@
 
 #include "runtime/native_movie.h"
 #include "runtime/env_cache.h"
+#include "runtime/env_parse.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
@@ -2881,17 +2882,9 @@ private:
         const auto key = std::tuple{
             state.vertex_shader_address, state.pixel_shader_address,
             state.fetch_shader_address, content};
-        if (const auto found = shader_translations_.find(key);
-            found != shader_translations_.end()) {
-            return found->second;
-        }
-        if (shader_translations_.size() >= translation_cap()) {
-            uncached_shader_ = translate_shader(state);
-            return uncached_shader_;
-        }
-        return shader_translations_
-            .emplace(key, translate_shader(state))
-            .first->second;
+        return drawprep::memo_get_capped(
+            shader_translations_, key, translation_cap(), uncached_shader_,
+            [&] { return translate_shader(state); });
     }
 
     // pmasync (NWIIU_SHADER_ASYNC=1): a memo miss queues the translation on
@@ -4886,8 +4879,7 @@ private:
     // NWIIU_COMP_REPLICATE=<hex mask>: 1 = R8/BC4 replicate R (also "1"), bit1 = BC5 alpha reads G.
     static uint32_t comp_replicate_mask() {
         static const uint32_t mask = [] {
-            const char* v = NWII_CACHED_GETENV("NWIIU_COMP_REPLICATE");
-            return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 16)) & 3u;
+            return envparse::hex_mask(NWII_CACHED_GETENV("NWIIU_COMP_REPLICATE"), 3u, 0u);
         }();
         return mask;
     }
@@ -4911,14 +4903,13 @@ private:
     // Resolves the oldest in-flight scan readback: encode + upload into its
     // scan texture. Blocks on the fence only when `wait` is set.
     bool scan_async_resolve_oldest(bool wait) {
-        const auto index = scan_ring_.oldest();
-        if (!index) {
-            return false;
-        }
-        auto& slot = scan_slots_[*index];
-        if (!wait && !gpu_->async_read_ready(slot.read)) {
-            return false;
-        }
+        return nwii::runtime::scan_async_resolve_oldest(
+            scan_ring_, wait,
+            [&](std::size_t i) { return gpu_->async_read_ready(scan_slots_[i].read); },
+            [&](std::size_t i) { scan_async_resolve_slot(i); });
+    }
+    void scan_async_resolve_slot(std::size_t index) {
+        auto& slot = scan_slots_[index];
         auto& destination = scan_targets_[slot.scan_target];
         const bool keep = destination.texture != nullptr &&
                           destination.width == slot.width &&
@@ -4933,21 +4924,20 @@ private:
                     slot.format, slot.bytes_per_texel, raw,
                     static_cast<size_t>(slot.width) * slot.height);
             });
-        scan_ring_.resolved();
         if (keep &&
             !SDL_UpdateTexture(destination.texture, nullptr,
                                destination.pixels.data(),
                                static_cast<int>(slot.width * 4))) {
             fail("SDL GPU scan async upload");
         }
-        return true;
     }
     // Brings the scan textures/pixels fully up to date (frame dumps, shutdown,
     // any synchronous scan writer).
     void scan_async_drain() {
-        while (!scan_ring_.empty()) {
-            scan_async_resolve_oldest(true);
-        }
+        nwii::runtime::scan_async_drain(
+            scan_ring_,
+            [&](std::size_t i) { return gpu_->async_read_ready(scan_slots_[i].read); },
+            [&](std::size_t i) { scan_async_resolve_slot(i); });
     }
 
     static bool scan_skip_drc_on() {
@@ -5017,19 +5007,17 @@ private:
                 }
             }
             std::vector<uint8_t> pixels;
-            if (scan_async_on() && scan_target == 1 &&
-                scan_xfer == ScanTransfer::encode &&
-                !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
+            if (scan_async_eligible(
+                    scan_async_on(), scan_target,
+                    scan_xfer == ScanTransfer::encode,
+                    WwhdGpu::is_rgba8_family(gpu_source->second.format))) {
                 const auto& t = gpu_source->second;
                 // Resolve whatever the GPU has finished; block only when every
                 // slot is still in flight.
-                while (scan_async_resolve_oldest(false)) {
-                }
-                if (!scan_ring_.free_slot()) {
-                    ++scan_async_blocked_;
-                    scan_async_resolve_oldest(true);
-                }
-                const auto index = *scan_ring_.free_slot();
+                const auto index = scan_async_acquire(
+                    scan_ring_, scan_async_blocked_,
+                    [&](std::size_t i) { return gpu_->async_read_ready(scan_slots_[i].read); },
+                    [&](std::size_t i) { scan_async_resolve_slot(i); });
                 auto& slot = scan_slots_[index];
                 slot.read = gpu_->begin_download_raw_async(t);
                 slot.format = t.format;

@@ -1,3 +1,5 @@
+// pmharden: these tests use assert(); keep it live in Release (-DNDEBUG) builds.
+#undef NDEBUG
 #include "runtime/cafe_abi.h"
 #include "runtime/machine.h"
 #include "test_support.h"
@@ -527,6 +529,8 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
         0x60000000, 0x60000000, 0x60000000, 0x60000000,
     };
     map_words(image, kCallback, callback);
+    // The AX callback frame is pushed below the borrowed thread's stack pointer.
+    image.memory.map(0x4FFE0000, 0x10000, {true, true, false});
     const std::array<uint8_t, 8> marker{};
     image.memory.map(kCallbackMarker, marker.size(), {true, true, false},
                      marker);
@@ -559,7 +563,7 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
         stop.category == StopCategory::instruction_budget &&
             image.memory.read32(kCallbackMarker, main.pc) == 0x0101D000 &&
             image.memory.read32(kCallbackMarker + 4, main.pc) ==
-                callback_thread.gpr[1] &&
+                callback_thread.gpr[1] - 0x400 &&  // callback frame pushed below the borrowed sp
             image.memory.read32(0x0101D000, main.pc) == 0x0101D010 &&
             image.memory.read32(0x0101D010, main.pc) == 0x0101D100 &&
             image.memory.read16(0x0101D004, main.pc) == 6 &&

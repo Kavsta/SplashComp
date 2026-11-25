@@ -1,5 +1,6 @@
 #include <atomic>
 #include "runtime/env_cache.h"
+#include "runtime/env_parse.h"
 #include "runtime/latte_shader.h"
 #include "runtime/gx2_raster_state.h"
 
@@ -1447,8 +1448,8 @@ bool latte_mul_nonieee_enabled() {
 // bisect aid, only read when the gate is on.
 unsigned latte_mul_nonieee_ops() {
     static const unsigned mask = [] {
-        const char* v = NWII_CACHED_GETENV("NWIIU_MUL_NONIEEE_OPS");
-        return v != nullptr ? static_cast<unsigned>(std::strtoul(v, nullptr, 16)) & 7u : 7u;
+        return static_cast<unsigned>(envparse::hex_mask(
+            NWII_CACHED_GETENV("NWIIU_MUL_NONIEEE_OPS"), 7u, 7u));
     }();
     return mask;
 }

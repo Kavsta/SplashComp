@@ -124,6 +124,18 @@ int main() {
                       safe.find("math_mode(safe)") != std::string::npos &&
                       safe.find("contract(off)") != std::string::npos,
                   "safe math prologue prefixed");
+    // pmharden: env value parsing (unset/empty/"0.." = off, leading 2 = vertex only, anything else = all stages)
+    test::require(parse_pos_invariant_mode(nullptr) == 0 && parse_pos_invariant_mode("") == 0 &&
+                      parse_pos_invariant_mode("0") == 0 && parse_pos_invariant_mode("02") == 0,
+                  "pos invariant parse: off values");
+    test::require(parse_pos_invariant_mode("1") == 1 && parse_pos_invariant_mode("yes") == 1 &&
+                      parse_pos_invariant_mode("3") == 1 && parse_pos_invariant_mode("-2") == 1,
+                  "pos invariant parse: other values = all stages");
+    test::require(parse_pos_invariant_mode("2") == 2 && parse_pos_invariant_mode("2x") == 2,
+                  "pos invariant parse: 2 = vertex stage only");
+    // default-off = legacy: no stage is invariant
+    for (Stage st : {Stage::vertex, Stage::fragment})
+        test::require(!invariant_fp_math_for(parse_pos_invariant_mode(nullptr), st), "default off");
     // NWIIU_POS_INVARIANT modes: 2 = vertex stage only, 1 = every stage, 0 = none.
     test::require(!invariant_fp_math_for(0, Stage::vertex) && !invariant_fp_math_for(0, Stage::fragment),
                   "pos invariant 0");
