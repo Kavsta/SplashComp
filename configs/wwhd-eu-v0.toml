@@ -24,3 +24,8 @@ entry_point  = 0x028EA9E0
 #                              pad: A/PLUS = OK, B = delete, UP/DOWN = cycle last char, RIGHT = append
 #   NWIIU_DL_PATCH_SHADERS=1   Color Splash only (PM4 display-list shaders); WWHD
 #                              uses the plain GX2 shader path, leave it off first
+#   NWIIU_POS_INVARIANT=1      WWHD: required. Depth pre-pass + LEQUAL colour pass use two vertex
+#                              shaders that must give bit-identical z; without it black 32x32
+#                              tiles / blotches appear on characters and the dock (wwhd7)
+#   NWIIU_GPU_BATCH=2 NWIIU_TEX_SRGB=1 NWIIU_SCAN_SRGB=1 NWIIU_RT_MIP=1 NWIIU_SHADER_MASK=1
+#   NWIIU_CUBE=1 NWIIU_FETCH4=1 NWIIU_COMP_REPLICATE=1   recommended rendering gates (wwhd5/6)

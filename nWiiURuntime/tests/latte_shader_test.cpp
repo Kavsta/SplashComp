@@ -1278,6 +1278,25 @@ void test_mul_nonieee_gate() {
     nwii::runtime::latte_set_mul_nonieee_for_test(-1);
 }
 
+void test_pos_invariant_gate() {
+    const auto ps = fetch4_pixel_program();
+    const auto fs = fetch_program();
+    const auto vs = dot_vertex_program();
+    const std::array<uint32_t, 1> no_registers{};
+    nwii::runtime::latte_set_pos_invariant_for_test(0);
+    const auto off = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    test::require(off.vertex_glsl.find("invariant gl_Position;") == std::string::npos,
+                  "pos invariant off: no invariant declaration");
+    nwii::runtime::latte_set_pos_invariant_for_test(1);
+    const auto on = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    test::require(on.vertex_glsl.find("invariant gl_Position;") != std::string::npos &&
+                      on.vertex_spirv.front() == 0x07230203u,
+                  "pos invariant on: vertex declares invariant gl_Position and still compiles");
+    test::require(on.fragment_glsl.find("invariant") == std::string::npos,
+                  "pos invariant on: fragment shader untouched");
+    nwii::runtime::latte_set_pos_invariant_for_test(-1);
+}
+
 int main() {
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
@@ -1310,6 +1329,7 @@ int main() {
     test_reached_literal_and_dot4_forms_translate();
     test_dot4_ieee_translates();
     test_mul_nonieee_gate();
+    test_pos_invariant_gate();
     test_cube_reduction_translates();
     test_reached_alu_nop_continues_to_program_end();
     test_reached_title_arithmetic_and_fetch4_translate();

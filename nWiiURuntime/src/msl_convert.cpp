@@ -55,6 +55,35 @@ std::vector<Binding> binding_table(Stage stage, uint32_t sampler_count) {
     return t;
 }
 
+// NWIIU_POS_INVARIANT: 0/unset off, 1 = invariant FP math in every stage (WWHD),
+// 2 = invariant FP math in the vertex stage only (position must match between a depth
+// pre-pass and the colour pass; fragment shaders keep fast math, ~10% cheaper on PM).
+int pos_invariant_mode() {
+    static const int mode = [] {
+        const char* v = std::getenv("NWIIU_POS_INVARIANT");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+        return v[0] == '2' ? 2 : 1;
+    }();
+    return mode;
+}
+
+bool invariant_fp_math_for(int mode, Stage stage) {
+    return mode == 1 || (mode == 2 && stage == Stage::vertex);
+}
+
+bool safe_math_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_MSL_SAFE_MATH");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+std::string with_safe_math(std::string msl, bool enabled) {
+    if (!enabled) return msl;
+    return std::string(kSafeMathPrologue) + msl;
+}
+
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                          uint32_t sampler_count) {
     Ctx c;
@@ -77,6 +106,10 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                                    SPVC_MAKE_MSL_VERSION(2, 1, 0));
     spvc_compiler_options_set_uint(opts, SPVC_COMPILER_OPTION_MSL_PLATFORM,
                                    SPVC_MSL_PLATFORM_MACOS);
+    if (invariant_fp_math_for(pos_invariant_mode(), stage)) {
+        spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_MSL_INVARIANT_FP_MATH,
+                                       SPVC_TRUE);
+    }
     spvc_compiler_install_compiler_options(comp, opts);
     const auto model = stage == Stage::vertex ? SpvExecutionModelVertex
                                               : SpvExecutionModelFragment;
@@ -98,14 +131,16 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
         throw std::runtime_error(std::string("spirv-cross compile: ") +
                                  spvc_context_get_last_error_string(c.ctx));
     }
-    return source;
+    return with_safe_math(source, safe_math_enabled());
 }
 
 std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
                       uint32_t sampler_count, Backend backend) {
     uint64_t h = fnv(spirv.data(), spirv.size() * sizeof(uint32_t));
     const uint32_t meta[4] = {static_cast<uint32_t>(stage), sampler_count,
-                              static_cast<uint32_t>(backend), kConverterVersion};
+                              static_cast<uint32_t>(backend),
+                              kConverterVersion + (safe_math_enabled() ? 0x10000u : 0u) +
+                                  (static_cast<uint32_t>(pos_invariant_mode()) << 17)};
     const uint64_t h2 = fnv(meta, sizeof meta, h ^ 0x9e3779b97f4a7c15ull);
     return std::string(backend_name(backend)) + "-" + hex64(h) + hex64(h2);
 }

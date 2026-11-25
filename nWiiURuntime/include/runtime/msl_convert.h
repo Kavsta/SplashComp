@@ -54,6 +54,19 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
 // backend tag and the converter stamp (bump kConverterVersion on any change
 // of options/remap). Hex string.
 inline constexpr uint32_t kConverterVersion = 1;
+
+// NWIIU_MSL_SAFE_MATH=1 (default off, salts the MSL cache key): Metal compiles
+// with fast math and FMA contraction, so two vertex shaders that compute the
+// same Latte position expression can round differently; games that draw a
+// depth/black pre-pass and re-draw with EQUAL/LEQUAL (WWHD) then lose pixels
+// (black squares, dashes). The prologue asks the compiler for IEEE-safe math
+// and no contraction.
+inline constexpr const char* kSafeMathPrologue =
+    "#pragma METAL fp math_mode(safe)\n#pragma METAL fp contract(off)\n";
+bool safe_math_enabled();
+// NWIIU_POS_INVARIANT mode (0 off, 1 all stages, 2 vertex stage only) -> invariant FP math?
+bool invariant_fp_math_for(int mode, Stage stage);
+std::string with_safe_math(std::string msl, bool enabled);
 std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
                       uint32_t sampler_count, Backend backend = Backend::metal);
 

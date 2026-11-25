@@ -63,6 +63,14 @@ title_id = "000500001F600B00"
 #   NWIIU_TEX_SIG_FAST=1       (optional, ~neutral on paged memory) texture signature reads
 #                              the sampled words in place instead of copying the texture
 
+# pmgame (gameplay; frame-correct, fixes scribbled/hatched Mario, Peach, Toad):
+#   NWIIU_POS_INVARIANT=2  invariant gl_Position + invariant FP math in VERTEX shaders only.
+#                          The depth pre-pass and the G-buffer pass (depth EQUAL/LEQUAL) use two
+#                          vertex shaders whose position must round bit-identically; without it
+#                          the layered paper-character meshes z-fight (hatching). Mode 1 (all
+#                          stages, WWHD) fixes it too but costs ~10 % swap rate (35 -> 31).
+#   Scripted pad for tests: NWIIU_PAD_SCRIPT lines "<swap> A+LSR <frames>", LSU/LSD/LSL/LSR = left stick.
+
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
 # (LZ11-wrapped *.bfsha.lz) whose stages are PM4 display lists, i.e. the same
