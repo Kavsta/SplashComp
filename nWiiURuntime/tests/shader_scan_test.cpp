@@ -604,7 +604,7 @@ void H6_stub_translators_are_used() {
     static std::atomic<int> vs_calls, ps_calls;
     vs_calls = ps_calls = 0;
     auto o = options(tmp.path(), tmp.path() / "c");
-    o.stages.pixel = [](std::span<const uint8_t> p) {
+    o.stages.pixel = [](std::span<const uint8_t> p, std::span<const uint32_t>) {
         ++ps_calls;
         LatteStage s;
         s.spirv = {0x07230203u, static_cast<uint32_t>(p.size())};

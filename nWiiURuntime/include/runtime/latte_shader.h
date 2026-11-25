@@ -80,7 +80,16 @@ std::vector<LatteVertexInput> latte_vertex_inputs(
 LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
                                   std::span<const uint32_t> vs_regs,
                                   std::span<const LatteVertexInput> vertex_inputs);
-LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program);
+// ps_regs (GX2PixelShader register words) is only read under NWIIU_SPI_MAP:
+// word 4 = number of SPI_PS_INPUT_CNTL entries, words 5.. = the entries
+// (SEMANTIC bits 0-7, DEFAULT_VAL bits 8-9). PS input i then reads the VS
+// output whose SPI_VS_OUT_ID semantic equals the entry's semantic; entries
+// without a VS counterpart (semantic >= 30, e.g. 0xFE) take DEFAULT_VAL.
+LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
+                                 std::span<const uint32_t> ps_regs = {});
+// Pure helper: per PS input i the interpolant location (-1: constant default).
+uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30],
+                               uint32_t defaults[30]);
 
 // pmvisual NWIIU_ALPHA_TEST=1 (default off): pixel shaders get a trailing
 // `vec4 at` uniform (x = compare func + 1, 0 = test off; y = reference) and
