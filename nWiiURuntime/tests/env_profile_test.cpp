@@ -52,6 +52,29 @@ void test_color_splash() {
     }
 }
 
+void test_wwhd() {
+    const auto v = profile_vars("wwhd");
+    test::require(has(v, "NWIIU_POS_INVARIANT", "1"), "wwhd: POS_INVARIANT=1 (required)");
+    test::require(has(v, "NWIIU_IDLE_SKIP", "1") && has(v, "NWIIU_SWKBD", "1") &&
+                      has(v, "NWIIU_GPU_BATCH", "2"),
+                  "wwhd: idle skip, swkbd, batch");
+    test::require(!has(v, "NWIIU_DL_PATCH_SHADERS", "1"), "wwhd: no Color Splash DL shader gate");
+    test::require(!has(v, "NWIIU_GMEM_FAST", "1"), "wwhd: no speed gates in the plain profile");
+    const auto f = profile_vars("wwhd-fast");
+    test::require(f.size() > v.size() && has(f, "NWIIU_GMEM_FAST", "1") &&
+                      has(f, "NWIIU_TRANSLATION_CAP", "8192") &&
+                      has(f, "NWIIU_BATCH_FLUSH", "128") && has(f, "NWIIU_POS_INVARIANT", "1"),
+                  "wwhd-fast = plain + speed set");
+    for (size_t i = 0; i < f.size(); ++i) {
+        for (size_t j = i + 1; j < f.size(); ++j) {
+            test::require(f[i].first != f[j].first, "wwhd-fast: no duplicate variable");
+        }
+    }
+    test::require(profile_vars("wwhd-slow").empty(), "unknown wwhd variant does nothing");
+    const auto cf = profile_vars("color-splash-fast");
+    test::require(has(cf, "NWIIU_GMEM_FAST", "1"), "color-splash-fast keeps GMEM_FAST");
+}
+
 void test_user_values_win() {
     Env e;
     e.m["NWIIU_DL_PATCH_SHADERS"] = "0";
@@ -70,6 +93,7 @@ void test_user_values_win() {
 int main() {
     test_unknown_and_empty();
     test_color_splash();
+    test_wwhd();
     test_user_values_win();
     return 0;
 }

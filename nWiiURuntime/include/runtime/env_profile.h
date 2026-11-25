@@ -11,6 +11,8 @@
 //
 //   NWIIU_PROFILE=color-splash        correctness set
 //   NWIIU_PROFILE=color-splash-fast   + speed set (GMEM_FAST, async scan, ...)
+//   NWIIU_PROFILE=wwhd                Wind Waker HD rendering gates (POS_INVARIANT=1 required)
+//   NWIIU_PROFILE=wwhd-fast           + wwhd8 speed set + GMEM_FAST (wwhd9: +50 % swaps)
 
 #include <string>
 #include <string_view>
@@ -23,6 +25,28 @@ using Vars = std::vector<std::pair<std::string, std::string>>;
 
 inline Vars profile_vars(std::string_view name) {
     Vars v;
+    if (name == "wwhd" || name == "wwhd-fast") {
+        for (const char* k :
+             {"NWIIU_IDLE_SKIP", "NWIIU_SWKBD", "NWIIU_POS_INVARIANT", "NWIIU_TEX_SRGB",
+              "NWIIU_SCAN_SRGB", "NWIIU_RT_MIP", "NWIIU_SHADER_MASK", "NWIIU_CUBE",
+              "NWIIU_FETCH4", "NWIIU_COMP_REPLICATE"}) {
+            v.emplace_back(k, "1");
+        }
+        v.emplace_back("NWIIU_GPU_BATCH", "2");
+        if (name == "wwhd-fast") {
+            for (const char* k :
+                 {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
+                  "NWIIU_VTX_RANGE", "NWIIU_VTX_CACHE", "NWIIU_SYNTH_FAST",
+                  "NWIIU_SCAN_COPY_TABLE", "NWIIU_SCAN_RGB10_TABLE",
+                  "NWIIU_SCAN_SKIP_DRC_GUEST", "NWIIU_GMEM_FAST", "NWIIU_SCAN_GUEST_LAZY",
+                  "NWIIU_VTX_VIEW"}) {
+                v.emplace_back(k, "1");
+            }
+            v.emplace_back("NWIIU_TRANSLATION_CAP", "8192");
+            v.emplace_back("NWIIU_BATCH_FLUSH", "128");
+        }
+        return v;
+    }
     const bool fast = name == "color-splash-fast";
     if (name != "color-splash" && !fast) {
         return v;
