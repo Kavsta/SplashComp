@@ -29,6 +29,8 @@
 #include <string>
 #include <vector>
 #include <cmath>
+#include <chrono>
+#include <thread>
 
 namespace nwii::runtime {
 void register_h264_decoder(CafeRuntime& runtime, Machine*& machine);
@@ -2137,6 +2139,9 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2WaitForVsync", [this](CPUContext& cpu, GuestMemory&) {
+            if (SwapPacer* pacer = resolve_pacer()) {
+                pacer->wait_vsync();
+            }
             ++state_.vsync_wait_count;
             state_.last_vsync =
                 machine_ == nullptr
@@ -2151,6 +2156,12 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory&) {
+            // Pace first: the flip happens on the vblank, so the present
+            // (notify below) is evenly spaced.
+            if (SwapPacer* pacer = resolve_pacer()) {
+                pacer->swap(state_.swap_interval);
+                pace_stats(pacer->flips());
+            }
             ++state_.swap_count;
             ++state_.flip_count;
             // NWIIU_DRAW_STATS=1: per-100-swap draw / display-list summary.
@@ -4211,4 +4222,69 @@ runtime.register_handler(
             });
     }
 }
+} // namespace nwii::runtime
+
+namespace nwii::runtime {
+
+// NWIIU_SWAP_PACE=1 enables wall-clock vblank pacing (default off);
+// NWIIU_SWAP_PACE=0 (or unset) leaves swaps uncapped for benchmarking.
+// NWIIU_FPS_CAP=<n> additionally hard-caps the flip rate to n per second.
+SwapPacer* Gx2Runtime::resolve_pacer() {
+    if (!pacer_resolved_) {
+        pacer_resolved_ = true;
+        const char* on = NWII_CACHED_GETENV("NWIIU_SWAP_PACE");
+        if (on != nullptr && on[0] == '1') {
+            double cap = 0.0;
+            if (const char* c = NWII_CACHED_GETENV("NWIIU_FPS_CAP")) {
+                cap = std::atof(c);
+            }
+            using clock = std::chrono::steady_clock;
+            pacer_ = std::make_unique<SwapPacer>(
+                [] {
+                    return static_cast<int64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            clock::now().time_since_epoch())
+                            .count());
+                },
+                [](int64_t when) {
+                    std::this_thread::sleep_until(
+                        clock::time_point(std::chrono::nanoseconds(when)));
+                },
+                SwapPacer::kNtscVblankNs, cap);
+        }
+    }
+    return pacer_.get();
+}
+
+// NWIIU_SWAP_PACE_STATS=1: once per wall second, flips/s and how fast the
+// guest clock ran against wall time (1.0 = guest timebase equals wall).
+void Gx2Runtime::pace_stats(uint64_t flips) {
+    if (NWII_CACHED_GETENV("NWIIU_SWAP_PACE_STATS") == nullptr) {
+        return;
+    }
+    const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            std::chrono::steady_clock::now().time_since_epoch())
+                            .count();
+    if (pace_stat_wall_ == 0) {
+        pace_stat_wall_ = now;
+        pace_stat_flips_ = flips;
+        pace_stat_ticks_ = machine_ ? machine_->current_time_ticks() : 0;
+        return;
+    }
+    if (now - pace_stat_wall_ < 1000000000LL) {
+        return;
+    }
+    const uint64_t ticks = machine_ ? machine_->current_time_ticks() : 0;
+    const double wall = static_cast<double>(now - pace_stat_wall_) / 1e9;
+    std::fprintf(stderr,
+                 "PACE-STATS flips/s=%.2f interval=%u guest_time_ratio=%.3f\n",
+                 static_cast<double>(flips - pace_stat_flips_) / wall,
+                 state_.swap_interval,
+                 static_cast<double>(ticks - pace_stat_ticks_) /
+                     (wall * (abi::kBusClockSpeed / 4.0)));
+    pace_stat_wall_ = now;
+    pace_stat_flips_ = flips;
+    pace_stat_ticks_ = ticks;
+}
+
 } // namespace nwii::runtime

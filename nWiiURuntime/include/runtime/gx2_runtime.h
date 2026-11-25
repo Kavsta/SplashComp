@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "runtime/swap_pacer.h"
 #include "runtime/executor.h"
 #include <cstddef>
 #include <functional>
@@ -246,6 +247,13 @@ public:
 
     void register_handlers(CafeRuntime& runtime);
     void attach_machine(Machine& machine) { machine_ = &machine; }
+    // Wall-clock vblank pacing (NWIIU_SWAP_PACE=1 builds a real-clock pacer
+    // lazily; tests inject one with a fake clock). nullptr = unpaced.
+    void set_swap_pacer(std::unique_ptr<SwapPacer> pacer) {
+        pacer_ = std::move(pacer);
+        pacer_resolved_ = true;
+    }
+    SwapPacer* swap_pacer() { return pacer_.get(); }
     void attach_event_callback(void* context, Gx2EventCallback callback) {
         event_context_ = context;
         event_callback_ = callback;
@@ -361,6 +369,13 @@ private:
     std::function<void(int)> main_service_;
     std::function<void()> main_wake_;
     Machine* machine_{};
+    SwapPacer* resolve_pacer();
+    void pace_stats(uint64_t flips);
+    std::unique_ptr<SwapPacer> pacer_;
+    bool pacer_resolved_{};
+    int64_t pace_stat_wall_{};
+    uint64_t pace_stat_flips_{};
+    uint64_t pace_stat_ticks_{};
     void* event_context_{};
     Gx2EventCallback event_callback_{};
     GuestMemory& memory_;

@@ -1,0 +1,113 @@
+// Wall-clock vblank pacing for GX2 swaps (NWIIU_SWAP_PACE).
+//
+// The Wii U TV scans out at 59.94 Hz. GX2SetSwapInterval(n) flips a swapped
+// buffer on every n-th vblank at the earliest. The recompiled runtime has no
+// display, so without pacing the swap rate is bounded only by host speed
+// (PM ran ~41 fps on a 30 fps title). The pacer models an absolute vblank
+// grid t0 + k * period in host wall time:
+//   * a swap flips at max(next vblank after "now", last flip + interval);
+//   * a late frame flips at the next vblank and does NOT accumulate debt
+//     (the grid is absolute, the minimum spacing is relative to the last
+//     flip, so there is never a catch-up burst);
+//   * GX2WaitForVsync waits for the next vblank on the same grid.
+// Clock and sleep are injected so the policy is unit-testable with a fake
+// clock. All times are nanoseconds on an arbitrary monotonic epoch.
+#pragma once
+
+#include <cstdint>
+#include <functional>
+
+namespace nwii::runtime {
+
+class SwapPacer {
+public:
+    using NowFn = std::function<int64_t()>;
+    using SleepUntilFn = std::function<void(int64_t)>;
+
+    static constexpr int64_t kNtscVblankNs = 16683350; // 1e9 / 59.94005994
+    static constexpr double kNtscHz = 60000.0 / 1001.0;
+
+    SwapPacer(NowFn now, SleepUntilFn sleep_until,
+              int64_t period_ns = kNtscVblankNs, double fps_cap = 0.0)
+        : now_(std::move(now)), sleep_until_(std::move(sleep_until)),
+          period_ns_(period_ns > 0 ? period_ns : kNtscVblankNs),
+          cap_period_ns_(fps_cap > 0.0
+                             ? static_cast<int64_t>(1e9 / fps_cap)
+                             : 0) {}
+
+    // Vblank index of the latest vblank at or before `now` (0 before start).
+    uint64_t vblank_at(int64_t now) {
+        start(now);
+        return now <= t0_ ? 0
+                          : static_cast<uint64_t>((now - t0_) / period_ns_);
+    }
+    uint64_t vblank_now() { return vblank_at(now_()); }
+    int64_t vblank_time(uint64_t index) const {
+        return t0_ + static_cast<int64_t>(index) *
+                         static_cast<int64_t>(period_ns_);
+    }
+
+    // GX2SwapScanBuffers: block (sleep) until the flip vblank, return its
+    // index.
+    uint64_t swap(uint32_t interval) {
+        const int64_t now = now_();
+        start(now);
+        if (interval == 0) {
+            // GX2SetSwapInterval(0): flip immediately, no vblank wait.
+            last_flip_ns_ = now;
+            last_flip_vblank_ = vblank_at(now);
+            ++flips_;
+            return last_flip_vblank_;
+        }
+        const uint64_t gap = interval;
+        uint64_t target = vblank_at(now) + 1;
+        if (flips_ != 0 && target < last_flip_vblank_ + gap) {
+            target = last_flip_vblank_ + gap;
+        }
+        int64_t when = vblank_time(target);
+        if (cap_period_ns_ > 0 && flips_ != 0 &&
+            when < last_flip_ns_ + cap_period_ns_) {
+            when = last_flip_ns_ + cap_period_ns_;
+        }
+        if (when > now) {
+            sleep_until_(when);
+        }
+        last_flip_vblank_ = target;
+        last_flip_ns_ = when > now ? when : now;
+        ++flips_;
+        return target;
+    }
+
+    // GX2WaitForVsync: sleep to the next vblank, return its index.
+    uint64_t wait_vsync() {
+        const int64_t now = now_();
+        start(now);
+        const uint64_t target = vblank_at(now) + 1;
+        sleep_until_(vblank_time(target));
+        return target;
+    }
+
+    uint64_t flips() const { return flips_; }
+    uint64_t last_flip_vblank() const { return last_flip_vblank_; }
+    int64_t period_ns() const { return period_ns_; }
+
+private:
+    void start(int64_t now) {
+        if (!started_) {
+            started_ = true;
+            t0_ = now;
+        }
+    }
+
+    NowFn now_;
+    SleepUntilFn sleep_until_;
+    int64_t period_ns_;
+    int64_t cap_period_ns_;
+    bool started_{};
+    int64_t t0_{};
+    uint64_t flips_{};
+    uint64_t last_flip_vblank_{};
+    int64_t last_flip_ns_{};
+};
+
+} // namespace nwii::runtime

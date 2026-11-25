@@ -103,6 +103,11 @@ target_link_libraries(gx2_scan_lazy_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_scan_lazy_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_scan_lazy_test COMMAND gx2_scan_lazy_test)
 
+add_executable(swap_pacer_test tests/swap_pacer_test.cpp)
+target_link_libraries(swap_pacer_test PRIVATE nwiiu_runtime)
+target_include_directories(swap_pacer_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME swap_pacer_test COMMAND swap_pacer_test)
+
 add_executable(gx2_runtime_test tests/gx2_runtime_test.cpp)
 target_link_libraries(gx2_runtime_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_runtime_test PRIVATE ../nWiiUAnalyzer/tests)
