@@ -314,3 +314,7 @@ target_link_libraries(cafe_fs_trace_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_fs_trace_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_fs_trace_on COMMAND cafe_fs_trace_test on)
 add_test(NAME cafe_fs_trace_off COMMAND cafe_fs_trace_test off)
+
+add_executable(pad_script_test tests/pad_script_test.cpp)
+target_include_directories(pad_script_test PRIVATE include)
+add_test(NAME pad_script_test COMMAND pad_script_test)

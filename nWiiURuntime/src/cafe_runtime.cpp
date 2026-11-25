@@ -9,64 +9,28 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <vector>
 #include <utility>
 #include <zlib.h>
+#include "runtime/pad_script.h"
 
 namespace nwii::runtime {
 namespace {
-// scripted pad. NWIIU_PAD_SCRIPT=file, lines "<swap> <buttons> <frames>",
-// buttons = hex/decimal mask or names joined by '+' (A B X Y L R ZL ZR PLUS
-// MINUS UP DOWN LEFT RIGHT). Held from swap <swap> for <frames> swaps.
-uint32_t scripted_pad_buttons(uint32_t swap) {
-    struct Entry { uint32_t swap, buttons, frames; };
-    static const std::vector<Entry> entries = [] {
-        std::vector<Entry> out;
+// scripted pad: NWIIU_PAD_SCRIPT=file, see runtime/pad_script.h
+const PadScript& scripted_pad() {
+    static const PadScript script = [] {
+        PadScript out;
         const char* path = NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT");
-        if (path == nullptr) return out;
-        std::FILE* f = std::fopen(path, "r");
-        if (f == nullptr) return out;
-        char line[256];
-        while (std::fgets(line, sizeof line, f)) {
-            if (line[0] == '#') continue;
-            char names[128];
-            unsigned s = 0, frames = 0;
-            if (std::sscanf(line, "%u %127s %u", &s, names, &frames) != 3) continue;
-            uint32_t mask = 0;
-            if (names[0] >= '0' && names[0] <= '9') {
-                mask = static_cast<uint32_t>(std::strtoul(names, nullptr, 0));
-            } else {
-                static const std::pair<const char*, uint32_t> table[] = {
-                    {"A", 0x8000}, {"B", 0x4000}, {"X", 0x2000}, {"Y", 0x1000},
-                    {"L", 0x20}, {"R", 0x10}, {"ZL", 0x80}, {"ZR", 0x40},
-                    {"PLUS", 0x8}, {"START", 0x8}, {"MINUS", 0x4},
-                    {"HOME", 0x2}, {"UP", 0x200}, {"DOWN", 0x100},
-                    {"LEFT", 0x800}, {"RIGHT", 0x400}};
-                std::string rest = names;
-                size_t at = 0;
-                while (at <= rest.size()) {
-                    size_t plus = rest.find('+', at);
-                    if (plus == std::string::npos) plus = rest.size();
-                    const std::string tok = rest.substr(at, plus - at);
-                    for (const auto& e : table)
-                        if (tok == e.first) mask |= e.second;
-                    at = plus + 1;
-                }
-            }
-            out.push_back({s, mask, frames});
-        }
-        std::fclose(f);
+        if (path != nullptr) out.load_file(path);
         return out;
     }();
-    uint32_t held = 0;
-    for (const auto& e : entries) {
-        if (swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
-    }
-    return held;
+    return script;
 }
+uint32_t scripted_pad_buttons(uint32_t swap) { return scripted_pad().buttons(swap); }
 
 constexpr std::array<uint32_t, 2> kAxFinalMixData{0x0101D000, 0x0101E000};
 constexpr std::array<uint16_t, 2> kAxChannels{6, 4};
@@ -735,6 +699,19 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             vpad_buttons_ | scripted_pad_buttons(
                                 gx2_.state().swap_count);
                         memory.write32(cpu.gpr[4], held, cpu.pc);
+                        {
+                            // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
+                            float lx, ly, rx, ry;
+                            PadScript::sticks(
+                                scripted_pad().mask(gx2_.state().swap_count),
+                                lx, ly, rx, ry);
+                            const float axes[4] = {lx, ly, rx, ry};
+                            for (uint32_t i = 0; i < 4; ++i) {
+                                uint32_t bits;
+                                std::memcpy(&bits, &axes[i], 4);
+                                memory.write32(cpu.gpr[4] + 0x0C + 4 * i, bits, cpu.pc);
+                            }
+                        }
                         memory.write32(cpu.gpr[4] + 4,
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
