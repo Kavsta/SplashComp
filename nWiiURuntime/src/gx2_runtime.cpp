@@ -2171,8 +2171,9 @@ runtime.register_handler(
                 if (machine_ != nullptr) {
                     machine_->clamp_clock_to_wall();
                 }
-                pace_stats(pacer->flips());
             }
+            // Stats also run unpaced (NWIIU_SWAP_PACE=0) as the control.
+            pace_stats(static_cast<uint64_t>(state_.swap_count) + 1);
             ++state_.swap_count;
             ++state_.flip_count;
             // NWIIU_DRAW_STATS=1: per-100-swap draw / display-list summary.
