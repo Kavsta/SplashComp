@@ -1,4 +1,5 @@
 #include "runtime/shader_scan.h"
+#include "runtime/pipeline_list.h"
 
 #include "runtime/lz.h"
 #include "runtime/nw4f_bfsha.h"
@@ -299,6 +300,8 @@ std::string Report::text() const {
       << " conformance_only=" << vs_conformance << " no_signature=" << vs_no_signature << "\n";
     o << "pairs written=" << pair_written << " cached=" << pair_cached << "\n";
     o << "blobs harvested=" << blobs_harvested << " failed=" << blobs_failed << "\n";
+    o << "signatures file records=" << sig_records << " matched=" << sig_matched
+      << " stage_index_entries=" << index_entries << "\n";
     if (verify_blobs != 0) {
         o << "verify blobs=" << verify_blobs << " pair_hit=" << verify_pair_hit
           << " vs_stage_hit=" << verify_vs_hit << " ps_stage_hit=" << verify_ps_hit << "\n";
@@ -581,6 +584,28 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         for (auto& w : vs_work) std::sort(w.fetches.begin(), w.fetches.end());
     }
 
+    // pmprep: signatures from a .nwsg file (fetch layouts keyed by program hash,
+    // no programs and no src/ blobs): VS stages only (no fetch program, so no pairs).
+    if (!opt.signatures_file.empty()) {
+        std::vector<plist::SigRecord> sigs;
+        const std::string why = plist::read_signatures(opt.signatures_file, sigs);
+        if (!why.empty()) {
+            note_failure("signatures-file", first_line(why.c_str()));
+        }
+        rep.sig_records = sigs.size();
+        std::map<shcache::ShaderKey, std::vector<size_t>> by_id;
+        for (size_t i = 0; i < vs_list.size(); ++i) by_id[shcache::program_id(vs_list[i].program)].push_back(i);
+        if (vs_work.empty()) vs_work.resize(vs_list.size());
+        for (const auto& rec : sigs) {
+            const auto it = by_id.find(rec.vs_program);
+            if (it == by_id.end()) continue;
+            ++rep.sig_matched;
+            for (const size_t vi : it->second) {
+                vs_work[vi].sigs.emplace(shcache::vertex_signature(rec.inputs), rec.inputs);
+            }
+        }
+    }
+
     // ---- K5-style verification against a journal
     if (!opt.verify_journal.empty()) {
         std::vector<shcache::ShaderSource> blobs;
@@ -709,6 +734,28 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             fail(u.archive + ":VS#" + std::to_string(u.index), e.what());
         }
     });
+
+    // pmprep: stage index (stamp-free id -> stamped stage key) so a pipeline list
+    // from another box resolves against these stages without src/ blobs.
+    if (opt.write_index && !stop) {
+        plist::StageIndex idx;
+        idx.load(plist::StageIndex::path(opt.cache_dir), stamp);  // keep earlier entries
+        for (size_t i = 0; i < ps_list.size(); ++i) {
+            if (ps_res[i].status != "ok" && ps_res[i].status != "cached") continue;
+            idx.set_ps(shcache::ps_stage_id(ps_list[i].program),
+                       shcache::ps_stage_key(ps_list[i].program, stamp));
+        }
+        for (size_t j = 0; j < vs_jobs.size(); ++j) {
+            if (vs_jobs[j].conformance) continue;
+            if (vs_res[j].status != "ok" && vs_res[j].status != "cached") continue;
+            const auto& u = vs_list[vs_jobs[j].vs];
+            const auto regs = pm4::vs_regs(u.obj);
+            idx.set_vs(shcache::vs_stage_id(u.program, regs, vs_jobs[j].sig),
+                       shcache::vs_stage_key(u.program, regs, vs_jobs[j].sig, stamp));
+        }
+        rep.index_entries = idx.size();
+        idx.save(plist::StageIndex::path(opt.cache_dir), stamp);
+    }
 
     // pair entries from known fetch programs
     struct PairJob { size_t vs, ps; const std::vector<uint8_t>* fetch; };

@@ -1,4 +1,5 @@
 #include "runtime/shader_cache.h"
+#include "runtime/pipeline_list.h"
 
 #include "runtime/compile_progress.h"
 
@@ -25,6 +26,7 @@ constexpr uint32_t kTrMagic = 0x43535754u;   // "TWSC"
 constexpr uint32_t kSrcMagic = 0x43535357u;  // "WSSC"
 constexpr uint32_t kStMagic = 0x54535357u;   // "WSST"
 constexpr uint32_t kJrMagic = 0x524A574Eu;   // "NWJR"
+constexpr uint32_t kJr2Magic = 0x324A574Eu;  // "NWJ2" extended records
 constexpr size_t kMaxVector = 1u << 26;      // sanity bound for a stored vector
 
 class Writer {
@@ -337,6 +339,12 @@ public:
         }
         field(stage, std::strlen(stage));
     }
+    // Stamp-free, env-free header for the shader ids (pmprep).
+    void header_id(const char* stage) {
+        u32(kFormatVersion);
+        field("id", 3);
+        field(stage, std::strlen(stage));
+    }
     ShaderKey key() const { return ShaderKey{a_, b_}; }
 
 private:
@@ -361,12 +369,10 @@ ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view sta
     return h.key();
 }
 
-ShaderKey vs_stage_key(std::span<const uint8_t> vs_program,
-                       std::span<const uint32_t> vs_regs,
-                       std::span<const VertexSigEntry> signature,
-                       std::string_view stamp) {
-    KeyHasher h;
-    h.header(stamp, "VS");
+namespace {
+void feed_vs_body(KeyHasher& h, std::span<const uint8_t> vs_program,
+                  std::span<const uint32_t> vs_regs,
+                  std::span<const VertexSigEntry> signature) {
     h.field(vs_program.data(), vs_program.size_bytes());
     // the semantic table exactly as the translator reads it
     if (vs_regs.size() > 17) {
@@ -387,7 +393,65 @@ ShaderKey vs_stage_key(std::span<const uint8_t> vs_program,
             h.u32(d);
         }
     }
+}
+}  // namespace
+
+ShaderKey vs_stage_key(std::span<const uint8_t> vs_program,
+                       std::span<const uint32_t> vs_regs,
+                       std::span<const VertexSigEntry> signature,
+                       std::string_view stamp) {
+    KeyHasher h;
+    h.header(stamp, "VS");
+    feed_vs_body(h, vs_program, vs_regs, signature);
     return h.key();
+}
+
+ShaderKey vs_stage_id(std::span<const uint8_t> vs_program,
+                      std::span<const uint32_t> vs_regs,
+                      std::span<const VertexSigEntry> signature) {
+    KeyHasher h;
+    h.header_id("VS");
+    feed_vs_body(h, vs_program, vs_regs, signature);
+    return h.key();
+}
+
+ShaderKey ps_stage_id(std::span<const uint8_t> ps_program) {
+    KeyHasher h;
+    h.header_id("PS");
+    h.field(ps_program.data(), ps_program.size_bytes());
+    return h.key();
+}
+
+ShaderKey program_id(std::span<const uint8_t> program) {
+    return {fnv64(program.data(), program.size()),
+            fnv64(program.data(), program.size(), 0x84222325CBF29CE4ull)};
+}
+
+std::vector<uint8_t> serialize_record_ext(const PipelineRecord& r) {
+    Writer w;
+    w.out = record_bytes(r);
+    w.put<uint64_t>(r.format_pack);
+    w.put<uint64_t>(r.raster_key);
+    w.put<uint64_t>(r.vs_id.lo);
+    w.put<uint64_t>(r.vs_id.hi);
+    w.put<uint64_t>(r.ps_id.lo);
+    w.put<uint64_t>(r.ps_id.hi);
+    return std::move(w.out);
+}
+
+bool parse_record_ext(std::span<const uint8_t> bytes, PipelineRecord& r) {
+    constexpr size_t kTail = 6 * 8;
+    if (bytes.size() < kTail || !parse_record(bytes.first(bytes.size() - kTail), r)) {
+        return false;
+    }
+    Reader rd(bytes.last(kTail));
+    r.format_pack = rd.get<uint64_t>();
+    r.raster_key = rd.get<uint64_t>();
+    r.vs_id.lo = rd.get<uint64_t>();
+    r.vs_id.hi = rd.get<uint64_t>();
+    r.ps_id.lo = rd.get<uint64_t>();
+    r.ps_id.hi = rd.get<uint64_t>();
+    return rd.at_end();
 }
 
 std::vector<uint8_t> serialize_stage(const LatteStage& st) {
@@ -647,8 +711,8 @@ CacheStats ShaderDiskCache::stats() const {
 
 // ------------------------------------------------------------------- journal
 
-PipelineJournal::PipelineJournal(std::filesystem::path file)
-    : file_(std::move(file)) {}
+PipelineJournal::PipelineJournal(std::filesystem::path file, bool ext)
+    : file_(std::move(file)), ext_(ext) {}
 
 std::vector<PipelineRecord> PipelineJournal::read(uint64_t* dropped) const {
     std::vector<PipelineRecord> out;
@@ -667,7 +731,7 @@ std::vector<PipelineRecord> PipelineJournal::read(uint64_t* dropped) const {
             uint32_t magic, len;
             std::memcpy(&magic, &bytes[pos], 4);
             std::memcpy(&len, &bytes[pos + 4], 4);
-            if (magic == kJrMagic && len <= (1u << 20) &&
+            if (magic == (ext_ ? kJr2Magic : kJrMagic) && len <= (1u << 20) &&
                 bytes.size() - pos - 8 >= static_cast<uint64_t>(len) + 8) {
                 const auto payload =
                     std::span<const uint8_t>(bytes).subspan(pos + 8, len);
@@ -675,7 +739,7 @@ std::vector<PipelineRecord> PipelineJournal::read(uint64_t* dropped) const {
                 std::memcpy(&sum, &bytes[pos + 8 + len], 8);
                 PipelineRecord r;
                 if (fnv64(payload.data(), payload.size()) == sum &&
-                    parse_record(payload, r)) {
+                    (ext_ ? parse_record_ext(payload, r) : parse_record(payload, r))) {
                     out.push_back(std::move(r));
                     good = true;
                     next = pos + 8 + len + 8;
@@ -700,7 +764,7 @@ void PipelineJournal::load_known() {
     loaded_ = true;
     uint64_t dropped = 0;
     for (const auto& r : read(&dropped)) {
-        known_.insert(record_bytes(r));
+        known_.insert(ext_ ? serialize_record_ext(r) : record_bytes(r));
     }
     if (dropped != 0) {
         // Damaged tail (crash mid-write): cut it so new records stay readable.
@@ -713,14 +777,14 @@ void PipelineJournal::load_known() {
 }
 
 bool PipelineJournal::append(const PipelineRecord& record) {
-    const auto payload = record_bytes(record);
+    const auto payload = ext_ ? serialize_record_ext(record) : record_bytes(record);
     std::lock_guard lock(mutex_);
     load_known();
     if (!known_.insert(payload).second) {
         return false;
     }
     Writer w;
-    w.put<uint32_t>(kJrMagic);
+    w.put<uint32_t>(ext_ ? kJr2Magic : kJrMagic);
     w.put<uint32_t>(static_cast<uint32_t>(payload.size()));
     w.out.insert(w.out.end(), payload.begin(), payload.end());
     w.put<uint64_t>(fnv64(payload.data(), payload.size()));
@@ -775,6 +839,7 @@ ShaderCache::ShaderCache(std::filesystem::path dir, std::string stamp,
                          Translator translator, bool read_only)
     : disk_(dir),
       journal_(dir / "pipelines.nwj"),
+      journal_ext_(dir / "pipelines2.nwj", true),
       stamp_(std::move(stamp)),
       translator_(translator != nullptr ? translator : &translate_latte),
       read_only_(read_only),
@@ -804,8 +869,15 @@ ShaderCache* ShaderCache::instance() {
         // Cache off: the prewarm-from-journal path stays on by default and
         // replays an existing journal read-only.
         const bool prewarm_off = prewarm != nullptr && prewarm[0] == '0';
+        const char* list = std::getenv("NWIIU_PREWARM_LIST");
+        const bool has_list = list != nullptr && list[0] != '\0' && list[0] != '0' &&
+                              std::filesystem::exists(list);
+        if (!off && !prewarm_off && has_list) {
+            return new ShaderCache(default_dir(), build_stamp(), nullptr, true);
+        }
         if (!off && !prewarm_off &&
-            std::filesystem::exists(default_dir() / "pipelines.nwj")) {
+            (std::filesystem::exists(default_dir() / "pipelines.nwj") ||
+             std::filesystem::exists(default_dir() / "pipelines2.nwj"))) {
             return new ShaderCache(default_dir(), build_stamp(), nullptr, true);
         }
         return nullptr;
@@ -899,11 +971,67 @@ void ShaderCache::note_pipeline(const LatteTranslation& t, uint64_t pipeline_has
     journal_.append(r);
 }
 
+void ShaderCache::note_pipeline_ext(const LatteTranslation& t,
+                                    uint64_t pipeline_hash, uint32_t blend_word,
+                                    std::span<const StreamDesc> streams,
+                                    uint64_t format_pack, uint64_t raster_key) {
+    if (read_only_ || (t.cache_key[0] == 0 && t.cache_key[1] == 0)) {
+        return;
+    }
+    PipelineRecord r;
+    r.key = {t.cache_key[0], t.cache_key[1]};
+    r.pipeline_hash = pipeline_hash;
+    r.blend_word = blend_word;
+    r.streams.assign(streams.begin(), streams.end());
+    r.format_pack = format_pack;
+    r.raster_key = raster_key;
+    plist::fill_ids(disk_.dir(), r);  // best effort; zero ids = unknown
+    journal_ext_.append(r);
+}
+
+std::vector<PipelineRecord> ShaderCache::replay_records(std::string* status) {
+    std::vector<std::vector<PipelineRecord>> sources;
+    std::string note;
+    const char* lp = std::getenv("NWIIU_PREWARM_LIST");
+    if (lp != nullptr && lp[0] != '\0' && lp[0] != '0') {
+        std::vector<PipelineRecord> list;
+        plist::ListInfo info;
+        const std::string why = plist::read_list(lp, list, &info);
+        if (why.empty()) {
+            note = "list ok entries=" + std::to_string(list.size());
+            sources.push_back(std::move(list));
+        } else {
+            note = "list refused: " + why;
+        }
+    }
+    sources.push_back(journal_.read());
+    sources.push_back(journal_ext_.read());
+    auto merged = plist::merge(sources);
+    auto filtered = plist::filter(merged, plist::gates_from_env());
+    if (!note.empty()) {
+        note += " merged=" + std::to_string(merged.size()) +
+                " active=" + std::to_string(filtered.size());
+    }
+    if (status != nullptr) {
+        *status = note;
+    }
+    return filtered;
+}
+
 PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                                    uint64_t deadline_ms) {
     PrewarmResult result;
-    const auto records = journal_.read();
+    std::string list_status;
+    const auto records = replay_records(&list_status);
     result.entries = records.size();
+    plist::StageIndex stage_index;
+    const bool have_index =
+        stage_index.load(plist::StageIndex::path(disk_.dir()), stamp_);
+    std::atomic<uint64_t> staged{0};
+    if (!list_status.empty()) {
+        std::fprintf(stderr, "SHADER-PREWARM-LIST %s stage_index=%zu\n",
+                     list_status.c_str(), have_index ? stage_index.size() : size_t{0});
+    }
     auto& c = progress::counters();
     c.replay_total.fetch_add(records.size(), std::memory_order_relaxed);
     if (records.empty()) {
@@ -940,6 +1068,22 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                             have = true;
                         }
                     }
+                    if (!have && have_index && !(r.vs_id == ShaderKey{}) &&
+                        !(r.ps_id == ShaderKey{})) {
+                        // No translation and no source blob (e.g. a journal from
+                        // another box): assemble the pair from the scan's stages.
+                        const auto vk = stage_index.vs(r.vs_id);
+                        const auto pk = stage_index.ps(r.ps_id);
+                        LatteStage vs, ps;
+                        if (vk && pk &&
+                            disk_.load_stage(*vk, vs) == ShaderDiskCache::Load::hit &&
+                            disk_.load_stage(*pk, ps) == ShaderDiskCache::Load::hit) {
+                            t = assemble_latte(std::move(vs), std::move(ps), {});
+                            t.cache_key = {r.key.lo, r.key.hi};
+                            have = true;
+                            staged.fetch_add(1);
+                        }
+                    }
                     if (!have) {
                         skipped.fetch_add(1);
                     } else if (!build) {
@@ -970,6 +1114,14 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.built = built;
     result.skipped = skipped;
     result.failed = failed;
+    result.staged = staged;
+    if (!list_status.empty()) {
+        std::fprintf(stderr, "SHADER-PREWARM-LIST built=%llu staged=%llu skipped=%llu failed=%llu\n",
+                     static_cast<unsigned long long>(result.built),
+                     static_cast<unsigned long long>(result.staged),
+                     static_cast<unsigned long long>(result.skipped),
+                     static_cast<unsigned long long>(result.failed));
+    }
     return result;
 }
 

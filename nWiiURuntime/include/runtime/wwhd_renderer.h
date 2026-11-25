@@ -19,6 +19,7 @@
 #include "runtime/gx2_texture_signature.h"
 #include "runtime/compile_card.h"
 #include "runtime/latte_shader.h"
+#include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/wwhd_gpu.h"
@@ -124,6 +125,7 @@ public:
     }
 
     ~WwhdRenderer() {
+        shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
             gx2_.set_async_render({}, {});
             std::lock_guard lock(async_mutex_);
@@ -1757,8 +1759,17 @@ private:
     }
 
 
-    LatteTranslation translate_shader(const Gx2State& state,
-                                      bool bypass_cache = false) {
+    // Guest shader program bytes copied out, so a translation can run on a
+    // worker thread without touching guest memory (pmasync).
+    struct OwnedShaderInput {
+        std::vector<uint32_t> vs_regs, ps_regs;
+        std::vector<uint8_t> vs, ps, fs;
+        LatteShaderInput view() const {
+            return LatteShaderInput{vs_regs, vs, ps_regs, ps, fs};
+        }
+    };
+
+    OwnedShaderInput read_shader_input(const Gx2State& state) {
         const auto words = [this](uint32_t address, uint32_t count) {
             std::vector<uint32_t> values(count);
             for (uint32_t i = 0; i < count; ++i) {
@@ -1776,17 +1787,26 @@ private:
             mem_.read_bytes(data, values, 0);
             return values;
         };
-        const auto vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
-        const auto ps_regs = words(state.pixel_shader_address, 0xA4 / 4);
-        const auto vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
-        const auto ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
-        const auto fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
-        const LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
-        if (auto* cache = shcache::ShaderCache::instance();
-            cache != nullptr && !bypass_cache) {
+        OwnedShaderInput in;
+        in.vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
+        in.ps_regs = words(state.pixel_shader_address, 0xA4 / 4);
+        in.vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
+        in.ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
+        in.fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
+        return in;
+    }
+
+    static LatteTranslation translate_input(const LatteShaderInput& input) {
+        if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
             return cache->translate(input);  // disk cache, else translate
         }
         return translate_latte(input);
+    }
+
+    LatteTranslation translate_shader(const Gx2State& state,
+                                      bool bypass_cache = false) {
+        const auto owned = read_shader_input(state);
+        return translate_input(owned.view(), bypass_cache);
     }
 
     // Startup prewarm: replay the pipeline journal on worker threads and hold
@@ -2153,6 +2173,81 @@ private:
             .first->second;
     }
 
+    // pmasync (NWIIU_SHADER_ASYNC=1): a memo miss queues the translation on
+    // the worker pool and returns nullptr (the caller skips the draw); the
+    // finished translation is adopted into the memo on a later call. Gate off
+    // = cached_shader() unchanged, never nullptr.
+    const LatteTranslation* cached_shader_or_null(const Gx2State& state) {
+        // The sync path caps the memo at 512 and re-translates beyond it; a
+        // cold run passes that, so async keeps a larger memo (no in-line
+        // translate at the cap).
+        constexpr size_t kAsyncMemoCap = 4096;
+        if (!shader_async::enabled()) {
+            return &cached_shader(state);
+        }
+        const uint64_t content = shader_content_hash(state);
+        current_shader_hash_ = content;
+        const auto key = std::tuple{
+            state.vertex_shader_address, state.pixel_shader_address,
+            state.fetch_shader_address, content};
+        if (const auto found = shader_translations_.find(key);
+            found != shader_translations_.end()) {
+            return &found->second;
+        }
+        const auto adopt = [&]() -> const LatteTranslation* {
+            std::lock_guard lock(ready_translations_mutex_);
+            const auto ready = ready_translations_.find(key);
+            if (ready == ready_translations_.end()) {
+                return nullptr;
+            }
+            const LatteTranslation* result;
+            if (shader_translations_.size() >= kAsyncMemoCap) {
+                uncached_shader_ = std::move(ready->second);
+                result = &uncached_shader_;
+            } else {
+                result = &shader_translations_
+                              .emplace(key, std::move(ready->second))
+                              .first->second;
+            }
+            ready_translations_.erase(ready);
+            return result;
+        };
+        if (const auto* hit = adopt()) {
+            return hit;
+        }
+        if (shader_translations_.size() >= kAsyncMemoCap) {
+            return &cached_shader(state);
+        }
+        const shader_async::Key akey{
+            shader_async::kKindTranslate,
+            static_cast<uint64_t>(state.vertex_shader_address) |
+                static_cast<uint64_t>(state.pixel_shader_address) << 32,
+            state.fetch_shader_address, content, 0};
+        auto owned = std::make_shared<OwnedShaderInput>(read_shader_input(state));
+        auto job = [this, key, owned] {
+            progress::t_replay_thread = true;  // not a render-thread stall
+            auto translated = translate_input(owned->view());
+            std::lock_guard lock(ready_translations_mutex_);
+            ready_translations_.emplace(key, std::move(translated));
+        };
+        const auto probe = [&] {
+            std::lock_guard lock(ready_translations_mutex_);
+            return ready_translations_.count(key) != 0;
+        };
+        switch (shader_async::queue().request(akey, std::move(job), probe)) {
+        case shader_async::Verdict::skip:
+            return nullptr;
+        case shader_async::Verdict::ready:
+            if (const auto* hit = adopt()) {
+                return hit;
+            }
+            break;
+        case shader_async::Verdict::inline_build:
+            break;
+        }
+        return &cached_shader(state);  // skip cap: translate in-line
+    }
+
     static std::pair<SDL_GPUVertexElementFormat, uint32_t>
     gpu_vertex_format(uint32_t format) {
         switch (format) {
@@ -2237,7 +2332,10 @@ private:
         }
         const LatteTranslation* translated_ptr{};
         try {
-            translated_ptr = &cached_shader(state);
+            translated_ptr = cached_shader_or_null(state);
+            if (translated_ptr == nullptr) {
+                return true;  // NWIIU_SHADER_ASYNC: translating, skip the draw
+            }
         } catch (const std::exception& error) {
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 state.draw_count <= 40) {
@@ -4068,7 +4166,11 @@ private:
         info.target_image = target_surface.image;
         movie_sampled_.clear();
         try {
-            const auto& translated = cached_shader(state);
+            const auto* translated_ptr = cached_shader_or_null(state);
+            if (translated_ptr == nullptr) {
+                return false;  // NWIIU_SHADER_ASYNC: translating; gpu_draw skips
+            }
+            const auto& translated = *translated_ptr;
             for (const uint32_t slot : translated.ps_sampler_slots) {
                 if (slot >= state.pixel_texture_addresses.size() ||
                     state.pixel_texture_addresses[slot] == 0) {
@@ -4971,6 +5073,26 @@ private:
             fps_log_ = now;
             return;
         }
+        // pmasync: per-frame time spikes (NWIIU_FRAME_TIMES=1, logging only).
+        static const bool frame_times = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_TIMES");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (frame_times) {
+            const uint64_t ns = SDL_GetTicksNS();
+            if (frame_prev_ns_ != 0) {
+                const double ms = static_cast<double>(ns - frame_prev_ns_) / 1e6;
+                ++frame_n_;
+                frame_max_ms_ = std::max(frame_max_ms_, ms);
+                frame_gt50_ += ms > 50.0;
+                frame_gt100_ += ms > 100.0;
+                if (ms > 50.0) {
+                    std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f\n", swap,
+                                 ms);
+                }
+            }
+            frame_prev_ns_ = ns;
+        }
         ++fps_frames_;
         if (now - fps_last_ < 1000) {
             return;
@@ -4986,6 +5108,15 @@ private:
         }
         if (now - fps_log_ >= 5000) {
             std::fprintf(stderr, "FPS %s\n", line);
+            if (frame_n_ != 0) {
+                std::fprintf(stderr,
+                             "FRAMETIMES frames=%llu gt50=%llu gt100=%llu "
+                             "max_ms=%.1f\n",
+                             static_cast<unsigned long long>(frame_n_),
+                             static_cast<unsigned long long>(frame_gt50_),
+                             static_cast<unsigned long long>(frame_gt100_),
+                             frame_max_ms_);
+            }
             if (async_) {
                 const double window = (now - fps_log_) / 1000.0;
                 std::fprintf(
@@ -5008,6 +5139,8 @@ private:
         fps_last_ = now;
     }
     uint64_t fps_last_{}, fps_log_{};
+    uint64_t frame_prev_ns_{}, frame_n_{}, frame_gt50_{}, frame_gt100_{};
+    double frame_max_ms_{};
     uint32_t fps_frames_{};
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
@@ -5059,6 +5192,10 @@ private:
         shader_translations_;
     uint64_t current_shader_hash_{};
     LatteTranslation uncached_shader_;
+    std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
+             LatteTranslation>
+        ready_translations_;
     std::array<Target, 5> scan_targets_{};
     Target feedback_target_;
     std::set<std::string> dumped_;
