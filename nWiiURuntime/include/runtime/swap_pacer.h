@@ -48,10 +48,16 @@ public:
                          static_cast<int64_t>(period_ns_);
     }
 
-    // GX2SwapScanBuffers: block (sleep) until the flip vblank, return its
-    // index.
+    // GX2SwapScanBuffers. Like the hardware the swap is queued, not waited
+    // for: the flip is scheduled at vblank F = max(next vblank, previous flip
+    // + interval) and the guest keeps running. Queue depth is one: a swap
+    // first blocks (sleeps) until the PREVIOUS flip's vblank has been
+    // reached, which bounds the rate to one flip per `interval` vblanks and
+    // spaces the presents on the grid. (Waiting for the new flip itself would
+    // stack with the WaitForVsync the titles call every frame and quantize a
+    // 27 ms frame to 50 ms.) Returns the flip vblank index.
     uint64_t swap(uint32_t interval) {
-        const int64_t now = now_();
+        int64_t now = now_();
         start(now);
         if (interval == 0) {
             // GX2SetSwapInterval(0): flip immediately, no vblank wait.
@@ -61,30 +67,33 @@ public:
             return last_flip_vblank_;
         }
         const uint64_t gap = interval;
-        // The titles call DrawDone, WaitForVsync, then SwapScanBuffers. A swap
-        // issued right after the vsync wait returned belongs to THAT vblank
-        // (the hardware flips it immediately and the guest does not block);
-        // waiting for yet another vblank would stack two waits per frame and
-        // quantize a 27 ms frame to 50 ms. Otherwise the flip is the next
-        // vblank.
-        const bool after_wait =
-            waited_ && now >= vblank_time(waited_vblank_) &&
-            now - vblank_time(waited_vblank_) < period_ns_ / 2;
-        waited_ = false;
-        uint64_t target = vblank_at(now) + (after_wait ? 0 : 1);
+        if (flips_ != 0) {
+            int64_t when = vblank_time(last_flip_vblank_);
+            // Presents are never closer than `interval` vblanks minus half a vblank: after a
+            // hitch the next frame is not shown in a burst right behind the
+            // late one.
+            const int64_t spaced =
+                last_present_ns_ + static_cast<int64_t>(gap) * period_ns_ -
+                period_ns_ / 2; // half-vblank slack: wake jitter must not
+                                // accumulate into the grid
+            if (when < spaced) {
+                when = spaced;
+            }
+            if (cap_period_ns_ > 0 && when < last_flip_ns_ + cap_period_ns_) {
+                when = last_flip_ns_ + cap_period_ns_;
+            }
+            if (when > now) {
+                sleep_until_(when);
+                now = now_();
+            }
+        }
+        last_present_ns_ = now;
+        uint64_t target = vblank_at(now) + 1;
         if (flips_ != 0 && target < last_flip_vblank_ + gap) {
             target = last_flip_vblank_ + gap;
         }
-        int64_t when = vblank_time(target);
-        if (cap_period_ns_ > 0 && flips_ != 0 &&
-            when < last_flip_ns_ + cap_period_ns_) {
-            when = last_flip_ns_ + cap_period_ns_;
-        }
-        if (when > now) {
-            sleep_until_(when);
-        }
         last_flip_vblank_ = target;
-        last_flip_ns_ = when > now ? when : now;
+        last_flip_ns_ = vblank_time(target);
         ++flips_;
         return target;
     }
@@ -95,8 +104,6 @@ public:
         start(now);
         const uint64_t target = vblank_at(now) + 1;
         sleep_until_(vblank_time(target));
-        waited_ = true;
-        waited_vblank_ = target;
         return target;
     }
 
@@ -117,12 +124,11 @@ private:
     int64_t period_ns_;
     int64_t cap_period_ns_;
     bool started_{};
-    bool waited_{};
-    uint64_t waited_vblank_{};
     int64_t t0_{};
     uint64_t flips_{};
     uint64_t last_flip_vblank_{};
     int64_t last_flip_ns_{};
+    int64_t last_present_ns_{};
 };
 
 // Diagnostic: number of guest reads of OSGetTime / OSGetSystemTime /
