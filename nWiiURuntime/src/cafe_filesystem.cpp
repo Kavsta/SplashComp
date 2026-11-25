@@ -673,6 +673,10 @@ int32_t CafeFilesystem::finish(uint32_t client, int32_t detail,
     if (detail == kErrorEndFile) {
         return kStatusOk;
     }
+    if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+        std::fprintf(stderr, "FSERROR client=%08X detail=%d mask=%08X\n",
+                     client, detail, error_mask);
+    }
     struct Mapping {
         int32_t detail;
         uint32_t flag;
@@ -1589,8 +1593,17 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (!path || !mode) {
             return finish(client, kErrorInvalidPath, mask);
         }
-        return open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[8], mask,
-                         true, static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        const auto result =
+            open_file(client, cpu.gpr[4], *path, *mode, cpu.gpr[8], mask,
+                      true, static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "SAVEOPEN result=%d slot=%u path=%s mode=%s "
+                         "caller=%08X\n",
+                         result, cpu.gpr[5], path->c_str(), mode->c_str(),
+                         cpu.lr);
+        }
+        return result;
     });
     bind("nn_save", "SAVEOpenDir", [this](CPUContext& cpu) {
         const auto client = cpu.gpr[3];
@@ -1599,8 +1612,15 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (!path) {
             return finish(client, kErrorInvalidPath, mask);
         }
-        return open_directory(client, cpu.gpr[4], *path, cpu.gpr[7], mask,
-                              true, static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        const auto result =
+            open_directory(client, cpu.gpr[4], *path, cpu.gpr[7], mask, true,
+                           static_cast<uint8_t>(cpu.gpr[5]), cpu.pc);
+        if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+            std::fprintf(stderr,
+                         "SAVEOPENDIR result=%d slot=%u path=%s caller=%08X\n",
+                         result, cpu.gpr[5], path->c_str(), cpu.lr);
+        }
+        return result;
     });
 }
 } // namespace nwii::runtime

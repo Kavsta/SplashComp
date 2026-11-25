@@ -4554,6 +4554,10 @@ private:
                 }
             };
             dump_texture(source, "frame");
+            if (NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr) {
+                // wwhd3: GamePad (scan target 4) frame next to the TV frame.
+                dump_texture(scan_targets_[4], "drc");
+            }
             if (swap_count_ == 128) {
                 size_t index = 0;
                 for (auto& [key, target] : targets_) {
@@ -4582,9 +4586,28 @@ private:
             !SDL_RenderClear(renderer_) ||
             !SDL_RenderTexture(renderer_, source.texture, nullptr,
                                &destination) ||
+            !draw_drc_inset(output_width, output_height) ||
             !draw_progress_overlay() || !SDL_RenderPresent(renderer_)) {
             fail("SDL GX2 present");
         }
+    }
+
+    // wwhd3: NWIIU_DRC_PRESENT=1 draws the GamePad scan target as an inset
+    // (lower right, one third of the window width) over the TV image.
+    bool draw_drc_inset(int output_width, int output_height) {
+        if (NWII_CACHED_GETENV("NWIIU_DRC_PRESENT") == nullptr) {
+            return true;
+        }
+        Target& drc = scan_targets_[4];
+        if (drc.texture == nullptr || drc.width == 0 || drc.height == 0) {
+            return true;
+        }
+        const float w = static_cast<float>(output_width) / 3.0f;
+        const float h = w * static_cast<float>(drc.height) /
+                        static_cast<float>(drc.width);
+        const SDL_FRect rect{static_cast<float>(output_width) - w,
+                             static_cast<float>(output_height) - h, w, h};
+        return SDL_RenderTexture(renderer_, drc.texture, nullptr, &rect);
     }
 
     void dump_draw(const Gx2State& state) {
