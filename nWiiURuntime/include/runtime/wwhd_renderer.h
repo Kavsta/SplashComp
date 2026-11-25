@@ -1796,8 +1796,10 @@ private:
         return in;
     }
 
-    static LatteTranslation translate_input(const LatteShaderInput& input) {
-        if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
+    static LatteTranslation translate_input(const LatteShaderInput& input,
+                                              bool bypass_cache = false) {
+        if (auto* cache = shcache::ShaderCache::instance();
+            cache != nullptr && !bypass_cache) {
             return cache->translate(input);  // disk cache, else translate
         }
         return translate_latte(input);
