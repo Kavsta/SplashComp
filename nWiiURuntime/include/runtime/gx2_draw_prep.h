@@ -688,6 +688,30 @@ std::optional<uint64_t> span_signature_of(const Mem& mem, uint64_t lo, uint64_t 
         return std::nullopt;
     }
     if constexpr (requires(const Mem& m) {
+                      m.visit_bytes(uint32_t{0}, uint64_t{0}, uint32_t{0},
+                                    [](const uint8_t*, size_t) {});
+                  }) {
+        // Zero-copy: one chunk for a flat mapping, one per page otherwise.
+        uint64_t acc = 0;
+        bool first = true;
+        bool ok = false;
+        try {
+            ok = mem.visit_bytes(
+                static_cast<uint32_t>(lo), n, 0,
+                [&](const uint8_t* p, size_t len) {
+                    const uint64_t h = span_hash(p, len);
+                    acc = first ? h : (((acc << 29) | (acc >> 35)) ^ h) *
+                                          0x9E3779B97F4A7C15ull;
+                    first = false;
+                });
+        } catch (...) {
+            return std::nullopt;
+        }
+        if (ok) {
+            return acc;
+        }
+    }
+    if constexpr (requires(const Mem& m) {
                       m.flat_span(uint32_t{0}, uint64_t{0});
                   }) {
         if (const uint8_t* p = mem.flat_span(static_cast<uint32_t>(lo), n)) {

@@ -1811,14 +1811,29 @@ private:
                                   : value.pitch * value.height,
             kMaxBytes);
         if (tex_sig_fast_sample()) {
-            // pmspeed3: the signature samples <= 4096 words, so hash the
-            // guest bytes in place instead of copying the whole texture.
+            // pmspeed3: the signature samples <= 4096 words, so read just those
+            // words in place instead of copying the whole texture.
             if constexpr (requires(const Memory& m) {
-                              m.flat_span(uint32_t{0}, uint64_t{0});
+                              m.raw_load64(uint32_t{0});
+                              m.live_only();
                           }) {
-                if (const uint8_t* p = memory.flat_span(value.image, bytes)) {
-                    return texture_signature(
-                        std::span<const uint8_t>(p, bytes));
+                if (memory.live_only() && bytes != 0) {
+                    try {
+                        memory.validate_range(value.image, bytes, 0,
+                                              MemoryAccess::read);
+                    } catch (const std::exception&) {
+                        return 0;  // same as the copy path
+                    }
+                    return texture_signature_sampled(
+                        bytes,
+                        [&](size_t off) {
+                            return memory.raw_load64(
+                                value.image + static_cast<uint32_t>(off));
+                        },
+                        [&](size_t off) -> uint64_t {
+                            return memory.read8(
+                                value.image + static_cast<uint32_t>(off), 0);
+                        });
                 }
             }
         }

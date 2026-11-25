@@ -135,6 +135,25 @@ public:
         }
         return live_.read32(address, pc);
     }
+    // pmspeed3: zero-copy views for signatures; live memory only (a bound
+    // snapshot serves pages from its own copies, callers then copy).
+    const uint8_t* flat_span(uint32_t address, uint64_t size) const {
+        return snapshot_ == nullptr ? live_.flat_span(address, size) : nullptr;
+    }
+    template <class Fn>
+    bool visit_bytes(uint32_t address, uint64_t size, uint32_t pc,
+                     Fn&& fn) const {
+        return snapshot_ == nullptr &&
+               live_.visit_bytes(address, size, pc, static_cast<Fn&&>(fn));
+    }
+    uint64_t raw_load64(uint32_t address) const {
+        return live_.raw_load64(address);
+    }
+    void validate_range(uint32_t address, uint32_t size, uint32_t pc,
+                        MemoryAccess access) const {
+        live_.validate_range(address, size, pc, access);
+    }
+    bool live_only() const { return snapshot_ == nullptr; }
     void read_bytes(uint32_t address, std::span<uint8_t> output,
                     uint32_t pc) const {
         if (snapshot_ == nullptr) {

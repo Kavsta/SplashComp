@@ -693,7 +693,32 @@ struct FlatMem : FakeMem {
     }
 };
 
+struct VisitMem : FakeMem {
+    template <class Fn>
+    bool visit_bytes(uint32_t a, uint64_t n, uint32_t, Fn&& fn) const {
+        // split like pages so chunked folding is exercised
+        for (uint64_t d = 0; d < n;) {
+            const size_t c = std::min<uint64_t>(n - d, 4096 - ((a + d) & 4095));
+            fn(b.data() + a + d, c);
+            d += c;
+        }
+        return true;
+    }
+};
+
 void test_span_signature_and_memo() {
+    {
+        VisitMem v;
+        v.randomise(8);
+        const StreamKey k{0x1010, 36, 4, 32, 2, 0, 0, 1, 300, 400};
+        StreamCache c;
+        const uint64_t base = c.span_signature(v, k, 1, true);
+        test::require(base == c.span_signature(v, k, 2, false),
+                      "chunked span signature is stable");
+        v.b[0x1010 + 150 * 36 + 9] ^= 4;
+        test::require(c.span_signature(v, k, 3, false) != base,
+                      "chunked span signature sees a changed byte");
+    }
     FlatMem flat;
     flat.randomise(5);
     const FakeMem& copy = flat;  // same bytes, read_bytes path only

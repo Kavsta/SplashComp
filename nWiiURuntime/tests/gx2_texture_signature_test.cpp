@@ -1,4 +1,5 @@
 #include "runtime/gx2_texture_signature.h"
+#include "runtime/memory.h"
 #include "test_support.h"
 
 #include <cstdint>
@@ -87,7 +88,39 @@ void test_once_per_swap_gate() {
 }
 }  // namespace
 
+// pmspeed3: sampled signature straight from paged guest memory (no copy) is
+// the same value as the signature of a copy; visit_bytes covers the range in
+// order, unmapped pages read as zeros.
+void test_guest_memory_zero_copy_signature() {
+    GuestMemory mem;
+    const uint32_t base = 0x10000000;
+    const uint32_t size = 0x31235;  // odd tail, several pages
+    auto bytes = image(size);
+    mem.map(base, 0x40000, {true, true, false});
+    mem.write_bytes(base + 3, bytes, 0);  // unaligned start
+    const uint32_t at = base + 3;
+    std::vector<uint8_t> copy(size);
+    mem.read_bytes(at, copy, 0);
+    const uint64_t want = texture_signature(copy);
+    const uint64_t got = texture_signature_sampled(
+        size, [&](size_t off) { return mem.raw_load64(at + uint32_t(off)); },
+        [&](size_t off) -> uint64_t { return mem.read8(at + uint32_t(off), 0); });
+    test::require(want == got, "paged in-place signature == copy signature");
+    std::vector<uint8_t> seen;
+    const bool ok = mem.visit_bytes(at, size, 0, [&](const uint8_t* p, size_t n) {
+        seen.insert(seen.end(), p, p + n);
+    });
+    test::require(ok && seen == copy, "visit_bytes yields the bytes in order");
+    // changing a sampled word changes the signature
+    mem.write8(at, uint8_t(bytes[0] ^ 1), 0);
+    const uint64_t got2 = texture_signature_sampled(
+        size, [&](size_t off) { return mem.raw_load64(at + uint32_t(off)); },
+        [&](size_t off) -> uint64_t { return mem.read8(at + uint32_t(off), 0); });
+    test::require(got2 != got, "in-place signature sees a changed first word");
+}
+
 int main() {
+    test_guest_memory_zero_copy_signature();
     test_same_bytes_same_signature();
     test_change_in_first_middle_last_word_is_detected();
     test_small_and_empty_images();

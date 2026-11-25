@@ -2,6 +2,7 @@
 
 #include "runtime/env_cache.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <memory>
@@ -145,6 +146,54 @@ public:
         if (flat_base_ == nullptr || uint64_t{address} + size > (uint64_t{1} << 32))
             return nullptr;
         return flat_base_ + address;
+    }
+    // pmspeed3: calls fn(const uint8_t* p, size_t n) on the raw big-endian
+    // bytes of [address, address+size) in address order without copying: one
+    // chunk for a flat mapping, one per 4 KiB page otherwise (unmapped pages
+    // read as zeros, like read_bytes). Returns false (fn never called) when
+    // the memory is callback-backed; faults like read_bytes.
+    template <class Fn>
+    bool visit_bytes(uint32_t address, uint64_t size, uint32_t pc,
+                     Fn&& fn) const {
+        if (uint64_t{address} + size > (uint64_t{1} << 32)) {
+            return false;
+        }
+        if (flat_base_ != nullptr) {
+            fn(flat_base_ + address, static_cast<size_t>(size));
+            return true;
+        }
+        if (external()) {
+            return false;
+        }
+        validate_range(address, static_cast<uint32_t>(size), pc,
+                       MemoryAccess::read);
+        static const uint8_t zeros[kPageSize] = {};
+        for (uint64_t done = 0; done < size;) {
+            const uint32_t at = address + static_cast<uint32_t>(done);
+            const size_t n = static_cast<size_t>(std::min<uint64_t>(
+                size - done, kPageSize - (at & (kPageSize - 1))));
+            const uint8_t* p = page(at);
+            fn(p != nullptr ? p : zeros, n);
+            done += n;
+        }
+        return true;
+    }
+    // pmspeed3: raw 8 bytes (host-order load of the guest bytes) at address,
+    // unchecked; unmapped reads as zeros. For sampled signatures after one
+    // validate_range of the whole image.
+    uint64_t raw_load64(uint32_t address) const {
+        uint8_t bytes[8];
+        if (flat_base_ != nullptr) {
+            std::memcpy(bytes, flat_base_ + address, 8);
+        } else {
+            for (uint32_t i = 0; i < 8; ++i) {
+                const uint8_t* p = page(address + i);
+                bytes[i] = p != nullptr ? *p : 0;
+            }
+        }
+        uint64_t v;
+        std::memcpy(&v, bytes, 8);
+        return v;
     }
     void read_bytes(uint32_t address, std::span<uint8_t> output,
                     uint32_t pc) const;
