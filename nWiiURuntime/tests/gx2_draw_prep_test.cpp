@@ -685,7 +685,58 @@ void test_bulk_path_matches_per_access() {
     }
 }
 
+// pmspeed3: span signatures (zero-copy flat view == bulk copy), per-swap memo,
+// invalidation and change detection through StreamCache::find.
+struct FlatMem : FakeMem {
+    const uint8_t* flat_span(uint32_t a, uint64_t n) const {
+        return a + n <= b.size() ? b.data() + a : nullptr;
+    }
+};
+
+void test_span_signature_and_memo() {
+    FlatMem flat;
+    flat.randomise(5);
+    const FakeMem& copy = flat;  // same bytes, read_bytes path only
+    const StreamKey pos{0x1000, 32, 0, 32, 2, 0, 0, 2, 20, 40};
+    const StreamKey nrm{0x1000, 32, 12, 32, 2, 0, 0, 2, 20, 40};
+    StreamCache c;
+    const uint64_t a0 = c.span_signature(flat, pos, 1, false);
+    StreamCache c2;
+    test::require(a0 == c2.span_signature(copy, pos, 1, false),
+                  "zero-copy span signature == bulk-copy span signature");
+    c.span_signature(flat, nrm, 1, false);
+    test::require(c.stats().span_hashes == 1 && c.stats().span_memo_hits == 1,
+                  "attributes of one interleaved span share one hash per swap");
+    // a byte inside the attribute changes the signature
+    flat.b[0x1000 + 2 * 32 + 5] ^= 1;
+    test::require(c.span_signature(flat, pos, 1, false) == a0,
+                  "memo keeps the swap's first signature");
+    test::require(c.span_signature(flat, pos, 1, true) != a0,
+                  "fresh (dynamic) request rehashes and sees the change");
+    flat.b[0x1000 + 2 * 32 + 5] ^= 1;
+    test::require(c.span_signature(flat, pos, 2, false) == a0,
+                  "next swap rehashes (and matches the restored bytes)");
+    // invalidate drops the memo
+    flat.b[0x1000 + 7 * 32] ^= 0x80;
+    c.invalidate_range(0x1000, 0x1100);
+    test::require(c.span_signature(flat, pos, 2, false) != a0,
+                  "invalidate clears the span memo");
+    // find: stale entry is detected through the span signature
+    StreamCache d;
+    d.insert(pos, {1, 2, 3}, d.span_signature(flat, pos, 3, true), 3);
+    uint64_t now = 4;
+    const auto sig = [&](bool fresh) {
+        return d.span_signature(flat, pos, now, fresh);
+    };
+    test::require(d.find(pos, 4, sig) != nullptr, "unchanged stream hits");
+    flat.b[0x1000 + 3 * 32 + 1] ^= 0xFF;
+    now = 5;
+    test::require(d.find(pos, 5, sig) == nullptr,
+                  "changed stream is stale through the span signature");
+}
+
 int main() {
+    test_span_signature_and_memo();
     test_bulk_path_matches_per_access();
     test_int_bits_matches_legacy_vtx_int();
     test_stream_cache_dynamic_reverify();

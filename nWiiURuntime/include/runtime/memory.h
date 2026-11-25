@@ -138,6 +138,14 @@ public:
         }
         write64_slow(address, value, pc);
     }
+    // pmspeed3: direct view of `size` guest bytes (raw big-endian bytes) when
+    // the flat mapping is active, else null. Same bytes read_bytes copies,
+    // without the copy; the caller must not write through it.
+    const uint8_t* flat_span(uint32_t address, uint64_t size) const {
+        if (flat_base_ == nullptr || uint64_t{address} + size > (uint64_t{1} << 32))
+            return nullptr;
+        return flat_base_ + address;
+    }
     void read_bytes(uint32_t address, std::span<uint8_t> output,
                     uint32_t pc) const;
     void write_bytes(uint32_t address, std::span<const uint8_t> input,

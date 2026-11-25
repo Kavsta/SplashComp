@@ -1810,6 +1810,18 @@ private:
             value.image_size != 0 ? value.image_size
                                   : value.pitch * value.height,
             kMaxBytes);
+        if (tex_sig_fast_sample()) {
+            // pmspeed3: the signature samples <= 4096 words, so hash the
+            // guest bytes in place instead of copying the whole texture.
+            if constexpr (requires(const Memory& m) {
+                              m.flat_span(uint32_t{0}, uint64_t{0});
+                          }) {
+                if (const uint8_t* p = memory.flat_span(value.image, bytes)) {
+                    return texture_signature(
+                        std::span<const uint8_t>(p, bytes));
+                }
+            }
+        }
         thread_local std::vector<uint8_t> buffer;
         buffer.resize(bytes);
         try {
@@ -2742,7 +2754,7 @@ private:
             "verts_legacy=%llu cache_hit=%llu cache_miss=%llu cache_stale=%llu "
             "cache_entries=%zu cache_bytes=%zu memo_hit=%llu memo_rehash=%llu "
             "memo_inval=%llu cache_inval=%llu cache_evict=%llu unbounded_inv=%llu "
-            "ms_shader_hash=%.1f ms_stream_prep=%.1f\n",
+            "span_hash=%llu span_memo=%llu ms_shader_hash=%.1f ms_stream_prep=%.1f\n",
             static_cast<unsigned long long>(swap_count_),
             static_cast<unsigned long long>(prep_draws_),
             static_cast<unsigned long long>(prep_fallback_draws_),
@@ -2757,6 +2769,8 @@ private:
             static_cast<unsigned long long>(c.invalidated),
             static_cast<unsigned long long>(c.evicted),
             static_cast<unsigned long long>(prep_unbounded_invalidates_),
+            static_cast<unsigned long long>(c.span_hashes),
+            static_cast<unsigned long long>(c.span_memo_hits),
             prep_ns_shader_ / 1e6, prep_ns_streams_ / 1e6);
     }
 
@@ -3161,7 +3175,11 @@ private:
                         input.data_format, input.endian, input.num_format,
                         input.is_signed ? 1u : 0u, stream_first, range_count,
                         available};
-                    const auto signature = [&] {
+                    const auto signature = [&](bool fresh = true) {
+                        if (vtx_cache_fast_on_) {
+                            return stream_cache_.span_signature(
+                                mem_, key, swap_count_, fresh);
+                        }
                         return drawprep::raw_stream_signature(mem_, key);
                     };
                     if (const auto* hit =
@@ -6259,6 +6277,12 @@ private:
     bool shader_memo_on_{prep_gate("NWIIU_SHADER_MEMO")};
     bool vtx_range_on_{prep_gate("NWIIU_VTX_RANGE")};
     bool vtx_cache_on_{prep_gate("NWIIU_VTX_CACHE")};
+    // pmspeed3: span-hash stream signatures, zero-copy, shared per swap.
+    bool vtx_cache_fast_on_{prep_gate("NWIIU_VTX_CACHE_FAST")};
+    static bool tex_sig_fast_sample() {
+        static const bool on = prep_gate("NWIIU_TEX_SIG_FAST");
+        return on;
+    }
     drawprep::ShaderMemo shader_memo_;
     drawprep::StreamCache stream_cache_;
     uint64_t prep_seen_invalidates_{};

@@ -22,11 +22,13 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <tuple>
+#include <type_traits>
 #include <vector>
 
 namespace nwii::runtime::drawprep {
@@ -625,12 +627,88 @@ uint64_t raw_stream_signature(const Mem& mem, const StreamKey& k) {
     return raw_stream_signature_impl(mem, k);
 }
 
+// pmspeed3 (NWIIU_VTX_CACHE_FAST): hash of the whole interleaved span a stream
+// lives in, straight from guest memory when it is flat-mapped (no copy), 64-bit
+// words on 8 independent lanes. All attributes of one interleaved buffer share
+// one hash through StreamCache's per-swap span memo. Bytes of the span outside
+// this attribute change the signature too (one spurious re-decode, never a
+// missed change).
+inline uint64_t span_hash(const uint8_t* p, size_t n) {
+    constexpr uint64_t K = 0x9E3779B97F4A7C15ull;
+    const auto rotl = [](uint64_t x, int r) { return (x << r) | (x >> (64 - r)); };
+    uint64_t h[8];
+    for (int i = 0; i < 8; ++i) h[i] = 0xCBF29CE484222325ull + uint64_t(i) * K;
+    size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        for (int l = 0; l < 8; ++l) {
+            uint64_t w;
+            std::memcpy(&w, p + i + l * 8, 8);
+            h[l] = (rotl(h[l], 31) ^ w) * K;
+        }
+    }
+    uint64_t t = n;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        t = (rotl(t, 31) ^ w) * K;
+    }
+    for (; i < n; ++i) t = (rotl(t, 31) ^ p[i]) * K;
+    uint64_t r = t;
+    for (int l = 0; l < 8; ++l) r = (rotl(r, 29) ^ h[l]) * K;
+    return r ^ (r >> 32);
+}
+
+// Byte span [lo, hi) of guest memory a key's stream is read from, widened to
+// whole strides. Returns false when the key reads nothing.
+inline bool stream_span(const StreamKey& k, uint64_t& lo, uint64_t& hi) {
+    const uint32_t eb = element_bytes(k.data_format);
+    const uint32_t limit =
+        k.stride == 0 ? k.first + k.count : std::min(k.first + k.count, k.available);
+    if (eb == 0 || limit <= k.first) {
+        return false;
+    }
+    if (k.stride == 0) {
+        lo = uint64_t{k.address} + k.offset;
+        hi = lo + eb;
+        return true;
+    }
+    lo = uint64_t{k.address} + uint64_t{k.first} * k.stride;
+    hi = std::max(uint64_t{k.address} + uint64_t{limit} * k.stride,
+                  uint64_t{k.address} + k.offset +
+                      uint64_t{limit - 1} * k.stride + eb);
+    return true;
+}
+
+// Signature of a key's span, or nullopt when the span cannot be read in one
+// piece (caller falls back to raw_stream_signature).
+template <class Mem>
+std::optional<uint64_t> span_signature_of(const Mem& mem, uint64_t lo, uint64_t hi) {
+    const uint64_t n = hi - lo;
+    if (n == 0 || n > bulk_max_bytes || hi > (uint64_t{1} << 32)) {
+        return std::nullopt;
+    }
+    if constexpr (requires(const Mem& m) {
+                      m.flat_span(uint32_t{0}, uint64_t{0});
+                  }) {
+        if (const uint8_t* p = mem.flat_span(static_cast<uint32_t>(lo), n)) {
+            return span_hash(p, static_cast<size_t>(n));
+        }
+    }
+    static thread_local std::vector<uint8_t> scratch;
+    if (bulk_read(mem, lo, n, scratch)) {
+        return span_hash(scratch.data(), scratch.size());
+    }
+    return std::nullopt;
+}
+
 struct StreamCacheStats {
     uint64_t hits{};
     uint64_t misses{};
     uint64_t stale{};       // present but the raw bytes changed
     uint64_t evicted{};
     uint64_t invalidated{};
+    uint64_t span_hashes{};     // pmspeed3 span signatures computed
+    uint64_t span_memo_hits{};  // pmspeed3 span signatures reused in a swap
 };
 
 // Decoded vertex streams keyed by what they were decoded from. Each entry's
@@ -663,7 +741,13 @@ public:
         }();  // diagnostic: re-verify every use
         const bool dynamic = verify_all || dynamic_.count(key) != 0;
         if (dynamic || e.verified_swap != swap) {
-            if (signature() != e.signature) {
+            uint64_t current;
+            if constexpr (std::is_invocable_v<SigFn, bool>) {
+                current = signature(dynamic);
+            } else {
+                current = signature();
+            }
+            if (current != e.signature) {
                 ++stats_.stale;
                 ++stats_.misses;
                 dynamic_.insert(key);
@@ -679,6 +763,37 @@ public:
         return &e.data;
     }
 
+    // pmspeed3: per-swap memo of span signatures (see span_hash). Entries are
+    // dropped when the swap changes or any invalidate arrives. `fresh` skips
+    // the lookup (dynamic streams are re-verified on every use) but still
+    // refreshes the memo.
+    template <class Mem>
+    uint64_t span_signature(const Mem& mem, const StreamKey& key, uint64_t swap,
+                            bool fresh) {
+        uint64_t lo = 0, hi = 0;
+        if (!stream_span(key, lo, hi)) {
+            return raw_stream_signature(mem, key);
+        }
+        if (memo_swap_ != swap) {
+            memo_.clear();
+            memo_swap_ = swap;
+        }
+        const auto id = std::make_pair(lo, hi);
+        if (!fresh) {
+            if (const auto it = memo_.find(id); it != memo_.end()) {
+                ++stats_.span_memo_hits;
+                return it->second;
+            }
+        }
+        const auto sig = span_signature_of(mem, lo, hi);
+        if (!sig) {
+            return raw_stream_signature(mem, key);
+        }
+        ++stats_.span_hashes;
+        memo_[id] = *sig;
+        return *sig;
+    }
+
     void insert(const StreamKey& key, std::vector<uint8_t> data, uint64_t signature,
                 uint64_t swap) {
         insert_impl(key, std::move(data), signature, swap);
@@ -687,6 +802,7 @@ public:
     // Guest wrote [begin, end): drops every stream decoded from an overlapping
     // byte range (GX2Invalidate attribute-buffer mode).
     void invalidate_range(uint32_t begin, uint32_t end) {
+        memo_.clear();
         for (auto it = map_.begin(); it != map_.end();) {
             const ByteRange r = source_range(it->first);
             if (r.begin < end && begin < r.end) {
@@ -737,6 +853,7 @@ private:
 
 public:
     void invalidate_all() {
+        memo_.clear();
         stats_.invalidated += map_.size();
         map_.clear();
         bytes_ = 0;
@@ -772,6 +889,8 @@ private:
     uint64_t tick_{};
     std::map<StreamKey, Entry> map_;
     std::set<StreamKey> dynamic_;  // keys that went stale at least once
+    std::map<std::pair<uint64_t, uint64_t>, uint64_t> memo_;
+    uint64_t memo_swap_{~uint64_t{0}};
     StreamCacheStats stats_;
 };
 
