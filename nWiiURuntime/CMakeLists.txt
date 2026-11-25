@@ -89,6 +89,11 @@ target_link_libraries(cafe_proc_ui_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_proc_ui_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_proc_ui_test COMMAND cafe_proc_ui_test)
 
+add_executable(gx2_scan_lazy_test tests/gx2_scan_lazy_test.cpp)
+target_link_libraries(gx2_scan_lazy_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_scan_lazy_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_scan_lazy_test COMMAND gx2_scan_lazy_test)
+
 add_executable(gx2_runtime_test tests/gx2_runtime_test.cpp)
 target_link_libraries(gx2_runtime_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_runtime_test PRIVATE ../nWiiUAnalyzer/tests)

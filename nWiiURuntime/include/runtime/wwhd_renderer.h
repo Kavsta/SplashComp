@@ -4373,6 +4373,8 @@ private:
                     })) {
                 continue;
             }
+            gx2_.flush_lazy_scan_overlapping(std::get<0>(key),
+                                             std::get<4>(key));
             image_.memory.write_bytes(std::get<0>(key), image, 0);
             surface_cache_.on_readback(key);
             flightrec::rec_verbose(flightrec::EvTexture, std::get<0>(key),
