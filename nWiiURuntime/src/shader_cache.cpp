@@ -294,6 +294,9 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_sample_c_enabled()) {
         field("sample-c", 9);
     }
+    if (latte_spi_map_enabled()) {
+        field("spi-map", 8);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
@@ -343,12 +346,18 @@ public:
         if (latte_sample_c_enabled()) {
             field("sample-c", 9);
         }
+        if (latte_spi_map_enabled()) {
+            field("spi-map", 8);
+        }
         field(stage, std::strlen(stage));
     }
     // Stamp-free, env-free header for the shader ids (pmprep).
     void header_id(const char* stage) {
         u32(kFormatVersion);
         field("id", 3);
+        if (latte_spi_map_enabled()) {
+            field("spi-map", 8);
+        }
         field(stage, std::strlen(stage));
     }
     ShaderKey key() const { return ShaderKey{a_, b_}; }
@@ -390,6 +399,13 @@ void feed_vs_body(KeyHasher& h, std::span<const uint8_t> vs_program,
         }
     } else {
         h.u32(0xFFFFFFFFu);  // no table: semantic + 1 mapping
+    }
+    if (latte_spi_map_enabled()) {
+        int32_t loc[30];
+        latte_vs_out_locations(vs_regs, loc);
+        for (const int32_t l : loc) {
+            h.u32(static_cast<uint32_t>(l));
+        }
     }
     h.u32(static_cast<uint32_t>(signature.size()));
     for (const auto& e : signature) {

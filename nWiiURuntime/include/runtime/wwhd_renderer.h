@@ -3063,6 +3063,26 @@ private:
                                  state.polygon_control.args[0],
                                  state.polygon_control.args[1],
                                  state.polygon_control.args[2]);
+                    {
+                        // pmfix2: SPI interface tables. spi= PS input cntl
+                        // words, vsout= VS output id words (4 semantics each).
+                        const uint32_t nps = std::min<uint32_t>(
+                            mem_.read32(state.pixel_shader_address + 16, 0), 32);
+                        std::fprintf(stderr, " spi=%u:", nps);
+                        for (uint32_t i = 0; i < nps; ++i) {
+                            std::fprintf(stderr, "%s%X", i ? "," : "",
+                                         mem_.read32(state.pixel_shader_address +
+                                                         20 + i * 4, 0));
+                        }
+                        const uint32_t nvs = std::min<uint32_t>(
+                            mem_.read32(state.vertex_shader_address + 12, 0), 10);
+                        std::fprintf(stderr, " vsout=%u:", nvs);
+                        for (uint32_t i = 0; i < nvs; ++i) {
+                            std::fprintf(stderr, "%s%08X", i ? "," : "",
+                                         mem_.read32(state.vertex_shader_address +
+                                                         16 + i * 4, 0));
+                        }
+                    }
                     if (state.viewport.valid) {
                         std::fprintf(stderr, " vp=%g,%g,%g,%g,%g,%g",
                                      as_float(state.viewport.args[0]),

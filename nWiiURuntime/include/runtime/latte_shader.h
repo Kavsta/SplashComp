@@ -98,6 +98,16 @@ bool latte_export_burst_enabled();
 // SAMPLE_C (0x18) becomes a manual LEQUAL depth compare against src.w instead
 // of an unsupported-instruction fallback draw. Read from the env on each call.
 bool latte_sample_c_enabled();
+
+// pmfix2 NWIIU_SPI_MAP=1 (default off; stage keys are salted): the VS output
+// parameter j carries the semantic id found in SPI_VS_OUT_ID (vs_regs[4+j/4],
+// byte j%4, 0xFF = unused) and the PS input i reads the output whose id is
+// its own semantic (i for Color Splash). Without it parameter j is wired to
+// PS input j, scrambling the interpolants of shaders whose ids are permuted
+// (3D scene: ids 2,4,0,1,3,5,6,7). out[j] = interpolant location for VS
+// parameter j, or -1 when unused / duplicate / >= 30. Pure helper.
+bool latte_spi_map_enabled();
+void latte_vs_out_locations(std::span<const uint32_t> vs_regs, int32_t out[30]);
 std::string latte_alpha_test_glsl();
 LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
                                 std::vector<LatteVertexInput> vertex_inputs);
