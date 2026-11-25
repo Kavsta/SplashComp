@@ -1134,6 +1134,13 @@ void test_spi_map_pixel_inputs() {
                       has(glsl, "R[4] = vec4(1.0, 1.0, 1.0, 0.0);"),
                   "pixel stage declares semantic locations and defaults (NWIIU_SPI_MAP)");
     test::require(!has(glsl, "R[5] = "), "inputs past the entry count are not set");
+    // front-face register (Color Splash water: FRONT_FACE_ENA, CHAN w, ADDR 6)
+    regs[3] = (1u << 8) | (3u << 9) | (6u << 12);
+    regs[2] = (1u << 8) | (2u << 10);
+    const auto ff = nwii::runtime::translate_pixel_stage(prog, regs).glsl;
+    test::require(has(ff, "R[6].w = gl_FrontFacing ? 1.0 : 0.0;") &&
+                      has(ff, "R[2] = gl_FragCoord;"),
+                  "front-face and position inputs land in their GPRs");
 }
 
 void test_shader_mask_slots() {

@@ -213,4 +213,13 @@ inline std::vector<uint8_t> texels_to_rgba8(HostFormat f, uint8_t bytes_per_texe
     return out;
 }
 
+
+// pmfix2: bank/pipe swizzle (SWIZZLE bits 8-10) of slice `slice` of a macro
+// tiled array / cube surface: rotates by 2 per slice (fitted on the harbour
+// cube maps: slices 0..5 = 0,2,4,6,0,2 for base 0).
+inline uint32_t gx2_array_slice_swizzle(uint32_t swizzle, uint32_t slice) {
+    const uint32_t bank_pipe = ((swizzle >> 8) + 2u * slice) & 7u;
+    return (swizzle & ~(7u << 8)) | (bank_pipe << 8);
+}
+
 } // namespace nwii::runtime

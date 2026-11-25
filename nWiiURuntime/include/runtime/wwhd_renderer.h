@@ -1578,6 +1578,10 @@ private:
                 Surface s = value;
                 s.image = value.image + face * slice;
                 s.image_size = slice;
+                // macro-tiled array slices rotate the bank/pipe swizzle by 2
+                // per slice (fitted on the harbour cube maps, faces 0..5 =
+                // 0,2,4,6,0,2)
+                s.swizzle = gx2_array_slice_swizzle(value.swizzle, face);
                 auto px = decoded_pixels(s);
                 px.resize(static_cast<size_t>(value.width) * value.height * 4, 0);
                 all.insert(all.end(), px.begin(), px.end());
@@ -1607,12 +1611,22 @@ private:
                     out.write(reinterpret_cast<const char*>(png.data()),
                               static_cast<std::streamsize>(png.size()));
                 }
+                std::vector<uint8_t> raw(value.image_size);
+                mem_.read_bytes(value.image, raw, 0);
+                char rname[96];
+                std::snprintf(rname, sizeof(rname), "cube_%08X_%x_%x_%x.raw",
+                              value.image, value.pitch, value.mode, value.swizzle);
+                std::ofstream rout(std::filesystem::path(d) / rname,
+                                   std::ios::binary);
+                rout.write(reinterpret_cast<const char*>(raw.data()),
+                           static_cast<std::streamsize>(raw.size()));
             }
             last_sample_src_ = TexSource::static_upload;
             return gpu_cube_textures_
                 .emplace(key, gpu_->create_texture_array(
                                   value.width, value.height, 6, all,
-                                  guest_mips > 1 ? guest_mips : 1u))
+                                  guest_mips > 1 ? guest_mips : 1u,
+                                  cube_format(value)))
                 .first->second;
         }
         if (const auto depth = gpu_sampled_depth(value)) {
@@ -1919,6 +1933,18 @@ private:
     // (Color Splash text/effect shaders), so the translation and pipeline
     // caches must be keyed by program content, not only by address.
     // pmfix2 NWIIU_CUBE: bit n = pixel texture slot n holds a GX2 cube map.
+    // sRGB-typed (GX2 0x400) RGBA8 / BC1-3 cube faces follow NWIIU_TEX_SRGB.
+    HostFormat cube_format(const Surface& value) const {
+        static const bool tex_srgb = NWII_CACHED_GETENV("NWIIU_TEX_SRGB") != nullptr;
+        if (tex_srgb && rt_formats_on_ && (value.format & 0x400u) != 0) {
+            const uint32_t hw = value.format & 0x3Fu;
+            if (hw == 0x1A || hw == 0x31 || hw == 0x32 || hw == 0x33) {
+                return HostFormat::rgba8_srgb;
+            }
+        }
+        return HostFormat::rgba8;
+    }
+
     uint32_t ps_cube_mask(const Gx2State& state) const {
         if (!latte_cube_enabled()) {
             return 0;
@@ -3031,6 +3057,21 @@ private:
                                          state.pixel_uniform_blocks[ref.block].address,
                                          state.pixel_uniform_blocks[ref.block].size,
                                          ref.vector);
+                        }
+                    }
+                    if (const char* pv = NWII_CACHED_GETENV("NWIIU_VISUAL_PUB");
+                        pv != nullptr &&
+                        std::strtoul(pv, nullptr, 16) == state.pixel_shader_address) {
+                        // pmfix2: values of every pixel uniform vector fetched
+                        for (const auto& ref : translated.fragment_uniform_blocks) {
+                            if (ref.block >= state.pixel_uniform_blocks.size()) continue;
+                            const uint32_t a = state.pixel_uniform_blocks[ref.block].address +
+                                               ref.vector * 16;
+                            std::fprintf(stderr, " pv%u.%u=(%g,%g,%g,%g)", ref.block,
+                                         ref.vector, as_float(mem_.read32(a, 0)),
+                                         as_float(mem_.read32(a + 4, 0)),
+                                         as_float(mem_.read32(a + 8, 0)),
+                                         as_float(mem_.read32(a + 12, 0)));
                         }
                     }
                     std::fprintf(stderr, " ds=");

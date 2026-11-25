@@ -1581,6 +1581,22 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
                          << ");\n";
             }
         }
+        if (spi_map) {
+            // SPI_PS_IN_CONTROL_1: FRONT_FACE_ENA bit 8, CHAN bits 9-10, ADDR
+            // bits 12-16 -> R[addr].chan = gl_FrontFacing ? 1.0 : 0.0.
+            // SPI_PS_IN_CONTROL_0: POSITION_ENA bit 8, ADDR bits 10-14 ->
+            // R[addr] = gl_FragCoord (x, y, z, 1/w).
+            static const char* kChan = "xyzw";
+            if (ps_regs[2] & (1u << 8)) {
+                fragment << "  R[" << ((ps_regs[2] >> 10) & 0x1Fu)
+                         << "] = gl_FragCoord;\n";
+            }
+            if (ps_regs[3] & (1u << 8)) {
+                fragment << "  R[" << ((ps_regs[3] >> 12) & 0x1Fu) << "]."
+                         << kChan[(ps_regs[3] >> 9) & 3u]
+                         << " = gl_FrontFacing ? 1.0 : 0.0;\n";
+            }
+        }
         fragment << pixel_body.str();
         if (alpha_test && NWII_CACHED_GETENV("NWIIU_ALPHA_TEST")[0] != '2') {
             // NWIIU_ALPHA_TEST=2: declare the uniform only (A/B diagnostic)

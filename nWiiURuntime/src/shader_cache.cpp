@@ -397,6 +397,8 @@ ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view sta
         uint32_t def[30];
         const uint32_t n = latte_ps_in_locations(ps_regs, loc, def);
         h.u32(n);
+        h.u32(ps_regs[2]);  // position / front-face input registers
+        h.u32(ps_regs[3]);
         for (uint32_t i = 0; i < n; ++i) {
             h.u32(static_cast<uint32_t>(loc[i]));
             h.u32(def[i]);

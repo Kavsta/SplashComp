@@ -364,10 +364,11 @@ public:
     // in `pixels`) as a 2D array texture; mips generated on the GPU.
     Texture create_texture_array(uint32_t width, uint32_t height, uint32_t layers,
                                  std::span<const uint8_t> pixels,
-                                 uint32_t levels = 1) {
+                                 uint32_t levels = 1,
+                                 HostFormat format = HostFormat::rgba8) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
-        info.format = sdl_format(HostFormat::rgba8);
+        info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         info.width = width;
         info.height = height;
@@ -389,7 +390,7 @@ public:
         if (texture == nullptr) {
             fail("SDL_CreateGPUTexture array");
         }
-        Texture result{texture, width, height, HostFormat::rgba8,
+        Texture result{texture, width, height, format,
                        static_cast<uint8_t>(levels)};
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                                          pixels.size());
