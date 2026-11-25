@@ -2481,7 +2481,16 @@ private:
                 std::snprintf(part, sizeof(part),
                               "%s{\"i\":%zu,\"addr\":\"%08X\",\"size\":%u,\"stride\":%u,\"hash\":\"",
                               first ? "" : ",", i, b.address, b.size, b.stride);
-                line += part + hash_guest_range(b.address, b.size, 65536) + "\"}";
+                line += part + hash_guest_range(b.address, b.size, 65536) + "\"";
+                if (b.size <= 512 && b.size != 0) {  // small (dynamic) buffers: raw bytes
+                    try {
+                        std::vector<uint8_t> bytes(b.size);
+                        mem_.read_bytes(b.address, bytes, 0);
+                        line += ",\"hex\":\"" + hex_bytes(bytes.data(), bytes.size()) + "\"";
+                    } catch (const std::exception&) {
+                    }
+                }
+                line += "}";
                 first = false;
             }
         }
@@ -2492,7 +2501,17 @@ private:
             std::snprintf(part, sizeof(part), ",\"idx\":{\"addr\":\"%08X\",\"count\":%u,\"hash\":\"",
                           state.last_draw.indices, state.last_draw.count);
             line += part + hash_guest_range(state.last_draw.indices,
-                                            state.last_draw.count * isz, 65536) + "\"}";
+                                            state.last_draw.count * isz, 65536) + "\"";
+            if (state.last_draw.count <= 96) {
+                try {
+                    std::vector<uint8_t> bytes(state.last_draw.count * isz);
+                    mem_.read_bytes(state.last_draw.indices, bytes, 0);
+                    line += ",\"hex\":\"" + hex_bytes(bytes.data(), bytes.size()) + "\",\"isz\":" +
+                            std::to_string(isz);
+                } catch (const std::exception&) {
+                }
+            }
+            line += "}";
         }
         line += "}\n";
         char name[48];
