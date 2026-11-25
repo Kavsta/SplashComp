@@ -1814,26 +1814,30 @@ private:
             // pmspeed3: the signature samples <= 4096 words, so read just those
             // words in place instead of copying the whole texture.
             if constexpr (requires(const Memory& m) {
-                              m.raw_load64(uint32_t{0});
-                              m.live_only();
+                              m.visit_bytes(uint32_t{0}, uint64_t{0},
+                                            uint32_t{0},
+                                            [](const uint8_t*, size_t) {});
                           }) {
-                if (memory.live_only() && bytes != 0) {
+                if (bytes != 0) {
+                    // One pass collects the chunk pointers (no copy): a single
+                    // contiguous chunk for a flat mapping, one per 4 KiB page
+                    // (first one starts at the image) for paged memory.
+                    thread_local std::vector<const uint8_t*> chunks;
+                    chunks.clear();
+                    const size_t lead = value.image & 0xFFFu;
+                    bool ok = false;
                     try {
-                        memory.validate_range(value.image, bytes, 0,
-                                              MemoryAccess::read);
+                        ok = memory.visit_bytes(
+                            value.image, bytes, 0,
+                            [&](const uint8_t* p, size_t) {
+                                chunks.push_back(p);
+                            });
                     } catch (const std::exception&) {
                         return 0;  // same as the copy path
                     }
-                    return texture_signature_sampled(
-                        bytes,
-                        [&](size_t off) {
-                            return memory.raw_load64(
-                                value.image + static_cast<uint32_t>(off));
-                        },
-                        [&](size_t off) -> uint64_t {
-                            return memory.read8(
-                                value.image + static_cast<uint32_t>(off), 0);
-                        });
+                    if (ok && !chunks.empty()) {
+                        return texture_signature_chunks(bytes, lead, chunks);
+                    }
                 }
             }
         }

@@ -119,7 +119,37 @@ void test_guest_memory_zero_copy_signature() {
     test::require(got2 != got, "in-place signature sees a changed first word");
 }
 
+// pmspeed3: chunked (page-split) signature == signature of the contiguous bytes,
+// for every start offset class and sizes around page boundaries.
+void test_chunked_signature_matches_contiguous() {
+    const auto big = image(0x9000);
+    for (size_t lead : {0u, 1u, 7u, 8u, 0xFF8u, 0xFFCu, 0xFFFu}) {
+        for (size_t size : {size_t{3}, size_t{8}, size_t{100}, size_t{0x1000} - lead,
+                            size_t{0x1000} - lead + 5, size_t{0x2345}, size_t{0x5001}}) {
+            // build page-split chunks over a backing store laid out per page
+            std::vector<uint8_t> store(((lead + size + 0xFFF) / 0x1000) * 0x1000);
+            for (size_t k = 0; k < size; ++k) store[lead + k] = big[k];
+            std::vector<const uint8_t*> chunks;
+            for (size_t abs = lead; abs < lead + size;
+                 abs = (abs & ~size_t{0xFFF}) + 0x1000) {
+                chunks.push_back(store.data() + abs);
+            }
+            const std::span<const uint8_t> contiguous(big.data(), size);
+            test::require(texture_signature_chunks(size, lead, chunks) ==
+                              texture_signature(contiguous),
+                          "chunked signature == contiguous signature");
+            if (chunks.size() == 1) {
+                const std::vector<const uint8_t*> one{big.data()};
+                test::require(texture_signature_chunks(size, lead, one) ==
+                                  texture_signature(contiguous),
+                              "single chunk signature");
+            }
+        }
+    }
+}
+
 int main() {
+    test_chunked_signature_matches_contiguous();
     test_guest_memory_zero_copy_signature();
     test_same_bytes_same_signature();
     test_change_in_first_middle_last_word_is_detected();

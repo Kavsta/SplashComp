@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstring>
 #include <span>
+#include <vector>
 
 namespace nwii::runtime {
 
@@ -59,6 +60,41 @@ inline uint64_t texture_signature(
             return value;
         },
         [&](size_t offset) -> uint64_t { return bytes[offset]; }, max_samples);
+}
+
+// pmspeed3: signature of an image given as chunks. One chunk = the whole image
+// contiguous; otherwise chunk k covers guest page k of the image (chunk 0
+// starts `lead` bytes into its page, the image start), as visit_bytes yields.
+// Equal to texture_signature over the concatenated bytes.
+inline uint64_t texture_signature_chunks(size_t size, size_t lead,
+                                         const std::vector<const uint8_t*>& chunks) {
+    const bool single = chunks.size() == 1;
+    const auto byte_at = [&](size_t off) -> uint64_t {
+        if (single) return chunks[0][off];
+        const size_t abs = off + lead;
+        return abs < 0x1000u ? chunks[0][off] : chunks[abs >> 12][abs & 0xFFFu];
+    };
+    const auto word_at = [&](size_t off) -> uint64_t {
+        uint64_t v;
+        if (single) {
+            std::memcpy(&v, chunks[0] + off, 8);
+            return v;
+        }
+        const size_t abs = off + lead;
+        if (abs + 8 <= 0x1000u) {
+            std::memcpy(&v, chunks[0] + off, 8);
+            return v;
+        }
+        if (abs >= 0x1000u && (abs & 0xFFFu) <= 0x1000u - 8) {
+            std::memcpy(&v, chunks[abs >> 12] + (abs & 0xFFFu), 8);
+            return v;
+        }
+        uint8_t tmp[8];
+        for (size_t k = 0; k < 8; ++k) tmp[k] = static_cast<uint8_t>(byte_at(off + k));
+        std::memcpy(&v, tmp, 8);
+        return v;
+    };
+    return texture_signature_sampled(size, word_at, byte_at);
 }
 
 enum class TextureValidation {
