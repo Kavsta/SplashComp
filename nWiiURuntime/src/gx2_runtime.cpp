@@ -4277,13 +4277,17 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     const uint64_t ticks = machine_ ? machine_->current_time_ticks() : 0;
     const double wall = static_cast<double>(now - pace_stat_wall_) / 1e9;
     std::fprintf(stderr,
-                 "PACE-STATS flips/s=%.2f interval=%u guest_time_ratio=%.3f\n",
+                 "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
+                 "guest_time_ratio=%.3f\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,
+                 static_cast<double>(state_.vsync_wait_count -
+                                     pace_stat_vsyncs_) / wall,
                  state_.swap_interval,
                  static_cast<double>(ticks - pace_stat_ticks_) /
                      (wall * (abi::kBusClockSpeed / 4.0)));
     pace_stat_wall_ = now;
     pace_stat_flips_ = flips;
+    pace_stat_vsyncs_ = state_.vsync_wait_count;
     pace_stat_ticks_ = ticks;
 }
 

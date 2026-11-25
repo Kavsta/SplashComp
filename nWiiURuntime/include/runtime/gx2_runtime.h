@@ -375,6 +375,7 @@ private:
     bool pacer_resolved_{};
     int64_t pace_stat_wall_{};
     uint64_t pace_stat_flips_{};
+    uint64_t pace_stat_vsyncs_{};
     uint64_t pace_stat_ticks_{};
     void* event_context_{};
     Gx2EventCallback event_callback_{};
