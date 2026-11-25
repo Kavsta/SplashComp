@@ -4833,10 +4833,25 @@ private:
     }
     uint32_t scan_formats_logged_{};
 
+    static bool scan_skip_drc_on() {
+        static const bool on = scan_srgb_enabled(
+            NWII_CACHED_GETENV("NWIIU_SCAN_SKIP_DRC"));
+        return on;
+    }
+
     void copy_to_scan(const Gx2State& state) {
         const uint32_t descriptor = state.last_scan_copy.args[0];
         const uint32_t scan_target = state.last_scan_copy.args[1];
         if (descriptor == 0 || scan_target >= scan_targets_.size()) {
+            return;
+        }
+        // pmspeed NWIIU_SCAN_SKIP_DRC=1: nothing presents or dumps the GamePad
+        // scan target unless NWIIU_DRC_PRESENT / NWIIU_DRC_DUMP is set, so its
+        // GPU readback (a device-wide wait + CPU encode, ~half of the scan
+        // copy cost) is skipped.
+        if (scan_target == 4 && scan_skip_drc_on() &&
+            NWII_CACHED_GETENV("NWIIU_DRC_PRESENT") == nullptr &&
+            NWII_CACHED_GETENV("NWIIU_DRC_DUMP") == nullptr) {
             return;
         }
         const auto value = surface(descriptor);

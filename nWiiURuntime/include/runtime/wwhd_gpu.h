@@ -1532,9 +1532,23 @@ private:
     }
     uint32_t uni_size(uint32_t slot) const { return uniforms_[slot].bytes; }
 
+    // pmspeed NWIIU_BATCH_FLUSH=<n> (BATCH=2 only, default 2048 = legacy): submit
+    // the recorded stream every n entries so the GPU renders while the CPU
+    // keeps recording the rest of the frame (without it the whole frame is
+    // submitted at the scan copy and the GPU idles until then).
+    static size_t batch_flush_entries() {
+        static const size_t n = [] {
+            const char* v = std::getenv("NWIIU_BATCH_FLUSH");
+            const unsigned long long x = v != nullptr ? std::strtoull(v, nullptr, 10) : 0;
+            return x >= 8 ? static_cast<size_t>(x) : BatchLimits{}.max_records;
+        }();
+        return n;
+    }
+
     void maybe_full() {
         if (gpu_batch_mode() == 2) {
-            if (batch_full(arena_.used(), stream_.size())) {
+            if (batch_full(arena_.used(), stream_.size(),
+                           BatchLimits{24u << 20, batch_flush_entries()})) {
                 flush();
             }
             return;
