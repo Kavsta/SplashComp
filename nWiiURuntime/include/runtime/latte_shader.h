@@ -94,6 +94,10 @@ bool latte_alpha_test_enabled();
 // Splash G-buffer shaders export colours 2..4 as one burst; without this
 // outColor3/4 are never written. Cemu: LatteDecompiler export handling.
 bool latte_export_burst_enabled();
+// wwhd2 NWIIU_TEX_SAMPLE_C=1 (default off; shader-cache keys salted): TEX
+// SAMPLE_C (0x18) becomes a manual LEQUAL depth compare against src.w instead
+// of an unsupported-instruction fallback draw. Read from the env on each call.
+bool latte_sample_c_enabled();
 std::string latte_alpha_test_glsl();
 LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
                                 std::vector<LatteVertexInput> vertex_inputs);
