@@ -5663,8 +5663,51 @@ private:
         if (load_view.show) {
             draw_load_card(load_view);
         }
-        if (!draw_progress_overlay() || !SDL_RenderPresent(renderer_)) {
+        if (!draw_progress_overlay()) {
             fail("SDL GX2 present");
+        }
+        present_dump();
+        if (!SDL_RenderPresent(renderer_)) {
+            fail("SDL GX2 present");
+        }
+    }
+
+    // pmload NWIIU_PRESENT_DUMP=dir: the composited window frame (what the user
+    // sees: scaled game frame + loading card / compile card) as
+    // present_<swap>.bmp, every NWIIU_FRAME_DUMP_INTERVAL swaps inside the
+    // NWIIU_FRAME_DUMP_FROM/_TO window. Optional NWIIU_PRESENT_DUMP_CROP=x,y,w,h
+    // in window pixels.
+    void present_dump() {
+        const char* dir = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP");
+        if (dir == nullptr) {
+            return;
+        }
+        static const uint64_t interval = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
+            return v == nullptr ? uint64_t{64}
+                                : std::max(uint64_t{1}, static_cast<uint64_t>(
+                                                            std::strtoull(v, nullptr, 10)));
+        }();
+        if (swap_count_ % interval != 0 || !frame_dump_window_open(swap_count_)) {
+            return;
+        }
+        std::filesystem::create_directories(dir);
+        SDL_Rect crop{};
+        unsigned x = 0, y = 0, w = 0, h = 0;
+        const char* c = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP_CROP");
+        const bool has_crop =
+            c != nullptr && std::sscanf(c, "%u,%u,%u,%u", &x, &y, &w, &h) == 4 && w > 0 && h > 0;
+        if (has_crop) {
+            crop = {static_cast<int>(x), static_cast<int>(y), static_cast<int>(w),
+                    static_cast<int>(h)};
+        }
+        SDL_Surface* shot =
+            SDL_RenderReadPixels(renderer_, has_crop ? &crop : nullptr);
+        if (shot != nullptr) {
+            const auto path = std::filesystem::path(dir) /
+                              ("present_" + std::to_string(swap_count_) + ".bmp");
+            SDL_SaveBMP(shot, path.string().c_str());
+            SDL_DestroySurface(shot);
         }
     }
 
@@ -6512,7 +6555,14 @@ private:
     resscale::Config res_cfg_{resscale::config_from_env(
         [](const char* name) { return std::getenv(name); })};
     uint32_t rs(uint32_t w, uint32_t h) const {
-        return resscale::scale_for(res_cfg_, w, h);
+        const uint32_t k = resscale::scale_for(res_cfg_, w, h);
+        if (res_cfg_.on()) {
+            static std::set<std::pair<uint32_t, uint32_t>> seen;
+            if (seen.insert({w, h}).second) {
+                std::fprintf(stderr, "RES-SCALE target %ux%u -> x%u\n", w, h, k);
+            }
+        }
+        return k;
     }
     // pmload NWIIU_UPSCALE=metalfx: spatial upscale of the presented TV frame.
     bool mfx_on_{metalfx::parse_enabled(std::getenv("NWIIU_UPSCALE")) &&

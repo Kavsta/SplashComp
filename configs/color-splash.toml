@@ -83,6 +83,16 @@ title_id = "000500001F600B00"
 #   With GMEM_FAST + SCAN_GUEST_LAZY + VTX_VIEW: 40.8 swaps/s (lazy+view ~ +1.8, mostly view).
 #   NWIIU_POS_INVARIANT=2 (above) stays required for the speed set; all numbers include it.
 #   Scripted pad for tests: NWIIU_PAD_SCRIPT lines "<swap> A+LSR <frames>", LSU/LSD/LSL/LSR = left stick.
+#
+# pmload (loading card, resolution, MetalFX; all default off, see work/pmrecomp/pmload-2026-11-25.md):
+#   NWIIU_LOAD_OVERLAY=1   loading card instead of a frame the game could not draw (draws that fell
+#                          back to the 2D software path, pending shader builds, no TV scan-out, a
+#                          long swap stall); NWIIU_LOAD_TITLE="PAPER MARIO" sets the heading.
+#   NWIIU_RES_SCALE=2 NWIIU_RES_SCALE_TARGETS=1280x720   scene targets (colour, G-buffer, depth) at
+#                          2x, viewport/scissor scaled, guest readbacks reduced to 1x; the GamePad
+#                          target (854x480), shadow maps and half-res effect targets stay 1x.
+#   NWIIU_UPSCALE=metalfx NWIIU_UPSCALE_SCALE=2   MetalFX spatial upscale of the presented TV frame
+#                          (mutually exclusive with RES_SCALE; RES_SCALE wins).
 
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
