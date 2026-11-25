@@ -438,7 +438,7 @@ private:
                     output << " + ";
                 }
                 const bool legacy_dot =
-                    group_opcode == 0x50 && latte_mul_nonieee_enabled();
+                    group_opcode == 0x50 && latte_mul_nonieee_op(4);
                 output << (legacy_dot ? "latte_mul0(" : "(")
                        << source(group[i], 0, literals, kcache_,
                                  kcache_banks_, uniform_blocks_)
@@ -529,7 +529,7 @@ private:
                         throw std::runtime_error(unsupported(
                             stage_, i * 8, instruction.w0, instruction.w1));
                     }
-                    expression = (latte_mul_nonieee_enabled() &&
+                    expression = (latte_mul_nonieee_op(2) &&
                                   opcode >= 0x10 && opcode <= 0x13)
                                      ? "latte_mul0(" + first + ", " + second +
                                            ") + " + third
@@ -553,7 +553,7 @@ private:
                 switch (opcode) {
                 case 0x00: expression = first + " + " + second; break;
                 case 0x01:
-                    expression = latte_mul_nonieee_enabled()
+                    expression = latte_mul_nonieee_op(1)
                                      ? "latte_mul0(" + first + ", " + second + ")"
                                      : first + " * " + second;
                     break;
@@ -1438,6 +1438,19 @@ bool latte_mul_nonieee_enabled() {
     }();
     const int o = g_mul_nonieee_override.load();
     return o >= 0 ? o != 0 : env_on;
+}
+
+// NWIIU_MUL_NONIEEE_OPS=<hex> (default 7): bit0 MUL, bit1 MULADD(0x10-0x13), bit2 DOT4(0x50);
+// bisect aid, only read when the gate is on.
+unsigned latte_mul_nonieee_ops() {
+    static const unsigned mask = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_MUL_NONIEEE_OPS");
+        return v != nullptr ? static_cast<unsigned>(std::strtoul(v, nullptr, 16)) & 7u : 7u;
+    }();
+    return mask;
+}
+bool latte_mul_nonieee_op(unsigned bit) {
+    return latte_mul_nonieee_enabled() && (latte_mul_nonieee_ops() & bit) != 0;
 }
 
 const char* latte_mul0_helper_text() {

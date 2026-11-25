@@ -1457,8 +1457,12 @@ private:
                 "unsupported sampled GX2 texture format " +
                 std::to_string(value.format));
         }
-        apply_component_map(value.component_map, pixels,
-                            snorm_bc5(value) ? 127 : 255);
+        apply_component_map(comp_replicate_on()
+                                ? comp_map_replicate(value.format & 0x3Fu,
+                                                     value.component_map,
+                                                     comp_replicate_mask())
+                                : value.component_map,
+                            pixels, snorm_bc5(value) ? 127 : 255);
         return pixels;
     }
 
@@ -2104,6 +2108,7 @@ private:
         uint64_t swap{};
         uint64_t swap_index{};
         uint64_t last_draw{};
+        uint32_t ps{};
         bool files{};  // write PNG/TDUMP
         bool range{};  // per-draw (range) mode
         bool probe{};  // TPROBE lines
@@ -2197,6 +2202,7 @@ private:
         group.range = file_spec != nullptr && file_spec->has_range;
         group.probe = probe_here;
         group.last_draw = state.draw_count;
+        group.ps = state.pixel_shader_address;
         const auto add = [&](unsigned slot, const WwhdGpu::Texture& texture) {
             DumpTarget target;
             target.slot = slot;
@@ -2294,7 +2300,8 @@ private:
                     std::fprintf(stderr, "%s\n",
                                  format_probe_line(group.swap, group.swap_index,
                                                    group.last_draw, target.slot, pre, point,
-                                                   target.format, rgba).c_str());
+                                                   target.format, rgba,
+                                                   group.ps).c_str());
                 } catch (const std::exception& error) {
                     std::fprintf(stderr, "TPROBE c%u failed: %s\n", target.slot, error.what());
                 }
@@ -2543,6 +2550,21 @@ private:
                                   mem_.read32((*samplers)[slot] + 8, 0));
                     line += part;
                 }
+                if (NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_TEX") != nullptr &&
+                    dumped_.insert("tex" + std::to_string(t.image) + "_" + std::to_string(t.format)).second) {
+                    // decoded RGBA8 of the sampled texture (our decoder), once per image
+                    try {
+                        const auto rgba = decoded_pixels(t);
+                        const auto png = png_encode_rgba8(rgba.data(), t.width, t.height);
+                        char tn[64];
+                        std::snprintf(tn, sizeof(tn), "tex_%08X_%X.png", t.image, t.format);
+                        std::ofstream(dir / tn, std::ios::binary)
+                            .write(reinterpret_cast<const char*>(png.data()),
+                                   static_cast<std::streamsize>(png.size()));
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "INPUTDUMP tex %08X failed: %s\n", t.image, error.what());
+                    }
+                }
                 line += "\"hash16k\":\"" + hash_guest_range(t.image, t.image_size, 16384) +
                         "\",\"hash\":\"" + hash_guest_range(t.image, t.image_size, 0x1000000u) +
                         "\"}";
@@ -2566,7 +2588,16 @@ private:
                 std::snprintf(part, sizeof(part),
                               "%s{\"i\":%zu,\"addr\":\"%08X\",\"size\":%u,\"stride\":%u,\"hash\":\"",
                               first ? "" : ",", i, b.address, b.size, b.stride);
-                line += part + hash_guest_range(b.address, b.size, 65536) + "\"}";
+                line += part + hash_guest_range(b.address, b.size, 65536) + "\"";
+                if (b.size <= 512 && b.size != 0) {  // small (dynamic) buffers: raw bytes
+                    try {
+                        std::vector<uint8_t> bytes(b.size);
+                        mem_.read_bytes(b.address, bytes, 0);
+                        line += ",\"hex\":\"" + hex_bytes(bytes.data(), bytes.size()) + "\"";
+                    } catch (const std::exception&) {
+                    }
+                }
+                line += "}";
                 first = false;
             }
         }
@@ -2577,7 +2608,17 @@ private:
             std::snprintf(part, sizeof(part), ",\"idx\":{\"addr\":\"%08X\",\"count\":%u,\"hash\":\"",
                           state.last_draw.indices, state.last_draw.count);
             line += part + hash_guest_range(state.last_draw.indices,
-                                            state.last_draw.count * isz, 65536) + "\"}";
+                                            state.last_draw.count * isz, 65536) + "\"";
+            if (state.last_draw.count <= 96) {
+                try {
+                    std::vector<uint8_t> bytes(state.last_draw.count * isz);
+                    mem_.read_bytes(state.last_draw.indices, bytes, 0);
+                    line += ",\"hex\":\"" + hex_bytes(bytes.data(), bytes.size()) + "\",\"isz\":" +
+                            std::to_string(isz);
+                } catch (const std::exception&) {
+                }
+            }
+            line += "}";
         }
         line += "}\n";
         char name[48];
@@ -4566,10 +4607,23 @@ private:
         }
     }
 
+    static bool swap_log_on() {
+        static const bool on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_SWAP_LOG"));
+        return on;
+    }
     static uint64_t exit_swap_target() {
         static const uint64_t value = parse_exit_swap(NWII_CACHED_GETENV("NWIIU_EXIT_SWAP"));
         return value;
     }
+    // NWIIU_COMP_REPLICATE=<hex mask>: 1 = R8/BC4 replicate R (also "1"), bit1 = BC5 alpha reads G.
+    static uint32_t comp_replicate_mask() {
+        static const uint32_t mask = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_COMP_REPLICATE");
+            return v == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(v, nullptr, 16)) & 3u;
+        }();
+        return mask;
+    }
+    static bool comp_replicate_on() { return comp_replicate_mask() != 0; }
     static bool mrt_blend_on() {
         static const bool on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_BLEND"));
         return on;
@@ -5043,6 +5097,11 @@ private:
 
     void swap(const Gx2State& state) {
         target_dump_flush();  // pmfix: last group of the dumped swap
+        if (swap_log_on()) {  // pmfix3 NWIIU_SWAP_LOG=1: draws per swap
+            std::fprintf(stderr, "SWAPLOG swap=%llu draws=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(state.draw_count - swap_base_draw_));
+        }
         ++swap_count_;
         swap_base_draw_ = state.draw_count;
         flightrec::note_swap(state.draw_count);

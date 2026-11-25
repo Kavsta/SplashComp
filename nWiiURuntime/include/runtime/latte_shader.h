@@ -103,6 +103,8 @@ bool latte_cube_enabled();
 bool latte_mul_nonieee_enabled();
 void latte_set_mul_nonieee_for_test(int value);  // -1 = follow the env gate
 const char* latte_mul0_helper_text();
+unsigned latte_mul_nonieee_ops();
+bool latte_mul_nonieee_op(unsigned bit);  // gate on and op class (1 MUL, 2 MULADD, 4 DOT4) selected
 // pmfix2 NWIIU_FETCH4=1 (default off, salted): TEX opcode 0x0F is FETCH4
 // (4-texel gather of the red channel) instead of a filtered sample.
 bool latte_fetch4_enabled();

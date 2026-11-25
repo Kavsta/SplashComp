@@ -298,7 +298,7 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
         field("spi-map", 8);
     }
     if (latte_mul_nonieee_enabled()) {
-        field("mul-nonieee", 12);
+        { field("mul-nonieee", 12); const unsigned m = latte_mul_nonieee_ops(); field(&m, sizeof m); }
     }
     if (latte_shader_mask_enabled()) {
         field("shader-mask", 12);
@@ -372,7 +372,7 @@ public:
             field("spi-map", 8);
         }
         if (latte_mul_nonieee_enabled()) {
-            field("mul-nonieee", 12);
+            { field("mul-nonieee", 12); const unsigned m = latte_mul_nonieee_ops(); field(&m, sizeof m); }
         }
         if (latte_shader_mask_enabled()) {
             field("shader-mask", 12);
