@@ -152,6 +152,11 @@ void test_comp_sel_replicate() {
             test::require(comp_sel_replicate(fmt, sel) == sel, "other formats unchanged");
         }
     }
+    // mask bits: BC5 alpha only with bit1, R8/BC4 only with bit0
+    test::require(comp_sel_replicate(0x35, 3, 1) == 3 && comp_sel_replicate(0x35, 3, 2) == 1 &&
+                      comp_sel_replicate(0x34, 2, 2) == 2 && comp_sel_replicate(0x34, 2, 1) == 0 &&
+                      comp_sel_replicate(0x01, 1, 0) == 1,
+                  "replicate mask bits");
     // whole word: identity map 00010203 of a BC4 texture becomes 00000000; (X,0,0,1) = 00040405 keeps constants
     test::require(comp_map_replicate(0x34, 0x00010203u) == 0x00000000u &&
                       comp_map_replicate(0x34, 0x00040405u) == 0x00040405u &&
