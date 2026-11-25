@@ -47,11 +47,27 @@ void test_skipped_draws_cover() {
     test::require(v.show && v.reason == Reason::Skipped, "pending shaders cover the frame");
 }
 
+void test_unpatched_dl_binds_cover() {
+    Detector d(make());
+    d.step(good(1000));
+    SwapEvidence e{1016, 0, 0, true};
+    e.unpatched_binds = 12;
+    const auto v = d.step(e);
+    test::require(v.show && v.reason == Reason::Unpatched, "unpatched display-list binds cover the frame");
+    test::require(std::string(reason_name(v.reason)) == "dl-shaders-unpatched", "reason name");
+    Config c = make();
+    c.unpatched_binds = 0;
+    Detector off(c);
+    test::require(!off.step(e).show, "class can be disabled");
+    test::require(unpatched_binds().load() == 0, "global counter starts at 0");
+}
+
 void test_threshold_zero_ignores_class() {
     Config c = make();
     c.fallback_draws = 0;
     c.skipped_draws = 0;
     c.no_scan_swaps = 0;
+    c.unpatched_binds = 0;
     c.stall_ms = 0;
     Detector d(c);
     test::require(!d.step({1000, 9, 9, false}).show, "class thresholds of 0 ignore all evidence");
@@ -174,6 +190,7 @@ int main() {
     test_clean_frames_never_show();
     test_fallback_draws_cover_at_once();
     test_skipped_draws_cover();
+    test_unpatched_dl_binds_cover();
     test_threshold_zero_ignores_class();
     test_no_scan_needs_streak();
     test_stall_arms_card();

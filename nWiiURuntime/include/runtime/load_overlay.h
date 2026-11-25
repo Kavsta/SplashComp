@@ -14,6 +14,10 @@
 //                   being built (NWIIU_SHADER_ASYNC); default: 1 draw
 //   no TV scan-out  the swap did not copy a colour buffer to the TV scan
 //                   target (nothing valid to show); default: 3 swaps in a row
+//   unpatched DL    the game bound PM4 display-list shaders while
+//                   NWIIU_DL_PATCH_SHADERS is unset (Color Splash: every UI draw
+//                   then runs a bogus shader = glyph atlas / GamePad icon over
+//                   the whole window); counted by gx2_runtime; default: 1 bind
 //   stall           the gap since the previous swap exceeded stall_ms
 //                   (blocking load / compile); the frame after a stall is
 //                   covered for hold_ms
@@ -24,6 +28,7 @@
 //   NWIIU_LOAD_OVERLAY=1             on (default off)
 //   NWIIU_LOAD_OVERLAY_FALLBACK=N    fallback draws per swap that count as bad (0 = ignore)
 //   NWIIU_LOAD_OVERLAY_SKIPPED=N     skipped draws per swap that count as bad (0 = ignore)
+//   NWIIU_LOAD_OVERLAY_UNPATCHED=N   unpatched display-list binds per swap (0 = ignore)
 //   NWIIU_LOAD_OVERLAY_NOSCAN=N      consecutive swaps without a TV copy (0 = ignore)
 //   NWIIU_LOAD_OVERLAY_STALL_MS=N    swap gap that arms the card (0 = ignore)
 //   NWIIU_LOAD_OVERLAY_HOLD_MS=N     minimum time the card stays (default 500)
@@ -32,6 +37,7 @@
 //   NWIIU_LOAD_TITLE=text            heading on the card (default LOADING)
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -39,10 +45,18 @@
 
 namespace nwii::runtime::loadscreen {
 
+// Fed by gx2_runtime when a display-list shader bind is skipped because
+// NWIIU_DL_PATCH_SHADERS is unset; read per swap by the renderer.
+inline std::atomic<uint64_t>& unpatched_binds() {
+    static std::atomic<uint64_t> n{0};
+    return n;
+}
+
 struct Config {
     bool enabled{false};
     uint32_t fallback_draws{1};
     uint32_t skipped_draws{1};
+    uint32_t unpatched_binds{1};
     uint32_t no_scan_swaps{3};
     uint64_t stall_ms{1500};
     uint64_t hold_ms{500};
@@ -77,6 +91,8 @@ inline Config config_from_env(Getenv&& get) {
         parse_count(get("NWIIU_LOAD_OVERLAY_FALLBACK"), c.fallback_draws), 1u << 30));
     c.skipped_draws = static_cast<uint32_t>(std::min<uint64_t>(
         parse_count(get("NWIIU_LOAD_OVERLAY_SKIPPED"), c.skipped_draws), 1u << 30));
+    c.unpatched_binds = static_cast<uint32_t>(std::min<uint64_t>(
+        parse_count(get("NWIIU_LOAD_OVERLAY_UNPATCHED"), c.unpatched_binds), 1u << 30));
     c.no_scan_swaps = static_cast<uint32_t>(std::min<uint64_t>(
         parse_count(get("NWIIU_LOAD_OVERLAY_NOSCAN"), c.no_scan_swaps), 1u << 30));
     c.stall_ms = parse_count(get("NWIIU_LOAD_OVERLAY_STALL_MS"), c.stall_ms);
@@ -88,12 +104,13 @@ inline Config config_from_env(Getenv&& get) {
     return c;
 }
 
-enum class Reason : uint8_t { None, Fallback, Skipped, NoScan, Stall };
+enum class Reason : uint8_t { None, Fallback, Skipped, Unpatched, NoScan, Stall };
 
 inline const char* reason_name(Reason r) {
     switch (r) {
     case Reason::Fallback: return "fallback-draws";
     case Reason::Skipped: return "pending-shaders";
+    case Reason::Unpatched: return "dl-shaders-unpatched";
     case Reason::NoScan: return "no-tv-scanout";
     case Reason::Stall: return "stall";
     default: return "none";
@@ -106,6 +123,7 @@ struct SwapEvidence {
     uint32_t fallback_draws{};  // GPU draws that ran the 2D software fallback
     uint32_t skipped_draws{};   // draws dropped while a build was pending
     bool tv_scan_copied{true};  // a colour buffer was copied to the TV scan target
+    uint32_t unpatched_binds{}; // display-list shader binds skipped (gate unset)
 };
 
 struct View {
@@ -134,6 +152,8 @@ public:
             bad = Reason::Fallback;
         } else if (cfg_.skipped_draws != 0 && e.skipped_draws >= cfg_.skipped_draws) {
             bad = Reason::Skipped;
+        } else if (cfg_.unpatched_binds != 0 && e.unpatched_binds >= cfg_.unpatched_binds) {
+            bad = Reason::Unpatched;
         }
         no_scan_streak_ = e.tv_scan_copied ? 0 : no_scan_streak_ + 1;
         if (bad == Reason::None && cfg_.no_scan_swaps != 0 &&

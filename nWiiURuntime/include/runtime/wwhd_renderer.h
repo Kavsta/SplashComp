@@ -5722,6 +5722,13 @@ private:
         e.now_ms = progress::now_ms();
         e.fallback_draws = std::exchange(load_fallback_draws_, 0u);
         e.tv_scan_copied = std::exchange(load_tv_copied_, false);
+        {
+            const uint64_t unpatched =
+                loadscreen::unpatched_binds().load(std::memory_order_relaxed);
+            e.unpatched_binds = static_cast<uint32_t>(
+                std::min<uint64_t>(unpatched - load_unpatched_base_, 1u << 30));
+            load_unpatched_base_ = unpatched;
+        }
         if (shader_async::enabled()) {
             const uint64_t skipped = shader_async::queue().stats().skipped_draws;
             e.skipped_draws = static_cast<uint32_t>(
@@ -6613,6 +6620,7 @@ private:
     bool load_tv_copied_{};
     bool load_was_shown_{};
     uint64_t load_async_skipped_base_{};
+    uint64_t load_unpatched_base_{};
     // pmspeed2 NWIIU_SCAN_ASYNC: fenced scan readbacks in flight.
     struct ScanAsyncSlot {
         WwhdGpu::AsyncRead read;

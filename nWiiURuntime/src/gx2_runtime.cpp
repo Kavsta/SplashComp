@@ -5,6 +5,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/env_profile.h"
+#include "runtime/load_overlay.h"
 #include "runtime/gx2_state_regs.h"
 
 #include "runtime/cafe_abi.h"
@@ -2314,6 +2315,19 @@ runtime.register_handler(
         static const bool enabled =
             NWII_CACHED_GETENV("NWIIU_DL_PATCH_SHADERS") != nullptr;
         if (!enabled) {
+            // pmload: the game binds PM4 display-list shaders but the gate is
+            // off: its UI draws will run bogus shaders. Count it (load overlay)
+            // and say so once.
+            static bool hinted = false;
+            loadscreen::unpatched_binds().fetch_add(1, std::memory_order_relaxed);
+            if (!hinted) {
+                hinted = true;
+                std::fprintf(stderr,
+                             "NWIIU: the game binds display-list shaders but "
+                             "NWIIU_DL_PATCH_SHADERS is not set: the UI will render as "
+                             "garbage. Set NWIIU_PROFILE=color-splash (or see "
+                             "configs/color-splash.toml).\n");
+            }
             return false;
         }
         static const bool trace = NWII_CACHED_GETENV("NWIIU_DL_NAMES") != nullptr;
