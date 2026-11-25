@@ -122,7 +122,19 @@ void test_mip_layout() {
 }
 } // namespace
 
+void test_array_slice_swizzle() {
+    const uint32_t expect[6] = {0, 2, 4, 6, 0, 2};
+    for (uint32_t k = 0; k < 6; ++k) {
+        test::require(((gx2_array_slice_swizzle(0x10000u, k) >> 8) & 7u) == expect[k],
+                      "array slice bank/pipe swizzle rotates by 2 per slice");
+    }
+    test::require((gx2_array_slice_swizzle(0x10300u, 1) >> 8 & 7u) == 5u &&
+                      (gx2_array_slice_swizzle(0x10300u, 1) & ~(7u << 8)) == 0x10000u,
+                  "other swizzle bits are preserved, base bank/pipe is added");
+}
+
 int main() {
+    test_array_slice_swizzle();
     test_format_table();
     test_pack_is_zero_for_legacy();
     test_texel_conversion();

@@ -22,6 +22,19 @@ title_id = "000500001F600B00"
 #   NWIIU_NATIVE_MOVIE_MATRIX=bt601_full   the game's movie shader uses the BT.601
 #                              full-range matrix on video-range data
 #   NWIIU_NATIVE_MOVIE_GAMMA=2.2           and ends in pow(x, 2.2) (measured on box 3)
+#
+# Hardware-renderer correctness gates (all default off, opt-in; pmfix/pmfix2).
+# Title 3D scene and harbour render with this whole set:
+#   NWIIU_RT_FORMATS=1 NWIIU_SAMPLER_STATE=1 NWIIU_TEX_SNORM=1 NWIIU_RASTER_STATE=1
+#   NWIIU_STATE_REGS=1 NWIIU_MRT_ACTIVE=1 NWIIU_DEPTH_SAMPLE_FIX=1 NWIIU_EXPORT_BURST=1
+#   NWIIU_DEPTH_COPY=1 NWIIU_ALPHA_TEST=1 NWIIU_VTX_INT=1
+#   NWIIU_SPI_MAP=1       VS output location = SPI_VS_OUT_ID semantic, PS input i reads
+#                         its SPI_PS_INPUT_CNTL semantic (+ front-face / position inputs)
+#   NWIIU_SHADER_MASK=1   colour export k goes to the k-th enabled CB_SHADER_MASK slot
+#   NWIIU_FETCH4=1        TEX opcode 0x0F = textureGather (shadow lookups)
+#   NWIIU_CUBE=1          cube maps as 6-layer arrays (water / environment lighting)
+#   NWIIU_TEX_SRGB=1      sRGB-typed textures linearised on sampling (needs RT_FORMATS)
+#   NWIIU_TEX_MIPS=1      GPU mip chain for textures the guest gave mips
 
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives

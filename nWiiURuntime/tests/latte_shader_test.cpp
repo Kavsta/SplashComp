@@ -1148,6 +1148,13 @@ void test_spi_map_pixel_inputs() {
                       has(glsl, "R[4] = vec4(1.0, 1.0, 1.0, 0.0);"),
                   "pixel stage declares semantic locations and defaults (NWIIU_SPI_MAP)");
     test::require(!has(glsl, "R[5] = "), "inputs past the entry count are not set");
+    // front-face register (Color Splash water: FRONT_FACE_ENA, CHAN w, ADDR 6)
+    regs[3] = (1u << 8) | (3u << 9) | (6u << 12);
+    regs[2] = (1u << 8) | (2u << 10);
+    const auto ff = nwii::runtime::translate_pixel_stage(prog, regs).glsl;
+    test::require(has(ff, "R[6].w = gl_FrontFacing ? 1.0 : 0.0;") &&
+                      has(ff, "R[2] = gl_FragCoord;"),
+                  "front-face and position inputs land in their GPRs");
 }
 
 void test_shader_mask_slots() {
@@ -1216,6 +1223,61 @@ void test_alpha_test_gate_adds_uniform_and_discard() {
                   "alpha-test pixel shader compiles");
 }
 
+void test_mul_nonieee_gate() {
+    const auto ps = fetch4_pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto has = [](const std::string& text, const char* needle) {
+        return text.find(needle) != std::string::npos;
+    };
+    const auto mul = arithmetic_vertex_program();
+    const auto dot = dot_vertex_program();
+    auto dot_ieee = dot_vertex_program();
+    for (uint32_t channel = 0; channel < 4; ++channel) {
+        put_word(dot_ieee, 44 + channel * 8,
+                 alu_dot_word1(channel, channel == 0) | (1u << 7));
+        put_word(dot_ieee, 76 + channel * 8,
+                 alu_dot_word1(channel, channel == 1) | (1u << 7));
+    }
+    nwii::runtime::latte_set_mul_nonieee_for_test(0);
+    const auto off_mul = translate_latte(LatteShaderInput{
+        no_registers, mul, no_registers, ps, fs});
+    test::require(has(off_mul.vertex_glsl, "R[1].y * c[0].y") &&
+                      !has(off_mul.vertex_glsl, "latte_mul0"),
+                  "gate off: MUL stays a plain product, no helper");
+    nwii::runtime::latte_set_mul_nonieee_for_test(1);
+    const auto on_mul = translate_latte(LatteShaderInput{
+        no_registers, mul, no_registers, ps, fs});
+    test::require(has(on_mul.vertex_glsl, "latte_mul0(R[1].y, c[0].y)") &&
+                      has(on_mul.vertex_glsl, "float latte_mul0(float a, float b)") &&
+                      on_mul.vertex_spirv.front() == 0x07230203u,
+                  "gate on: MUL (0x01) calls the legacy helper and compiles");
+    test::require(has(on_mul.vertex_glsl, "latte_mul0(R[1].w, c[0].w) + 1.0"),
+                  "gate on: MULADD (0x10) uses the legacy product");
+    test::require(has(on_mul.vertex_glsl, "R[1].x + c[0].x") &&
+                      has(on_mul.vertex_glsl, "R[1].z > c[0].z"),
+                  "gate on: ADD / SETGT untouched");
+    const auto on_dot = translate_latte(LatteShaderInput{
+        no_registers, dot, no_registers, ps, fs});
+    test::require(has(on_dot.vertex_glsl, "latte_mul0("),
+                  "gate on: DOT4 (0x50) uses the legacy product");
+    const auto on_dot_ieee = translate_latte(LatteShaderInput{
+        no_registers, dot_ieee, no_registers, ps, fs});
+    test::require(!has(on_dot_ieee.vertex_glsl, "latte_mul0(R"),
+                  "gate on: DOT4_IEEE (0x51) stays IEEE");
+    // MUL_IEEE (0x02) and MULADD_IEEE (0x14) keep IEEE products
+    auto ieee = arithmetic_vertex_program();
+    put_word(ieee, 44, (0x02u << 7) | (1u << 4) | (1u << 29));
+    put_word(ieee, 60, 249u | (0x14u << 13) | (1u << 4) | (3u << 29));
+    const auto on_ieee = translate_latte(LatteShaderInput{
+        no_registers, ieee, no_registers, ps, fs});
+    test::require(has(on_ieee.vertex_glsl, "R[1].y * c[0].y") &&
+                      has(on_ieee.vertex_glsl, "R[1].w * c[0].w + 1.0") &&
+                      !has(on_ieee.vertex_glsl, "latte_mul0(R"),
+                  "gate on: MUL_IEEE / MULADD_IEEE unchanged");
+    nwii::runtime::latte_set_mul_nonieee_for_test(-1);
+}
+
 int main() {
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
@@ -1247,6 +1309,7 @@ int main() {
     test_reached_mov_sample_pipeline_translates_to_spirv();
     test_reached_literal_and_dot4_forms_translate();
     test_dot4_ieee_translates();
+    test_mul_nonieee_gate();
     test_cube_reduction_translates();
     test_reached_alu_nop_continues_to_program_end();
     test_reached_title_arithmetic_and_fetch4_translate();

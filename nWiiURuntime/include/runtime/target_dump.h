@@ -26,13 +26,23 @@ namespace nwii::runtime {
 struct TargetDumpSpec {
     uint64_t swap{};
     bool has_range{};
+    bool in_swap{};  // range = index inside the swap ('@', Cemu's idx), else global draw (':')
     uint64_t draw_lo{};
     uint64_t draw_hi{};
     bool matches_draw(uint64_t draw) const {
         return !has_range || (draw >= draw_lo && draw <= draw_hi);
     }
+    // global_draw = state.draw_count, swap_index = 0-based draw index in this swap
+    bool matches(uint64_t global_draw, uint64_t swap_index) const {
+        if (!has_range) {
+            return true;
+        }
+        const uint64_t v = in_swap ? swap_index : global_draw;
+        return v >= draw_lo && v <= draw_hi;
+    }
 };
 
+// <swap>[:<global_lo>-<global_hi>] or <swap>[@<index_lo>-<index_hi>]
 inline std::optional<TargetDumpSpec> parse_target_dump_spec(const char* text) {
     if (text == nullptr || text[0] == '\0') {
         return std::nullopt;
@@ -46,9 +56,10 @@ inline std::optional<TargetDumpSpec> parse_target_dump_spec(const char* text) {
     if (*end == '\0') {
         return spec;
     }
-    if (*end != ':') {
+    if (*end != ':' && *end != '@') {
         return std::nullopt;
     }
+    spec.in_swap = *end == '@';
     const char* range = end + 1;
     spec.draw_lo = std::strtoull(range, &end, 0);
     if (end == range || *end != '-') {
@@ -61,6 +72,123 @@ inline std::optional<TargetDumpSpec> parse_target_dump_spec(const char* text) {
     }
     spec.has_range = true;
     return spec;
+}
+
+// pmfix3: comma separated list of specs, e.g. "600@0-26,900@0-600,5200@545-557".
+// One bad entry rejects the whole list (nullopt; the caller reports it).
+struct TargetDumpList {
+    std::vector<TargetDumpSpec> entries;
+    const TargetDumpSpec* match(uint64_t swap, uint64_t global_draw,
+                                uint64_t swap_index) const {
+        for (const auto& e : entries) {
+            if (e.swap == swap && e.matches(global_draw, swap_index)) {
+                return &e;
+            }
+        }
+        return nullptr;
+    }
+    bool has_swap(uint64_t swap) const {
+        for (const auto& e : entries) {
+            if (e.swap == swap) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+inline std::optional<TargetDumpList> parse_target_dump_list(const char* text) {
+    if (text == nullptr || text[0] == '\0') {
+        return std::nullopt;
+    }
+    TargetDumpList list;
+    const std::string all(text);
+    size_t pos = 0;
+    while (pos <= all.size()) {
+        const size_t comma = all.find(',', pos);
+        const std::string item =
+            all.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+        const auto spec = parse_target_dump_spec(item.c_str());
+        if (!spec) {
+            return std::nullopt;
+        }
+        list.entries.push_back(*spec);
+        if (comma == std::string::npos) {
+            break;
+        }
+        pos = comma + 1;
+    }
+    return list;
+}
+
+// NWIIU_EXIT_SWAP=<n>: 0 / unset / garbage = off.
+inline uint64_t parse_exit_swap(const char* text) {
+    if (text == nullptr || text[0] == '\0') {
+        return 0;
+    }
+    char* end = nullptr;
+    const uint64_t v = std::strtoull(text, &end, 0);
+    return (end == text || *end != '\0') ? 0 : v;
+}
+
+// NWIIU_TARGET_PROBE=x,y[;x,y...] (pixel, top-left origin of the target image)
+struct ProbePoint {
+    uint32_t x{};
+    uint32_t y{};
+    bool operator==(const ProbePoint&) const = default;
+};
+
+inline std::optional<std::vector<ProbePoint>> parse_probe_points(const char* text) {
+    if (text == nullptr || text[0] == '\0') {
+        return std::nullopt;
+    }
+    std::vector<ProbePoint> points;
+    const char* p = text;
+    while (true) {
+        char* end = nullptr;
+        const unsigned long x = std::strtoul(p, &end, 10);
+        if (end == p || *end != ',') {
+            return std::nullopt;
+        }
+        p = end + 1;
+        const unsigned long y = std::strtoul(p, &end, 10);
+        if (end == p) {
+            return std::nullopt;
+        }
+        points.push_back({static_cast<uint32_t>(x), static_cast<uint32_t>(y)});
+        if (*end == '\0') {
+            return points;
+        }
+        if (*end != ';') {
+            return std::nullopt;
+        }
+        p = end + 1;
+    }
+}
+
+// Clamps a probe to a w x h target; `clamped` reports whether it moved.
+inline ProbePoint clamp_probe(ProbePoint p, uint32_t w, uint32_t h, bool* clamped = nullptr) {
+    const ProbePoint out{w == 0 ? 0 : std::min(p.x, w - 1), h == 0 ? 0 : std::min(p.y, h - 1)};
+    if (clamped != nullptr) {
+        *clamped = !(out == p);
+    }
+    return out;
+}
+
+// What a pending dump group must do when a GPU-affecting event arrives
+// (pmfix3 D5): any event that can change a pending target flushes it; a draw
+// flushes only when it changes the target set or samples a pending target.
+enum class DumpEvent : uint8_t { draw, clear, surface_copy, depth_copy, scan_copy, swap };
+
+constexpr bool dump_flush_needed(DumpEvent event, bool has_pending, bool draw_same_set,
+                                 bool draw_samples_pending) {
+    if (!has_pending) {
+        return false;
+    }
+    if (event == DumpEvent::draw) {
+        return !draw_same_set || draw_samples_pending;
+    }
+    return true;
 }
 
 // ---- PNG (stored deflate: bigger files, no zlib dependency) ----------------
@@ -221,6 +349,8 @@ struct DumpStats {
     double mean[4]{};
     uint64_t nonfinite{};
     uint64_t texels{};
+    uint64_t zero_texels{};      // r = g = b = 0 (finite)
+    uint64_t negative_texels{};  // any channel < 0
 };
 
 // Raw texel bytes -> display RGBA8 (+ stats). Float formats are Reinhard
@@ -234,6 +364,12 @@ inline std::vector<uint8_t> dump_rgba8(HostFormat f, uint32_t bytes_per_texel,
     for (size_t i = 0; i < texels; ++i) {
         float* v = values.data() + i * 4;
         texel_to_float4(f, data + i * bytes_per_texel, v);
+        if (v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f) {
+            ++local.zero_texels;
+        }
+        if (v[0] < 0.0f || v[1] < 0.0f || v[2] < 0.0f || v[3] < 0.0f) {
+            ++local.negative_texels;
+        }
         for (int c = 0; c < 4; ++c) {
             if (!std::isfinite(v[c])) {
                 ++local.nonfinite;
@@ -296,6 +432,80 @@ inline std::string dump_file_name(const char* prefix, uint64_t swap, uint64_t dr
     std::snprintf(buffer, sizeof(buffer), "%s_%llu_%llu_c%u_%08X_%X.png", prefix,
                   static_cast<unsigned long long>(swap),
                   static_cast<unsigned long long>(draw), slot, addr, fmt);
+    return buffer;
+}
+
+// pmfix3 NWIIU_VISUAL_PUB: one uniform vector as "(x,y,z,w)[w0 w1 w2 w3]". The
+// words are the big-endian reads of little-endian guest uniform words; they
+// are byte-swapped to host order for the float, the raw word is printed as read.
+inline std::string format_uniform_vector(const std::array<uint32_t, 4>& be_read) {
+    char buffer[160];
+    float f[4];
+    for (int i = 0; i < 4; ++i) {
+        const uint32_t w = be_read[i];
+        const uint32_t host = (w >> 24) | ((w >> 8) & 0xFF00u) |
+                              ((w << 8) & 0xFF0000u) | (w << 24);
+        std::memcpy(&f[i], &host, 4);
+    }
+    std::snprintf(buffer, sizeof(buffer), "(%g,%g,%g,%g)[%08X %08X %08X %08X]",
+                  f[0], f[1], f[2], f[3], be_read[0], be_read[1], be_read[2],
+                  be_read[3]);
+    return buffer;
+}
+
+// In-swap index scheme (pmfix3): t_<swap>_i<index>_c<slot>_<addr>_<fmt>[_pre].png
+inline std::string dump_file_name_indexed(const char* prefix, uint64_t swap,
+                                          uint64_t swap_index, unsigned slot,
+                                          uint32_t addr, uint32_t fmt, bool pre) {
+    char buffer[112];
+    std::snprintf(buffer, sizeof(buffer), "%s_%llu_i%llu_c%u_%08X_%X%s.png", prefix,
+                  static_cast<unsigned long long>(swap),
+                  static_cast<unsigned long long>(swap_index), slot, addr, fmt,
+                  pre ? "_pre" : "");
+    return buffer;
+}
+
+// One TPROBE line: float RGBA of one pixel of one attached colour slot.
+inline std::string format_probe_line(uint64_t swap, uint64_t swap_index, uint64_t draw,
+                                     unsigned slot, bool pre, ProbePoint at,
+                                     uint32_t fmt, const float rgba[4]) {
+    char buffer[200];
+    std::snprintf(buffer, sizeof(buffer),
+                  "TPROBE swap=%llu i=%llu d=%llu c%u %s x=%u y=%u fmt=%X "
+                  "rgba=%.6g,%.6g,%.6g,%.6g",
+                  static_cast<unsigned long long>(swap),
+                  static_cast<unsigned long long>(swap_index),
+                  static_cast<unsigned long long>(draw), slot, pre ? "pre" : "post",
+                  at.x, at.y, fmt, rgba[0], rgba[1], rgba[2], rgba[3]);
+    return buffer;
+}
+
+// ---- NWIIU_DRAW_INPUT_DUMP helpers (pmfix3 D6) ------------------------------
+
+inline std::string hex_bytes(const uint8_t* data, size_t size) {
+    static const char digits[] = "0123456789abcdef";
+    std::string out;
+    out.reserve(size * 2);
+    for (size_t i = 0; i < size; ++i) {
+        out.push_back(digits[data[i] >> 4]);
+        out.push_back(digits[data[i] & 15]);
+    }
+    return out;
+}
+
+// FNV-1a 64 of a byte range (the Cemu-side local hook uses the same function).
+inline uint64_t fnv1a64(const uint8_t* data, size_t size, uint64_t seed = 0xcbf29ce484222325ull) {
+    uint64_t h = seed;
+    for (size_t i = 0; i < size; ++i) {
+        h ^= data[i];
+        h *= 0x100000001b3ull;
+    }
+    return h;
+}
+
+inline std::string hex64(uint64_t v) {
+    char buffer[20];
+    std::snprintf(buffer, sizeof(buffer), "%016llx", static_cast<unsigned long long>(v));
     return buffer;
 }
 

@@ -1,0 +1,97 @@
+#include "runtime/gx2_scan_convert.h"
+#include "test_support.h"
+
+#include <cmath>
+#include <limits>
+
+namespace {
+using namespace nwii::runtime;
+
+void test_transfer_table() {
+    test::require(scan_transfer(0x816, 0x41A) == ScanTransfer::encode,
+                  "float linear -> sRGB scan encodes");
+    test::require(scan_transfer(0x01A, 0x41A) == ScanTransfer::encode,
+                  "unorm RGBA8 -> sRGB scan encodes");
+    test::require(scan_transfer(0x41A, 0x41A) == ScanTransfer::none,
+                  "sRGB -> sRGB scan is a plain copy");
+    test::require(scan_transfer(0x01A, 0x01A) == ScanTransfer::none &&
+                      scan_transfer(0x816, 0x01A) == ScanTransfer::none,
+                  "linear scan buffer never converts a linear source");
+    test::require(scan_transfer(0x41A, 0x01A) == ScanTransfer::decode,
+                  "sRGB source -> linear scan decodes");
+    test::require(gx2_format_is_srgb(0x41A) && !gx2_format_is_srgb(0x816),
+                  "sRGB type bit");
+    test::require(!scan_srgb_enabled(nullptr) && !scan_srgb_enabled("") &&
+                      !scan_srgb_enabled("0") && scan_srgb_enabled("1"),
+                  "gate parsing");
+}
+
+void test_curve_points() {
+    test::require(linear_to_srgb8(0.0f) == 0, "0 -> 0");
+    test::require(linear_to_srgb8(0.0031308f) == 10, "toe end -> 10");
+    const uint8_t mid = linear_to_srgb8(0.2140f);
+    test::require(mid == 127 || mid == 128, "0.214 -> 127/128");
+    test::require(linear_to_srgb8(1.0f) == 255, "1 -> 255");
+    test::require(linear_to_srgb8(2.0f) == 255, "2 clamps to 255");
+    test::require(linear_to_srgb8(-1.0f) == 0, "negative clamps to 0");
+    test::require(linear_to_srgb8(std::numeric_limits<float>::quiet_NaN()) == 0,
+                  "NaN -> 0");
+    test::require(linear_to_srgb8(std::numeric_limits<float>::infinity()) == 255,
+                  "inf -> 255");
+    // measured harbour point: linear 0.8314 (212/255) encodes to ~ 235
+    test::require(linear_to_srgb8(212.0f / 255.0f) >= 234 &&
+                      linear_to_srgb8(212.0f / 255.0f) <= 236,
+                  "212/255 -> ~235");
+}
+
+void test_monotonic_and_roundtrip() {
+    uint8_t prev = 0;
+    for (int i = 0; i <= 4096; ++i) {
+        const uint8_t v = linear_to_srgb8(static_cast<float>(i) / 4096.0f);
+        test::require(v >= prev, "encode is monotonic");
+        prev = v;
+    }
+    const auto& table = srgb_encode_table();
+    for (size_t i = 0; i < 256; ++i) {
+        test::require(table[i] == linear_to_srgb8(static_cast<float>(i) / 255.0f),
+                      "table equals the curve");
+    }
+    int worst = 0;
+    for (int s = 8; s < 256; ++s) {  // dark codes quantise coarsely in linear8
+        const uint8_t lin = srgb8_to_linear8(static_cast<uint8_t>(s));
+        worst = std::max(worst, std::abs(static_cast<int>(table[lin]) - s));
+    }
+    test::require(worst <= 6, "decode then encode returns within 6 codes");
+}
+
+void test_rgba8_in_place() {
+    uint8_t px[8] = {0, 128, 255, 77, 255, 10, 20, 200};
+    scan_convert_rgba8(ScanTransfer::encode, px, 2);
+    test::require(px[0] == 0 && px[1] == srgb_encode_table()[128] && px[2] == 255 &&
+                      px[3] == 77 && px[4] == 255 && px[7] == 200,
+                  "encode touches rgb only, alpha kept");
+    uint8_t same[4] = {1, 2, 3, 4};
+    scan_convert_rgba8(ScanTransfer::none, same, 1);
+    test::require(same[0] == 1 && same[1] == 2 && same[2] == 3, "none is identity");
+}
+
+void test_raw_float_encode() {
+    // R11G11B10F texel: R = 1.0 (exp 15, man 0 -> 0x3C0), G = 0, B = 0.5 (exp 14 -> 0x1C0 in 10 bits)
+    const uint32_t word = 0x3C0u | (0u << 11) | (0x1C0u << 22);
+    uint8_t raw[4];
+    std::memcpy(raw, &word, 4);
+    const auto out = encode_raw_to_srgb_rgba8(HostFormat::r11g11b10f, 4, raw, 1);
+    test::require(out[0] == 255 && out[1] == 0 &&
+                      out[2] == linear_to_srgb8(0.5f) && out[3] == 255,
+                  "R11G11B10F texel encodes");
+}
+}  // namespace
+
+int main() {
+    test_transfer_table();
+    test_curve_points();
+    test_monotonic_and_roundtrip();
+    test_rgba8_in_place();
+    test_raw_float_encode();
+    return 0;
+}

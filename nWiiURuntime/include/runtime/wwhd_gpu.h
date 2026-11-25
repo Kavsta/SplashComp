@@ -163,6 +163,9 @@ public:
         // pmfix F1 (NWIIU_MRT_ACTIVE): packed per-target write masks of
         // attachments 1..7 (gx2_mrt.h pack_mrt_write_masks), 0 = legacy.
         uint32_t mrt_masks{};
+        // pmfix3 (NWIIU_MRT_BLEND): packed blend words of attachments 1..7
+        // (gx2_mrt.h pack_mrt_blend), all 0 = legacy (target 0's state).
+        std::array<uint32_t, 7> mrt_blend{};
     };
 
     WwhdGpu() {
@@ -376,10 +379,11 @@ public:
     // in `pixels`) as a 2D array texture; mips generated on the GPU.
     Texture create_texture_array(uint32_t width, uint32_t height, uint32_t layers,
                                  std::span<const uint8_t> pixels,
-                                 uint32_t levels = 1) {
+                                 uint32_t levels = 1,
+                                 HostFormat format = HostFormat::rgba8) {
         SDL_GPUTextureCreateInfo info{};
         info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
-        info.format = sdl_format(HostFormat::rgba8);
+        info.format = sdl_format(format);
         info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
         info.width = width;
         info.height = height;
@@ -401,7 +405,7 @@ public:
         if (texture == nullptr) {
             fail("SDL_CreateGPUTexture array");
         }
-        Texture result{texture, width, height, HostFormat::rgba8,
+        Texture result{texture, width, height, format,
                        static_cast<uint8_t>(levels)};
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                                          pixels.size());
@@ -798,7 +802,9 @@ public:
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
-                                           raster ? raster->mrt_masks : 0);
+                                           raster ? raster->mrt_masks : 0,
+                                           raster ? raster->mrt_blend
+                                                  : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
             return;
         }
@@ -831,7 +837,9 @@ public:
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
-                                           raster ? raster->mrt_masks : 0);
+                                           raster ? raster->mrt_masks : 0,
+                                           raster ? raster->mrt_blend
+                                                  : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
             return;
         }
@@ -1111,7 +1119,9 @@ public:
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
-                                           raster ? raster->mrt_masks : 0);
+                                           raster ? raster->mrt_masks : 0,
+                                           raster ? raster->mrt_blend
+                                                  : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
             return;
         }
@@ -1207,7 +1217,9 @@ public:
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
-                                           raster ? raster->mrt_masks : 0);
+                                           raster ? raster->mrt_masks : 0,
+                                           raster ? raster->mrt_blend
+                                                  : std::array<uint32_t, 7>{});
         if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
             return;
         }
@@ -1326,6 +1338,35 @@ public:
         if (mapped == nullptr) {
             SDL_ReleaseGPUTransferBuffer(device_, transfer);
             fail("SDL_MapGPUTransferBuffer download_raw");
+        }
+        std::vector<uint8_t> bytes(size);
+        std::memcpy(bytes.data(), mapped, size);
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+        return bytes;
+    }
+
+    // Raw texel bytes of a w x h region (pmfix3 TARGET_PROBE).
+    std::vector<uint8_t> download_region_raw(Texture texture, uint32_t x, uint32_t y,
+                                             uint32_t w, uint32_t h) {
+        flush();
+        const size_t size = static_cast<size_t>(w) * h * texel_bytes(texture.format);
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, size);
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureRegion source{texture.handle, 0, 0, x, y, 0, w, h, 1};
+        const SDL_GPUTextureTransferInfo destination{transfer, 0, w, h};
+        SDL_DownloadFromGPUTexture(copy, &source, &destination);
+        SDL_EndGPUCopyPass(copy);
+        submit(command);
+        if (!SDL_WaitForGPUIdle(device_)) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_WaitForGPUIdle");
+        }
+        void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_MapGPUTransferBuffer download_region_raw");
         }
         std::vector<uint8_t> bytes(size);
         std::memcpy(bytes.data(), mapped, size);
@@ -1677,16 +1718,17 @@ private:
         const LatteTranslation& translated,
         std::span<const VertexStream> streams,
         std::span<const HostFormat> formats, uint64_t raster_key,
-        uint32_t mrt_masks = 0) {
+        uint32_t mrt_masks = 0,
+        const std::array<uint32_t, 7>& mrt_blend = {}) {
         if (!shader_async::enabled()) {
             return build_pipeline(base_key, translated, streams, formats,
-                                  raster_key, mrt_masks);
+                                  raster_key, mrt_masks, mrt_blend);
         }
         const uint64_t format_pack =
             host_format_pack(formats.data(), formats.size());
         const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key),
                                std::get<2>(base_key), format_pack, raster_key,
-                               mrt_masks};
+                               mrt_masks, mrt_blend};
         const auto lookup = [&]() -> SDL_GPUGraphicsPipeline* {
             std::lock_guard lock(pipelines_mutex_);
             const auto found = pipelines_.find(pkey);
@@ -1697,7 +1739,11 @@ private:
         }
         if (shader_async::on_worker_flag()) {
             return build_pipeline(base_key, translated, streams, formats,
-                                  raster_key, mrt_masks);
+                                  raster_key, mrt_masks, mrt_blend);
+        }
+        uint64_t blend_fold = 0;
+        for (const auto w : mrt_blend) {
+            blend_fold = (blend_fold * 0x100000001B3ull) ^ w;
         }
         auto& queue = shader_async::queue();
         const shader_async::Key akey{
@@ -1706,7 +1752,7 @@ private:
                 static_cast<uint64_t>(std::get<1>(base_key)) << 32,
             static_cast<uint64_t>(std::get<2>(base_key)) |
                 static_cast<uint64_t>(mrt_masks) << 32,
-            format_pack, raster_key};
+            format_pack, raster_key ^ blend_fold};
         if (!progress::t_replay_thread) {  // the render thread, not prewarm
             std::vector<VertexStream> stream_copy;
             stream_copy.reserve(streams.size());
@@ -1717,11 +1763,11 @@ private:
                                                       formats.end());
             auto job = [this, base_key, translated_copy = translated,
                         stream_copy = std::move(stream_copy), format_copy,
-                        raster_key, mrt_masks] {
+                        raster_key, mrt_masks, mrt_blend] {
                 progress::t_replay_thread = true;  // not a render-thread stall
                 const uint64_t t0 = progress::now_ms();
                 build_pipeline(base_key, translated_copy, stream_copy,
-                               format_copy, raster_key, mrt_masks);
+                               format_copy, raster_key, mrt_masks, mrt_blend);
                 const uint64_t ms = progress::now_ms() - t0;
                 if (ms > progress::kStallMs) {
                     std::fprintf(stderr,
@@ -1759,7 +1805,7 @@ private:
             }
         } release{queue, akey, external};
         return build_pipeline(base_key, translated, streams, formats,
-                              raster_key, mrt_masks);
+                              raster_key, mrt_masks, mrt_blend);
     }
 
     SDL_GPUGraphicsPipeline* build_pipeline(
@@ -1767,12 +1813,13 @@ private:
         const LatteTranslation& translated,
         std::span<const VertexStream> streams,
         std::span<const HostFormat> formats, uint64_t raster_key,
-        uint32_t mrt_masks = 0) {
+        uint32_t mrt_masks = 0,
+        const std::array<uint32_t, 7>& mrt_blend = {}) {
         const uint64_t format_pack =
             host_format_pack(formats.data(), formats.size());
         const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key),
                                std::get<2>(base_key), format_pack, raster_key,
-                               mrt_masks};
+                               mrt_masks, mrt_blend};
         const auto& key = base_key;
         {
             std::lock_guard lock(pipelines_mutex_);
@@ -1868,28 +1915,36 @@ private:
             default: return SDL_GPU_BLENDOP_ADD;
             }
         };
-        const uint32_t blend_word = std::get<2>(key);
         const auto raster = unpack_raster_key(raster_key);
-        const bool blend_on = (blend_word & 0x80000000u) != 0;
-        const uint32_t c_src = blend_word & 0x1F, c_op = (blend_word >> 5) & 7,
-                       c_dst = (blend_word >> 8) & 0x1F;
-        const bool separate = ((blend_word >> 29) & 1u) != 0;
-        const uint32_t a_src = separate ? (blend_word >> 16) & 0x1F : c_src,
-                       a_op = separate ? (blend_word >> 21) & 7 : c_op,
-                       a_dst = separate ? (blend_word >> 24) & 0x1F : c_dst;
-        // Every colour target gets the draw's blend state (Latte has one
-        // blend control per target; targets 1+ reuse target 0's here).
+        // One blend description per colour target. mrt_blend[i-1] (pmfix3)
+        // carries target i's own CB_BLENDi_CONTROL; 0 = target 0's state.
+        const auto blend_for = [&](uint32_t legacy_word) {
+            const bool blend_on = (legacy_word & 0x80000000u) != 0;
+            const uint32_t c_src = legacy_word & 0x1F,
+                           c_op = (legacy_word >> 5) & 7,
+                           c_dst = (legacy_word >> 8) & 0x1F;
+            const bool separate = ((legacy_word >> 29) & 1u) != 0;
+            const uint32_t a_src = separate ? (legacy_word >> 16) & 0x1F : c_src,
+                           a_op = separate ? (legacy_word >> 21) & 7 : c_op,
+                           a_dst = separate ? (legacy_word >> 24) & 0x1F : c_dst;
+            return std::tuple{latte_factor(c_src), latte_factor(c_dst),
+                              latte_op(c_op),      latte_factor(a_src),
+                              latte_factor(a_dst), latte_op(a_op), blend_on};
+        };
+        const uint32_t blend_word = std::get<2>(key);
         std::array<SDL_GPUColorTargetDescription, 8> color{};
         const uint32_t color_count = static_cast<uint32_t>(
             std::clamp<size_t>(formats.size(), 1, color.size()));
         for (uint32_t i = 0; i < color_count; ++i) {
+            const auto [sc, dc, oc, sa, da, oa, on] = blend_for(
+                i == 0 ? blend_word
+                       : unpack_target_blend(mrt_blend[i - 1], blend_word));
             color[i] = SDL_GPUColorTargetDescription{
                 sdl_format(formats.empty() ? HostFormat::rgba8 : formats[i]),
-                {latte_factor(c_src), latte_factor(c_dst), latte_op(c_op),
-                 latte_factor(a_src), latte_factor(a_dst), latte_op(a_op),
+                {sc, dc, oc, sa, da, oa,
                  raster ? packed_write_mask(mrt_masks, raster->color_mask, i)
                         : uint8_t{0},
-                 blend_on,
+                 on,
                  raster.has_value(), 0, 0}};
         }
         SDL_GPUGraphicsPipelineCreateInfo info{};
@@ -2005,7 +2060,8 @@ private:
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
     using PipelineKey =
-        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t>;
+        std::tuple<uint32_t, uint32_t, uint32_t, uint64_t, uint64_t, uint32_t,
+                   std::array<uint32_t, 7>>;
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
     std::mutex sampler_mutex_;
     std::map<uint64_t, SDL_GPUSampler*> samplers_;

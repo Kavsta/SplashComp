@@ -97,6 +97,99 @@ void test_file_name() {
                       "t_1500_335_c2_F4519800_21A.png",
                   "file name");
 }
+void test_list_and_in_swap_specs() {
+    // old single-swap and global-draw forms still parse unchanged
+    const auto old_form = parse_target_dump_spec("1500:335-476");
+    test::require(old_form && !old_form->in_swap && old_form->matches(400, 0) &&
+                      !old_form->matches(100, 400),
+                  "':' range is the global draw number");
+    const auto in_swap = parse_target_dump_spec("5200@545-557");
+    test::require(in_swap && in_swap->in_swap && in_swap->matches(630999, 545) &&
+                      in_swap->matches(1, 557) && !in_swap->matches(546, 558) &&
+                      !in_swap->matches(546, 544),
+                  "'@' range is the index inside the swap");
+    test::require(!parse_target_dump_spec("5200@5") && !parse_target_dump_spec("5200@9-3") &&
+                      !parse_target_dump_spec("5200#1-2"),
+                  "bad '@' ranges rejected");
+    const auto list = parse_target_dump_list("600@0-26,900@0-600,5200@545-557,1500");
+    test::require(list && list->entries.size() == 4, "four entries");
+    test::require(list->match(600, 99, 26) != nullptr && list->match(600, 99, 27) == nullptr,
+                  "swap 600 index range");
+    test::require(list->match(1500, 1, 1) != nullptr && list->match(1500, 7, 400) != nullptr,
+                  "bare swap = whole swap");
+    test::require(list->match(5200, 0, 544) == nullptr && list->match(5200, 0, 545) != nullptr,
+                  "swap 5200 index range");
+    test::require(list->has_swap(900) && !list->has_swap(901), "has_swap");
+    test::require(!parse_target_dump_list("600@0-26,bad") && !parse_target_dump_list("600,") &&
+                      !parse_target_dump_list(""),
+                  "one bad entry rejects the list");
+    test::require(parse_exit_swap("5410") == 5410 && parse_exit_swap(nullptr) == 0 &&
+                      parse_exit_swap("x") == 0 && parse_exit_swap("12y") == 0,
+                  "exit swap");
+}
+
+void test_probe_points() {
+    const auto p = parse_probe_points("128,662;512,634;640,360");
+    test::require(p && p->size() == 3 && (*p)[0] == ProbePoint{128, 662} &&
+                      (*p)[2] == ProbePoint{640, 360},
+                  "three probes");
+    test::require(parse_probe_points("1,2")->size() == 1 && !parse_probe_points("1;2") &&
+                      !parse_probe_points("1,2;") && !parse_probe_points("a,b") &&
+                      !parse_probe_points(nullptr),
+                  "probe parse errors");
+    bool clamped = false;
+    const auto in = clamp_probe({10, 20}, 1280, 720, &clamped);
+    test::require(in == ProbePoint{10, 20} && !clamped, "inside stays");
+    const auto out = clamp_probe({2000, 900}, 1024, 512, &clamped);
+    test::require(out == ProbePoint{1023, 511} && clamped, "clamped to the target");
+    test::require(clamp_probe({5, 5}, 0, 0) == ProbePoint{0, 0}, "empty target");
+}
+
+void test_flush_policy() {
+    using E = DumpEvent;
+    test::require(!dump_flush_needed(E::clear, false, true, false), "nothing pending");
+    test::require(!dump_flush_needed(E::draw, true, true, false), "same set draw keeps the group");
+    test::require(dump_flush_needed(E::draw, true, false, false), "target set change flushes");
+    test::require(dump_flush_needed(E::draw, true, true, true), "sampling a pending target flushes");
+    for (const auto e : {E::clear, E::surface_copy, E::depth_copy, E::scan_copy, E::swap}) {
+        test::require(dump_flush_needed(e, true, true, false), "GPU event flushes a pending group");
+    }
+}
+
+void test_stats_counts() {
+    // rgba32f: zero, negative, NaN, normal
+    const float texels[4][4] = {{0, 0, 0, 1}, {-1, 0.5f, 0, 1}, {NAN, 0, 0, 1}, {0.25f, 0.5f, 1, 1}};
+    DumpStats stats;
+    (void)dump_rgba8(HostFormat::rgba32f, 16, reinterpret_cast<const uint8_t*>(texels), 4, &stats);
+    test::require(stats.zero_texels == 1 && stats.negative_texels == 1 && stats.nonfinite == 1 &&
+                      stats.texels == 4 && stats.max[2] == 1.0f && stats.min[0] == -1.0f,
+                  "zero / negative / non-finite counts and ranges");
+}
+
+void test_indexed_names_probe_line_hash() {
+    test::require(dump_file_name_indexed("t", 5200, 551, 3, 0xF4FA7000u, 0xA07, false) ==
+                      "t_5200_i551_c3_F4FA7000_A07.png" &&
+                      dump_file_name_indexed("t", 600, 0, 0, 0xF4000800u, 0x816, true) ==
+                          "t_600_i0_c0_F4000800_816_pre.png",
+                  "indexed file names");
+    const float rgba[4] = {0.5f, 0.25f, 0.0f, 1.0f};
+    test::require(format_probe_line(5200, 551, 630985, 0, false, {128, 662}, 0x816, rgba) ==
+                      "TPROBE swap=5200 i=551 d=630985 c0 post x=128 y=662 fmt=816 "
+                      "rgba=0.5,0.25,0,1",
+                  "probe line");
+    const uint8_t abc[] = {'a', 'b', 'c'};
+    test::require(hex_bytes(abc, 3) == "616263" && hex_bytes(abc, 0).empty(), "hex_bytes");
+    test::require(fnv1a64(nullptr, 0) == 0xcbf29ce484222325ull &&
+                      fnv1a64(abc, 3) == 0xe71fa2190541574bull && hex64(1) == "0000000000000001",
+                  "fnv1a64 known values");
+}
+
+void test_uniform_vector_format() {
+    // guest word 0x0000803F read big-endian = 1.0f little-endian
+    test::require(format_uniform_vector({0x0000803Fu, 0x0000803Fu, 0u, 0x000080BFu}) ==
+                      "(1,1,0,-1)[0000803F 0000803F 00000000 000080BF]",
+                  "uniform words are byte swapped for the float");
+}
 }  // namespace
 
 int main() {
@@ -105,5 +198,11 @@ int main() {
     test_float_decode_and_tonemap();
     test_depth_view_roundtrip();
     test_file_name();
+    test_list_and_in_swap_specs();
+    test_probe_points();
+    test_flush_policy();
+    test_stats_counts();
+    test_indexed_names_probe_line_hash();
+    test_uniform_vector_format();
     return 0;
 }

@@ -127,6 +127,56 @@ void test_r16() {
 }
 }  // namespace
 
+void test_per_target_blend() {
+    // harbour water draws (Cemu register values): five targets, enable mask FF
+    const std::array<uint32_t, kMrtMaxTargets> water{
+        0x20010504u, 0x01010101u, 0x00000001u, 0x00000000u, 0x20010504u, 0, 0, 0};
+    const uint32_t cc = 0x00CCFF00u;
+    const uint8_t set = 0x1F;
+    const auto b0 = target_blend(cc, water, set, 0);
+    const auto b1 = target_blend(cc, water, set, 1);
+    const auto b3 = target_blend(cc, water, set, 3);
+    test::require(b0.enabled && b0.word == 0x20010504u, "target 0 alpha blend");
+    test::require(b1.enabled && b1.word == 0x01010101u, "target 1 additive");
+    test::require(b3.enabled && b3.word == 0u, "target 3 writes zero");
+    test::require(target_blend(cc, water, set, 4).word == 0x20010504u, "target 4 alpha");
+    // blend disabled for every target
+    test::require(!target_blend(0x00CC0000u, water, set, 1).enabled &&
+                      !target_blend(0x00CC0000u, water, set, 0).enabled,
+                  "cc 00CC0000: all off");
+    // only target 0 enabled
+    test::require(target_blend(0x00CC0100u, water, set, 0).enabled &&
+                      !target_blend(0x00CC0100u, water, set, 1).enabled &&
+                      !target_blend(0x00CC0100u, water, set, 4).enabled,
+                  "cc 00CC0100: only target 0");
+    // a target the game never wrote follows target 0
+    test::require(target_blend(cc, water, 0x01, 2).word == 0x20010504u,
+                  "unset target falls back to target 0");
+    // separate-alpha bit survives the 30-bit mask, control bits 31/30 are dropped
+    test::require(target_blend(cc, {0xE0010504u, 0, 0, 0, 0, 0, 0, 0}, 1, 0).word ==
+                      0x20010504u,
+                  "top bits masked");
+    const auto packed = pack_mrt_blend(cc, water, set, 5);
+    test::require(packed[0] == (0xC0000000u | 0x01010101u) && packed[2] == 0xC0000000u &&
+                      packed[3] == (0xC0000000u | 0x20010504u) && packed[4] == 0 &&
+                      packed[6] == 0,
+                  "packed words of targets 1..4, 5..7 unattached");
+    auto other = water;
+    other[3] = 0x00010100u;  // only target 3 differs
+    test::require(pack_mrt_blend(cc, other, set, 5) != packed,
+                  "key differs when only target 3 differs");
+    test::require(pack_mrt_blend(cc, water, set, 1) ==
+                      std::array<uint32_t, 7>{},
+                  "single attachment: key stays zero");
+    test::require(unpack_target_blend(0, 0x80000001u) == 0x80000001u,
+                  "packed 0 = legacy word");
+    test::require(unpack_target_blend(packed[0], 0x80000001u) ==
+                      (0x80000000u | 0x01010101u),
+                  "packed word unpacks to bit31 + control");
+    test::require(unpack_target_blend(0x40000000u | 0x01010101u, 7u) == 0x01010101u,
+                  "per-target disabled keeps bit 31 clear");
+}
+
 int main() {
     test_r16();
     test_active_mask_is_the_three_way_intersection();
@@ -137,5 +187,6 @@ int main() {
     test_depth_entry_match_and_copy();
     test_vertex_int();
     test_misc();
+    test_per_target_blend();
     return 0;
 }
