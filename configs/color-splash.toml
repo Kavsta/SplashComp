@@ -16,6 +16,12 @@ title_id = "000500001F600B00"
 # environment support yet, so export these when launching):
 #   NWIIU_DL_PATCH_SHADERS=1   patch display-list shaders (required to render)
 #   NWIIU_IDLE_SKIP=1          skip idle sleeps in virtual time
+#   NWIIU_SWAP_PACE=1          wall-clock vblank pacing (59.94 Hz grid; GX2SetSwapInterval(n) flips
+#                              every n-th vblank, GX2WaitForVsync waits the host vblank). Default off in
+#                              code; RECOMMENDED for play (the title is 30 fps on console; unpaced the
+#                              recomp runs faster than the console). NWIIU_SWAP_PACE=0 = uncapped
+#                              benchmarking; NWIIU_FPS_CAP=<n> optional extra hard cap;
+#                              NWIIU_SWAP_PACE_STATS=1 logs flips/s + flip-interval histogram.
 #   NWIIU_ASYNC_RENDER=1       optional, async GX2 renderer (default off)
 #   NWIIU_NATIVE_MOVIE=2       optional, native movie path (1 = texture bytes from the
 #                              host frame, 2 = also present the decoded frame directly)

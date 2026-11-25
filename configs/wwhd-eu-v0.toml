@@ -19,6 +19,12 @@ entry_point  = 0x028EA9E0
 # Runtime environment conventions shared with the Color Splash profile (the
 # runtime has no per-profile environment support yet, so export when launching):
 #   NWIIU_IDLE_SKIP=1          skip idle sleeps in virtual time
+#   NWIIU_SWAP_PACE=1          wall-clock vblank pacing (59.94 Hz grid; GX2SetSwapInterval(n) flips
+#                              every n-th vblank, GX2WaitForVsync waits the host vblank). Default off in
+#                              code; RECOMMENDED for play (the title is 30 fps on console; unpaced the
+#                              recomp runs faster than the console). NWIIU_SWAP_PACE=0 = uncapped
+#                              benchmarking; NWIIU_FPS_CAP=<n> optional extra hard cap;
+#                              NWIIU_SWAP_PACE_STATS=1 logs flips/s + flip-interval histogram.
 #   NWIIU_SWKBD=1              system keyboard HLE (New Game name entry waits on swkbd);
 #                              NWIIU_SWKBD_TEXT=Link pre-types the name, NWIIU_SWKBD_TRACE=1 logs;
 #                              pad: A/PLUS = OK, B = delete, UP/DOWN = cycle last char, RIGHT = append
