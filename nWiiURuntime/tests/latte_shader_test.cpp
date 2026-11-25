@@ -1047,6 +1047,45 @@ void test_export_burst() {
                   "burst 0 is one export");
 }
 
+void test_spi_map_locations() {
+    // SPI_VS_OUT_ID words as seen in the Color Splash 3D shaders
+    std::vector<uint32_t> regs(52, 0);
+    regs[3] = 2;
+    regs[4] = 0x01000402u;
+    regs[5] = 0x07060503u;
+    int32_t loc[30];
+    nwii::runtime::latte_vs_out_locations(regs, loc);
+    const int32_t want[8] = {2, 4, 0, 1, 3, 5, 6, 7};
+    for (int j = 0; j < 8; ++j) {
+        test::require(loc[j] == want[j], "SPI_VS_OUT_ID byte j gives the location of param j");
+    }
+    test::require(loc[8] == -1 && loc[29] == -1, "params past the id words are unused");
+    // unused (0xFF) and duplicate ids
+    regs[3] = 1;
+    regs[4] = 0xFF010101u;
+    nwii::runtime::latte_vs_out_locations(regs, loc);
+    test::require(loc[0] == 1 && loc[1] == -1 && loc[2] == -1 && loc[3] == -1,
+                  "first holder keeps a duplicated id, 0xFF unused");
+    // too-short register table: nothing mapped
+    nwii::runtime::latte_vs_out_locations(std::span<const uint32_t>(regs.data(), 5), loc);
+    test::require(loc[0] == -1, "short table maps nothing");
+    // gate on: the vertex stage declares the permuted locations
+    std::vector<uint32_t> r2(52, 0);
+    r2[3] = 1;
+    r2[4] = 0x00010002u;  // param0->2? ids: p0=2 p1=0 p2=1 p3=0 (dup)
+    const auto glsl = nwii::runtime::translate_vertex_stage(
+                          dot_vertex_program(), r2,
+                          std::span<const nwii::runtime::LatteVertexInput>{})
+                          .glsl;
+    test::require(has(glsl, "layout(location=2) out vec4 v0;") &&
+                      has(glsl, "layout(location=0) out vec4 v1;") &&
+                      has(glsl, "layout(location=1) out vec4 v2;") &&
+                      has(glsl, "\nvec4 v3;") &&
+                      has(glsl, "layout(location=3) out vec4 vz3;") &&
+                      has(glsl, "vz3 = vec4(0.0);") && !has(glsl, "out vec4 vz2;"),
+                  "vertex stage remaps interpolant locations (NWIIU_SPI_MAP)");
+}
+
 void test_depth_view_translation_compiles() {
     const auto t = nwii::runtime::latte_depth_view_translation();
     test::require(!t.vertex_spirv.empty() && t.vertex_spirv[0] == 0x07230203u &&
@@ -1089,6 +1128,7 @@ void test_alpha_test_gate_adds_uniform_and_discard() {
 int main() {
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
+    setenv("NWIIU_SPI_MAP", "1", 1);
     test_mova_int_loads_address_register();
     test_kill_comparison_family();
     test_integer_logic_and_minmax_ops();
@@ -1100,6 +1140,7 @@ int main() {
     test_pixel_output_mask_scans_exports();
     test_depth_view_translation_compiles();
     test_export_burst();
+    test_spi_map_locations();
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();
     test_tex_inside_pushed_region_is_exec_guarded();

@@ -1240,9 +1240,37 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
                << vector_type(components(value.data_format)) << " a"
                << value.semantic << ";\n";
     }
-    for (uint32_t location = 0; location < 30; ++location) {
-        vertex << "layout(location=" << location << ") out vec4 v"
-               << location << ";\n";
+    std::string spi_zero;  // outputs no parameter feeds (set to 0 in main)
+    {
+        int32_t spi_loc[30];
+        const bool spi_map = latte_spi_map_enabled();
+        bool fed[30] = {};
+        if (spi_map) {
+            latte_vs_out_locations(vs_regs, spi_loc);
+            for (const int32_t l : spi_loc) {
+                if (l >= 0) {
+                    fed[l] = true;
+                }
+            }
+        }
+        for (uint32_t location = 0; location < 30; ++location) {
+            if (!spi_map) {
+                vertex << "layout(location=" << location << ") out vec4 v"
+                       << location << ";\n";
+                continue;
+            }
+            if (spi_loc[location] >= 0) {
+                vertex << "layout(location=" << spi_loc[location]
+                       << ") out vec4 v" << location << ";\n";
+            } else {
+                vertex << "vec4 v" << location << ";\n";  // not consumed
+            }
+            if (!fed[location]) {
+                vertex << "layout(location=" << location << ") out vec4 vz"
+                       << location << ";\n";
+                spi_zero += "  vz" + std::to_string(location) + " = vec4(0.0);\n";
+            }
+        }
     }
     vertex << "layout(std140, set=1, binding=0) uniform VsRegs { "
               "vec4 c[256]; vec4 b["
@@ -1269,6 +1297,7 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
               "  vec4 AR=vec4(0.0);\n"
               "  bool execActive=true, predicateState=false; "
               "bool execStack[4]; int execStackIndex=0;\n";
+    vertex << spi_zero;
     vertex << "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n"
               "  R[0] = vec4(intBitsToFloat(gl_VertexIndex), 0.0, 0.0, "
               "intBitsToFloat(gl_InstanceIndex));\n";
@@ -1322,6 +1351,32 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
 bool latte_alpha_test_enabled() {
     const char* v = NWII_CACHED_GETENV("NWIIU_ALPHA_TEST");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+bool latte_spi_map_enabled() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_SPI_MAP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
+void latte_vs_out_locations(std::span<const uint32_t> vs_regs, int32_t out[30]) {
+    for (uint32_t j = 0; j < 30; ++j) {
+        out[j] = -1;
+    }
+    if (vs_regs.size() < 14) {
+        return;
+    }
+    const uint32_t words = std::min<uint32_t>(vs_regs[3], 10);
+    bool used[30] = {};
+    for (uint32_t j = 0; j < 30 && j / 4 < words; ++j) {
+        const uint32_t id = (vs_regs[4 + j / 4] >> (8 * (j % 4))) & 0xFFu;
+        if (id < 30 && !used[id]) {
+            used[id] = true;
+            out[j] = static_cast<int32_t>(id);
+        }
+    }
 }
 
 bool latte_export_burst_enabled() {
