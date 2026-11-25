@@ -705,6 +705,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             PadScript::sticks(
                                 scripted_pad().mask(gx2_.state().swap_count),
                                 lx, ly, rx, ry);
+                            scripted_pad().left_stick(gx2_.state().swap_count, lx, ly);
                             const float axes[4] = {lx, ly, rx, ry};
                             for (uint32_t i = 0; i < 4; ++i) {
                                 uint32_t bits;
