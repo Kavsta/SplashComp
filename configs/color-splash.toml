@@ -69,6 +69,17 @@ title_id = "000500001F600B00"
 #                          vertex shaders whose position must round bit-identically; without it
 #                          the layered paper-character meshes z-fight (hatching). Mode 1 (all
 #                          stages, WWHD) fixes it too but costs ~10 % swap rate (35 -> 31).
+# pmgmem (guest memory speedups; frame-identical, 114/114 frames, footprint +0.1 GB;
+# box 3 M5, harbour, NWIIU_POS_INVARIANT=2 in every arm: 34.0 ref / 35.0 gates off):
+#   NWIIU_GMEM_FAST=1      RECOMMENDED. 4 GiB arena + per-page attribute table, inline guest
+#                          loads/stores; partial/untouched/permission/watched pages keep the
+#                          slow path (GuestFault unchanged). 35.0 -> 39.0 swaps/s.
+#   NWIIU_SCAN_GUEST_LAZY=1  opt-in. Defers the guest scan-buffer write until GX2GetLastFrame /
+#                          SetTV/DRCBuffer / readback. Does not detect guest CPU reads of the
+#                          scan buffer. Needs NWIIU_SCAN_COPY_TABLE=1.
+#   NWIIU_VTX_VIEW=1       opt-in. Shared vertex-cache views instead of per-draw copies.
+#   With GMEM_FAST + SCAN_GUEST_LAZY + VTX_VIEW: 40.8 swaps/s (lazy+view ~ +1.8, mostly view).
+#   NWIIU_POS_INVARIANT=2 (above) stays required for the speed set; all numbers include it.
 #   Scripted pad for tests: NWIIU_PAD_SCRIPT lines "<swap> A+LSR <frames>", LSU/LSD/LSL/LSR = left stick.
 
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
