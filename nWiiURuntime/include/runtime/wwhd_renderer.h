@@ -9,6 +9,7 @@
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
+#include "runtime/gx2_rt_mip.h"
 #include "runtime/target_dump.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/gx2_sampler.h"
@@ -254,6 +255,32 @@ private:
             memory.read32(descriptor + 0x3C, 0),
             memory.read32(descriptor + 0x84, 0),
         };
+    }
+    // wwhd6 NWIIU_RT_MIP: the surface a descriptor describes at mip `level`
+    // (smaller size, the level's own key address). Level 0 = surface().
+    Surface surface_level(uint32_t descriptor, uint32_t level) const {
+        Surface value = surface(descriptor);
+        if (level == 0) {
+            return value;
+        }
+        auto& memory = mem_;
+        const uint32_t mip_ptr = memory.read32(descriptor + 0x2C, 0);
+        const uint32_t offset0 = memory.read32(descriptor + 0x40, 0);
+        const uint32_t offset_n =
+            memory.read32(descriptor + 0x40 + 4u * std::min(level - 1u, 12u), 0);
+        value.image = rt_mip_image(value.image, value.image_size, mip_ptr, level,
+                                   offset0, offset_n);
+        value.width = rt_mip_dim(value.width, level);
+        value.height = rt_mip_dim(value.height, level);
+        return value;
+    }
+    // Colour buffer surface: with NWIIU_RT_MIP the buffer's viewMip (0x74)
+    // selects the mip level the draw renders into.
+    Surface color_surface(uint32_t descriptor) const {
+        if (!rt_mip_on_ || descriptor == 0) {
+            return surface(descriptor);
+        }
+        return surface_level(descriptor, mem_.read32(descriptor + 0x74, 0));
     }
     using TargetKey =
         std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -1084,7 +1111,7 @@ private:
     }
 
     Target& target(uint32_t descriptor) {
-        const auto value = surface(descriptor);
+        const auto value = color_surface(descriptor);
         if (auto found = targets_.find(target_key(value));
             found != targets_.end()) {
             return found->second;
@@ -1292,7 +1319,7 @@ private:
     // MRT colour targets 1..7 (NWIIU_RT_FORMATS=1): created empty, rendered
     // by the GPU path only.
     WwhdGpu::Texture& gpu_target_unseeded(uint32_t descriptor) {
-        const auto value = surface(descriptor);
+        const auto value = color_surface(descriptor);
         const auto key = target_key(value);
         if (const auto found = gpu_targets_.find(key);
             found != gpu_targets_.end()) {
@@ -1306,7 +1333,7 @@ private:
 
     WwhdGpu::Texture& gpu_target(uint32_t descriptor,
                                  SDL_Texture* software_target) {
-        const auto value = surface(descriptor);
+        const auto value = color_surface(descriptor);
         const auto key = target_key(value);
         if (const auto found = gpu_targets_.find(key);
             found != gpu_targets_.end()) {
@@ -1491,12 +1518,30 @@ private:
     }
 
     WwhdGpu::Texture gpu_sampled_texture(
-        uint32_t descriptor, const TargetKey* output_key = nullptr) {
+        uint32_t descriptor, const TargetKey* output_key = nullptr,
+        uint32_t sampler_address = 0) {
         last_sample_src_ = TexSource::null_texture;
         if (descriptor == 0) {
             return {};
         }
-        const auto value = surface(descriptor);
+        auto value = surface(descriptor);
+        if (rt_mip_on_ && sampler_address != 0) {
+            // wwhd6 NWIIU_RT_MIP: a sampler pinned to one LOD (or a view that
+            // starts at a deeper mip) reads that level's own host target.
+            const auto desc = decode_gx2_sampler(
+                mem_.read32(sampler_address, 0),
+                mem_.read32(sampler_address + 4, 0), 0);
+            const uint32_t level = rt_mip_sample_level(
+                mem_.read32(descriptor + 0x74, 0),
+                mem_.read32(descriptor + 0x78, 0), desc.min_lod, desc.max_lod);
+            if (level > 0) {
+                const auto level_value = surface_level(descriptor, level);
+                if (gpu_targets_.find(target_key(level_value)) !=
+                    gpu_targets_.end()) {
+                    value = level_value;
+                }
+            }
+        }
         const auto target_key_value = target_key(value);
         // NWIIU_SURFACE_CACHE=1: the cache decides which GPU-resident
         // surface backs this sample (exact key, else same backing image);
@@ -2158,7 +2203,7 @@ private:
             target.texture = texture;
             if (slot < state.color_buffers.size() &&
                 state.color_buffers[slot].valid) {
-                const auto value = surface(state.color_buffers[slot].args[0]);
+                const auto value = color_surface(state.color_buffers[slot].args[0]);
                 target.image = value.image;
                 target.format = value.format;
             }
@@ -2184,7 +2229,7 @@ private:
             for (const auto& t : group.targets) {
                 if (t.slot < state.color_buffers.size() && state.color_buffers[t.slot].valid &&
                     gpu_copy_on_) {
-                    flush_gpu_clear(target_key(surface(state.color_buffers[t.slot].args[0])));
+                    flush_gpu_clear(target_key(color_surface(state.color_buffers[t.slot].args[0])));
                 }
             }
             if (group.probe) {
@@ -3036,7 +3081,7 @@ private:
             indices.push_back(static_cast<uint32_t>(index));
         }
         const TargetKey output_key =
-            target_key(surface(state.color_buffers[0].args[0]));
+            target_key(color_surface(state.color_buffers[0].args[0]));
         // pmfix: this draw's depth attachment and active colour set, decided
         // BEFORE the samplers resolve (F1 sample_outputs_, F2 cur_depth_image_).
         cur_depth_image_ = 0;
@@ -3113,7 +3158,10 @@ private:
             }
             try {
                 sampled.push_back(gpu_sampled_texture(
-                    state.pixel_texture_addresses[slot], &output_key));
+                    state.pixel_texture_addresses[slot], &output_key,
+                    slot < state.pixel_sampler_addresses.size()
+                        ? state.pixel_sampler_addresses[slot]
+                        : 0u));
                 sample_tags.push_back(
                     {slot, last_sample_src_,
                      surface(state.pixel_texture_addresses[slot]).image});
@@ -3311,9 +3359,9 @@ private:
             gpu_target(state.color_buffers[0].args[0], software_target);
         if (!mrt_active_on_ || (mrt_plan.active & 1u) != 0) {
             surface_cache_.on_gpu_write(
-                target_key(surface(state.color_buffers[0].args[0])), swap_count_,
+                target_key(color_surface(state.color_buffers[0].args[0])), swap_count_,
                 kRoleColor);
-            note_gpu_write(surface(state.color_buffers[0].args[0]).image, state);
+            note_gpu_write(color_surface(state.color_buffers[0].args[0]).image, state);
         }
         if (const auto clear = pending_clears_.find(software_target);
             clear != pending_clears_.end()) {
@@ -3332,9 +3380,9 @@ private:
                     mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
                     if (((mrt_plan.active >> i) & 1u) != 0) {
                         surface_cache_.on_gpu_write(
-                            target_key(surface(buffer.args[0])), swap_count_,
+                            target_key(color_surface(buffer.args[0])), swap_count_,
                             kRoleColor);
-                        note_gpu_write(surface(buffer.args[0]).image, state);
+                        note_gpu_write(color_surface(buffer.args[0]).image, state);
                     }
                 } else {
                     mrt_targets.push_back(mrt_placeholder(output.width,
@@ -3349,7 +3397,7 @@ private:
                 }
                 mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
                 surface_cache_.on_gpu_write(
-                    target_key(surface(buffer.args[0])), swap_count_,
+                    target_key(color_surface(buffer.args[0])), swap_count_,
                     kRoleColor);
             }
         }
@@ -3422,7 +3470,7 @@ private:
                              static_cast<std::streamsize>(
                                  state.pixel_uniform_registers.size() * 4));
                 }
-                const auto out = surface(state.color_buffers[0].args[0]);
+                const auto out = color_surface(state.color_buffers[0].args[0]);
                 std::fprintf(
                     stderr,
                     "VISDRAW swap=%llu i=%llu d=%llu ps=%08X vs=%08X mode=%u cnt=%u "
@@ -3450,7 +3498,7 @@ private:
                             continue;
                         }
                         bound |= static_cast<uint8_t>(1u << i);
-                        const auto cs = surface(cb.args[0]);
+                        const auto cs = color_surface(cb.args[0]);
                         char part[96];
                         std::snprintf(part, sizeof(part), " c%zu=%08X/%X/%ux%u",
                                       i, cs.image, cs.format, cs.width,
@@ -3851,7 +3899,7 @@ private:
                            pixels[offset + 2] != 0;
             }
             const auto target_value =
-                surface(state.color_buffers[0].args[0]);
+                color_surface(state.color_buffers[0].args[0]);
             std::fprintf(
                 stderr,
                 "GPU-OUTPUT draw#%llu descriptor=%08X image=%08X "
@@ -4296,12 +4344,12 @@ private:
             return;
         }
         async_software_used_.store(true, std::memory_order_relaxed);
-        sync_gpu_target(surface(state.color_buffers[0].args[0]),
+        sync_gpu_target(color_surface(state.color_buffers[0].args[0]),
                         output.texture);
         apply_pending_clear(output.texture);
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             (state.draw_count <= 40 || state.draw_count % 2000 == 0)) {
-            const auto value = surface(state.color_buffers[0].args[0]);
+            const auto value = color_surface(state.color_buffers[0].args[0]);
             std::fprintf(
                 stderr,
                 "DRAWTGT draw#%llu tex=%p image=%08X %ux%u "
@@ -4403,7 +4451,7 @@ private:
                 }
                 ++overlay_logs_;
                 const auto out_surface =
-                    surface(state.color_buffers[0].args[0]);
+                    color_surface(state.color_buffers[0].args[0]);
                 std::fprintf(stderr,
                              "OVERLAYDRAW draw#%llu slot=%zu out=%08X/%ux%u "
                              "mode=%u count=%u stride=%u v0=(%g,%g)\n",
@@ -4420,7 +4468,7 @@ private:
             }
         }
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
-            surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
+            color_surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             composite_logs_ < 24) {
             ++composite_logs_;
             const auto tex_surface =
@@ -4498,7 +4546,7 @@ private:
                 " ab0_stride=" + std::to_string(attribute.stride) + "]");
         }
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
-            surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
+            color_surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             probe_logs_ < 8) {
             ++probe_logs_;
             SDL_SetRenderTarget(renderer_, output.texture);
@@ -4774,7 +4822,7 @@ private:
             return false;
         }
         native_movie::DrawInfo info;
-        const auto target_surface = surface(state.color_buffers[0].args[0]);
+        const auto target_surface = color_surface(state.color_buffers[0].args[0]);
         info.target_image = target_surface.image;
         movie_sampled_.clear();
         try {
@@ -5890,6 +5938,7 @@ private:
     bool mrt_active_on_{mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"))};
     bool depth_fix_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
+    bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
     bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
     bool vtx_int_on_{vtx_int_enabled(NWII_CACHED_GETENV("NWIIU_VTX_INT"))};
     bool depth_copy_on_{rt_direct_sample_enabled(
