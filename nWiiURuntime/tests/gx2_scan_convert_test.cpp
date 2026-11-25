@@ -89,6 +89,7 @@ void test_raw_float_encode() {
 
 // The fast paths must equal the generic per-texel loop for every code.
 void test_fast_paths_match_generic() {
+    set_scan_rgb10_table_for_test(true);
     const auto generic = [](HostFormat f, uint32_t bpt, const uint8_t* raw) {
         float v[4];
         texel_to_float4(f, raw, v);
@@ -109,6 +110,9 @@ void test_fast_paths_match_generic() {
         const auto out16 = encode_raw_to_srgb_rgba8(HostFormat::rgba16f, 8, raw, 1);
         const auto ref16 = generic(HostFormat::rgba16f, 8, raw);
         test::require(std::memcmp(out16.data(), ref16.data(), 4) == 0, "rgba16f fast == generic");
+        const auto out10 = encode_raw_to_srgb_rgba8(HostFormat::rgb10a2, 4, raw, 1);
+        const auto ref10 = generic(HostFormat::rgb10a2, 4, raw);
+        test::require(std::memcmp(out10.data(), ref10.data(), 4) == 0, "rgb10a2 fast == generic");
     }
 }
 }  // namespace

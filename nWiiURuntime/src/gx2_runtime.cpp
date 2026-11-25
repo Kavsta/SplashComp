@@ -3064,10 +3064,18 @@ runtime.register_handler(
             if (read_be32(memory_, cpu.gpr[3] + 0x7C, cpu.pc) == 0) {
                 write_be32(memory_, cpu.gpr[3] + 0x7C, 1, cpu.pc);
             }
-            copy_color_buffer_to_scan(
-                cpu.gpr[3],
-                target == 1 ? state_.tv_scan_buffer : state_.drc_scan_buffer,
-                cpu.pc);
+            // wwhd8 NWIIU_SCAN_SKIP_DRC_GUEST=1: the GamePad scan target is
+            // not written to guest memory (only the renderer-side copy, which
+            // NWIIU_SCAN_SKIP_DRC skips as well). GX2GetLastFrame(DRC) then
+            // reports "no frame" and logs once so a title that reads it shows up.
+            const bool skip_drc_guest =
+                std::getenv("NWIIU_SCAN_SKIP_DRC_GUEST") != nullptr;
+            if (!(skip_drc_guest && target == 4)) {
+                copy_color_buffer_to_scan(
+                    cpu.gpr[3],
+                    target == 1 ? state_.tv_scan_buffer : state_.drc_scan_buffer,
+                    cpu.pc);
+            }
             state_.last_scan_copy = {true, {cpu.gpr[3], target}};
             ++state_.scan_copy_count;
             notify(Gx2Event::copy_scan_buffer);
@@ -3076,6 +3084,17 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2GetLastFrame", [this](CPUContext& cpu, GuestMemory&) {
             const uint32_t target = cpu.gpr[3];
+            if (target == 4 &&
+                std::getenv("NWIIU_SCAN_SKIP_DRC_GUEST") != nullptr) {
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    std::fprintf(stderr,
+                                 "GX2GetLastFrame(DRC) with SKIP_DRC_GUEST\n");
+                }
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
             const Gx2ScanBufferState* scan =
                 target == 1 ? &state_.tv_scan_buffer
                 : target == 4 ? &state_.drc_scan_buffer
