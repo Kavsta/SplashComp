@@ -1,37 +1,42 @@
-# Paper Mario: Color Splash Recomp
+# Paper Mario: Color Splash Recomp (Wii U runtime, working line)
 
-This repository contains an experimental native recompilation of **Paper
-Mario: Color Splash** for macOS, built on the nWiiURecomp Wii U analysis,
-recompilation, and runtime toolchain. The project translates Wii U PowerPC
-code into C++ and supplies the Cafe OS, GX2 graphics, input, filesystem, and
-other runtime services the game expects.
+This repository is a generic Wii U static recompiler and runtime for macOS
+(Apple Silicon), built on the nWiiURecomp analysis, recompilation and runtime
+toolchain. It translates Wii U PowerPC code into C++ and supplies the Cafe OS,
+GX2/Latte graphics, input, filesystem and other runtime services a game expects.
+Games are **profiles** on one shared runtime (`configs/`), not forks. Two
+profiles exist: **Paper Mario: Color Splash** (the primary target) and
+**The Legend of Zelda: The Wind Waker HD** (bring-up).
 
-The game is **not yet a complete or reliably playable native port**. The
-current build has reached and rendered the title screen. After input, the
-transition/movie rendering path still has a GX2 uniform-block issue. This
-project is under active reverse engineering; a successful build does not mean
-the game is fully working.
+This is the fork's working line (`wiiu/main`); see [`WORKING-LINE.md`](WORKING-LINE.md)
+for how it relates to upstream and [`CHANGELOG.md`](CHANGELOG.md) for what changed.
+Neither game is a finished port: both are experimental and incomplete.
 
-## Current status
+No game content is included. You must supply your own legally obtained game
+files; keep dumps, keys, generated code and build output out of version control.
 
-As of 24 November 2026:
+## Status
 
-- The native Color Splash runner builds and starts on the development Mac.
-- The title screen has rendered coherently in a recorded run.
-- The VideoToolbox H.264 path decoded 607 frames during a game run, but visible
-  movie playback has not been verified.
-- Around draw 53,501, the renderer falls back because pixel uniform block 0
-  is unbound. The leading investigation is whether uniform-resource state in
-  raw PM4 display lists is missing from the native GX2 state; that cause has
-  not yet been confirmed.
-- A diagnostic run reached its configured instruction limit without the
-  earlier guest-memory fault. Gameplay beyond the title/transition remains
-  unverified.
+Measured on Apple M5-class test machines (a 16 GB base M5 shared with other
+jobs, so about +-20 % noise, and a second M5 machine). Frame-rate figures are
+swaps (presented frames) per second.
 
-See [`TODO.md`](TODO.md) for the active backlog and
-[`RENDERING-HANDOFF.md`](RENDERING-HANDOFF.md) for the evidence and next steps
-for the rendering issue. The macOS collaborator setup is in
-[`MACOS_BUILD.txt`](MACOS_BUILD.txt).
+| Game | What works (measured) | Speed | Known gaps |
+| --- | --- | --- | --- |
+| Paper Mario: Color Splash | Title screen renders and matches a reference renderer (Cemu) closely: grid mean difference about 3/255 at swap 600 with `NWIIU_SCAN_SRGB=1` (not pixel-exact). Opening movie plays (brighter and closer to the reference after the sRGB fixes; frame-exact comparison not possible). Port Prisma harbour renders about 2/255 from the reference except water, and reaches **controllable Mario** (HUD, walking, camera, "Read" prompt, hammer press) within 150 s. Paper characters no longer hatch or flicker with `NWIIU_POS_INVARIANT=2`. | With `NWIIU_SWAP_PACE=1`: held at 29.95-29.99 swaps/s (the console rate; interval 2) with the guest clock tied to wall time. Uncapped (`NWIIU_SWAP_PACE=0`), harbour: 20 swaps/s with no speed gates, 34-35 with the speed set, 39.0 with `NWIIU_GMEM_FAST=1`, 40.8 with `SCAN_GUEST_LAZY` + `VTX_VIEW` as well (M5 test machine; frames byte-identical across these sets). | First battle, painting/paint use and leaving the harbour have **not been reached** in a run yet (runs are 150 s capped and no save is available to continue from). First visit to a new area stutters while shaders compile (169 frames over 50 ms in a cold-cache run, 15 warm); boat close-up runs 22-25 swaps/s. Water and movie colour are close, not exact. |
+| The Wind Waker HD (EU v0) | Title, file select, name entry (`NWIIU_SWKBD`), Outset cutscene and HUD render correctly with the profile gates. | With `NWIIU_SWAP_PACE=1`: 29.97-29.99 flips/s on a 16 GB base M5 (the slower of the two test machines). Uncapped Outset cutscene, 150 s: median 20.6 fps without `NWIIU_GMEM_FAST`, 32.4 with it (about +50 % swaps; +-20 % box noise). | Walking out of the house is not yet shown (the scripted pad scripts do not get past the dialogue). Placeholder glyphs ("no"/"ha") leak into some layout text. No 2x run done. `NWIIU_POS_INVARIANT=1` is required or black tiles appear on characters. |
+
+Not verified: other titles, non-macOS hosts, Intel Macs, and anything later in
+either game than described above. A passing build does not mean a game is playable.
+
+## Requirements
+
+- macOS on Apple Silicon (tested on M-series; the recommended speed gates were measured on M5).
+- Xcode Command Line Tools, Homebrew, CMake, a C++20 compiler, OpenSSL, zlib,
+  shaderc, SDL3, and Vulkan/MoltenVK for the graphical runner (build steps below).
+- Your own legally obtained game dump (see [`MACOS_BUILD.txt`](MACOS_BUILD.txt)).
+- Optional: MetalFX (`NWIIU_UPSCALE=metalfx`) needs a macOS version that provides it.
+- macOS H.264 movie decoding uses VideoToolbox; there is no equivalent on other systems.
 
 ## How the toolchain works
 
@@ -66,31 +71,63 @@ or validation status.
 | `nWiiUAnalyzer/` | Parses RPX/RPL files and recovers executable structure. |
 | `nWiiURecomp/` | PowerPC-to-C++ lifter, generated-project writer, analyzer tools, and shader asset tools. |
 | `nWiiURuntime/` | Guest memory, interpreter, Cafe OS HLE, GX2/Latte renderer, input, and platform services. |
-| `configs/` | Per-game profiles; includes the Color Splash profile. |
+| `configs/` | Per-game profiles (Color Splash, Wind Waker HD EU v0). |
 | `tools/` | Build and Cemu-port helper scripts. |
 | `MACOS_BUILD.txt` | macOS setup and Color Splash build guide for collaborators. |
 | `TODO.md` | Known issues and planned work. |
-| `RENDERING-HANDOFF.md` | Current uniform-block investigation notes. |
+| `RENDERING-HANDOFF.md` | Historical notes on the earlier uniform-block investigation. |
+| `docs/env.md` | Every `NWIIU_*` gate the profiles set, plus the optional ones. |
+| `CHANGELOG.md` | Dated changes on the working line. |
+| `WORKING-LINE.md` | How this fork relates to upstream. |
 
 `nWiiUStudio/` contains an imported GUI prototype. It is off by default and is
 not currently a supported build target.
 
 ## Quick start
 
+After building the toolchain and generating your game runner (see Build below),
+launch the runner with one of:
+
 ```sh
 # Paper Mario: Color Splash
 NWIIU_PROFILE=color-splash-fast NWIIU_LOAD_OVERLAY=1 <your launch command>
-# Wind Waker HD
+# The Wind Waker HD
 NWIIU_PROFILE=wwhd-fast <your launch command>
 ```
 
-`NWIIU_PROFILE` exports the recommended gate set for the game (variables you set
-yourself are never overridden; `color-splash` / `wwhd` give the correctness set
-without the speed gates). Without it the Color Splash display-list shader gate
-(`NWIIU_DL_PATCH_SHADERS`) is off, so UI draws fall to the software path and the
-title screen shows garbage; Wind Waker HD needs `NWIIU_POS_INVARIANT=1` or black
-tiles appear on characters. `NWIIU_LOAD_OVERLAY=1` shows a loading card during
-long loads.
+`NWIIU_PROFILE` exports the recommended gate set for the game before any gate is
+read; variables you set yourself are never overridden (an explicit `NWIIU_X=0`
+wins). `color-splash` / `wwhd` give the correctness set; the `-fast` variants add
+the speed set. Both game profiles include `NWIIU_SWAP_PACE=1` (30 fps pacing).
+`NWIIU_LOAD_OVERLAY=1` shows a loading card instead of unusable frames during long
+loads and shader builds. The full gate list is in [`docs/env.md`](docs/env.md).
+
+For uncapped benchmarking add `NWIIU_SWAP_PACE=0`; `NWIIU_SWAP_PACE_STATS=1`
+prints flips per second and a flip-interval histogram.
+
+### Optional quality (all default off)
+
+- `NWIIU_RES_SCALE=2`: native 2x scene targets (colour, G-buffer, depth). Sharpest,
+  but heavy: on a base M5 the Color Splash harbour dropped from 68.7 to 21.4 fps
+  (same scene, 1x vs 2x), so use it on Pro/Max-class chips that hold well above
+  30 fps at 1x. It is mutually exclusive with MetalFX (RES_SCALE wins).
+- `NWIIU_UPSCALE=metalfx NWIIU_UPSCALE_SCALE=2`: MetalFX spatial upscale of the
+  presented frame. Smooths edges but not texture detail; costs about 9 ms per
+  frame (a CPU round trip; 41.8 fps in the same scene on the base M5).
+
+### Troubleshooting
+
+- **Garbled title screen (a full-screen glyph atlas or a huge GamePad icon, tearing
+  lines):** the game's display-list shader gate is off because no profile is set.
+  Launch with `NWIIU_PROFILE=color-splash` (or `-fast`). The runtime also prints a
+  one-line hint to stderr, and `NWIIU_LOAD_OVERLAY=1` shows the loading card instead.
+- **Black 32x32 tiles or blotches on Wind Waker HD characters:** `NWIIU_POS_INVARIANT=1`
+  is missing; use `NWIIU_PROFILE=wwhd`.
+- **Hatched or flickering paper characters in Color Splash:** `NWIIU_POS_INVARIANT=2`
+  is missing; use `NWIIU_PROFILE=color-splash`.
+- **Runs faster than the console:** set `NWIIU_SWAP_PACE=1` (included in the profiles).
+- **Stutter when entering a new area:** shaders compile on first sight; a warm shader
+  cache removes most of it.
 
 ## Build on macOS
 
@@ -140,10 +177,10 @@ The game keeps driving decode, timing, audio and end of movie. Default off.
 ## Scope and limitations
 
 - This is an experimental recompilation project, not a drop-in Wii U emulator.
-- Native game compatibility is incomplete. Graphics, movie playback, audio,
-  controller configuration, and later gameplay still need validation.
-- macOS H.264 decoding uses VideoToolbox; the current implementation does not
-  provide an equivalent decoder on other operating systems.
+- Native game compatibility is incomplete. Audio, controller configuration, and
+  later gameplay still need validation.
+- macOS H.264 decoding uses VideoToolbox; there is no equivalent decoder on other
+  operating systems.
 - A Cemu installation is not needed to build or launch the native Color Splash
   runner. Cemu is a separate host path used by the upstream WWHD port.
 - Do not commit or distribute game dumps, title keys, copyrighted assets, or

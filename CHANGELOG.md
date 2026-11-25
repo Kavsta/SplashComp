@@ -1,0 +1,77 @@
+# Changelog
+
+Changes on the fork's working line (`wiiu/main`). Everything below is dated
+2026-11-25 unless noted. Gates are default off unless stated; every change that
+landed here ships with synthetic-data unit tests. Numbers are from Apple M5-class
+test machines (+-20 % noise on the shared base M5).
+
+## 2026-11-25 (documentation)
+
+- README, `docs/env.md` (every `NWIIU_*` gate the profiles set, plus optional and
+  diagnostic gates), this changelog and `WORKING-LINE.md` brought up to date.
+
+## 2026-11-25 (fork created; integrated line)
+
+The fork `computerguy526/Paper-Mario-Color-Splash-Recomp` was created and its
+`wiiu/main` branch integrates, with history kept (merges, no rebase):
+`pm/hardening`, `pm/gmem`, `wwhd/bringup`,
+`pm/flickfix`, and upstream `main` (551aa70).
+
+### Correctness
+
+- Color Splash: `NWIIU_SCAN_SRGB` (sRGB scan-out; title matches the reference
+  renderer to about 3/255 mean difference), `NWIIU_COMP_REPLICATE` (fixes the red
+  harbour water), and the renderer correctness gates listed in `docs/env.md`.
+- Color Splash: `NWIIU_POS_INVARIANT=2` (vertex-stage invariant math) fixes z-fight
+  hatching on Mario/Peach/Toad at full speed; mode 1 (all stages, needed for Wind
+  Waker HD) costs about 10 % swap rate.
+- Wind Waker HD: `NWIIU_POS_INVARIANT=1` fixes black z-prepass tiles on characters
+  and the dock; `NWIIU_RT_MIP` fixes the bloom block; `NWIIU_SWKBD` HLE for name
+  entry; pipeline journal records carry MRT masks/blend so prewarm covers MRT pipelines.
+- Garbled Color Splash title (glyph atlas / GamePad icon over the scene) diagnosed:
+  `NWIIU_DL_PATCH_SHADERS` was unset. The runtime now prints a stderr hint when
+  display-list shaders are bound with the gate off.
+- Fix: `NWIIU_PROFILE=...` exports the gate set so the user cannot miss it.
+- Hardening: strict env parsers (`NWIIU_TRANSLATION_CAP`, `NWIIU_BATCH_FLUSH`
+  no longer wrap on negative values or accept junk), `assert()` kept live in Release
+  tests (several tests previously checked nothing), `Machine::add_thread` fix.
+- Scaled render-target sample snapshots fixed (the first 2x run drew a black scene).
+
+### Speed
+
+- Color Splash speed set (frame-identical): harbour about 20 -> 31 swaps/s
+  (`GPU_BATCH`, `SHADER_MEMO`, `TRANSLATION_CAP`, `SCAN_SKIP_DRC`, `BATCH_FLUSH`,
+  `SCAN_ASYNC`, `VTX_RANGE`, `VTX_CACHE`, `SYNTH_FAST`, `SCAN_COPY_TABLE`), then about
+  34.8 (`HEAP_MIRROR_DELTA`, `VTX_CACHE_FAST`).
+- Guest memory fast path `NWIIU_GMEM_FAST` (4 GiB arena, inline checked loads/stores):
+  Color Splash harbour 35.0 -> 39.0 swaps/s; with `SCAN_GUEST_LAZY` + `VTX_VIEW`
+  40.8. Frames byte-identical.
+- Wind Waker HD speed set: Outset cutscene 13.8 -> about 21 fps
+  (`SCAN_RGB10_TABLE`, `SCAN_SKIP_DRC_GUEST` plus the shared set); with `GMEM_FAST`
+  median 20.6 -> 32.4 fps over 150 s.
+- 30 fps pacing: `NWIIU_SWAP_PACE` wall-clock vblank grid (59.94 Hz) with the guest
+  clock tied to wall time. Paced runs hold 29.95-29.99 flips/s with guest-time ratio
+  1.000 (unpaced: Color Splash 36-39 flips/s, ratio about 4; Wind Waker HD 25-35
+  flips/s, ratio 5-6, so game speed was host-dependent before). Queued swap (depth 1)
+  keeps the pacer from stacking waits. Included in all game profiles.
+
+### Features
+
+- `NWIIU_PROFILE=color-splash | color-splash-fast | wwhd | wwhd-fast`.
+- `NWIIU_LOAD_OVERLAY=1` loading card (own art) for unusable frames and shader builds.
+- `NWIIU_RES_SCALE=2` native 2x scene targets; `NWIIU_UPSCALE=metalfx` MetalFX spatial
+  upscale (see `docs/env.md` for measured cost).
+- Color Splash reaches controllable Mario in Port Prisma; Wind Waker HD reaches the
+  Outset cutscene and HUD.
+
+### Tools
+
+- Scripted pad input: stick axes (`LSU/LSD/LSL/LSR`, `RS*`, `LS:<x>:<y>`),
+  `NWIIU_PAD_SCRIPT`, sample WWHD scripts under `tools/`.
+- Frame dump window and crop (`NWIIU_FRAME_DUMP_FROM/_TO/_CROP`),
+  `NWIIU_PRESENT_DUMP` (composited window frame), `NWIIU_SWAP_PACE_STATS`.
+- Diagnostics: `NWIIU_VTX_CACHE_VERIFY`, `NWIIU_GLSL_DUMP_PS`, `NWIIU_MSL_SAFE_MATH`,
+  `NWIIU_DEPTH_RELAX`, `NWIIU_GPU_SYNC`, `NWIIU_GPU_BATCH_LIMIT`.
+- New unit tests: env parsing, memory bulk/fast path (differential fuzz), scan async
+  ring, scan lazy, pacer (fake clock), loading overlay, res scale, MetalFX scaler,
+  env profile. Known failing tests: `gx2_runtime_test`, `cafe_coreinit_test`.

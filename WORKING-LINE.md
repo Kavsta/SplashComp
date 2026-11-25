@@ -6,27 +6,34 @@ The Wind Waker HD profiles in one code line. It is upstream `main` plus the
 fork's hardening, memory-path, Wind Waker HD bring-up and frame-dump work, with
 the history kept (merges, no rebase). The fork's `main` still mirrors upstream.
 
-Contents merged so far: `pm/hardening` (tests, env parsing, fixes),
-`pm/gmem` (guest-memory fast paths), `wwhd/bringup` (WWHD profile and renderer
-gates), `pm/flickfix` (frame-dump window/crop and the POS_INVARIANT note), and
-upstream `main`.
+## How this fork relates to upstream
+
+- Upstream is `Kavsta/Paper-Mario-Color-Splash-Recomp`. This fork
+  (`computerguy526/Paper-Mario-Color-Splash-Recomp`) is private; its `main`
+  only mirrors upstream `main` and is never developed on.
+- `wiiu/main` (the fork's default branch) is the working line: upstream `main` plus
+  the hardening, guest-memory, Wind Waker HD, frame-dump, profile, loading card,
+  2x/MetalFX and pacing work. History is kept with merges, no rebase.
+- Upstream pull requests are optional. When wanted, cut a branch from `wiiu/main`
+  with only the commits for that change and open the PR against upstream `main`
+  (from the fork).
+- Upstream authors' commits keep their original authorship.
+- See [`CHANGELOG.md`](CHANGELOG.md) for what the line contains and
+  [`docs/env.md`](docs/env.md) for the gates.
+
+Contents merged: `pm/hardening` (tests, env parsing, fixes), `pm/gmem`
+(guest-memory fast paths), `wwhd/bringup` (WWHD profile and renderer gates),
+`pm/flickfix` (frame-dump window/crop and the POS_INVARIANT note), upstream `main`,
+then the loading card / `NWIIU_PROFILE` / 2x / MetalFX work and 30 fps pacing.
 
 ## Quick start
 
-```sh
-# Paper Mario: Color Splash
-NWIIU_PROFILE=color-splash-fast NWIIU_LOAD_OVERLAY=1 <your launch command>
-# Wind Waker HD
-NWIIU_PROFILE=wwhd-fast <your launch command>
-```
+See the README. Short form:
 
-`NWIIU_PROFILE` exports the recommended gate set for the game (variables you set
-yourself are never overridden; `color-splash` / `wwhd` give the correctness set
-without the speed gates). Without it the Color Splash display-list shader gate
-(`NWIIU_DL_PATCH_SHADERS`) is off, so UI draws fall to the software path and the
-title screen shows garbage; Wind Waker HD needs `NWIIU_POS_INVARIANT=1` or black
-tiles appear on characters. `NWIIU_LOAD_OVERLAY=1` shows a loading card during
-long loads.
+```sh
+NWIIU_PROFILE=color-splash-fast NWIIU_LOAD_OVERLAY=1 <your launch command>   # Color Splash
+NWIIU_PROFILE=wwhd-fast <your launch command>                                # Wind Waker HD
+```
 
 ## Build
 
