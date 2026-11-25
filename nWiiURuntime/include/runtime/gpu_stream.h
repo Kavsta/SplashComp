@@ -59,7 +59,8 @@ struct DrawRec {
     uint32_t vs_first{}, vs_count{};  // into Stream::tex_pool
     uint32_t ps_first{}, ps_count{};  // into Stream::tex_pool / smp_pool
     DynState dyn;
-    uint32_t width{}, height{};  // first attachment (default viewport)
+    uint32_t width{}, height{};  // first attachment (default viewport), GPU pixels
+    uint32_t scale{1};           // pmload NWIIU_RES_SCALE: viewport/scissor rect factor
     // backend payload (arena offsets etc.), opaque to the planner
     uint32_t vb_first{}, vb_count{};
     uint32_t index_offset{};

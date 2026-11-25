@@ -23,7 +23,8 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/patch_guard.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
-                                  src/shader_scan.cpp src/msl_convert.cpp)
+                                  src/shader_scan.cpp src/msl_convert.cpp
+                                  src/metalfx_upscale.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Shader cache translator stamp: a hash of the translator sources, so a changed
 # translator invalidates every cached translation (re-configure is triggered
@@ -43,6 +44,10 @@ target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC
                                            ${SPIRV_CROSS_LIBS})
 if(APPLE)
     target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
+    # pmload: MetalFX spatial scaler (Objective-C++ in a .cpp, see metalfx_upscale.h)
+    set_source_files_properties(src/metalfx_upscale.cpp PROPERTIES
+        COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
+    target_link_libraries(nwiiu_runtime PUBLIC "-framework Metal" "-weak_framework MetalFX" "-framework Foundation")
 endif()
 find_package(Threads REQUIRED)
 target_link_libraries(nwiiu_runtime PUBLIC Threads::Threads)
@@ -337,6 +342,24 @@ add_test(NAME cafe_fs_trace_off COMMAND cafe_fs_trace_test off)
 add_executable(pad_script_test tests/pad_script_test.cpp)
 target_include_directories(pad_script_test PRIVATE include)
 add_test(NAME pad_script_test COMMAND pad_script_test)
+
+add_executable(load_overlay_test tests/load_overlay_test.cpp)
+target_link_libraries(load_overlay_test PRIVATE nwiiu_runtime)
+target_include_directories(load_overlay_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME load_overlay_test COMMAND load_overlay_test)
+add_executable(res_scale_test tests/res_scale_test.cpp)
+target_link_libraries(res_scale_test PRIVATE nwiiu_runtime)
+target_include_directories(res_scale_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME res_scale_test COMMAND res_scale_test)
+add_executable(metalfx_upscale_test tests/metalfx_upscale_test.cpp)
+target_link_libraries(metalfx_upscale_test PRIVATE nwiiu_runtime)
+target_include_directories(metalfx_upscale_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME metalfx_upscale_test COMMAND metalfx_upscale_test)
+
+add_executable(env_profile_test tests/env_profile_test.cpp)
+target_link_libraries(env_profile_test PRIVATE nwiiu_runtime)
+target_include_directories(env_profile_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME env_profile_test COMMAND env_profile_test)
 
 add_executable(env_parse_test tests/env_parse_test.cpp)
 target_link_libraries(env_parse_test PRIVATE nwiiu_runtime)

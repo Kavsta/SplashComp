@@ -75,6 +75,23 @@ or validation status.
 `nWiiUStudio/` contains an imported GUI prototype. It is off by default and is
 not currently a supported build target.
 
+## Quick start
+
+```sh
+# Paper Mario: Color Splash
+NWIIU_PROFILE=color-splash-fast NWIIU_LOAD_OVERLAY=1 <your launch command>
+# Wind Waker HD
+NWIIU_PROFILE=wwhd-fast <your launch command>
+```
+
+`NWIIU_PROFILE` exports the recommended gate set for the game (variables you set
+yourself are never overridden; `color-splash` / `wwhd` give the correctness set
+without the speed gates). Without it the Color Splash display-list shader gate
+(`NWIIU_DL_PATCH_SHADERS`) is off, so UI draws fall to the software path and the
+title screen shows garbage; Wind Waker HD needs `NWIIU_POS_INVARIANT=1` or black
+tiles appear on characters. `NWIIU_LOAD_OVERLAY=1` shows a loading card during
+long loads.
+
 ## Build on macOS
 
 You need Xcode Command Line Tools, Homebrew, CMake, a C++20 compiler, OpenSSL,

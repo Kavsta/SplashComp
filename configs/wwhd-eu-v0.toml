@@ -16,8 +16,10 @@ entry_point  = 0x028EA9E0
 [hle_hooks]
 "0275F480" = "Yaz0Decode"
 
-# Runtime environment conventions shared with the Color Splash profile (the
-# runtime has no per-profile environment support yet, so export when launching):
+# Runtime environment: NWIIU_PROFILE=wwhd (rendering gates) or NWIIU_PROFILE=wwhd-fast
+# (+ speed set incl. NWIIU_GMEM_FAST=1, wwhd9: +50 % swaps, frames identical) exports the
+# set below; variables you set yourself are never overridden. The list documents what the
+# profiles contain:
 #   NWIIU_IDLE_SKIP=1          skip idle sleeps in virtual time
 #   NWIIU_SWAP_PACE=1          wall-clock vblank pacing (59.94 Hz grid; GX2SetSwapInterval(n) flips
 #                              every n-th vblank, GX2WaitForVsync waits the host vblank). Default off in
@@ -39,3 +41,4 @@ entry_point  = 0x028EA9E0
 #   NWIIU_TRANSLATION_CAP=8192 NWIIU_SCAN_SKIP_DRC=1 NWIIU_BATCH_FLUSH=128 NWIIU_SCAN_ASYNC=1
 #   NWIIU_VTX_RANGE=1 NWIIU_VTX_CACHE=1 NWIIU_SYNTH_FAST=1 NWIIU_SCAN_COPY_TABLE=1
 #   NWIIU_SCAN_RGB10_TABLE=1 (RGB10A2 scan encode tables) NWIIU_SCAN_SKIP_DRC_GUEST=1
+#   NWIIU_GMEM_FAST=1 (recommended, wwhd9) NWIIU_SCAN_GUEST_LAZY=1 NWIIU_VTX_VIEW=1 (safe, optional)

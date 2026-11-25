@@ -11,6 +11,23 @@ Contents merged so far: `pm/hardening` (tests, env parsing, fixes),
 gates), `pm/flickfix` (frame-dump window/crop and the POS_INVARIANT note), and
 upstream `main`.
 
+## Quick start
+
+```sh
+# Paper Mario: Color Splash
+NWIIU_PROFILE=color-splash-fast NWIIU_LOAD_OVERLAY=1 <your launch command>
+# Wind Waker HD
+NWIIU_PROFILE=wwhd-fast <your launch command>
+```
+
+`NWIIU_PROFILE` exports the recommended gate set for the game (variables you set
+yourself are never overridden; `color-splash` / `wwhd` give the correctness set
+without the speed gates). Without it the Color Splash display-list shader gate
+(`NWIIU_DL_PATCH_SHADERS`) is off, so UI draws fall to the software path and the
+title screen shows garbage; Wind Waker HD needs `NWIIU_POS_INVARIANT=1` or black
+tiles appear on characters. `NWIIU_LOAD_OVERLAY=1` shows a loading card during
+long loads.
+
 ## Build
 
 Same as the README: install the Homebrew dependencies, then

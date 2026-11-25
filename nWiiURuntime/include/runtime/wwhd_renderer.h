@@ -23,6 +23,9 @@
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
 #include "runtime/compile_card.h"
+#include "runtime/load_overlay.h"
+#include "runtime/res_scale.h"
+#include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
@@ -1334,7 +1337,8 @@ private:
         }
         return gpu_targets_
             .emplace(key, gpu_->create_target(value.width, value.height, {},
-                                              host_format_of(value)))
+                                              host_format_of(value),
+                                              rs(value.width, value.height)))
             .first->second;
     }
 
@@ -1376,7 +1380,8 @@ private:
         SDL_DestroySurface(rgba);
         return gpu_targets_
             .emplace(key, gpu_->create_target(value.width, value.height, pixels,
-                                              host_format_of(value)))
+                                              host_format_of(value),
+                                              rs(value.width, value.height)))
             .first->second;
     }
 
@@ -1511,6 +1516,7 @@ private:
         if (snapshot != gpu_sample_copies_.end() &&
             (snapshot->second.width != live.width ||
              snapshot->second.height != live.height ||
+             snapshot->second.scale != live.scale ||
              snapshot->second.format != live.format)) {
             gpu_->release(snapshot->second);
             gpu_sample_copies_.erase(snapshot);
@@ -1521,7 +1527,8 @@ private:
                            .emplace(sampled_key,
                                     gpu_->create_texture(live.width,
                                                          live.height, {},
-                                                         live.format))
+                                                         live.format, 1,
+                                                         live.scale))
                            .first;
         }
         gpu_->copy(live, snapshot->second);
@@ -2770,7 +2777,9 @@ private:
         auto found = mrt_placeholders_.find(key);
         if (found == mrt_placeholders_.end()) {
             found = mrt_placeholders_
-                        .emplace(key, gpu_->create_target(width, height))
+                        .emplace(key, gpu_->create_target(
+                                          width, height, {}, HostFormat::rgba8,
+                                          rs(width, height)))
                         .first;
         }
         return found->second;
@@ -4344,7 +4353,9 @@ private:
                     .emplace(destination_key,
                              gpu_->create_target(destination.width,
                                                  destination.height, {},
-                                                 host_format_of(destination)))
+                                                 host_format_of(destination),
+                                                 rs(destination.width,
+                                                    destination.height)))
                     .first;
         }
         // The copy overwrites everything a deferred clear would have cleared.
@@ -4444,7 +4455,8 @@ private:
         if (found == depth_targets_.end()) {
             found = depth_targets_
                         .emplace(map_key,
-                                 DepthEntry{gpu_->create_depth_target(width, height),
+                                 DepthEntry{gpu_->create_depth_target(width, height,
+                                                                      rs(width, height)),
                                             fresh_depth_clear()})
                         .first;
         }
@@ -4567,7 +4579,8 @@ private:
                 snapshot = depth_snapshots_
                                .emplace(key, gpu_->create_depth_target(
                                                  entry.texture.width,
-                                                 entry.texture.height))
+                                                 entry.texture.height,
+                                                 entry.texture.scale))
                                .first;
             }
             gpu_->copy(entry.texture, snapshot->second);
@@ -4660,6 +4673,7 @@ private:
         if (gpu_draw(state, output.texture)) {
             return;
         }
+        ++load_fallback_draws_;  // pmload: the 2D software fallback ran (garbage source)
         async_software_used_.store(true, std::memory_order_relaxed);
         sync_gpu_target(color_surface(state.color_buffers[0].args[0]),
                         output.texture);
@@ -4927,7 +4941,8 @@ private:
         bool valid{};
         uint32_t x{}, y{}, w{}, h{};
     };
-    static FrameDumpCrop frame_dump_crop(uint32_t width, uint32_t height) {
+    static FrameDumpCrop frame_dump_crop(uint32_t width, uint32_t height,
+                                         uint32_t k = 1) {
         static const FrameDumpCrop parsed = [] {
             FrameDumpCrop c;
             const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_CROP");
@@ -4940,6 +4955,8 @@ private:
             return c;
         }();
         FrameDumpCrop c = parsed;
+        // pmload: the crop is given in guest pixels; a NWIIU_RES_SCALE frame is k x larger.
+        c.x *= k; c.y *= k; c.w *= k; c.h *= k;
         if (c.valid && (c.x + c.w > width || c.y + c.h > height)) {
             c.valid = false;
         }
@@ -4963,8 +4980,8 @@ private:
         auto& slot = scan_slots_[index];
         auto& destination = scan_targets_[slot.scan_target];
         const bool keep = destination.texture != nullptr &&
-                          destination.width == slot.width &&
-                          destination.height == slot.height &&
+                          destination.width == slot.width * slot.up &&
+                          destination.height == slot.height * slot.up &&
                           destination.static_texture;
         gpu_->finish_download_async(
             slot.read, [&](const uint8_t* raw, size_t) {
@@ -4974,11 +4991,13 @@ private:
                 destination.pixels = encode_raw_to_srgb_rgba8(
                     slot.format, slot.bytes_per_texel, raw,
                     static_cast<size_t>(slot.width) * slot.height);
+                present_upscale(slot.width, slot.height, slot.up,
+                                destination.pixels);
             });
         if (keep &&
             !SDL_UpdateTexture(destination.texture, nullptr,
                                destination.pixels.data(),
-                               static_cast<int>(slot.width * 4))) {
+                               static_cast<int>(slot.width * slot.up * 4))) {
             fail("SDL GPU scan async upload");
         }
     }
@@ -5003,6 +5022,9 @@ private:
         if (descriptor == 0 || scan_target >= scan_targets_.size()) {
             return;
         }
+        if (scan_target == 1) {
+            load_tv_copied_ = true;  // pmload: the TV scan target got a frame this swap
+        }
         // pmspeed NWIIU_SCAN_SKIP_DRC=1: nothing presents or dumps the GamePad
         // scan target unless NWIIU_DRC_PRESENT / NWIIU_DRC_DUMP is set, so its
         // GPU readback (a device-wide wait + CPU encode, ~half of the scan
@@ -5019,18 +5041,26 @@ private:
         if (const auto gpu_source = gpu_targets_.find(target_key(value));
             gpu_source != gpu_targets_.end()) {
             auto& destination = scan_targets_[scan_target];
+            // pmload NWIIU_RES_SCALE: the presented scan texture keeps the GPU
+            // size of the target (2x), the guest-size scan buffer is separate.
+            const uint32_t scan_up =
+                present_up(scan_target, gpu_source->second.scale);
+            const uint32_t scan_w =
+                value.width * gpu_source->second.scale * scan_up;
+            const uint32_t scan_h =
+                value.height * gpu_source->second.scale * scan_up;
             if (destination.texture == nullptr ||
-                destination.width != value.width ||
-                destination.height != value.height ||
+                destination.width != scan_w ||
+                destination.height != scan_h ||
                 !destination.static_texture) {
                 SDL_DestroyTexture(destination.texture);
                 destination.texture = SDL_CreateTexture(
                     renderer_, SDL_PIXELFORMAT_RGBA32,
                     SDL_TEXTUREACCESS_STATIC,
-                    static_cast<int>(value.width),
-                    static_cast<int>(value.height));
-                destination.width = value.width;
-                destination.height = value.height;
+                    static_cast<int>(scan_w),
+                    static_cast<int>(scan_h));
+                destination.width = scan_w;
+                destination.height = scan_h;
                 destination.static_texture = true;
                 if (destination.texture == nullptr ||
                     !SDL_SetTextureScaleMode(destination.texture,
@@ -5070,12 +5100,13 @@ private:
                     [&](std::size_t i) { return gpu_->async_read_ready(scan_slots_[i].read); },
                     [&](std::size_t i) { scan_async_resolve_slot(i); });
                 auto& slot = scan_slots_[index];
-                slot.read = gpu_->begin_download_raw_async(t);
+                slot.read = gpu_->begin_download_raw_async(t, true);
                 slot.format = t.format;
                 slot.bytes_per_texel = WwhdGpu::texel_bytes(t.format);
                 slot.scan_target = scan_target;
-                slot.width = t.width;
-                slot.height = t.height;
+                slot.width = t.width * t.scale;
+                slot.height = t.height * t.scale;
+                slot.up = scan_up;
                 scan_ring_.submitted();
                 if (destination.pixels.empty()) {
                     scan_async_drain();  // nothing to show yet: first frame sync
@@ -5087,14 +5118,17 @@ private:
             if (scan_xfer == ScanTransfer::encode &&
                 !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
-                const auto raw = gpu_->download_raw(t);
+                const auto raw = gpu_->download_raw(t, true);
                 pixels = encode_raw_to_srgb_rgba8(
                     t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
-                    static_cast<size_t>(t.width) * t.height);
+                    static_cast<size_t>(scan_w) * scan_h);
             } else {
-                pixels = gpu_->download(gpu_source->second);
+                pixels = gpu_->download(gpu_source->second, true);
                 scan_convert_rgba8(scan_xfer, pixels.data(), pixels.size() / 4);
             }
+            present_upscale(value.width * gpu_source->second.scale,
+                            value.height * gpu_source->second.scale, scan_up,
+                            pixels);
             destination.pixels = pixels;
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 scan_copies_ < 8) {
@@ -5113,7 +5147,7 @@ private:
             }
             if (!SDL_UpdateTexture(destination.texture, nullptr,
                                    pixels.data(),
-                                   static_cast<int>(value.width * 4))) {
+                                   static_cast<int>(scan_w * 4))) {
                 fail("SDL GPU scan download");
             }
             return;
@@ -5554,7 +5588,14 @@ private:
                     return;
                 }
                 SDL_Surface* shot = nullptr;
-                const auto crop = frame_dump_crop(target.width, target.height);
+                uint32_t crop_k = 1;
+                for (const auto& t : res_cfg_.targets) {
+                    if (res_cfg_.on() && target.width == t.w * res_cfg_.scale &&
+                        target.height == t.h * res_cfg_.scale) {
+                        crop_k = res_cfg_.scale;
+                    }
+                }
+                const auto crop = frame_dump_crop(target.width, target.height, crop_k);
                 if (name == "frame" && crop.valid && target.static_texture &&
                     !target.pixels.empty()) {
                     // pmflick NWIIU_FRAME_DUMP_CROP=x,y,w,h: dump only a sub-rectangle.
@@ -5597,7 +5638,8 @@ private:
                 }
             }
         }
-        if (source.texture == nullptr) {
+        const loadscreen::View load_view = load_overlay_step();
+        if (source.texture == nullptr && !load_view.show) {
             return;
         }
         int output_width = 0;
@@ -5609,15 +5651,124 @@ private:
         const SDL_FRect destination{
             0.0f, 0.0f, static_cast<float>(output_width),
             static_cast<float>(output_height)};
+        // pmload: while the frame is not a valid game picture the loading card
+        // replaces it (cross-fades back over load_view.alpha).
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
-            !SDL_RenderTexture(renderer_, source.texture, nullptr,
-                               &destination) ||
-            !draw_drc_inset(output_width, output_height) ||
-            !draw_progress_overlay() || !SDL_RenderPresent(renderer_)) {
+            (source.texture != nullptr && !(load_view.show && load_view.alpha >= 1.0f) &&
+             !SDL_RenderTexture(renderer_, source.texture, nullptr,
+                                &destination)) ||
+            !draw_drc_inset(output_width, output_height)) {
             fail("SDL GX2 present");
         }
+        if (load_view.show) {
+            draw_load_card(load_view);
+        }
+        if (!draw_progress_overlay()) {
+            fail("SDL GX2 present");
+        }
+        present_dump();
+        if (!SDL_RenderPresent(renderer_)) {
+            fail("SDL GX2 present");
+        }
+    }
+
+    // pmload NWIIU_PRESENT_DUMP=dir: the composited window frame (what the user
+    // sees: scaled game frame + loading card / compile card) as
+    // present_<swap>.bmp, every NWIIU_FRAME_DUMP_INTERVAL swaps inside the
+    // NWIIU_FRAME_DUMP_FROM/_TO window. Optional NWIIU_PRESENT_DUMP_CROP=x,y,w,h
+    // in window pixels.
+    void present_dump() {
+        const char* dir = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP");
+        if (dir == nullptr) {
+            return;
+        }
+        static const uint64_t interval = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
+            return v == nullptr ? uint64_t{64}
+                                : std::max(uint64_t{1}, static_cast<uint64_t>(
+                                                            std::strtoull(v, nullptr, 10)));
+        }();
+        if (swap_count_ % interval != 0 || !frame_dump_window_open(swap_count_)) {
+            return;
+        }
+        std::filesystem::create_directories(dir);
+        SDL_Rect crop{};
+        unsigned x = 0, y = 0, w = 0, h = 0;
+        const char* c = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP_CROP");
+        const bool has_crop =
+            c != nullptr && std::sscanf(c, "%u,%u,%u,%u", &x, &y, &w, &h) == 4 && w > 0 && h > 0;
+        if (has_crop) {
+            crop = {static_cast<int>(x), static_cast<int>(y), static_cast<int>(w),
+                    static_cast<int>(h)};
+        }
+        SDL_Surface* shot =
+            SDL_RenderReadPixels(renderer_, has_crop ? &crop : nullptr);
+        if (shot != nullptr) {
+            const auto path = std::filesystem::path(dir) /
+                              ("present_" + std::to_string(swap_count_) + ".bmp");
+            SDL_SaveBMP(shot, path.string().c_str());
+            SDL_DestroySurface(shot);
+        }
+    }
+
+    // pmload NWIIU_LOAD_OVERLAY=1: per-swap evidence -> loadscreen::Detector.
+    loadscreen::View load_overlay_step() {
+        if (!load_det_.config().enabled) {
+            return {};
+        }
+        loadscreen::SwapEvidence e;
+        e.now_ms = progress::now_ms();
+        e.fallback_draws = std::exchange(load_fallback_draws_, 0u);
+        e.tv_scan_copied = std::exchange(load_tv_copied_, false);
+        {
+            const uint64_t unpatched =
+                loadscreen::unpatched_binds().load(std::memory_order_relaxed);
+            e.unpatched_binds = static_cast<uint32_t>(
+                std::min<uint64_t>(unpatched - load_unpatched_base_, 1u << 30));
+            load_unpatched_base_ = unpatched;
+        }
+        if (shader_async::enabled()) {
+            const uint64_t skipped = shader_async::queue().stats().skipped_draws;
+            e.skipped_draws = static_cast<uint32_t>(
+                std::min<uint64_t>(skipped - load_async_skipped_base_, 1u << 30));
+            load_async_skipped_base_ = skipped;
+        }
+        const auto view = load_det_.step(e);
+        if (view.show && view.alpha >= 1.0f && view.swaps_hidden == 1) {
+            std::fprintf(stderr,
+                         "LOAD-OVERLAY on swap=%llu reason=%s fallback_draws=%u "
+                         "skipped=%u tv_copy=%d\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         loadscreen::reason_name(view.reason), e.fallback_draws,
+                         e.skipped_draws, e.tv_scan_copied ? 1 : 0);
+        } else if (load_was_shown_ && !view.show) {
+            std::fprintf(stderr, "LOAD-OVERLAY off swap=%llu episodes=%llu covered=%llu\n",
+                         static_cast<unsigned long long>(swap_count_),
+                         static_cast<unsigned long long>(load_det_.episodes()),
+                         static_cast<unsigned long long>(load_det_.covered_swaps()));
+        }
+        load_was_shown_ = view.show;
+        return view;
+    }
+
+    void draw_load_card(const loadscreen::View& view) {
+        static const char* title = [] {
+            const char* t = NWII_CACHED_GETENV("NWIIU_LOAD_TITLE");
+            return t != nullptr && t[0] != '\0' ? t : "LOADING";
+        }();
+        const auto snap = progress::read();
+        const float fraction =
+            snap.replay_total != 0 && snap.replay_done < snap.replay_total
+                ? static_cast<float>(snap.replay_done) / static_cast<float>(snap.replay_total)
+                : -1.0f;
+        char caption[96];
+        std::snprintf(caption, sizeof caption, "%s  %.1f s",
+                      loadscreen::reason_name(view.reason),
+                      static_cast<double>(view.shown_ms) / 1000.0);
+        progress::draw_loading(renderer_, title, caption, fraction, view.alpha,
+                               progress::now_ms());
     }
 
     // wwhd3: NWIIU_DRC_PRESENT=1 draws the GamePad scan target as an inset
@@ -6409,11 +6560,73 @@ private:
              LatteTranslation>
         ready_translations_;
     std::array<Target, 5> scan_targets_{};
+    // pmload NWIIU_RES_SCALE: scene targets at N x guest size (res_scale.h).
+    resscale::Config res_cfg_{resscale::config_from_env(
+        [](const char* name) { return std::getenv(name); })};
+    uint32_t rs(uint32_t w, uint32_t h) const {
+        const uint32_t k = resscale::scale_for(res_cfg_, w, h);
+        if (res_cfg_.on()) {
+            static std::set<std::pair<uint32_t, uint32_t>> seen;
+            if (seen.insert({w, h}).second) {
+                std::fprintf(stderr, "RES-SCALE target %ux%u -> x%u\n", w, h, k);
+            }
+        }
+        return k;
+    }
+    // pmload NWIIU_UPSCALE=metalfx: spatial upscale of the presented TV frame.
+    bool mfx_on_{metalfx::parse_enabled(std::getenv("NWIIU_UPSCALE")) &&
+                 resscale::parse_scale(std::getenv("NWIIU_RES_SCALE")) == 1};
+    uint32_t mfx_scale_{metalfx::parse_scale(std::getenv("NWIIU_UPSCALE_SCALE"))};
+    metalfx::Spatial mfx_;
+    uint32_t mfx_in_w_{}, mfx_in_h_{};
+    bool mfx_failed_{};
+    // Extra present factor for the TV scan frame of an unscaled (1x) target.
+    uint32_t present_up(uint32_t scan_target, uint32_t target_scale) const {
+        return scan_target == 1 && target_scale == 1 && mfx_on_ && !mfx_failed_
+                   ? mfx_scale_
+                   : 1u;
+    }
+    // pixels (in_w x in_h RGBA8) -> up x larger; falls back to nearest when
+    // MetalFX is unavailable so the texture size always matches.
+    void present_upscale(uint32_t in_w, uint32_t in_h, uint32_t up,
+                         std::vector<uint8_t>& pixels) {
+        if (up <= 1) {
+            return;
+        }
+        if (!mfx_failed_ &&
+            (!mfx_.ready() || mfx_in_w_ != in_w || mfx_in_h_ != in_h)) {
+            if (mfx_.configure(in_w, in_h, in_w * up, in_h * up)) {
+                mfx_in_w_ = in_w;
+                mfx_in_h_ = in_h;
+                std::fprintf(stderr, "METALFX spatial scaler %ux%u -> %ux%u\n", in_w,
+                             in_h, in_w * up, in_h * up);
+            } else {
+                mfx_failed_ = true;
+                std::fprintf(stderr, "METALFX unavailable: nearest upscale\n");
+            }
+        }
+        std::vector<uint8_t> out;
+        if (!mfx_failed_ && mfx_.upscale(pixels.data(), out)) {
+            pixels = std::move(out);
+            return;
+        }
+        mfx_failed_ = true;
+        pixels = resscale::upsample_nearest(pixels.data(), in_w, in_h, 4, up);
+    }
+    // pmload NWIIU_LOAD_OVERLAY
+    loadscreen::Detector load_det_{loadscreen::config_from_env(
+        [](const char* name) { return std::getenv(name); })};
+    uint32_t load_fallback_draws_{};
+    bool load_tv_copied_{};
+    bool load_was_shown_{};
+    uint64_t load_async_skipped_base_{};
+    uint64_t load_unpatched_base_{};
     // pmspeed2 NWIIU_SCAN_ASYNC: fenced scan readbacks in flight.
     struct ScanAsyncSlot {
         WwhdGpu::AsyncRead read;
         HostFormat format{};
         uint32_t bytes_per_texel{};
+        uint32_t up{1};  // pmload: present upscale factor
         uint32_t scan_target{};
         uint32_t width{};
         uint32_t height{};

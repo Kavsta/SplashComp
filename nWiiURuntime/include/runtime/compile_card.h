@@ -104,4 +104,74 @@ inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
     SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
 }
 
+
+// pmload NWIIU_LOAD_OVERLAY: the "loading" card shown instead of a frame the
+// game could not draw (see load_overlay.h). Full window, drawn at the render
+// output size (so it is sharp at any window size / HiDPI), our own art: dark
+// blue vertical gradient, soft paper-tile checks, spinner, sweeping bar and the
+// heading text. `alpha` 0..1 fades the whole card (hand-back cross-fade).
+// `fraction` < 0 = indeterminate (sweeping bar), else a filled bar.
+inline void draw_loading(SDL_Renderer* r, const char* heading, const char* caption,
+                         float fraction, float alpha, uint64_t now) {
+    if (r == nullptr || alpha <= 0.0f) {
+        return;
+    }
+    int w = 0, h = 0;
+    if (!SDL_GetRenderOutputSize(r, &w, &h) || w <= 0 || h <= 0) {
+        return;
+    }
+    SDL_SetRenderTarget(r, nullptr);
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    const float W = static_cast<float>(w), H = static_cast<float>(h);
+    const auto a8 = [&](float f) {
+        return static_cast<uint8_t>(std::clamp(f * alpha, 0.0f, 1.0f) * 255.0f);
+    };
+    // Gradient: 48 bands top (22,34,64) -> bottom (8,12,26).
+    constexpr int kBands = 48;
+    for (int i = 0; i < kBands; ++i) {
+        const float t = static_cast<float>(i) / (kBands - 1);
+        const float y0 = H * static_cast<float>(i) / kBands;
+        const float y1 = H * static_cast<float>(i + 1) / kBands;
+        detail::fill(r, 0, y0, W, y1 - y0 + 1.0f,
+                     static_cast<uint8_t>(22 - 14 * t), static_cast<uint8_t>(34 - 22 * t),
+                     static_cast<uint8_t>(64 - 38 * t), a8(1.0f));
+    }
+    const float scale = std::max(1.0f, std::floor(H / 360.0f));
+    // Faint check tiles drifting slowly (paper look), clipped to the window.
+    const float tile = 48.0f * scale;
+    const float drift = std::fmod(static_cast<float>(now) * 0.012f * scale, tile * 2.0f);
+    for (float y = -tile; y < H; y += tile) {
+        for (float x = -tile * 2.0f; x < W; x += tile * 2.0f) {
+            const int row = static_cast<int>(std::floor((y + tile) / tile));
+            const float ox = x + drift + ((row & 1) != 0 ? tile : 0.0f);
+            detail::fill(r, ox, y, tile, tile, 255, 255, 255, a8(0.035f));
+        }
+    }
+    const float cx = W / 2, cy = H / 2;
+    const char* title = heading != nullptr && heading[0] != '\0' ? heading : "LOADING";
+    // Panel behind the text block.
+    const float pw = std::min(W * 0.62f, 640.0f * scale), ph = 150.0f * scale;
+    detail::fill(r, cx - pw / 2, cy - ph / 2 - 10 * scale, pw, ph, 10, 14, 30, a8(0.55f));
+    detail::fill(r, cx - pw / 2, cy - ph / 2 - 10 * scale, pw, 3 * scale, 255, 176, 32, a8(0.9f));
+    detail::spinner(r, cx, cy - 38 * scale, 20 * scale, 6 * scale, now);
+    detail::text(r, cx - detail::text_width(2 * scale, title) / 2, cy - 2 * scale,
+                 2 * scale, title, 245, 245, 250, a8(1.0f));
+    const float bw = pw * 0.8f, bh = 8 * scale, bx = cx - bw / 2, by = cy + 26 * scale;
+    detail::fill(r, bx, by, bw, bh, 58, 58, 66, a8(1.0f));
+    if (fraction >= 0.0f) {
+        detail::fill(r, bx, by, std::clamp(fraction, 0.0f, 1.0f) * bw, bh, 255, 176, 32, a8(1.0f));
+    } else {
+        // Indeterminate: a 28% segment bouncing across the track.
+        const float seg = bw * 0.28f;
+        const float ph01 = static_cast<float>(now % 1600) / 1600.0f;
+        const float tri = ph01 < 0.5f ? ph01 * 2.0f : (1.0f - ph01) * 2.0f;
+        detail::fill(r, bx + (bw - seg) * tri, by, seg, bh, 255, 176, 32, a8(1.0f));
+    }
+    if (caption != nullptr && caption[0] != '\0') {
+        detail::text(r, cx - detail::text_width(scale, caption) / 2, by + bh + 12 * scale,
+                     scale, caption, 170, 176, 196, a8(1.0f));
+    }
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_NONE);
+}
+
 }  // namespace nwii::runtime::progress

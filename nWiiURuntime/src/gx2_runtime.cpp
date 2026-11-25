@@ -4,6 +4,8 @@
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/env_profile.h"
+#include "runtime/load_overlay.h"
 #include "runtime/gx2_state_regs.h"
 
 #include "runtime/cafe_abi.h"
@@ -2346,6 +2348,19 @@ runtime.register_handler(
         static const bool enabled =
             NWII_CACHED_GETENV("NWIIU_DL_PATCH_SHADERS") != nullptr;
         if (!enabled) {
+            // pmload: the game binds PM4 display-list shaders but the gate is
+            // off: its UI draws will run bogus shaders. Count it (load overlay)
+            // and say so once.
+            static bool hinted = false;
+            loadscreen::unpatched_binds().fetch_add(1, std::memory_order_relaxed);
+            if (!hinted) {
+                hinted = true;
+                std::fprintf(stderr,
+                             "NWIIU: the game binds display-list shaders but "
+                             "NWIIU_DL_PATCH_SHADERS is not set: the UI will render as "
+                             "garbage. Set NWIIU_PROFILE=color-splash (or see "
+                             "configs/color-splash.toml).\n");
+            }
             return false;
         }
         static const bool trace = NWII_CACHED_GETENV("NWIIU_DL_NAMES") != nullptr;
@@ -4361,3 +4376,13 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
 }
 
 } // namespace nwii::runtime
+
+// pmload NWIIU_PROFILE=<name>: export the game's recommended gate set before
+// any gate is read (this TU is always linked into a game binary).
+namespace {
+__attribute__((constructor)) void nwiiu_apply_env_profile() {
+    nwii::runtime::envprofile::apply(
+        std::getenv("NWIIU_PROFILE"), [](const char* k) { return std::getenv(k); },
+        [](const char* k, const char* v) { setenv(k, v, 0); });
+}
+}  // namespace
