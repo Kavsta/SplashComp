@@ -151,6 +151,7 @@ public:
           ticks_per_ns_(timebase_hz / 1e9) {}
 
     bool started() const { return started_; }
+    int64_t idle_sleep_ns() const { return idle_sleep_ns_; }
     void start(uint64_t guest_ticks) {
         if (!started_) {
             started_ = true;
@@ -178,7 +179,9 @@ public:
         if (started_ && target > target_ticks()) {
             const double ns =
                 static_cast<double>(target - ticks0_) / ticks_per_ns_;
+            const int64_t before = now_();
             sleep_until_(wall0_ + static_cast<int64_t>(ns));
+            idle_sleep_ns_ += now_() - before;
         }
         return target;
     }
@@ -188,6 +191,7 @@ private:
     SleepUntilFn sleep_until_;
     double ticks_per_ns_;
     bool started_{};
+    int64_t idle_sleep_ns_{};
     int64_t wall0_{};
     uint64_t ticks0_{};
 };

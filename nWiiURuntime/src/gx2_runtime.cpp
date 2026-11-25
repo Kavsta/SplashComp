@@ -2141,7 +2141,12 @@ runtime.register_handler(
         "gx2", "GX2WaitForVsync", [this](CPUContext& cpu, GuestMemory&) {
             SwapPacer* const pacer = resolve_pacer();
             if (pacer != nullptr) {
+                const auto t_sleep = std::chrono::steady_clock::now();
                 pacer->wait_vsync();
+                pace_sleep_ns_ += std::chrono::duration_cast<
+                                      std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() -
+                                      t_sleep).count();
                 if (machine_ != nullptr) {
                     machine_->clamp_clock_to_wall();
                 }
@@ -2156,7 +2161,7 @@ runtime.register_handler(
             }
             // Paced: the host vblank wait above was the sleep and guest time
             // follows wall, so just yield (no extra virtual 1/60 s).
-            if (pacer == nullptr) {
+            if (pacer == nullptr || clock_tie_ == nullptr) {
                 machine_->sleep_current(abi::kBusClockSpeed / 60);
             }
             cpu.pc = cpu.lr;
@@ -2167,7 +2172,12 @@ runtime.register_handler(
             // Pace first: the flip happens on the vblank, so the present
             // (notify below) is evenly spaced.
             if (SwapPacer* pacer = resolve_pacer()) {
+                const auto t_sleep = std::chrono::steady_clock::now();
                 pacer->swap(state_.swap_interval);
+                pace_sleep_ns_ += std::chrono::duration_cast<
+                                      std::chrono::nanoseconds>(
+                                      std::chrono::steady_clock::now() -
+                                      t_sleep).count();
                 if (machine_ != nullptr) {
                     machine_->clamp_clock_to_wall();
                 }
@@ -4263,6 +4273,9 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                         clock::time_point(std::chrono::nanoseconds(when)));
                 },
                 SwapPacer::kNtscVblankNs, cap);
+            // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.
+            const char* ck = NWII_CACHED_GETENV("NWIIU_SWAP_PACE_CLOCK");
+            if (ck == nullptr || ck[0] != '0')
             clock_tie_ = std::make_unique<GuestClockTie>(
                 [] {
                     return static_cast<int64_t>(
@@ -4317,7 +4330,8 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     const double wall = static_cast<double>(now - pace_stat_wall_) / 1e9;
     std::fprintf(stderr,
                  "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
-                 "guest_time_ratio=%.3f os_time_reads/s=%.0f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu\n",
+                 "guest_time_ratio=%.3f os_time_reads/s=%.0f pace_sleep_ms/flip=%.2f "
+                 "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,
                  static_cast<double>(state_.vsync_wait_count -
                                      pace_stat_vsyncs_) / wall,
@@ -4326,12 +4340,19 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
                      (wall * (abi::kBusClockSpeed / 4.0)),
                  static_cast<double>(g_os_time_reads.load() -
                                      pace_stat_reads_) / wall,
+                 (pace_sleep_ns_ - pace_stat_sleep_) / 1e6 /
+                     std::max<double>(1.0, flips - pace_stat_flips_),
+                 ((clock_tie_ ? clock_tie_->idle_sleep_ns() : 0) -
+                  pace_stat_idle_) / 1e6 /
+                     std::max<double>(1.0, flips - pace_stat_flips_),
                  static_cast<unsigned long long>(pace_hist_[0]),
                  static_cast<unsigned long long>(pace_hist_[1]),
                  static_cast<unsigned long long>(pace_hist_[2]),
                  static_cast<unsigned long long>(pace_hist_[3]),
                  static_cast<unsigned long long>(pace_hist_[4]));
     pace_hist_.fill(0);
+    pace_stat_sleep_ = pace_sleep_ns_;
+    pace_stat_idle_ = clock_tie_ ? clock_tie_->idle_sleep_ns() : 0;
     pace_stat_reads_ = g_os_time_reads.load();
     pace_stat_wall_ = now;
     pace_stat_flips_ = flips;

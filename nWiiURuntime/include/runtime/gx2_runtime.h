@@ -380,6 +380,9 @@ private:
     uint64_t pace_stat_flips_{};
     uint64_t pace_stat_vsyncs_{};
     uint64_t pace_stat_reads_{};
+    int64_t pace_sleep_ns_{};
+    int64_t pace_stat_sleep_{};
+    int64_t pace_stat_idle_{};
     std::unique_ptr<GuestClockTie> clock_tie_;
     void attach_clock_tie();
     int64_t pace_last_flip_wall_{};
