@@ -94,8 +94,8 @@ inline uint32_t index_size(const DrawDesc& d) {
 // Reads the draw's indices (offset applied) into `out` and returns their
 // min/max in the same pass. Same value decoding as the legacy draw_indices().
 template <class Mem>
-IndexRange read_indices(const Mem& mem, const DrawDesc& d,
-                        std::vector<uint32_t>& out) {
+IndexRange read_indices_impl(const Mem& mem, const DrawDesc& d,
+                             std::vector<uint32_t>& out) {
     out.resize(d.count);
     IndexRange r;
     if (d.count == 0) {
@@ -228,9 +228,9 @@ inline uint32_t swap_word(uint32_t w, uint32_t endian) {
 // left as the caller initialised them (zero). The format/endian switches are
 // hoisted out of the vertex loop.
 template <class Mem>
-void decode_vertices(const Mem& mem, const InputFmt& in, uint32_t address,
-                     uint32_t stride, uint32_t available, uint32_t first,
-                     uint32_t count, uint8_t* out) {
+void decode_vertices_impl(const Mem& mem, const InputFmt& in, uint32_t address,
+                          uint32_t stride, uint32_t available, uint32_t first,
+                          uint32_t count, uint8_t* out) {
     const uint32_t pitch = stream_pitch(in.data_format);
     const uint32_t limit =
         stride == 0 ? first + count : std::min(first + count, available);
@@ -318,6 +318,96 @@ void decode_vertices(const Mem& mem, const InputFmt& in, uint32_t address,
             put(dst + c * 4, val[c]);
         }
     }
+}
+
+// pmspeed2: bulk-read view. The guest memory slow path (page lookup + bounds
+// check per access) dominated vertex/index decode; the renderer copies the
+// whole byte range once and the decoders read the copy. `lo` is the guest
+// address of p[0]; reads are big-endian like GuestMemory.
+struct BulkView {
+    const uint8_t* p{};
+    uint32_t lo{};
+    uint8_t read8(uint32_t a, uint32_t) const { return p[a - lo]; }
+    uint16_t read16(uint32_t a, uint32_t) const {
+        const uint8_t* q = p + (a - lo);
+        return static_cast<uint16_t>((q[0] << 8) | q[1]);
+    }
+    uint32_t read32(uint32_t a, uint32_t) const {
+        const uint8_t* q = p + (a - lo);
+        return (uint32_t{q[0]} << 24) | (uint32_t{q[1]} << 16) |
+               (uint32_t{q[2]} << 8) | q[3];
+    }
+};
+
+// Largest range the bulk path copies; anything bigger keeps per-access reads.
+inline constexpr uint64_t bulk_max_bytes = 8u << 20;
+
+// Copies guest bytes [lo, lo + n) into `scratch`; false if the memory cannot
+// (no read_bytes, too large, wraps the address space, or the range faults:
+// the caller then uses the legacy per-access reads).
+template <class Mem>
+bool bulk_read(const Mem& mem, uint64_t lo, uint64_t n,
+               std::vector<uint8_t>& scratch) {
+    if constexpr (requires(const Mem& m, std::span<uint8_t> s) {
+                      m.read_bytes(uint32_t{0}, s, uint32_t{0});
+                  }) {
+        if (n == 0 || n > bulk_max_bytes || lo + n > (uint64_t{1} << 32)) {
+            return false;
+        }
+        scratch.resize(static_cast<size_t>(n));
+        try {
+            mem.read_bytes(static_cast<uint32_t>(lo), scratch, 0);
+        } catch (...) {
+            return false;
+        }
+        return true;
+    } else {
+        (void)mem; (void)lo; (void)n; (void)scratch;
+        return false;
+    }
+}
+
+// Index read with one bulk copy of the index buffer (see BulkView).
+template <class Mem>
+IndexRange read_indices(const Mem& mem, const DrawDesc& d,
+                        std::vector<uint32_t>& out) {
+    if (d.indexed && d.count != 0) {
+        static thread_local std::vector<uint8_t> scratch;
+        if (bulk_read(mem, d.indices, uint64_t{d.count} * index_size(d),
+                      scratch)) {
+            return read_indices_impl(BulkView{scratch.data(), d.indices}, d,
+                                     out);
+        }
+    }
+    return read_indices_impl(mem, d, out);
+}
+
+template <class Mem>
+void decode_vertices(const Mem& mem, const InputFmt& in, uint32_t address,
+                     uint32_t stride, uint32_t available, uint32_t first,
+                     uint32_t count, uint8_t* out) {
+    const uint32_t eb = element_bytes(in.data_format);
+    const uint32_t limit =
+        stride == 0 ? first + count : std::min(first + count, available);
+    if (eb != 0 && limit > first) {
+        static thread_local std::vector<uint8_t> scratch;
+        const uint64_t lo = uint64_t{address} + in.offset +
+                            (stride == 0 ? 0 : uint64_t{first} * stride);
+        const uint64_t hi = stride == 0
+                                ? lo + eb
+                                : uint64_t{address} + in.offset +
+                                      uint64_t{limit - 1} * stride + eb;
+        if (hi > lo && bulk_read(mem, lo, hi - lo, scratch)) {
+            // Re-based so the impl's address arithmetic stays inside the copy
+            // (stride == 0 reads the same element for every vertex).
+            const BulkView view{scratch.data(), static_cast<uint32_t>(lo)};
+            decode_vertices_impl(view, in, address, stride, available, first,
+                                 count, out);
+            return;
+        }
+    }
+    decode_vertices_impl(mem, in, address, stride, available, first, count,
+                         out);
 }
 
 // ------------------------------------------------------------ read ranges

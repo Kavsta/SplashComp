@@ -20,6 +20,7 @@
 #include <limits>
 #include <array>
 #include <map>
+#include <unordered_map>
 #include <optional>
 #include <set>
 #include <string>
@@ -2332,6 +2333,12 @@ runtime.register_handler(
         constexpr uint32_t kBase = 0x60000000, kSize = 0x1000000;
         static uint32_t next = 0;
         static std::map<uint64_t, uint32_t> cache;
+        // pmspeed2 NWIIU_SYNTH_FAST=1: front cache keyed by a word-wise hash of
+        // the words + raw program bytes (before the extent scan), so a repeated
+        // shader skips the byte-wise FNV and latte_program_extent.
+        static const bool synth_fast =
+            NWII_CACHED_GETENV("NWIIU_SYNTH_FAST") != nullptr;
+        static std::unordered_map<uint64_t, uint32_t> fast_cache;
         try {
             memory_.validate_range(kBase, kSize, 0, MemoryAccess::write);
         } catch (const GuestFault&) {
@@ -2345,8 +2352,34 @@ runtime.register_handler(
             const uint32_t prog = words[ptr_word];
             uint32_t size = std::min<uint32_t>(words[size_word], pm4::kMaxProgramBytes);
             std::vector<uint8_t> code(size);
+            uint64_t fast_key = 0;
             if (size != 0) {
                 memory_.read_bytes(prog, code, cpu.pc);
+                if (synth_fast) {
+                    fast_key = 0x9E3779B97F4A7C15ull ^ size;
+                    for (uint32_t i = 0; i < words.size(); ++i) {
+                        if (i != ptr_word) {
+                            fast_key = (fast_key ^ words[i]) * 0x100000001B3ull;
+                            fast_key ^= fast_key >> 29;
+                        }
+                    }
+                    const uint8_t* cp = code.data();
+                    size_t n = code.size();
+                    for (; n >= 8; n -= 8, cp += 8) {
+                        uint64_t w;
+                        std::memcpy(&w, cp, 8);
+                        fast_key = (fast_key ^ w) * 0x9FB21C651E98DF25ull;
+                        fast_key ^= fast_key >> 32;
+                    }
+                    uint64_t tail = 0;
+                    std::memcpy(&tail, cp, n);
+                    fast_key = (fast_key ^ tail) * 0x9FB21C651E98DF25ull;
+                    fast_key ^= fast_key >> 32;
+                    if (const auto hit = fast_cache.find(fast_key);
+                        hit != fast_cache.end()) {
+                        return hit->second;
+                    }
+                }
                 // SQ_PGM_SIZE can omit trailing fetch clauses (NW4F shaders):
                 // extend to what the control flow references.
                 const uint32_t extent = static_cast<uint32_t>(
@@ -2367,12 +2400,16 @@ runtime.register_handler(
             }
             const auto f = cache.find(h);
             if (f != cache.end()) {
+                if (synth_fast && fast_key != 0) {
+                    fast_cache[fast_key] = f->second;
+                }
                 return f->second;
             }
             const uint32_t span = 0x200 + ((size + 15) & ~15u);
             if (next + span > kSize) {
                 next = 0;
                 cache.clear();
+                fast_cache.clear();
             }
             const uint32_t addr = kBase + next;
             next += span;
@@ -2385,6 +2422,9 @@ runtime.register_handler(
                 memory_.write_bytes(addr + 0x200, code, cpu.pc);
             }
             cache[h] = addr;
+            if (synth_fast && fast_key != 0) {
+                fast_cache[fast_key] = addr;
+            }
             return addr;
         };
         const auto issue_shader = [&](const char* wanted, uint32_t object) {

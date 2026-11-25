@@ -7,6 +7,9 @@
 #include <cstring>
 #include <limits>
 #include <random>
+#include <span>
+#include <stdexcept>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -29,6 +32,11 @@ struct FakeMem {
         b[a + 1] = static_cast<uint8_t>(v >> 16);
         b[a + 2] = static_cast<uint8_t>(v >> 8);
         b[a + 3] = static_cast<uint8_t>(v);
+    }
+    void read_bytes(uint32_t a, std::span<uint8_t> out, uint32_t) const {
+        if (static_cast<uint64_t>(a) + out.size() > b.size())
+            throw std::runtime_error("fake fault");
+        std::memcpy(out.data(), b.data() + a, out.size());
     }
     void randomise(uint32_t seed) {
         std::mt19937 rng(seed);
@@ -609,7 +617,55 @@ void test_int_bits_matches_legacy_vtx_int() {
     }
 }
 
+// Same reads as FakeMem but no read_bytes: forces the per-access path.
+struct NoBulkMem {
+    const FakeMem& m;
+    uint8_t read8(uint32_t a, uint32_t p) const { return m.read8(a, p); }
+    uint16_t read16(uint32_t a, uint32_t p) const { return m.read16(a, p); }
+    uint32_t read32(uint32_t a, uint32_t p) const { return m.read32(a, p); }
+};
+
+void test_bulk_path_matches_per_access() {
+    FakeMem mem;
+    mem.randomise(21);
+    const NoBulkMem slow{mem};
+    for (uint32_t df : kFormats) {
+        for (uint32_t stride : {0u, 12u, 36u}) {
+            for (uint32_t sgn = 0; sgn < 2; ++sgn) {
+                const InputFmt in{df, 4, 0, sgn, sgn != 0, sgn != 0};
+                const uint32_t pitch = stream_pitch(df);
+                for (auto [first, count, avail] :
+                     {std::tuple{0u, 30u, 30u}, std::tuple{5u, 12u, 30u},
+                      std::tuple{20u, 30u, 25u}}) {
+                    std::vector<uint8_t> a(count * pitch, 0), b(count * pitch, 0);
+                    decode_vertices(mem, in, 0x2000, stride, avail, first, count,
+                                    a.data());
+                    decode_vertices(slow, in, 0x2000, stride, avail, first, count,
+                                    b.data());
+                    test::require(a == b, "bulk decode == per-access decode");
+                }
+            }
+        }
+    }
+    // faulting range: bulk read fails, per-access path still decodes
+    std::vector<uint8_t> out(4 * 16, 0);
+    decode_vertices(mem, InputFmt{32, 0, 0, 0, false}, (1u << 18) - 20, 8, 3, 0, 2,
+                    out.data());
+    for (uint32_t type : {0u, 1u, 4u, 5u}) {
+        for (bool indexed : {false, true}) {
+            DrawDesc d{indexed, 4, 50, type, 0x3000, 7};
+            std::vector<uint32_t> x, y;
+            const IndexRange r1 = read_indices(mem, d, x);
+            const IndexRange r2 = read_indices(slow, d, y);
+            test::require(x == y && r1.min_index == r2.min_index &&
+                              r1.max_index == r2.max_index,
+                          "bulk indices == per-access indices");
+        }
+    }
+}
+
 int main() {
+    test_bulk_path_matches_per_access();
     test_int_bits_matches_legacy_vtx_int();
     test_stream_cache_dynamic_reverify();
     test_translation_cap();
