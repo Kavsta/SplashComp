@@ -46,6 +46,17 @@ title_id = "000500001F600B00"
 # Tools (default off): NWIIU_TARGET_DUMP / _PROBE / NWIIU_DRAW_INPUT_DUMP / NWIIU_EXIT_SWAP /
 #   NWIIU_SWAP_LOG, see work/pmrecomp notes.
 
+# Speed gates (default off, opt-in; pmspeed/pmspeed2). Frame-correct (byte-identical frames
+# against the correctness set), harbour 20 -> ~31 swaps/s on an M5. Use on top of the
+# correctness gates above:
+#   NWIIU_GPU_BATCH=2 NWIIU_SHADER_MEMO=1 NWIIU_TRANSLATION_CAP=8192 NWIIU_SCAN_SKIP_DRC=1
+#   NWIIU_BATCH_FLUSH=128  base set
+#   NWIIU_SCAN_ASYNC=1     fenced async TV scan readback (frame presented one swap late)
+#   NWIIU_VTX_RANGE=1      range-based vertex/index decode (bulk guest reads)
+#   NWIIU_VTX_CACHE=1      cache decoded vertex streams across draws/swaps
+#   NWIIU_SYNTH_FAST=1     front cache for the PM4 display-list shader synth
+#   NWIIU_SCAN_COPY_TABLE=1  per-surface tiled offset table for the guest scan copy
+
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
 # (LZ11-wrapped *.bfsha.lz) whose stages are PM4 display lists, i.e. the same
