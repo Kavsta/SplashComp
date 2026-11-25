@@ -249,9 +249,12 @@ public:
     void attach_machine(Machine& machine) { machine_ = &machine; }
     // Wall-clock vblank pacing (NWIIU_SWAP_PACE=1 builds a real-clock pacer
     // lazily; tests inject one with a fake clock). nullptr = unpaced.
-    void set_swap_pacer(std::unique_ptr<SwapPacer> pacer) {
+    void set_swap_pacer(std::unique_ptr<SwapPacer> pacer,
+                        std::unique_ptr<GuestClockTie> tie = nullptr) {
         pacer_ = std::move(pacer);
+        clock_tie_ = std::move(tie);
         pacer_resolved_ = true;
+        attach_clock_tie();
     }
     SwapPacer* swap_pacer() { return pacer_.get(); }
     void attach_event_callback(void* context, Gx2EventCallback callback) {
@@ -376,6 +379,9 @@ private:
     int64_t pace_stat_wall_{};
     uint64_t pace_stat_flips_{};
     uint64_t pace_stat_vsyncs_{};
+    uint64_t pace_stat_reads_{};
+    std::unique_ptr<GuestClockTie> clock_tie_;
+    void attach_clock_tie();
     int64_t pace_last_flip_wall_{};
     std::array<uint64_t, 5> pace_hist_{};
     uint64_t pace_stat_ticks_{};

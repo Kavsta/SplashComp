@@ -141,6 +141,104 @@ void test_fps_cap() {
     test::require(rate(f) > 19.5 && rate(f) < 20.2, "fps cap holds 20/s");
 }
 
+
+using nwii::runtime::GuestClockTie;
+constexpr double kTb = GuestClockTie::kTimebaseHz;
+
+std::unique_ptr<GuestClockTie> make_tie(Fake& f) {
+    return std::make_unique<GuestClockTie>(
+        [&f] { return f.now; },
+        [&f](int64_t t) {
+            f.slept_to.push_back(t);
+            if (t > f.now) f.now = t;
+        });
+}
+
+// Simulated paced guest: per frame the host spends `host_ns` of wall time and
+// the guest executes `instr` ticks, then a vsync wait + flip runs. Returns
+// guest/wall time ratio over `frames` frames after warm-up.
+double sim_ratio(uint32_t interval, int64_t host_ns, uint64_t instr_per_frame,
+                 int frames) {
+    Fake f;
+    auto p = f.make();
+    auto tie = make_tie(f);
+    uint64_t guest = 1000;
+    tie->start(guest);
+    const int64_t w0 = f.now;
+    const uint64_t g0 = guest;
+    for (int i = 0; i < frames; ++i) {
+        f.now += host_ns;
+        guest += instr_per_frame;
+        p->swap(interval);
+        guest = tie->clamp_forward(guest);
+    }
+    const double wall_s = (f.now - w0) / 1e9;
+    return (guest - g0) / (wall_s * kTb);
+}
+
+void test_clock_tie_ratio_slow_fast_host() {
+    // Slow host (50 ms frames, tiny instruction count): guest behind wall,
+    // clamp catches it up -> ratio 1.
+    double slow = sim_ratio(2, 50000000, 500000, 600);
+    test::require(slow > 0.98 && slow < 1.02, "slow host: guest ratio ~1");
+    // Fast host (5 ms frames): wall sleep fills to 33 ms, clamp adds time.
+    double fast = sim_ratio(2, 5000000, 800000, 600);
+    test::require(fast > 0.98 && fast < 1.02, "fast host: guest ratio ~1");
+}
+
+void test_clock_tie_never_backwards_when_guest_ahead() {
+    Fake f;
+    auto tie = make_tie(f);
+    tie->start(0);
+    // Guest executed far more ticks than wall allows: no rewind, no extra.
+    uint64_t guest = 100000000;
+    test::require(tie->clamp_forward(guest) == guest,
+                  "guest ahead of wall is left alone");
+    f.now += 1000000000; // 1 s wall
+    test::require(tie->clamp_forward(guest) == guest,
+                  "guest still ahead -> unchanged");
+    f.now += 2000000000; // 3 s wall total: wall target ~186M > guest
+    test::require(tie->clamp_forward(guest) > guest, "guest behind -> raised");
+}
+
+void test_clock_tie_idle_jump_capped_by_wall() {
+    Fake f;
+    auto tie = make_tie(f);
+    uint64_t guest = 5000;
+    tie->start(guest);
+    const int64_t w0 = f.now;
+    // Idle-heavy: game sleeps 100 ms of guest time; the jump waits for wall.
+    const uint64_t target = guest + static_cast<uint64_t>(0.1 * kTb);
+    guest = tie->idle_to(guest, target);
+    test::require(guest == target, "idle jump reaches its target");
+    test::require(f.now - w0 >= 99900000 && f.now - w0 <= 100100000,
+                  "idle jump took ~100 ms of wall time");
+    // A jump to a time already in the past of wall does not sleep.
+    f.now += 500000000;
+    const size_t sleeps = f.slept_to.size();
+    guest = tie->idle_to(guest, guest + 1000);
+    test::require(f.slept_to.size() == sleeps, "idle jump behind wall: no sleep");
+}
+
+void test_clock_tie_idle_heavy_ratio_10s() {
+    // 30 fps loop that is mostly idle: guest sleeps (idle_to) between flips.
+    Fake f;
+    auto p = f.make();
+    auto tie = make_tie(f);
+    uint64_t guest = 0;
+    tie->start(guest);
+    const int64_t w0 = f.now;
+    for (int i = 0; i < 300; ++i) {
+        guest += 20000;                        // tiny CPU work
+        f.now += 2000000;                      // 2 ms host
+        guest = tie->idle_to(guest, guest + static_cast<uint64_t>(0.010 * kTb));
+        p->swap(2);
+        guest = tie->clamp_forward(guest);
+    }
+    const double r = (guest) / (((f.now - w0) / 1e9) * kTb);
+    test::require(r > 0.98 && r < 1.02, "idle-heavy 10 s ratio ~1");
+}
+
 // Handler integration: GX2SwapScanBuffers / GX2WaitForVsync use the pacer and
 // GX2SetSwapInterval feeds it; counters advance once per flip.
 void test_gx2_handlers_use_pacer() {
@@ -196,6 +294,10 @@ int main() {
     test_counters_monotonic();
     test_interval_zero_flips_immediately();
     test_fps_cap();
+    test_clock_tie_ratio_slow_fast_host();
+    test_clock_tie_never_backwards_when_guest_ahead();
+    test_clock_tie_idle_jump_capped_by_wall();
+    test_clock_tie_idle_heavy_ratio_10s();
     test_gx2_handlers_use_pacer();
     return 0;
 }

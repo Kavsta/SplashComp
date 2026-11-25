@@ -3426,6 +3426,7 @@ runtime.register_handler(
         runtime.register_handler(
             "coreinit", symbol,
             [this](CPUContext& cpu, GuestMemory&) {
+                g_os_time_reads.fetch_add(1, std::memory_order_relaxed);
                 const uint64_t time =
                     machine_ == nullptr ? ticks_
                                         : machine_->current_time_ticks();
@@ -3437,6 +3438,7 @@ runtime.register_handler(
     runtime.register_handler(
         "coreinit", "OSGetTick",
         [this](CPUContext& cpu, GuestMemory&) {
+            g_os_time_reads.fetch_add(1, std::memory_order_relaxed);
             const uint64_t time =
                 machine_ == nullptr ? ticks_ : machine_->current_time_ticks();
             cpu.gpr[3] = static_cast<uint32_t>(time);

@@ -14,6 +14,7 @@
 // clock. All times are nanoseconds on an arbitrary monotonic epoch.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 
@@ -108,6 +109,73 @@ private:
     uint64_t flips_{};
     uint64_t last_flip_vblank_{};
     int64_t last_flip_ns_{};
+};
+
+// Diagnostic: number of guest reads of OSGetTime / OSGetSystemTime /
+// OSGetTick (NWIIU_SWAP_PACE_STATS prints reads/s to show whether a title
+// derives its time step from the guest clock).
+inline std::atomic<uint64_t> g_os_time_reads{0};
+
+// Ties the virtual guest clock (1 tick per executed instruction plus idle
+// jumps) to host wall time while pacing is on, so OSGetTime advances at the
+// real Espresso timebase (bus clock / 4 = 62.15 MHz):
+//   * flips / vsync waits raise guest time to at least the wall target
+//     (a slow guest catches up; the clock only ever moves forward);
+//   * idle jumps (all threads asleep, IDLE_SKIP) never run ahead of wall:
+//     the host sleeps until wall time reaches the jump target;
+//   * a guest that is AHEAD of wall at a flip gets no extra virtual time, the
+//     pacer's wall sleep absorbs it.
+class GuestClockTie {
+public:
+    using NowFn = SwapPacer::NowFn;
+    using SleepUntilFn = SwapPacer::SleepUntilFn;
+    static constexpr double kTimebaseHz = 248625000.0 / 4.0;
+
+    GuestClockTie(NowFn now, SleepUntilFn sleep_until,
+                  double timebase_hz = kTimebaseHz)
+        : now_(std::move(now)), sleep_until_(std::move(sleep_until)),
+          ticks_per_ns_(timebase_hz / 1e9) {}
+
+    bool started() const { return started_; }
+    void start(uint64_t guest_ticks) {
+        if (!started_) {
+            started_ = true;
+            wall0_ = now_();
+            ticks0_ = guest_ticks;
+        }
+    }
+    // Guest ticks the wall clock says should have elapsed.
+    uint64_t target_ticks() const {
+        const int64_t dt = now_() - wall0_;
+        return ticks0_ + (dt > 0 ? static_cast<uint64_t>(
+                                       static_cast<double>(dt) * ticks_per_ns_)
+                                 : 0);
+    }
+    // Flip / vsync: new guest time >= wall target, never backwards.
+    uint64_t clamp_forward(uint64_t current) const {
+        if (!started_) return current;
+        const uint64_t t = target_ticks();
+        return t > current ? t : current;
+    }
+    // Idle jump to `target`: wait (host sleep) until wall reaches it, so the
+    // guest clock never leads wall by an idle skip. Returns the new time.
+    uint64_t idle_to(uint64_t current, uint64_t target) {
+        if (target <= current) return current;
+        if (started_ && target > target_ticks()) {
+            const double ns =
+                static_cast<double>(target - ticks0_) / ticks_per_ns_;
+            sleep_until_(wall0_ + static_cast<int64_t>(ns));
+        }
+        return target;
+    }
+
+private:
+    NowFn now_;
+    SleepUntilFn sleep_until_;
+    double ticks_per_ns_;
+    bool started_{};
+    int64_t wall0_{};
+    uint64_t ticks0_{};
 };
 
 } // namespace nwii::runtime

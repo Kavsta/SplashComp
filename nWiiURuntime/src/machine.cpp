@@ -727,8 +727,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                         }
                         if (earliest != nullptr &&
                             earliest->wake_tick > coreinit_.ticks()) {
-                            coreinit_.advance_ticks(earliest->wake_tick -
-                                                    coreinit_.ticks());
+                            advance_idle_to(earliest->wake_tick);
                         }
                     }
                 } else {
@@ -794,6 +793,28 @@ uint64_t Machine::current_time_ticks() const {
     return coreinit_.ticks() +
            (current_->cpu.instruction_count -
             slice_start_instruction_count_);
+}
+
+void Machine::clamp_clock_to_wall() {
+    if (clock_tie_ == nullptr || !clock_tie_->started()) {
+        return;
+    }
+    const uint64_t now = current_time_ticks();
+    const uint64_t target = clock_tie_->clamp_forward(now);
+    if (target > now) {
+        coreinit_.advance_ticks(target - now);
+    }
+}
+
+void Machine::advance_idle_to(uint64_t target) {
+    const uint64_t now = coreinit_.ticks();
+    if (target <= now) {
+        return;
+    }
+    if (clock_tie_ != nullptr) {
+        target = clock_tie_->idle_to(now, target);
+    }
+    coreinit_.advance_ticks(target - now);
 }
 
 void Machine::block_current(uint32_t wait_object) {
@@ -914,9 +935,7 @@ bool Machine::wake_earliest_sleeper() {
     if (earliest == nullptr) {
         return false;
     }
-    if (earliest->wake_tick > coreinit_.ticks()) {
-        coreinit_.advance_ticks(earliest->wake_tick - coreinit_.ticks());
-    }
+    advance_idle_to(earliest->wake_tick);
     enqueue(*earliest);
     return true;
 }

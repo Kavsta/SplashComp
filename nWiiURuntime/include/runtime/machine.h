@@ -9,6 +9,7 @@
 
 #include <array>
 #include <cstdint>
+#include "runtime/swap_pacer.h"
 #include <deque>
 #include <filesystem>
 #include <map>
@@ -64,6 +65,13 @@ public:
     void unpin_current_core();
     int32_t current_thread_priority() const;
     uint64_t current_time_ticks() const;
+    // NWIIU_SWAP_PACE: tie guest time to host wall time (see GuestClockTie).
+    void set_clock_tie(GuestClockTie* tie) { clock_tie_ = tie; }
+    GuestClockTie* clock_tie() { return clock_tie_; }
+    // Raise guest time to the wall target (no-op without a started tie).
+    void clamp_clock_to_wall();
+    // Idle jump of virtual time to `target`, capped by wall time when tied.
+    void advance_idle_to(uint64_t target);
     void queue_callback(uint32_t function, uint32_t argument,
                         bool external = false);
     bool return_from_callback();
@@ -145,6 +153,7 @@ private:
     CafeCoreinit coreinit_;
     CafeFilesystem filesystem_;
     CafeOlv olv_;
+    GuestClockTie* clock_tie_{};
     CafeRuntime cafe_runtime_;
     Executor executor_;
     std::deque<Thread> threads_;

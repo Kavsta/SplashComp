@@ -2139,8 +2139,12 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2WaitForVsync", [this](CPUContext& cpu, GuestMemory&) {
-            if (SwapPacer* pacer = resolve_pacer()) {
+            SwapPacer* const pacer = resolve_pacer();
+            if (pacer != nullptr) {
                 pacer->wait_vsync();
+                if (machine_ != nullptr) {
+                    machine_->clamp_clock_to_wall();
+                }
             }
             ++state_.vsync_wait_count;
             state_.last_vsync =
@@ -2150,7 +2154,11 @@ runtime.register_handler(
             if (machine_ == nullptr) {
                 return HleAction::return_to_lr;
             }
-            machine_->sleep_current(abi::kBusClockSpeed / 60);
+            // Paced: the host vblank wait above was the sleep and guest time
+            // follows wall, so just yield (no extra virtual 1/60 s).
+            if (pacer == nullptr) {
+                machine_->sleep_current(abi::kBusClockSpeed / 60);
+            }
             cpu.pc = cpu.lr;
             return HleAction::reschedule;
         });
@@ -2160,6 +2168,9 @@ runtime.register_handler(
             // (notify below) is evenly spaced.
             if (SwapPacer* pacer = resolve_pacer()) {
                 pacer->swap(state_.swap_interval);
+                if (machine_ != nullptr) {
+                    machine_->clamp_clock_to_wall();
+                }
                 pace_stats(pacer->flips());
             }
             ++state_.swap_count;
@@ -4251,9 +4262,28 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                         clock::time_point(std::chrono::nanoseconds(when)));
                 },
                 SwapPacer::kNtscVblankNs, cap);
+            clock_tie_ = std::make_unique<GuestClockTie>(
+                [] {
+                    return static_cast<int64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(
+                            clock::now().time_since_epoch())
+                            .count());
+                },
+                [](int64_t when) {
+                    std::this_thread::sleep_until(
+                        clock::time_point(std::chrono::nanoseconds(when)));
+                });
         }
+        attach_clock_tie();
     }
     return pacer_.get();
+}
+
+void Gx2Runtime::attach_clock_tie() {
+    if (clock_tie_ != nullptr && machine_ != nullptr) {
+        clock_tie_->start(machine_->current_time_ticks());
+        machine_->set_clock_tie(clock_tie_.get());
+    }
 }
 
 // NWIIU_SWAP_PACE_STATS=1: once per wall second, flips/s and how fast the
@@ -4286,19 +4316,22 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     const double wall = static_cast<double>(now - pace_stat_wall_) / 1e9;
     std::fprintf(stderr,
                  "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
-                 "guest_time_ratio=%.3f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu\n",
+                 "guest_time_ratio=%.3f os_time_reads/s=%.0f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,
                  static_cast<double>(state_.vsync_wait_count -
                                      pace_stat_vsyncs_) / wall,
                  state_.swap_interval,
                  static_cast<double>(ticks - pace_stat_ticks_) /
                      (wall * (abi::kBusClockSpeed / 4.0)),
+                 static_cast<double>(g_os_time_reads.load() -
+                                     pace_stat_reads_) / wall,
                  static_cast<unsigned long long>(pace_hist_[0]),
                  static_cast<unsigned long long>(pace_hist_[1]),
                  static_cast<unsigned long long>(pace_hist_[2]),
                  static_cast<unsigned long long>(pace_hist_[3]),
                  static_cast<unsigned long long>(pace_hist_[4]));
     pace_hist_.fill(0);
+    pace_stat_reads_ = g_os_time_reads.load();
     pace_stat_wall_ = now;
     pace_stat_flips_ = flips;
     pace_stat_vsyncs_ = state_.vsync_wait_count;
