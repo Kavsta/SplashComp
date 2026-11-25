@@ -797,7 +797,11 @@ public:
                      const DrawExtras& extras, const Raster* raster) {
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
-                                           raster ? raster->key : 0);
+                                           raster ? raster->key : 0,
+                                           raster ? raster->mrt_masks : 0);
+        if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            return;
+        }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
                                 sampled, extras, raster);
         rec.index_offset = stage(std::span<const uint8_t>{
@@ -826,7 +830,11 @@ public:
         }
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
-                                           raster ? raster->key : 0);
+                                           raster ? raster->key : 0,
+                                           raster ? raster->mrt_masks : 0);
+        if (pipeline == nullptr) {  // NWIIU_SHADER_ASYNC: build pending, skip
+            return;
+        }
         auto rec = stream_begin(pipeline, target, streams, vertex_sampled,
                                 sampled, extras, raster);
         constexpr std::array<uint32_t, 6> quad_indices{0, 1, 2, 1, 2, 3};
