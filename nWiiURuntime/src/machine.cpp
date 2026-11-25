@@ -100,7 +100,9 @@ uint32_t Machine::add_thread(CPUContext context, int32_t priority) {
     if (priority < 0 || priority > 31) {
         throw std::invalid_argument("thread priority must be 0..31");
     }
-    if (threads_.size() != 1) {
+    // One extra thread slot (kSecondThread). The two suspended default threads
+    // added by the constructor no longer count against it.
+    if (has_thread(abi::kSecondThread)) {
         throw std::runtime_error("Cafe runtime thread metadata exhausted");
     }
     const uint32_t address = abi::kSecondThread;
