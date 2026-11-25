@@ -12,6 +12,7 @@
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 
+#include <memory>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -141,6 +142,13 @@ public:
         SDL_GPUVertexElementFormat format{};
         uint32_t pitch{};
         std::vector<uint8_t> data;
+        // pmgmem NWIIU_VTX_VIEW: when set, the bytes live in the vertex
+        // cache entry and `data` stays empty.
+        std::shared_ptr<const std::vector<uint8_t>> view;
+        std::span<const uint8_t> bytes() const {
+            return view != nullptr ? std::span<const uint8_t>(*view)
+                                   : std::span<const uint8_t>(data);
+        }
     };
 
     struct RectVertex {
@@ -772,7 +780,7 @@ public:
         rec.vb_first = static_cast<uint32_t>(vb_pool_.size());
         rec.vb_count = static_cast<uint32_t>(streams.size());
         for (const auto& s : streams) {
-            vb_pool_.push_back(stage(s.data));
+            vb_pool_.push_back(stage(s.bytes()));
         }
         rec.vs_first = static_cast<uint32_t>(stream_.tex_pool().size());
         rec.vs_count = static_cast<uint32_t>(vertex_sampled.size());
@@ -1136,7 +1144,7 @@ public:
         auto* copy = SDL_BeginGPUCopyPass(command);
         for (const auto& stream : streams) {
             auto [buffer, transfer] = upload_buffer(
-                copy, SDL_GPU_BUFFERUSAGE_VERTEX, stream.data);
+                copy, SDL_GPU_BUFFERUSAGE_VERTEX, stream.bytes());
             buffers.push_back(buffer);
             transfers.push_back(transfer);
             vertex_bindings.push_back({buffer, 0});
@@ -1238,7 +1246,7 @@ public:
         auto* copy = SDL_BeginGPUCopyPass(command);
         for (const auto& stream : streams) {
             auto [buffer, transfer] = upload_buffer(
-                copy, SDL_GPU_BUFFERUSAGE_VERTEX, stream.data);
+                copy, SDL_GPU_BUFFERUSAGE_VERTEX, stream.bytes());
             buffers.push_back(buffer);
             transfers.push_back(transfer);
             vertex_bindings.push_back({buffer, 0});
@@ -1534,7 +1542,7 @@ private:
         rec.vb_first = static_cast<uint32_t>(vb_pool_.size());
         rec.vb_count = static_cast<uint32_t>(streams.size());
         for (const auto& stream : streams) {
-            vb_pool_.push_back(stage(stream.data));
+            vb_pool_.push_back(stage(stream.bytes()));
         }
         rec.vs_first = static_cast<uint32_t>(tex_pool_.size());
         rec.vs_count = static_cast<uint32_t>(vertex_sampled.size());

@@ -760,7 +760,43 @@ void test_span_signature_and_memo() {
                   "changed stream is stale through the span signature");
 }
 
+// pmgmem NWIIU_VTX_VIEW: shared-entry view equals the copied bytes and stays
+// valid after the entry is evicted; stale detection is unchanged.
+void test_stream_cache_view() {
+    FakeMem mem;
+    mem.randomise(5);
+    StreamCache cache(2, 1u << 20);
+    const StreamKey k{0x1000, 16, 0, 34, 2, 0, 0, 0, 8, 8};
+    const auto sig = [&] { return raw_stream_signature(mem, k); };
+    std::vector<uint8_t> bytes(128);
+    for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = uint8_t(i * 3 + 1);
+    test::require(cache.find_shared(k, 1, sig) == nullptr, "view: cold miss");
+    auto fresh = std::make_shared<const std::vector<uint8_t>>(bytes);
+    test::require(cache.insert_shared(k, fresh, sig(), 1), "view: inserted");
+    auto hit = cache.find_shared(k, 2, sig);
+    const auto* copy = cache.find(k, 2, sig);
+    test::require(hit != nullptr && copy != nullptr && *hit == *copy &&
+                      *hit == bytes && hit == fresh,
+                  "view bytes equal the copied bytes and share storage");
+    // evict by entry cap while the view is held
+    for (uint32_t i = 0; i < 3; ++i) {
+        StreamKey ki = k;
+        ki.address = 0x8000 + i * 0x100;
+        cache.insert(ki, std::vector<uint8_t>(16, uint8_t(i)), i, 5 + i);
+    }
+    test::require(cache.find(k, 9, [] { return uint64_t{0}; }) == nullptr &&
+                      *hit == bytes,
+                  "view stays valid after eviction");
+    // stale detection unchanged
+    cache.insert(k, bytes, sig(), 10);
+    mem.write32(0x1000 + 16, 0xCAFEBABE);
+    test::require(cache.find_shared(k, 11, sig) == nullptr &&
+                      cache.stats().stale >= 1,
+                  "view: changed raw bytes are still detected");
+}
+
 int main() {
+    test_stream_cache_view();
     test_span_signature_and_memo();
     test_bulk_path_matches_per_access();
     test_int_bits_matches_legacy_vtx_int();

@@ -3201,8 +3201,21 @@ private:
                         }
                         return drawprep::raw_stream_signature(mem_, key);
                     };
-                    if (const auto* hit =
-                            stream_cache_.find(key, swap_count_, signature)) {
+                    if (vtx_view_on_) {
+                        if (auto hit = stream_cache_.find_shared(
+                                key, swap_count_, signature)) {
+                            stream.view = std::move(hit);
+                        } else {
+                            auto fresh = std::make_shared<std::vector<uint8_t>>();
+                            decode_into(*fresh);
+                            std::shared_ptr<const std::vector<uint8_t>> shared =
+                                std::move(fresh);
+                            stream_cache_.insert_shared(key, shared, signature(),
+                                                        swap_count_);
+                            stream.view = std::move(shared);
+                        }
+                    } else if (const auto* hit = stream_cache_.find(
+                                   key, swap_count_, signature)) {
                         stream.data = *hit;
                     } else {
                         decode_into(stream.data);
@@ -3331,7 +3344,7 @@ private:
                  ++stream_index) {
                 const auto& stream = streams[stream_index];
                 const size_t vertices =
-                    std::min<size_t>(4, stream.data.size() / stream.pitch);
+                    std::min<size_t>(4, stream.bytes().size() / stream.pitch);
                 for (size_t vertex = 0; vertex < vertices; ++vertex) {
                     std::fprintf(stderr, "GPU-VERT draw#%llu s=%zu v=%zu",
                                  static_cast<unsigned long long>(
@@ -3341,7 +3354,7 @@ private:
                          component < stream.pitch / 4; ++component) {
                         float value{};
                         std::memcpy(&value,
-                                    stream.data.data() +
+                                    stream.bytes().data() +
                                         vertex * stream.pitch + component * 4,
                                     sizeof(value));
                         std::fprintf(stderr, " %g", value);
@@ -6300,6 +6313,8 @@ private:
     bool vtx_cache_on_{prep_gate("NWIIU_VTX_CACHE")};
     // pmspeed3: span-hash stream signatures, zero-copy, shared per swap.
     bool vtx_cache_fast_on_{prep_gate("NWIIU_VTX_CACHE_FAST")};
+    // pmgmem: cache hit / miss streams reference the cache entry (no copies).
+    bool vtx_view_on_{prep_gate("NWIIU_VTX_VIEW")};
     static bool tex_sig_fast_sample() {
         static const bool on = prep_gate("NWIIU_TEX_SIG_FAST");
         return on;
