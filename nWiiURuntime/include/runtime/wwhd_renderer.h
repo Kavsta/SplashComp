@@ -2443,6 +2443,21 @@ private:
                                   mem_.read32((*samplers)[slot] + 8, 0));
                     line += part;
                 }
+                if (NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_TEX") != nullptr &&
+                    dumped_.insert("tex" + std::to_string(t.image) + "_" + std::to_string(t.format)).second) {
+                    // decoded RGBA8 of the sampled texture (our decoder), once per image
+                    try {
+                        const auto rgba = decoded_pixels(t);
+                        const auto png = png_encode_rgba8(rgba.data(), t.width, t.height);
+                        char tn[64];
+                        std::snprintf(tn, sizeof(tn), "tex_%08X_%X.png", t.image, t.format);
+                        std::ofstream(dir / tn, std::ios::binary)
+                            .write(reinterpret_cast<const char*>(png.data()),
+                                   static_cast<std::streamsize>(png.size()));
+                    } catch (const std::exception& error) {
+                        std::fprintf(stderr, "INPUTDUMP tex %08X failed: %s\n", t.image, error.what());
+                    }
+                }
                 line += "\"hash16k\":\"" + hash_guest_range(t.image, t.image_size, 16384) +
                         "\",\"hash\":\"" + hash_guest_range(t.image, t.image_size, 0x1000000u) +
                         "\"}";
