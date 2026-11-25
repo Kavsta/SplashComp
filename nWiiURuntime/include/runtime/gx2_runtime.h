@@ -156,6 +156,10 @@ struct Gx2State {
     // Latte register mirrors used by the renderer pipeline blend state
     // (CB_BLEND0_CONTROL 0xA1E0, CB_COLOR_CONTROL 0xA202, CB_TARGET_MASK 0xA08E).
     uint32_t cb_blend0_control{0};
+    // pmfix3 (NWIIU_MRT_BLEND): CB_BLENDn_CONTROL per colour target; bit n of
+    // cb_blend_set = the game wrote target n (index 0 mirrors cb_blend0_control).
+    std::array<uint32_t, 8> cb_blend_words{};
+    uint8_t cb_blend_set{0};
     uint32_t cb_color_control{0x00CC0000};
     uint32_t cb_target_mask{0xF};
     Gx2ScalarState<8> target_channel_masks;

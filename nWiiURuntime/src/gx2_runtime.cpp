@@ -2288,6 +2288,26 @@ runtime.register_handler(
                 }
             }
         }
+        for (uint32_t target = 1; target < 8; ++target) {
+            if (!decoded.has(0x1E0 + target)) {
+                continue;
+            }
+            for (size_t index = 0; index < display_list_handler_names_.size();
+                 ++index) {
+                if (display_list_handler_names_[index] !=
+                    "NWIIU_SetLatteBlendTarget") {
+                    continue;
+                }
+                CPUContext issue = cpu;
+                issue.gpr[3] = target;
+                issue.gpr[4] = decoded.reg(0x1E0 + target);
+                if (!record_display_list_command(
+                        static_cast<uint32_t>(index + 1), issue)) {
+                    display_list_handlers_[index](issue, memory_);
+                }
+                break;
+            }
+        }
         if (NWII_CACHED_GETENV("NWIIU_ALPHA_TEST") != nullptr &&
             (decoded.has(0x104) || decoded.has(0x10E))) {
             for (size_t index = 0; index < display_list_handler_names_.size();
@@ -3416,13 +3436,17 @@ runtime.register_handler(
                                  cpu.pc, MemoryAccess::read);
             }
             state_.blend_controls[args[0]] = {true, args};
-            if (args[0] == 0) {  // Cemu GX2InitBlendControlReg layout
-                state_.cb_blend0_control =
-                    (args[1] & 0x1Fu) | ((args[3] & 7u) << 5) |
-                    ((args[2] & 0x1Fu) << 8) | ((args[5] & 0x1Fu) << 16) |
-                    ((args[7] & 7u) << 21) | ((args[6] & 0x1Fu) << 24) |
-                    ((args[4] != 0 ? 1u : 0u) << 29);
+            // Cemu GX2InitBlendControlReg layout
+            const uint32_t word =
+                (args[1] & 0x1Fu) | ((args[3] & 7u) << 5) |
+                ((args[2] & 0x1Fu) << 8) | ((args[5] & 0x1Fu) << 16) |
+                ((args[7] & 7u) << 21) | ((args[6] & 0x1Fu) << 24) |
+                ((args[4] != 0 ? 1u : 0u) << 29);
+            if (args[0] == 0) {
+                state_.cb_blend0_control = word;
             }
+            state_.cb_blend_words[args[0]] = word;
+            state_.cb_blend_set |= static_cast<uint8_t>(1u << args[0]);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3870,6 +3894,11 @@ runtime.register_handler(
                     state_.cb_blend0_control =
                         memory_.read32(cpu.gpr[3] + 4, cpu.pc);
                 }
+                if (index < state_.cb_blend_words.size()) {
+                    state_.cb_blend_words[index] =
+                        memory_.read32(cpu.gpr[3] + 4, cpu.pc);
+                    state_.cb_blend_set |= static_cast<uint8_t>(1u << index);
+                }
             }
             return HleAction::return_to_lr;
         });
@@ -3887,9 +3916,25 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "NWIIU_SetLatteBlendRegs",
         [this](CPUContext& cpu, GuestMemory&) {
-            if (cpu.gpr[6] & 1u) state_.cb_blend0_control = cpu.gpr[3];
+            if (cpu.gpr[6] & 1u) {
+                state_.cb_blend0_control = cpu.gpr[3];
+                state_.cb_blend_words[0] = cpu.gpr[3];
+                state_.cb_blend_set |= 1u;
+            }
             if (cpu.gpr[6] & 2u) state_.cb_color_control = cpu.gpr[4];
             if (cpu.gpr[6] & 4u) state_.cb_target_mask = cpu.gpr[5];
+            return HleAction::return_to_lr;
+        });
+    // internal command: CB_BLENDn_CONTROL (n >= 1) decoded from raw PM4
+    // display lists (r3 = target index, r4 = register word); pmfix3.
+    runtime.register_handler(
+        "gx2", "NWIIU_SetLatteBlendTarget",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t index = cpu.gpr[3];
+            if (index < state_.cb_blend_words.size()) {
+                state_.cb_blend_words[index] = cpu.gpr[4];
+                state_.cb_blend_set |= static_cast<uint8_t>(1u << index);
+            }
             return HleAction::return_to_lr;
         });
     // internal command: SX_ALPHA_TEST_CONTROL / SX_ALPHA_REF decoded from raw

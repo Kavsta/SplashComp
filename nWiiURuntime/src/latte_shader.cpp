@@ -1,3 +1,4 @@
+#include <atomic>
 #include "runtime/env_cache.h"
 #include "runtime/latte_shader.h"
 #include "runtime/gx2_raster_state.h"
@@ -436,10 +437,12 @@ private:
                 if (i != 0) {
                     output << " + ";
                 }
-                output << "("
+                const bool legacy_dot =
+                    group_opcode == 0x50 && latte_mul_nonieee_enabled();
+                output << (legacy_dot ? "latte_mul0(" : "(")
                        << source(group[i], 0, literals, kcache_,
                                  kcache_banks_, uniform_blocks_)
-                       << " * "
+                       << (legacy_dot ? ", " : " * ")
                        << source(group[i], 1, literals, kcache_,
                                  kcache_banks_, uniform_blocks_)
                        << ")";
@@ -526,7 +529,11 @@ private:
                         throw std::runtime_error(unsupported(
                             stage_, i * 8, instruction.w0, instruction.w1));
                     }
-                    expression = first + " * " + second + " + " + third;
+                    expression = (latte_mul_nonieee_enabled() &&
+                                  opcode >= 0x10 && opcode <= 0x13)
+                                     ? "latte_mul0(" + first + ", " + second +
+                                           ") + " + third
+                                     : first + " * " + second + " + " + third;
                     const uint32_t modifier =
                         opcode == 0x07 ? 0 : (opcode - 0x10) & 3u;
                     if (modifier == 1) {
@@ -546,6 +553,10 @@ private:
                 switch (opcode) {
                 case 0x00: expression = first + " + " + second; break;
                 case 0x01:
+                    expression = latte_mul_nonieee_enabled()
+                                     ? "latte_mul0(" + first + ", " + second + ")"
+                                     : first + " * " + second;
+                    break;
                 case 0x02: expression = first + " * " + second; break;
                 case 0x03:
                 case 0x05:
@@ -1330,7 +1341,7 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
                << ") uniform sampler2D tex" << result.sampler_slots[i]
                << ";\n";
     }
-    vertex << kMulHiHelpers << "void main() {\n"
+    vertex << kMulHiHelpers << (latte_mul_nonieee_enabled() ? latte_mul0_helper_text() : "") << "void main() {\n"
               "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
               "  vec4 AR=vec4(0.0);\n"
               "  bool execActive=true, predicateState=false; "
@@ -1389,6 +1400,26 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
 bool latte_alpha_test_enabled() {
     const char* v = NWII_CACHED_GETENV("NWIIU_ALPHA_TEST");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+namespace {
+std::atomic<int> g_mul_nonieee_override{-1};
+}
+
+void latte_set_mul_nonieee_for_test(int value) { g_mul_nonieee_override = value; }
+
+bool latte_mul_nonieee_enabled() {
+    static const bool env_on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_MUL_NONIEEE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int o = g_mul_nonieee_override.load();
+    return o >= 0 ? o != 0 : env_on;
+}
+
+const char* latte_mul0_helper_text() {
+    return "float latte_mul0(float a, float b) { return (a == 0.0 || b == 0.0)"
+           " ? 0.0 : a * b; }\n";
 }
 
 bool latte_cube_enabled() {
@@ -1559,7 +1590,7 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
                           : ") uniform sampler2D tex")
                  << result.sampler_slots[i] << ";\n";
     }
-    fragment << kMulHiHelpers << "void main() {\n";
+    fragment << kMulHiHelpers << (latte_mul_nonieee_enabled() ? latte_mul0_helper_text() : "") << "void main() {\n";
     if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
         !result.sampler_slots.empty()) {
         fragment << "  outColor0 = texelFetch(tex"

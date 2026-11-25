@@ -10,6 +10,7 @@
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/target_dump.h"
+#include "runtime/gx2_scan_convert.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/gx2_surface_cache.h"
 #include "runtime/gx2_surface_copy.h"
@@ -1998,7 +1999,11 @@ private:
     };
     struct TargetDumpGroup {
         uint64_t swap{};
+        uint64_t swap_index{};
         uint64_t last_draw{};
+        bool files{};  // write PNG/TDUMP
+        bool range{};  // per-draw (range) mode
+        bool probe{};  // TPROBE lines
         std::vector<DumpTarget> targets;
         WwhdGpu::Texture depth{};
         uint32_t depth_image{};
@@ -2017,10 +2022,53 @@ private:
         }
     };
 
-    static const std::optional<TargetDumpSpec>& target_dump_spec() {
-        static const std::optional<TargetDumpSpec> spec =
-            parse_target_dump_spec(NWII_CACHED_GETENV("NWIIU_TARGET_DUMP"));
-        return spec;
+    // NWIIU_TARGET_DUMP=<list>: PNG/TDUMP files; NWIIU_TARGET_PROBE=x,y;..
+    // with NWIIU_TARGET_PROBE_AT=<list> (default: the dump list): TPROBE
+    // float lines. List syntax: swap[:global_lo-hi | @index_lo-hi],... where
+    // the '@' index is the 0-based draw index inside the swap (= Cemu idx).
+    static const std::optional<TargetDumpList>& target_dump_list() {
+        static const std::optional<TargetDumpList> list = [] {
+            const char* text = NWII_CACHED_GETENV("NWIIU_TARGET_DUMP");
+            auto parsed = parse_target_dump_list(text);
+            if (text != nullptr && !parsed) {
+                std::fprintf(stderr, "TDUMP bad NWIIU_TARGET_DUMP=%s (ignored)\n", text);
+            }
+            return parsed;
+        }();
+        return list;
+    }
+    static const std::optional<TargetDumpList>& target_probe_list() {
+        static const std::optional<TargetDumpList> list = [] {
+            const char* text = NWII_CACHED_GETENV("NWIIU_TARGET_PROBE_AT");
+            if (text == nullptr) {
+                return target_dump_list();
+            }
+            auto parsed = parse_target_dump_list(text);
+            if (!parsed) {
+                std::fprintf(stderr, "TPROBE bad NWIIU_TARGET_PROBE_AT=%s (ignored)\n", text);
+            }
+            return parsed;
+        }();
+        return list;
+    }
+    static const std::optional<std::vector<ProbePoint>>& target_probe_points() {
+        static const std::optional<std::vector<ProbePoint>> points = [] {
+            const char* text = NWII_CACHED_GETENV("NWIIU_TARGET_PROBE");
+            auto parsed = parse_probe_points(text);
+            if (text != nullptr && !parsed) {
+                std::fprintf(stderr, "TPROBE bad NWIIU_TARGET_PROBE=%s (ignored)\n", text);
+            }
+            return parsed;
+        }();
+        return points;
+    }
+    static bool target_dump_pre() {
+        static const bool on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_PRE"));
+        return on;
+    }
+    // 0-based index of the draw being issued inside the current swap.
+    uint64_t swap_draw_index(const Gx2State& state) const {
+        return state.draw_count > swap_base_draw_ ? state.draw_count - swap_base_draw_ - 1 : 0;
     }
 
     // Before the draw is issued. Group mode (no draw range): the previous
@@ -2029,13 +2077,22 @@ private:
                            const std::vector<WwhdGpu::Texture>& mrt,
                            const WwhdGpu::Raster* raster,
                            TargetDumpGroup& group) {
-        const auto& spec = target_dump_spec();
-        if (!spec || swap_count_ != spec->swap ||
-            !spec->matches_draw(state.draw_count)) {
+        const auto& files = target_dump_list();
+        const auto& probes = target_probe_list();
+        const uint64_t index = swap_draw_index(state);
+        const TargetDumpSpec* file_spec =
+            files ? files->match(swap_count_, state.draw_count, index) : nullptr;
+        const bool probe_here = target_probe_points() && probes &&
+                                probes->match(swap_count_, state.draw_count, index) != nullptr;
+        if (file_spec == nullptr && !probe_here) {
             return false;
         }
         group.swap = swap_count_;
+        group.swap_index = index;
         group.valid = true;
+        group.files = file_spec != nullptr;
+        group.range = file_spec != nullptr && file_spec->has_range;
+        group.probe = probe_here;
         group.last_draw = state.draw_count;
         const auto add = [&](unsigned slot, const WwhdGpu::Texture& texture) {
             DumpTarget target;
@@ -2059,17 +2116,39 @@ private:
                 group.depth_image = surface(state.depth_buffer_address).image;
             }
         }
-        if (!spec->has_range && dump_pending_.valid && !dump_pending_.same_set(group)) {
+        if (group.files && !group.range && dump_pending_.valid &&
+            dump_flush_needed(DumpEvent::draw, true, dump_pending_.same_set(group), false)) {
             target_dump_flush();
+        }
+        if (target_dump_pre() && (group.range || group.probe)) {
+            // deferred fast clears of these targets are applied first, so
+            // "pre" is what this draw will really see
+            for (const auto& t : group.targets) {
+                if (t.slot < state.color_buffers.size() && state.color_buffers[t.slot].valid &&
+                    gpu_copy_on_) {
+                    flush_gpu_clear(target_key(surface(state.color_buffers[t.slot].args[0])));
+                }
+            }
+            if (group.probe) {
+                target_probe(group, true);
+            }
+            if (group.range) {
+                target_dump_write(group, true);
+            }
         }
         return true;
     }
 
     void target_dump_end(const Gx2State& state, TargetDumpGroup& group) {
         group.last_draw = state.draw_count;
-        const auto& spec = target_dump_spec();
-        if (spec && spec->has_range) {
-            target_dump_write(group);
+        if (group.probe) {
+            target_probe(group, false);
+        }
+        if (!group.files) {
+            return;
+        }
+        if (group.range) {
+            target_dump_write(group, false);
             return;
         }
         dump_pending_ = group;
@@ -2078,11 +2157,49 @@ private:
     void target_dump_flush() {
         if (dump_pending_.valid) {
             const auto group = std::exchange(dump_pending_, TargetDumpGroup{});
-            target_dump_write(group);
+            target_dump_write(group, false);
         }
     }
 
-    void target_dump_write(const TargetDumpGroup& group) {
+    // GPU-affecting event other than a draw (clear, surface/depth copy, scan
+    // copy, swap): a pending group is written before the event changes it.
+    void target_dump_event(DumpEvent event) {
+        if (dump_flush_needed(event, dump_pending_.valid, true, false)) {
+            target_dump_flush();
+        }
+    }
+
+    // NWIIU_TARGET_PROBE: float RGBA of the probe pixels of every attached
+    // colour slot (NWIIU_TARGET_PROBE_SLOTS = hex mask, default all).
+    void target_probe(const TargetDumpGroup& group, bool pre) {
+        static const uint32_t slot_mask = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TARGET_PROBE_SLOTS");
+            return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 16)) : 0xFFu;
+        }();
+        const auto& points = *target_probe_points();
+        for (const auto& target : group.targets) {
+            if (((slot_mask >> target.slot) & 1u) == 0 || target.texture.handle == nullptr) {
+                continue;
+            }
+            for (const auto& point : points) {
+                try {
+                    const auto& t = target.texture;
+                    const ProbePoint at = clamp_probe(point, t.width, t.height);
+                    const auto raw = gpu_->download_region_raw(t, at.x, at.y, 1, 1);
+                    float rgba[4];
+                    texel_to_float4(t.format, raw.data(), rgba);
+                    std::fprintf(stderr, "%s\n",
+                                 format_probe_line(group.swap, group.swap_index,
+                                                   group.last_draw, target.slot, pre, point,
+                                                   target.format, rgba).c_str());
+                } catch (const std::exception& error) {
+                    std::fprintf(stderr, "TPROBE c%u failed: %s\n", target.slot, error.what());
+                }
+            }
+        }
+    }
+
+    void target_dump_write(const TargetDumpGroup& group, bool pre) {
         std::filesystem::path dir;
         if (const char* d = NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_DIR")) {
             dir = d;
@@ -2107,6 +2224,7 @@ private:
             return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 16))
                                 : 0x1FFu;
         }();
+        static const bool raw_on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_RAW"));
         for (const auto& target : group.targets) {
             if (((slot_mask >> target.slot) & 1u) == 0) {
                 continue;
@@ -2118,22 +2236,33 @@ private:
                 const auto rgba = dump_rgba8(
                     t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
                     static_cast<size_t>(t.width) * t.height, &stats);
-                const auto name = dump_file_name("t", group.swap, group.last_draw,
-                                                 target.slot, target.image,
-                                                 target.format);
+                const auto name = group.range
+                    ? dump_file_name_indexed("t", group.swap, group.swap_index, target.slot,
+                                             target.image, target.format, pre)
+                    : dump_file_name("t", group.swap, group.last_draw, target.slot,
+                                     target.image, target.format);
                 save(name, rgba, t.width, t.height);
+                if (raw_on) {
+                    std::ofstream rawout(dir / (name + ".raw"), std::ios::binary);
+                    rawout.write(reinterpret_cast<const char*>(raw.data()),
+                                 static_cast<std::streamsize>(raw.size()));
+                }
                 std::fprintf(stderr,
-                             "TDUMP swap=%llu draw=%llu c%u %08X fmt=%X %ux%u "
+                             "TDUMP swap=%llu i=%llu draw=%llu%s c%u %08X fmt=%X %ux%u "
                              "min=%g,%g,%g,%g max=%g,%g,%g,%g mean=%.4g,%.4g,%.4g,%.4g "
-                             "nonfinite=%llu file=%s\n",
+                             "nonfinite=%llu zero=%llu neg=%llu file=%s\n",
                              static_cast<unsigned long long>(group.swap),
+                             static_cast<unsigned long long>(group.swap_index),
                              static_cast<unsigned long long>(group.last_draw),
+                             pre ? " pre" : "",
                              target.slot, target.image, target.format, t.width,
                              t.height, stats.min[0], stats.min[1], stats.min[2],
                              stats.min[3], stats.max[0], stats.max[1],
                              stats.max[2], stats.max[3], stats.mean[0],
                              stats.mean[1], stats.mean[2], stats.mean[3],
                              static_cast<unsigned long long>(stats.nonfinite),
+                             static_cast<unsigned long long>(stats.zero_texels),
+                             static_cast<unsigned long long>(stats.negative_texels),
                              name.c_str());
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "TDUMP c%u failed: %s\n", target.slot,
@@ -2161,8 +2290,11 @@ private:
                 const auto grey = depth_to_grey(
                     view_pixels.data(),
                     static_cast<size_t>(scratch.width) * scratch.height, range);
-                const auto name = dump_file_name("d", group.swap, group.last_draw,
-                                                 0, group.depth_image, 0);
+                const auto name = group.range
+                    ? dump_file_name_indexed("d", group.swap, group.swap_index, 0,
+                                             group.depth_image, 0, pre)
+                    : dump_file_name("d", group.swap, group.last_draw,
+                                     0, group.depth_image, 0);
                 save(name, grey, scratch.width, scratch.height);
                 gpu_->release(scratch);
                 std::fprintf(stderr,
@@ -2176,6 +2308,180 @@ private:
                 std::fprintf(stderr, "TDUMP depth failed: %s\n", error.what());
             }
         }
+    }
+
+    // ---- pmfix3 NWIIU_DRAW_INPUT_DUMP ---------------------------------------
+    // One JSON line per matching draw with everything the draw reads from guest
+    // memory: state words, raw bytes of every referenced uniform block, the
+    // sampled textures (descriptor fields + FNV-1a-64 of the first 16 KiB of the
+    // raw image and of the whole image), vertex buffers and indices (hash of up
+    // to 64 KiB). Same fields as the local Cemu-side hook, so the two can be
+    // compared per draw index (tools/cmp_inputs.py).
+    static const std::optional<TargetDumpList>& draw_input_list() {
+        static const std::optional<TargetDumpList> list = [] {
+            const char* text = NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP");
+            auto parsed = parse_target_dump_list(text);
+            if (text != nullptr && !parsed) {
+                std::fprintf(stderr, "INPUTDUMP bad NWIIU_DRAW_INPUT_DUMP=%s (ignored)\n", text);
+            }
+            return parsed;
+        }();
+        return list;
+    }
+
+    std::string hash_guest_range(uint32_t address, uint32_t size, uint32_t cap) {
+        const uint32_t n = std::min(size, cap);
+        if (address == 0 || n == 0) {
+            return hex64(0);
+        }
+        try {
+            std::vector<uint8_t> bytes(n);
+            mem_.read_bytes(address, bytes, 0);
+            return hex64(fnv1a64(bytes.data(), bytes.size()));
+        } catch (const std::exception&) {
+            return "unreadable";
+        }
+    }
+
+    void draw_input_dump(const Gx2State& state, const LatteTranslation& translated) {
+        const auto& list = draw_input_list();
+        if (!list) {
+            return;
+        }
+        const uint64_t index = swap_draw_index(state);
+        if (list->match(swap_count_, state.draw_count, index) == nullptr) {
+            return;
+        }
+        std::filesystem::path dir;
+        if (const char* d = NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_DIR")) {
+            dir = d;
+        } else if (const char* f = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP")) {
+            dir = std::filesystem::path(f) / "inputs";
+        } else {
+            dir = "nwiiu-inputs";
+        }
+        std::filesystem::create_directories(dir);
+        char head[512];
+        std::snprintf(head, sizeof(head),
+                      "{\"swap\":%llu,\"i\":%llu,\"d\":%llu,\"mode\":%u,\"count\":%u,"
+                      "\"ps\":\"%08X\",\"vs\":\"%08X\",\"regs\":{\"cb_color_control\":\"%08X\","
+                      "\"cb_target_mask\":\"%08X\",\"cb_blend\":[",
+                      static_cast<unsigned long long>(swap_count_),
+                      static_cast<unsigned long long>(index),
+                      static_cast<unsigned long long>(state.draw_count),
+                      state.last_draw.mode, state.last_draw.count,
+                      state.pixel_shader_address, state.vertex_shader_address,
+                      state.cb_color_control, state.cb_target_mask);
+        std::string line = head;
+        for (unsigned i = 0; i < 8; ++i) {
+            char w[16];
+            const uint32_t word = ((state.cb_blend_set >> i) & 1u) != 0
+                                      ? state.cb_blend_words[i]
+                                      : (i == 0 ? state.cb_blend0_control : 0u);
+            std::snprintf(w, sizeof(w), "%s\"%08X\"", i ? "," : "", word);
+            line += w;
+        }
+        line += "]}";
+        const auto blocks_json = [&](const char* name,
+                                     const std::vector<LatteUniformBlockRef>& refs,
+                                     const std::array<Gx2UniformBlockState, 16>* blocks) {
+            (void)blocks;
+            line += std::string(",\"") + name + "\":[";
+            std::set<uint32_t> seen;
+            bool first = true;
+            const auto& table = std::string(name) == "vub" ? state.vertex_uniform_blocks
+                                                           : state.pixel_uniform_blocks;
+            for (const auto& ref : refs) {
+                if (ref.block >= table.size() || !table[ref.block].valid ||
+                    !seen.insert(ref.block).second) {
+                    continue;
+                }
+                const auto& b = table[ref.block];
+                const uint32_t n = std::min<uint32_t>(b.size, 4096);
+                std::string hex;
+                try {
+                    std::vector<uint8_t> bytes(n);
+                    mem_.read_bytes(b.address, bytes, 0);
+                    hex = hex_bytes(bytes.data(), bytes.size());
+                } catch (const std::exception&) {
+                    hex = "unreadable";
+                }
+                char part[96];
+                std::snprintf(part, sizeof(part), "%s{\"b\":%u,\"addr\":\"%08X\",\"size\":%u,\"hex\":\"",
+                              first ? "" : ",", ref.block, b.address, b.size);
+                line += part;
+                line += hex + "\"}";
+                first = false;
+            }
+            line += "]";
+        };
+        blocks_json("vub", translated.vertex_uniform_blocks, nullptr);
+        blocks_json("pub", translated.fragment_uniform_blocks, nullptr);
+        const auto tex_json = [&](const char* name, const std::vector<uint32_t>& slots,
+                                  const auto& addresses, const auto* samplers) {
+            line += std::string(",\"") + name + "\":[";
+            bool first = true;
+            for (const uint32_t slot : slots) {
+                if (slot >= addresses.size() || addresses[slot] == 0) {
+                    continue;
+                }
+                const auto t = surface(addresses[slot]);
+                char part[320];
+                std::snprintf(part, sizeof(part),
+                              "%s{\"slot\":%u,\"addr\":\"%08X\",\"w\":%u,\"h\":%u,"
+                              "\"fmt\":\"%X\",\"tm\":%u,\"size\":%u,\"comp\":\"%08X\",",
+                              first ? "" : ",", slot, t.image, t.width, t.height, t.format,
+                              t.mode, t.image_size, t.component_map);
+                line += part;
+                if (samplers != nullptr && slot < samplers->size() && (*samplers)[slot] != 0) {
+                    std::snprintf(part, sizeof(part), "\"smp\":[\"%08X\",\"%08X\",\"%08X\"],",
+                                  mem_.read32((*samplers)[slot], 0),
+                                  mem_.read32((*samplers)[slot] + 4, 0),
+                                  mem_.read32((*samplers)[slot] + 8, 0));
+                    line += part;
+                }
+                line += "\"hash16k\":\"" + hash_guest_range(t.image, t.image_size, 16384) +
+                        "\",\"hash\":\"" + hash_guest_range(t.image, t.image_size, 0x1000000u) +
+                        "\"}";
+                first = false;
+            }
+            line += "]";
+        };
+        tex_json("tex_ps", translated.ps_sampler_slots, state.pixel_texture_addresses,
+                 &state.pixel_sampler_addresses);
+        tex_json("tex_vs", translated.vs_sampler_slots, state.vertex_texture_addresses,
+                 static_cast<const std::array<uint32_t, 18>*>(nullptr));
+        line += ",\"vtx\":[";
+        {
+            bool first = true;
+            for (size_t i = 0; i < state.attribute_buffers.size(); ++i) {
+                const auto& b = state.attribute_buffers[i];
+                if (!b.valid) {
+                    continue;
+                }
+                char part[160];
+                std::snprintf(part, sizeof(part),
+                              "%s{\"i\":%zu,\"addr\":\"%08X\",\"size\":%u,\"stride\":%u,\"hash\":\"",
+                              first ? "" : ",", i, b.address, b.size, b.stride);
+                line += part + hash_guest_range(b.address, b.size, 65536) + "\"}";
+                first = false;
+            }
+        }
+        line += "]";
+        if (state.last_draw.indexed) {
+            const uint32_t isz = state.last_draw.index_type == 0 || state.last_draw.index_type == 4 ? 2u : 4u;
+            char part[160];
+            std::snprintf(part, sizeof(part), ",\"idx\":{\"addr\":\"%08X\",\"count\":%u,\"hash\":\"",
+                          state.last_draw.indices, state.last_draw.count);
+            line += part + hash_guest_range(state.last_draw.indices,
+                                            state.last_draw.count * isz, 65536) + "\"}";
+        }
+        line += "}\n";
+        char name[48];
+        std::snprintf(name, sizeof(name), "inputs_%llu.jsonl",
+                      static_cast<unsigned long long>(swap_count_));
+        std::ofstream out(dir / name, std::ios::app | std::ios::binary);
+        out << line;
     }
 
     // ---- pmfix helpers ---------------------------------------------------
@@ -2983,10 +3289,11 @@ private:
                 const auto out = surface(state.color_buffers[0].args[0]);
                 std::fprintf(
                     stderr,
-                    "VISDRAW swap=%llu d=%llu ps=%08X vs=%08X mode=%u cnt=%u "
+                    "VISDRAW swap=%llu i=%llu d=%llu ps=%08X vs=%08X mode=%u cnt=%u "
                     "out=%08X %ux%u fmt=%X blend0=%08X cc=%08X tm=%08X "
                     "at=%u,%u,%u,%g",
                     static_cast<unsigned long long>(swap_count_),
+                    static_cast<unsigned long long>(swap_draw_index(state)),
                     static_cast<unsigned long long>(state.draw_count),
                     state.pixel_shader_address, state.vertex_shader_address,
                     state.last_draw.mode, state.last_draw.count, out.image,
@@ -3067,11 +3374,14 @@ private:
                             if (ref.block >= state.pixel_uniform_blocks.size()) continue;
                             const uint32_t a = state.pixel_uniform_blocks[ref.block].address +
                                                ref.vector * 16;
-                            std::fprintf(stderr, " pv%u.%u=(%g,%g,%g,%g)", ref.block,
-                                         ref.vector, as_float(mem_.read32(a, 0)),
-                                         as_float(mem_.read32(a + 4, 0)),
-                                         as_float(mem_.read32(a + 8, 0)),
-                                         as_float(mem_.read32(a + 12, 0)));
+                            // uniform blocks are little-endian words in guest
+                            // memory (the upload path swaps): swap, then print
+                            // the float and the raw hex word.
+                            const std::string text = format_uniform_vector(
+                                {mem_.read32(a, 0), mem_.read32(a + 4, 0),
+                                 mem_.read32(a + 8, 0), mem_.read32(a + 12, 0)});
+                            std::fprintf(stderr, " pv%u.%u=%s", ref.block,
+                                         ref.vector, text.c_str());
                         }
                     }
                     std::fprintf(stderr, " ds=");
@@ -3297,6 +3607,12 @@ private:
             }
             if (mrt_active_on_) {
                 raster_storage.mrt_masks = pack_mrt_write_masks(mrt_plan);
+                if (mrt_blend_on()) {  // pmfix3 NWIIU_MRT_BLEND
+                    raster_storage.mrt_blend = pack_mrt_blend(
+                        state.cb_color_control, state.cb_blend_words,
+                        state.cb_blend_set,
+                        static_cast<unsigned>(1 + mrt_targets.size()));
+                }
                 if ((mrt_plan.active & 1u) == 0) {
                     raster_storage.key &= ~(uint64_t{0xF} << 34);  // colour 0 not written
                 }
@@ -3310,6 +3626,7 @@ private:
         TargetDumpGroup dump_group;
         const bool dumping =
             target_dump_begin(state, output, mrt_targets, raster, dump_group);
+        draw_input_dump(state, translated);
         if (state.last_draw.mode == 0x13 &&
             uses_constant_indexed_rect_shader(translated)) {
             const auto rects = expand_constant_rects(source_indices,
@@ -3424,9 +3741,13 @@ private:
         case Gx2SurfaceOp::Kind::invalidate:
             readback_for_invalidate(op.mode, op.a, op.b);
             return false;
-        case Gx2SurfaceOp::Kind::copy: return gpu_copy_surface(op);
+        case Gx2SurfaceOp::Kind::copy:
+            target_dump_event(DumpEvent::surface_copy);
+            return gpu_copy_surface(op);
         case Gx2SurfaceOp::Kind::clear: return gpu_clear_skips_fill(op.a);
-        case Gx2SurfaceOp::Kind::copy_depth: return gpu_copy_depth(op);
+        case Gx2SurfaceOp::Kind::copy_depth:
+            target_dump_event(DumpEvent::depth_copy);
+            return gpu_copy_depth(op);
         }
         return false;
     }
@@ -4061,6 +4382,20 @@ private:
         }
     }
 
+    static uint64_t exit_swap_target() {
+        static const uint64_t value = parse_exit_swap(NWII_CACHED_GETENV("NWIIU_EXIT_SWAP"));
+        return value;
+    }
+    static bool mrt_blend_on() {
+        static const bool on = mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_BLEND"));
+        return on;
+    }
+    static bool scan_srgb_on() {
+        static const bool on = scan_srgb_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_SRGB"));
+        return on;
+    }
+    uint32_t scan_formats_logged_{};
+
     void copy_to_scan(const Gx2State& state) {
         const uint32_t descriptor = state.last_scan_copy.args[0];
         const uint32_t scan_target = state.last_scan_copy.args[1];
@@ -4095,7 +4430,35 @@ private:
                     fail("SDL GPU scan target");
                 }
             }
-            const auto pixels = gpu_->download(gpu_source->second);
+            // pmfix3 NWIIU_SCAN_SRGB: the TV/DRC scan buffer is sRGB-typed
+            // (GX2SetTVBuffer format 0x4xx); the copy from a linear colour
+            // buffer encodes. Float sources are read back in their own format.
+            ScanTransfer scan_xfer = ScanTransfer::none;
+            if (scan_srgb_on()) {
+                const auto& scan_state = scan_target == 4 ? state.drc_scan_buffer
+                                                          : state.tv_scan_buffer;
+                scan_xfer = scan_transfer(value.format, scan_state.format);
+                if (scan_formats_logged_++ < 4) {
+                    std::fprintf(stderr,
+                                 "SCAN-FORMAT target=%u scan=%X source=%X xfer=%s\n",
+                                 scan_target, scan_state.format, value.format,
+                                 scan_xfer == ScanTransfer::encode ? "encode"
+                                 : scan_xfer == ScanTransfer::decode ? "decode"
+                                                                     : "none");
+                }
+            }
+            std::vector<uint8_t> pixels;
+            if (scan_xfer == ScanTransfer::encode &&
+                !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
+                const auto& t = gpu_source->second;
+                const auto raw = gpu_->download_raw(t);
+                pixels = encode_raw_to_srgb_rgba8(
+                    t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
+                    static_cast<size_t>(t.width) * t.height);
+            } else {
+                pixels = gpu_->download(gpu_source->second);
+                scan_convert_rgba8(scan_xfer, pixels.data(), pixels.size() / 4);
+            }
             destination.pixels = pixels;
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 scan_copies_ < 8) {
@@ -4356,10 +4719,14 @@ private:
     static native_movie::ConvertParams movie_params() {
         const char* matrix = NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_MATRIX");
         const char* gamma = NWII_CACHED_GETENV("NWIIU_NATIVE_MOVIE_GAMMA");
+        // pmfix3: with NWIIU_SCAN_SRGB the game's pow(x, 2.2) movie output is
+        // the linear value the scan-out encode turns back into the video
+        // value, so the direct present must not apply the power itself.
         return native_movie::params_for(
             matrix == nullptr ? "" : matrix,
-            gamma == nullptr ? 1.0f
-                             : std::max(0.1f, std::strtof(gamma, nullptr)));
+            gamma == nullptr || scan_srgb_on()
+                ? 1.0f
+                : std::max(0.1f, std::strtof(gamma, nullptr)));
     }
 
     bool movie_present(uint32_t serial) {
@@ -4489,6 +4856,7 @@ private:
     void swap(const Gx2State& state) {
         target_dump_flush();  // pmfix: last group of the dumped swap
         ++swap_count_;
+        swap_base_draw_ = state.draw_count;
         flightrec::note_swap(state.draw_count);
         if (native_movie::enabled()) {
             movie_swap_housekeeping();
@@ -4802,6 +5170,7 @@ private:
         try {
             switch (event) {
             case Gx2Event::clear_color:
+                target_dump_event(DumpEvent::clear);
                 if (movie_active()) {
                     movie_cls_.on_clear(
                         surface(state.last_color_clear.args[0]).image);
@@ -4809,6 +5178,7 @@ private:
                 clear(state);
                 break;
             case Gx2Event::clear_depth_stencil:
+                target_dump_event(DumpEvent::clear);
                 depth_clear(state);
                 break;
             case Gx2Event::draw:
@@ -4819,6 +5189,7 @@ private:
                 draw(state);
                 break;
             case Gx2Event::copy_scan_buffer:
+                target_dump_event(DumpEvent::scan_copy);
                 if (movie_active() && movie_on_scan(state)) {
                     break;
                 }
@@ -4827,6 +5198,15 @@ private:
             case Gx2Event::swap_scan_buffers:
                 swap(state);
                 fps_tick(state.swap_count);
+                if (const uint64_t exit_swap = exit_swap_target();
+                    exit_swap != 0 && swap_count_ >= exit_swap) {
+                    // pmfix3 NWIIU_EXIT_SWAP: the data is in, stop the run
+                    std::fprintf(stderr, "EXIT-SWAP swap=%llu reached\n",
+                                 static_cast<unsigned long long>(swap_count_));
+                    std::fflush(stderr);
+                    std::fflush(stdout);
+                    std::_Exit(0);
+                }
                 if (async == nullptr) {
                     {
                         auto invalidates = gx2_.take_texture_invalidates();
@@ -5316,9 +5696,11 @@ private:
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
     bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||
-                          NWII_CACHED_GETENV("NWIIU_TARGET_DUMP") != nullptr};
+                          NWII_CACHED_GETENV("NWIIU_TARGET_DUMP") != nullptr ||
+                          NWII_CACHED_GETENV("NWIIU_TARGET_PROBE") != nullptr};
     uint32_t cur_depth_image_{};
     TargetDumpGroup dump_pending_;
+    uint64_t swap_base_draw_{};  // state.draw_count at the last swap (pmfix3)
     TexSource last_sample_src_{TexSource::static_upload};
     std::vector<Gx2RtKey> sample_outputs_;
     std::map<uint64_t, uint32_t> ps_export_masks_;

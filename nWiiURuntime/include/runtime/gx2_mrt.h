@@ -95,6 +95,51 @@ constexpr uint8_t packed_write_mask(uint32_t packed, uint8_t target0_mask,
     return static_cast<uint8_t>((packed >> (4 * (i - 1))) & 0xFu);
 }
 
+// ---- per-target blend state (pmfix3, gate NWIIU_MRT_BLEND) ------------------
+// Latte has one CB_BLENDn_CONTROL word per colour target and one enable bit
+// per target in CB_COLOR_CONTROL bits 8..15. Packed word for the pipeline key:
+// bit 31 = blending enabled, bit 30 = per-target state in use (0 = legacy: the
+// target takes target 0's state), bits 0..29 = the CB_BLEND control word.
+struct TargetBlend {
+    bool enabled{};
+    uint32_t word{};  // CB_BLENDn_CONTROL & 0x3FFFFFFF
+    bool operator==(const TargetBlend&) const = default;
+};
+
+// `set_mask` bit i = the game wrote CB_BLENDi_CONTROL; an unwritten target
+// falls back to target 0's word.
+constexpr TargetBlend target_blend(uint32_t cb_color_control,
+                                   const std::array<uint32_t, kMrtMaxTargets>& words,
+                                   uint8_t set_mask, unsigned i) {
+    const uint32_t word = ((set_mask >> i) & 1u) != 0 ? words[i] : words[0];
+    return {((cb_color_control >> (8 + i)) & 1u) != 0, word & 0x3FFFFFFFu};
+}
+
+constexpr uint32_t pack_target_blend(const TargetBlend& b) {
+    return 0x40000000u | (b.enabled ? 0x80000000u : 0u) | (b.word & 0x3FFFFFFFu);
+}
+
+// Pipeline-key words for targets 1..7 (index i-1). All zero when the gate is
+// off or only one target is attached.
+constexpr std::array<uint32_t, kMrtMaxTargets - 1> pack_mrt_blend(
+    uint32_t cb_color_control, const std::array<uint32_t, kMrtMaxTargets>& words,
+    uint8_t set_mask, unsigned attachment_count) {
+    std::array<uint32_t, kMrtMaxTargets - 1> out{};
+    for (unsigned i = 1; i < kMrtMaxTargets && i < attachment_count; ++i) {
+        out[i - 1] = pack_target_blend(target_blend(cb_color_control, words, set_mask, i));
+    }
+    return out;
+}
+
+// Blend word of attachment i for the pipeline: the legacy word (bit 31 =
+// enabled, bits 0..29 control) of target 0 when `packed` is 0 or i == 0.
+constexpr uint32_t unpack_target_blend(uint32_t packed, uint32_t legacy_word) {
+    if ((packed & 0x40000000u) == 0) {
+        return legacy_word;
+    }
+    return (packed & 0x80000000u) | (packed & 0x3FFFFFFFu);
+}
+
 // Pixel-shader output mask from the exports a program contains, kept as a
 // pure helper so the renderer can use it for programs it only knows as bytes
 // (translations loaded from the shader cache carry no program). See

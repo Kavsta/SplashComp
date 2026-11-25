@@ -96,6 +96,13 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
 // the post-CUBE coordinates the game already computes: (s - 1, t - 1, face).
 // The CUBE ALU op then returns the face id as a float like the hardware.
 bool latte_cube_enabled();
+// pmfix3 NWIIU_MUL_NONIEEE=1 (default off, salted): Latte MUL (0x01), the
+// non-IEEE MULADD forms (0x10-0x13) and DOT4 (0x50) return 0 when either
+// operand is 0 (even for inf/NaN); MUL_IEEE / IEEE forms are unchanged. The
+// emitted GLSL calls latte_mul0(a, b), defined by latte_mul0_helper_text().
+bool latte_mul_nonieee_enabled();
+void latte_set_mul_nonieee_for_test(int value);  // -1 = follow the env gate
+const char* latte_mul0_helper_text();
 // pmfix2 NWIIU_FETCH4=1 (default off, salted): TEX opcode 0x0F is FETCH4
 // (4-texel gather of the red channel) instead of a filtered sample.
 bool latte_fetch4_enabled();
