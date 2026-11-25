@@ -61,7 +61,17 @@ public:
             return last_flip_vblank_;
         }
         const uint64_t gap = interval;
-        uint64_t target = vblank_at(now) + 1;
+        // The titles call DrawDone, WaitForVsync, then SwapScanBuffers. A swap
+        // issued right after the vsync wait returned belongs to THAT vblank
+        // (the hardware flips it immediately and the guest does not block);
+        // waiting for yet another vblank would stack two waits per frame and
+        // quantize a 27 ms frame to 50 ms. Otherwise the flip is the next
+        // vblank.
+        const bool after_wait =
+            waited_ && now >= vblank_time(waited_vblank_) &&
+            now - vblank_time(waited_vblank_) < period_ns_ / 2;
+        waited_ = false;
+        uint64_t target = vblank_at(now) + (after_wait ? 0 : 1);
         if (flips_ != 0 && target < last_flip_vblank_ + gap) {
             target = last_flip_vblank_ + gap;
         }
@@ -85,6 +95,8 @@ public:
         start(now);
         const uint64_t target = vblank_at(now) + 1;
         sleep_until_(vblank_time(target));
+        waited_ = true;
+        waited_vblank_ = target;
         return target;
     }
 
@@ -105,6 +117,8 @@ private:
     int64_t period_ns_;
     int64_t cap_period_ns_;
     bool started_{};
+    bool waited_{};
+    uint64_t waited_vblank_{};
     int64_t t0_{};
     uint64_t flips_{};
     uint64_t last_flip_vblank_{};

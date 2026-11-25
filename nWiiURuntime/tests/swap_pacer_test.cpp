@@ -124,6 +124,30 @@ void test_counters_monotonic() {
     }
 }
 
+
+// DrawDone -> WaitForVsync -> SwapScanBuffers per frame (what PM/WWHD call):
+// the swap after the wait must not add a second vblank wait.
+void test_wait_then_swap_does_not_stack() {
+    for (int64_t work : {27000000LL, 5000000LL, 12000000LL}) {
+        Fake a;
+        auto p = a.make();
+        std::vector<int64_t> flips;
+        for (int i = 0; i < 300; ++i) {
+            a.now += work;
+            p->wait_vsync();
+            a.now += 300000; // small work between wait and swap
+            p->swap(2);
+            flips.push_back(a.now);
+        }
+        test::require(rate(flips) > 29.5 && rate(flips) < 30.2,
+                      "wait+swap per frame holds 29.97/s (no stacked waits)");
+        for (size_t i = 1; i < flips.size(); ++i) {
+            test::require(flips[i] - flips[i - 1] > 2 * kP - 2000000,
+                          "wait+swap: no burst");
+        }
+    }
+}
+
 void test_interval_zero_flips_immediately() {
     Fake a;
     auto p = a.make();
@@ -293,6 +317,7 @@ int main() {
     test_wait_for_vsync_wakes_on_vblank();
     test_counters_monotonic();
     test_interval_zero_flips_immediately();
+    test_wait_then_swap_does_not_stack();
     test_fps_cap();
     test_clock_tie_ratio_slow_fast_host();
     test_clock_tie_never_backwards_when_guest_ahead();
