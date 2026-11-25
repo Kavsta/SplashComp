@@ -29,11 +29,13 @@ int main(int argc, char** argv) {
         else if (a == "--no-pairs") opt.write_pairs = false;
         else if (a == "--signatures-from") opt.signatures_from = next();
         else if (a == "--verify-journal") opt.verify_journal = next();
+        else if (a == "--signatures-file") opt.signatures_file = next();
+        else if (a == "--no-index") opt.write_index = false;
         else {
             std::fprintf(stderr,
                          "usage: nwiiu_shader_scan --title-root DIR --profile TOML [--cache DIR] "
                          "[--threads N] [--dry-run] [--report] [--signatures-from DIR] "
-                         "[--verify-journal DIR] [--no-pairs]\n");
+                         "[--verify-journal DIR] [--no-pairs] [--signatures-file F.nwsg] [--no-index]\n");
             return 3;
         }
     }

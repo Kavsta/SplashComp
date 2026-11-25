@@ -998,7 +998,22 @@ private:
                 output << "    }\n  }\n";
                 continue;
             }
-            if (opcode == 0x0F && latte_fetch4_enabled()) {
+            if (opcode == 0x18 && latte_sample_c_enabled()) {
+                // wwhd2 NWIIU_TEX_SAMPLE_C: SAMPLE_C = depth-compare sample.
+                // Manual compare (LEQUAL, reference = src.w) on the raw depth
+                // texel; no hardware PCF. Result replicated to all channels.
+                const uint32_t sampler_c = (w2 >> 15) & 0x1Fu;
+                if (resource != sampler_c) {
+                    throw std::runtime_error("separate Latte resource/sampler slots unsupported");
+                }
+                record_sampler();
+                const std::string rs = "R[" + std::to_string(source_gpr) + "]";
+                output << "  { float cmpd = texture(tex" << resource
+                       << ", vec2(" << selected(rs, (w2 >> 20) & 7u) << ", "
+                       << selected(rs, (w2 >> 23) & 7u) << ")).r;\n"
+                       << "    vec4 texel = vec4(" << rs
+                       << ".w <= cmpd ? 1.0 : 0.0);\n";
+            } else if (opcode == 0x0F && latte_fetch4_enabled()) {
                 // FETCH4: the red channel of the 2x2 footprint, (x,y,z,w) =
                 // texels (i-,j+) (i+,j+) (i+,j-) (i-,j-) = textureGather order.
                 const uint32_t sampler = (w2 >> 15) & 0x1Fu;
@@ -1014,6 +1029,9 @@ private:
                        << selected("R[" + std::to_string(source_gpr) + "]",
                                    (w2 >> 23) & 7u)
                        << "));\n";
+            }
+            if ((opcode == 0x18 && latte_sample_c_enabled()) ||
+                (opcode == 0x0F && latte_fetch4_enabled())) {
                 emit_tex_result("texel", "float");
                 output << "  }\n";
                 continue;
@@ -1399,6 +1417,11 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
 
 bool latte_alpha_test_enabled() {
     const char* v = NWII_CACHED_GETENV("NWIIU_ALPHA_TEST");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+bool latte_sample_c_enabled() {
+    const char* v = std::getenv("NWIIU_TEX_SAMPLE_C");  // read each call (tests)
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 

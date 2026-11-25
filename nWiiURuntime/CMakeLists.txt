@@ -17,11 +17,11 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp
                                   src/cafe_filesystem.cpp src/cafe_olv.cpp
-                                  src/cafe_padscore.cpp src/cafe_act.cpp
+                                  src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/flightrec.cpp
-                                  src/shader_cache.cpp src/lz.cpp
+                                  src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -145,10 +145,24 @@ add_executable(shader_cache_test tests/shader_cache_test.cpp)
 target_link_libraries(shader_cache_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_cache_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_cache_test COMMAND shader_cache_test)
+
+add_executable(pipeline_list_test tests/pipeline_list_test.cpp)
+target_link_libraries(pipeline_list_test PRIVATE nwiiu_runtime)
+target_include_directories(pipeline_list_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME pipeline_list_test COMMAND pipeline_list_test)
+add_executable(shader_async_test tests/shader_async_test.cpp)
+target_link_libraries(shader_async_test PRIVATE nwiiu_runtime)
+target_include_directories(shader_async_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shader_async_test COMMAND shader_async_test)
 add_executable(gx2_rt_sample_test tests/gx2_rt_sample_test.cpp)
 target_link_libraries(gx2_rt_sample_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_rt_sample_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_rt_sample_test COMMAND gx2_rt_sample_test)
+
+add_executable(gx2_rt_mip_test tests/gx2_rt_mip_test.cpp)
+target_link_libraries(gx2_rt_mip_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_rt_mip_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_rt_mip_test COMMAND gx2_rt_mip_test)
 add_executable(gx2_format_test tests/gx2_format_test.cpp)
 target_link_libraries(gx2_format_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_format_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -178,6 +192,10 @@ add_executable(gpu_submit_test tests/gpu_submit_test.cpp)
 target_link_libraries(gpu_submit_test PRIVATE nwiiu_runtime)
 target_include_directories(gpu_submit_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gpu_submit_test COMMAND gpu_submit_test)
+add_executable(gpu_stream_test tests/gpu_stream_test.cpp)
+target_link_libraries(gpu_stream_test PRIVATE nwiiu_runtime)
+target_include_directories(gpu_stream_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gpu_stream_test COMMAND gpu_stream_test)
 add_executable(gx2_surface_cache_test tests/gx2_surface_cache_test.cpp)
 target_link_libraries(gx2_surface_cache_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_surface_cache_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -214,6 +232,11 @@ add_executable(cafe_padscore_test tests/cafe_padscore_test.cpp)
 target_link_libraries(cafe_padscore_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_padscore_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_padscore_test COMMAND cafe_padscore_test)
+
+add_executable(cafe_offline_stubs_test tests/cafe_offline_stubs_test.cpp)
+target_link_libraries(cafe_offline_stubs_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_offline_stubs_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_offline_stubs_test COMMAND cafe_offline_stubs_test)
 
 add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
@@ -269,3 +292,16 @@ endif()
 # Offline static shader scanner (no GPU needed).
 add_executable(nwiiu_shader_scan tools/shader_scan.cpp)
 target_link_libraries(nwiiu_shader_scan PRIVATE nwiiu_runtime)
+add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
+target_link_libraries(nwiiu_pipeline_merge PRIVATE nwiiu_runtime)
+
+add_executable(cafe_swkbd_test tests/cafe_swkbd_test.cpp)
+target_link_libraries(cafe_swkbd_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_swkbd_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_swkbd_test COMMAND cafe_swkbd_test)
+
+add_executable(cafe_fs_trace_test tests/cafe_fs_trace_test.cpp)
+target_link_libraries(cafe_fs_trace_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_fs_trace_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_fs_trace_on COMMAND cafe_fs_trace_test on)
+add_test(NAME cafe_fs_trace_off COMMAND cafe_fs_trace_test off)

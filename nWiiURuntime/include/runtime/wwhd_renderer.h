@@ -9,6 +9,7 @@
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
+#include "runtime/gx2_rt_mip.h"
 #include "runtime/target_dump.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/gx2_sampler.h"
@@ -20,6 +21,7 @@
 #include "runtime/gx2_texture_signature.h"
 #include "runtime/compile_card.h"
 #include "runtime/latte_shader.h"
+#include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/wwhd_gpu.h"
@@ -125,6 +127,7 @@ public:
     }
 
     ~WwhdRenderer() {
+        shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
             gx2_.set_async_render({}, {});
             std::lock_guard lock(async_mutex_);
@@ -252,6 +255,32 @@ private:
             memory.read32(descriptor + 0x3C, 0),
             memory.read32(descriptor + 0x84, 0),
         };
+    }
+    // wwhd6 NWIIU_RT_MIP: the surface a descriptor describes at mip `level`
+    // (smaller size, the level's own key address). Level 0 = surface().
+    Surface surface_level(uint32_t descriptor, uint32_t level) const {
+        Surface value = surface(descriptor);
+        if (level == 0) {
+            return value;
+        }
+        auto& memory = mem_;
+        const uint32_t mip_ptr = memory.read32(descriptor + 0x2C, 0);
+        const uint32_t offset0 = memory.read32(descriptor + 0x40, 0);
+        const uint32_t offset_n =
+            memory.read32(descriptor + 0x40 + 4u * std::min(level - 1u, 12u), 0);
+        value.image = rt_mip_image(value.image, value.image_size, mip_ptr, level,
+                                   offset0, offset_n);
+        value.width = rt_mip_dim(value.width, level);
+        value.height = rt_mip_dim(value.height, level);
+        return value;
+    }
+    // Colour buffer surface: with NWIIU_RT_MIP the buffer's viewMip (0x74)
+    // selects the mip level the draw renders into.
+    Surface color_surface(uint32_t descriptor) const {
+        if (!rt_mip_on_ || descriptor == 0) {
+            return surface(descriptor);
+        }
+        return surface_level(descriptor, mem_.read32(descriptor + 0x74, 0));
     }
     using TargetKey =
         std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
@@ -659,6 +688,27 @@ private:
         }
     }
 
+    void decode_r16(const Surface& surface,
+                    std::vector<uint8_t>& pixels) const {
+        for (uint32_t y = 0; y < surface.height; ++y) {
+            for (uint32_t x = 0; x < surface.width; ++x) {
+                const uint32_t source = tiled_offset(
+                    x, y, surface.pitch, surface.mode, surface.swizzle, 2);
+                if (source + 2 > surface.image_size) {
+                    throw std::runtime_error("R16 pixel exceeds GX2 surface");
+                }
+                const size_t destination =
+                    (static_cast<size_t>(y) * surface.width + x) * 4;
+                pixels[destination + 0] = unorm16_to_8(
+                    mem_.read8(surface.image + source, 0),
+                    mem_.read8(surface.image + source + 1, 0));
+                pixels[destination + 1] = 0;
+                pixels[destination + 2] = 0;
+                pixels[destination + 3] = 255;
+            }
+        }
+    }
+
     void decode_r8(const Surface& surface,
                    std::vector<uint8_t>& pixels) const {
         for (uint32_t y = 0; y < surface.height; ++y) {
@@ -869,6 +919,12 @@ private:
         case 0x07:
             decode_rg8(value, pixels);
             break;
+        case 0x05:
+            if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
+                throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
+            }
+            decode_r16(value, pixels);
+            break;
         case 0x19:
         case 0x1A:
             decode_rgba8(value, pixels);
@@ -1055,7 +1111,7 @@ private:
     }
 
     Target& target(uint32_t descriptor) {
-        const auto value = surface(descriptor);
+        const auto value = color_surface(descriptor);
         if (auto found = targets_.find(target_key(value));
             found != targets_.end()) {
             return found->second;
@@ -1263,7 +1319,7 @@ private:
     // MRT colour targets 1..7 (NWIIU_RT_FORMATS=1): created empty, rendered
     // by the GPU path only.
     WwhdGpu::Texture& gpu_target_unseeded(uint32_t descriptor) {
-        const auto value = surface(descriptor);
+        const auto value = color_surface(descriptor);
         const auto key = target_key(value);
         if (const auto found = gpu_targets_.find(key);
             found != gpu_targets_.end()) {
@@ -1277,7 +1333,7 @@ private:
 
     WwhdGpu::Texture& gpu_target(uint32_t descriptor,
                                  SDL_Texture* software_target) {
-        const auto value = surface(descriptor);
+        const auto value = color_surface(descriptor);
         const auto key = target_key(value);
         if (const auto found = gpu_targets_.find(key);
             found != gpu_targets_.end()) {
@@ -1380,6 +1436,12 @@ private:
         switch (value.format & 0x3Fu) {
         case 0x01: decode_r8(value, pixels); break;
         case 0x07: decode_rg8(value, pixels); break;
+        case 0x05:
+            if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
+                throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
+            }
+            decode_r16(value, pixels);
+            break;
         case 0x19:
         case 0x1A: decode_rgba8(value, pixels); break;
         case 0x0E: decode_r32_float(value, pixels); break;
@@ -1460,12 +1522,30 @@ private:
     }
 
     WwhdGpu::Texture gpu_sampled_texture(
-        uint32_t descriptor, const TargetKey* output_key = nullptr) {
+        uint32_t descriptor, const TargetKey* output_key = nullptr,
+        uint32_t sampler_address = 0) {
         last_sample_src_ = TexSource::null_texture;
         if (descriptor == 0) {
             return {};
         }
-        const auto value = surface(descriptor);
+        auto value = surface(descriptor);
+        if (rt_mip_on_ && sampler_address != 0) {
+            // wwhd6 NWIIU_RT_MIP: a sampler pinned to one LOD (or a view that
+            // starts at a deeper mip) reads that level's own host target.
+            const auto desc = decode_gx2_sampler(
+                mem_.read32(sampler_address, 0),
+                mem_.read32(sampler_address + 4, 0), 0);
+            const uint32_t level = rt_mip_sample_level(
+                mem_.read32(descriptor + 0x74, 0),
+                mem_.read32(descriptor + 0x78, 0), desc.min_lod, desc.max_lod);
+            if (level > 0) {
+                const auto level_value = surface_level(descriptor, level);
+                if (gpu_targets_.find(target_key(level_value)) !=
+                    gpu_targets_.end()) {
+                    value = level_value;
+                }
+            }
+        }
         const auto target_key_value = target_key(value);
         // NWIIU_SURFACE_CACHE=1: the cache decides which GPU-resident
         // surface backs this sample (exact key, else same backing image);
@@ -1828,8 +1908,20 @@ private:
     }
 
 
-    LatteTranslation translate_shader(const Gx2State& state,
-                                      bool bypass_cache = false) {
+    // Guest shader program bytes copied out, so a translation can run on a
+    // worker thread without touching guest memory (pmasync).
+    struct OwnedShaderInput {
+        std::vector<uint32_t> vs_regs, ps_regs;
+        std::vector<uint8_t> vs, ps, fs;
+        uint32_t ps_cube_mask{};
+        LatteShaderInput view() const {
+            LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
+            input.ps_cube_mask = ps_cube_mask;
+            return input;
+        }
+    };
+
+    OwnedShaderInput read_shader_input(const Gx2State& state) {
         const auto words = [this](uint32_t address, uint32_t count) {
             std::vector<uint32_t> values(count);
             for (uint32_t i = 0; i < count; ++i) {
@@ -1847,18 +1939,29 @@ private:
             mem_.read_bytes(data, values, 0);
             return values;
         };
-        const auto vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
-        const auto ps_regs = words(state.pixel_shader_address, 0xA4 / 4);
-        const auto vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
-        const auto ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
-        const auto fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
-        LatteShaderInput input{vs_regs, vs, ps_regs, ps, fs};
-        input.ps_cube_mask = ps_cube_mask(state);
+        OwnedShaderInput in;
+        in.vs_regs = words(state.vertex_shader_address, 0xD0 / 4);
+        in.ps_regs = words(state.pixel_shader_address, 0xA4 / 4);
+        in.vs = bytes(state.vertex_shader_address, 0xD0, 0xD4);
+        in.ps = bytes(state.pixel_shader_address, 0xA4, 0xA8);
+        in.fs = bytes(state.fetch_shader_address, 0x08, 0x0C);
+        in.ps_cube_mask = ps_cube_mask(state);
+        return in;
+    }
+
+    static LatteTranslation translate_input(const LatteShaderInput& input,
+                                              bool bypass_cache = false) {
         if (auto* cache = shcache::ShaderCache::instance();
             cache != nullptr && !bypass_cache) {
             return cache->translate(input);  // disk cache, else translate
         }
         return translate_latte(input);
+    }
+
+    LatteTranslation translate_shader(const Gx2State& state,
+                                      bool bypass_cache = false) {
+        const auto owned = read_shader_input(state);
+        return translate_input(owned.view(), bypass_cache);
     }
 
     // Startup prewarm: replay the pipeline journal on worker threads and hold
@@ -2106,7 +2209,7 @@ private:
             target.texture = texture;
             if (slot < state.color_buffers.size() &&
                 state.color_buffers[slot].valid) {
-                const auto value = surface(state.color_buffers[slot].args[0]);
+                const auto value = color_surface(state.color_buffers[slot].args[0]);
                 target.image = value.image;
                 target.format = value.format;
             }
@@ -2132,7 +2235,7 @@ private:
             for (const auto& t : group.targets) {
                 if (t.slot < state.color_buffers.size() && state.color_buffers[t.slot].valid &&
                     gpu_copy_on_) {
-                    flush_gpu_clear(target_key(surface(state.color_buffers[t.slot].args[0])));
+                    flush_gpu_clear(target_key(color_surface(state.color_buffers[t.slot].args[0])));
                 }
             }
             if (group.probe) {
@@ -2615,6 +2718,81 @@ private:
             .first->second;
     }
 
+    // pmasync (NWIIU_SHADER_ASYNC=1): a memo miss queues the translation on
+    // the worker pool and returns nullptr (the caller skips the draw); the
+    // finished translation is adopted into the memo on a later call. Gate off
+    // = cached_shader() unchanged, never nullptr.
+    const LatteTranslation* cached_shader_or_null(const Gx2State& state) {
+        // The sync path caps the memo at 512 and re-translates beyond it; a
+        // cold run passes that, so async keeps a larger memo (no in-line
+        // translate at the cap).
+        constexpr size_t kAsyncMemoCap = 4096;
+        if (!shader_async::enabled()) {
+            return &cached_shader(state);
+        }
+        const uint64_t content = shader_content_hash(state);
+        current_shader_hash_ = content;
+        const auto key = std::tuple{
+            state.vertex_shader_address, state.pixel_shader_address,
+            state.fetch_shader_address, content};
+        if (const auto found = shader_translations_.find(key);
+            found != shader_translations_.end()) {
+            return &found->second;
+        }
+        const auto adopt = [&]() -> const LatteTranslation* {
+            std::lock_guard lock(ready_translations_mutex_);
+            const auto ready = ready_translations_.find(key);
+            if (ready == ready_translations_.end()) {
+                return nullptr;
+            }
+            const LatteTranslation* result;
+            if (shader_translations_.size() >= kAsyncMemoCap) {
+                uncached_shader_ = std::move(ready->second);
+                result = &uncached_shader_;
+            } else {
+                result = &shader_translations_
+                              .emplace(key, std::move(ready->second))
+                              .first->second;
+            }
+            ready_translations_.erase(ready);
+            return result;
+        };
+        if (const auto* hit = adopt()) {
+            return hit;
+        }
+        if (shader_translations_.size() >= kAsyncMemoCap) {
+            return &cached_shader(state);
+        }
+        const shader_async::Key akey{
+            shader_async::kKindTranslate,
+            static_cast<uint64_t>(state.vertex_shader_address) |
+                static_cast<uint64_t>(state.pixel_shader_address) << 32,
+            state.fetch_shader_address, content, 0};
+        auto owned = std::make_shared<OwnedShaderInput>(read_shader_input(state));
+        auto job = [this, key, owned] {
+            progress::t_replay_thread = true;  // not a render-thread stall
+            auto translated = translate_input(owned->view());
+            std::lock_guard lock(ready_translations_mutex_);
+            ready_translations_.emplace(key, std::move(translated));
+        };
+        const auto probe = [&] {
+            std::lock_guard lock(ready_translations_mutex_);
+            return ready_translations_.count(key) != 0;
+        };
+        switch (shader_async::queue().request(akey, std::move(job), probe)) {
+        case shader_async::Verdict::skip:
+            return nullptr;
+        case shader_async::Verdict::ready:
+            if (const auto* hit = adopt()) {
+                return hit;
+            }
+            break;
+        case shader_async::Verdict::inline_build:
+            break;
+        }
+        return &cached_shader(state);  // skip cap: translate in-line
+    }
+
     static std::pair<SDL_GPUVertexElementFormat, uint32_t>
     gpu_vertex_format(uint32_t format) {
         switch (format) {
@@ -2699,7 +2877,10 @@ private:
         }
         const LatteTranslation* translated_ptr{};
         try {
-            translated_ptr = &cached_shader(state);
+            translated_ptr = cached_shader_or_null(state);
+            if (translated_ptr == nullptr) {
+                return true;  // NWIIU_SHADER_ASYNC: translating, skip the draw
+            }
         } catch (const std::exception& error) {
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 state.draw_count <= 40) {
@@ -2941,7 +3122,7 @@ private:
             indices.push_back(static_cast<uint32_t>(index));
         }
         const TargetKey output_key =
-            target_key(surface(state.color_buffers[0].args[0]));
+            target_key(color_surface(state.color_buffers[0].args[0]));
         // pmfix: this draw's depth attachment and active colour set, decided
         // BEFORE the samplers resolve (F1 sample_outputs_, F2 cur_depth_image_).
         cur_depth_image_ = 0;
@@ -3018,7 +3199,10 @@ private:
             }
             try {
                 sampled.push_back(gpu_sampled_texture(
-                    state.pixel_texture_addresses[slot], &output_key));
+                    state.pixel_texture_addresses[slot], &output_key,
+                    slot < state.pixel_sampler_addresses.size()
+                        ? state.pixel_sampler_addresses[slot]
+                        : 0u));
                 sample_tags.push_back(
                     {slot, last_sample_src_,
                      surface(state.pixel_texture_addresses[slot]).image});
@@ -3216,9 +3400,9 @@ private:
             gpu_target(state.color_buffers[0].args[0], software_target);
         if (!mrt_active_on_ || (mrt_plan.active & 1u) != 0) {
             surface_cache_.on_gpu_write(
-                target_key(surface(state.color_buffers[0].args[0])), swap_count_,
+                target_key(color_surface(state.color_buffers[0].args[0])), swap_count_,
                 kRoleColor);
-            note_gpu_write(surface(state.color_buffers[0].args[0]).image, state);
+            note_gpu_write(color_surface(state.color_buffers[0].args[0]).image, state);
         }
         if (const auto clear = pending_clears_.find(software_target);
             clear != pending_clears_.end()) {
@@ -3237,9 +3421,9 @@ private:
                     mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
                     if (((mrt_plan.active >> i) & 1u) != 0) {
                         surface_cache_.on_gpu_write(
-                            target_key(surface(buffer.args[0])), swap_count_,
+                            target_key(color_surface(buffer.args[0])), swap_count_,
                             kRoleColor);
-                        note_gpu_write(surface(buffer.args[0]).image, state);
+                        note_gpu_write(color_surface(buffer.args[0]).image, state);
                     }
                 } else {
                     mrt_targets.push_back(mrt_placeholder(output.width,
@@ -3254,7 +3438,7 @@ private:
                 }
                 mrt_targets.push_back(gpu_target_unseeded(buffer.args[0]));
                 surface_cache_.on_gpu_write(
-                    target_key(surface(buffer.args[0])), swap_count_,
+                    target_key(color_surface(buffer.args[0])), swap_count_,
                     kRoleColor);
             }
         }
@@ -3327,7 +3511,7 @@ private:
                              static_cast<std::streamsize>(
                                  state.pixel_uniform_registers.size() * 4));
                 }
-                const auto out = surface(state.color_buffers[0].args[0]);
+                const auto out = color_surface(state.color_buffers[0].args[0]);
                 std::fprintf(
                     stderr,
                     "VISDRAW swap=%llu i=%llu d=%llu ps=%08X vs=%08X mode=%u cnt=%u "
@@ -3355,7 +3539,7 @@ private:
                             continue;
                         }
                         bound |= static_cast<uint8_t>(1u << i);
-                        const auto cs = surface(cb.args[0]);
+                        const auto cs = color_surface(cb.args[0]);
                         char part[96];
                         std::snprintf(part, sizeof(part), " c%zu=%08X/%X/%ux%u",
                                       i, cs.image, cs.format, cs.width,
@@ -3756,7 +3940,7 @@ private:
                            pixels[offset + 2] != 0;
             }
             const auto target_value =
-                surface(state.color_buffers[0].args[0]);
+                color_surface(state.color_buffers[0].args[0]);
             std::fprintf(
                 stderr,
                 "GPU-OUTPUT draw#%llu descriptor=%08X image=%08X "
@@ -4201,12 +4385,12 @@ private:
             return;
         }
         async_software_used_.store(true, std::memory_order_relaxed);
-        sync_gpu_target(surface(state.color_buffers[0].args[0]),
+        sync_gpu_target(color_surface(state.color_buffers[0].args[0]),
                         output.texture);
         apply_pending_clear(output.texture);
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             (state.draw_count <= 40 || state.draw_count % 2000 == 0)) {
-            const auto value = surface(state.color_buffers[0].args[0]);
+            const auto value = color_surface(state.color_buffers[0].args[0]);
             std::fprintf(
                 stderr,
                 "DRAWTGT draw#%llu tex=%p image=%08X %ux%u "
@@ -4308,7 +4492,7 @@ private:
                 }
                 ++overlay_logs_;
                 const auto out_surface =
-                    surface(state.color_buffers[0].args[0]);
+                    color_surface(state.color_buffers[0].args[0]);
                 std::fprintf(stderr,
                              "OVERLAYDRAW draw#%llu slot=%zu out=%08X/%ux%u "
                              "mode=%u count=%u stride=%u v0=(%g,%g)\n",
@@ -4325,7 +4509,7 @@ private:
             }
         }
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
-            surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
+            color_surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             composite_logs_ < 24) {
             ++composite_logs_;
             const auto tex_surface =
@@ -4403,7 +4587,7 @@ private:
                 " ab0_stride=" + std::to_string(attribute.stride) + "]");
         }
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
-            surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
+            color_surface(state.color_buffers[0].args[0]).image == 0xF5807800u &&
             probe_logs_ < 8) {
             ++probe_logs_;
             SDL_SetRenderTarget(renderer_, output.texture);
@@ -4692,11 +4876,15 @@ private:
             return false;
         }
         native_movie::DrawInfo info;
-        const auto target_surface = surface(state.color_buffers[0].args[0]);
+        const auto target_surface = color_surface(state.color_buffers[0].args[0]);
         info.target_image = target_surface.image;
         movie_sampled_.clear();
         try {
-            const auto& translated = cached_shader(state);
+            const auto* translated_ptr = cached_shader_or_null(state);
+            if (translated_ptr == nullptr) {
+                return false;  // NWIIU_SHADER_ASYNC: translating; gpu_draw skips
+            }
+            const auto& translated = *translated_ptr;
             for (const uint32_t slot : translated.ps_sampler_slots) {
                 if (slot >= state.pixel_texture_addresses.size() ||
                     state.pixel_texture_addresses[slot] == 0) {
@@ -4982,6 +5170,10 @@ private:
                 }
             };
             dump_texture(source, "frame");
+            if (NWII_CACHED_GETENV("NWIIU_DRC_DUMP") != nullptr) {
+                // wwhd3: GamePad (scan target 4) frame next to the TV frame.
+                dump_texture(scan_targets_[4], "drc");
+            }
             if (swap_count_ == 128) {
                 size_t index = 0;
                 for (auto& [key, target] : targets_) {
@@ -5010,9 +5202,28 @@ private:
             !SDL_RenderClear(renderer_) ||
             !SDL_RenderTexture(renderer_, source.texture, nullptr,
                                &destination) ||
+            !draw_drc_inset(output_width, output_height) ||
             !draw_progress_overlay() || !SDL_RenderPresent(renderer_)) {
             fail("SDL GX2 present");
         }
+    }
+
+    // wwhd3: NWIIU_DRC_PRESENT=1 draws the GamePad scan target as an inset
+    // (lower right, one third of the window width) over the TV image.
+    bool draw_drc_inset(int output_width, int output_height) {
+        if (NWII_CACHED_GETENV("NWIIU_DRC_PRESENT") == nullptr) {
+            return true;
+        }
+        Target& drc = scan_targets_[4];
+        if (drc.texture == nullptr || drc.width == 0 || drc.height == 0) {
+            return true;
+        }
+        const float w = static_cast<float>(output_width) / 3.0f;
+        const float h = w * static_cast<float>(drc.height) /
+                        static_cast<float>(drc.width);
+        const SDL_FRect rect{static_cast<float>(output_width) - w,
+                             static_cast<float>(output_height) - h, w, h};
+        return SDL_RenderTexture(renderer_, drc.texture, nullptr, &rect);
     }
 
     void dump_draw(const Gx2State& state) {
@@ -5621,6 +5832,26 @@ private:
             fps_log_ = now;
             return;
         }
+        // pmasync: per-frame time spikes (NWIIU_FRAME_TIMES=1, logging only).
+        static const bool frame_times = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_TIMES");
+            return v != nullptr && v[0] == '1';
+        }();
+        if (frame_times) {
+            const uint64_t ns = SDL_GetTicksNS();
+            if (frame_prev_ns_ != 0) {
+                const double ms = static_cast<double>(ns - frame_prev_ns_) / 1e6;
+                ++frame_n_;
+                frame_max_ms_ = std::max(frame_max_ms_, ms);
+                frame_gt50_ += ms > 50.0;
+                frame_gt100_ += ms > 100.0;
+                if (ms > 50.0) {
+                    std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f\n", swap,
+                                 ms);
+                }
+            }
+            frame_prev_ns_ = ns;
+        }
         ++fps_frames_;
         if (now - fps_last_ < 1000) {
             return;
@@ -5636,6 +5867,15 @@ private:
         }
         if (now - fps_log_ >= 5000) {
             std::fprintf(stderr, "FPS %s\n", line);
+            if (frame_n_ != 0) {
+                std::fprintf(stderr,
+                             "FRAMETIMES frames=%llu gt50=%llu gt100=%llu "
+                             "max_ms=%.1f\n",
+                             static_cast<unsigned long long>(frame_n_),
+                             static_cast<unsigned long long>(frame_gt50_),
+                             static_cast<unsigned long long>(frame_gt100_),
+                             frame_max_ms_);
+            }
             if (async_) {
                 const double window = (now - fps_log_) / 1000.0;
                 std::fprintf(
@@ -5658,6 +5898,8 @@ private:
         fps_last_ = now;
     }
     uint64_t fps_last_{}, fps_log_{};
+    uint64_t frame_prev_ns_{}, frame_n_{}, frame_gt50_{}, frame_gt100_{};
+    double frame_max_ms_{};
     uint32_t fps_frames_{};
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
@@ -5710,6 +5952,10 @@ private:
         shader_translations_;
     uint64_t current_shader_hash_{};
     LatteTranslation uncached_shader_;
+    std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
+             LatteTranslation>
+        ready_translations_;
     std::array<Target, 5> scan_targets_{};
     Target feedback_target_;
     std::set<std::string> dumped_;
@@ -5751,6 +5997,8 @@ private:
     bool mrt_active_on_{mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_MRT_ACTIVE"))};
     bool depth_fix_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
+    bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
+    bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
     bool vtx_int_on_{vtx_int_enabled(NWII_CACHED_GETENV("NWIIU_VTX_INT"))};
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};

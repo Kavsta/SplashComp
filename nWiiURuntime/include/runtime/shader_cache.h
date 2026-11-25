@@ -119,8 +119,37 @@ struct PipelineRecord {
     uint64_t pipeline_hash{};    // renderer's content hash (pipeline map key)
     uint32_t blend_word{};
     std::vector<StreamDesc> streams;
+    // pmprep (extended records, pipelines2.nwj and pipeline lists): the rest of
+    // the renderer's pipeline key. 0 = legacy single RGBA8 target / no raster
+    // state, so a v1 record is an extended one with these all zero.
+    uint64_t format_pack{};      // host_format_pack of the colour targets
+    uint64_t raster_key{};       // pack_raster_key word (bit 63 = active)
+    // Stamp-free shader identities (zero = unknown), so a record can be
+    // resolved against the scan's stage index without a src/ blob or a
+    // translator-stamped key: see shader_id functions below.
+    ShaderKey vs_id;
+    ShaderKey ps_id;
     bool operator==(const PipelineRecord&) const = default;
 };
+
+// Identity of everything that decides a pipeline besides the translation key
+// (what a list/journal dedupes on). Excludes ids (derived data).
+inline bool same_pipeline(const PipelineRecord& a, const PipelineRecord& b) {
+    return a.key == b.key && a.pipeline_hash == b.pipeline_hash &&
+           a.blend_word == b.blend_word && a.streams == b.streams &&
+           a.format_pack == b.format_pack && a.raster_key == b.raster_key;
+}
+
+// --- stamp-free shader ids (kFormatVersion only; no translator stamp, no env) ---
+ShaderKey program_id(std::span<const uint8_t> program);  // plain program hash
+ShaderKey ps_stage_id(std::span<const uint8_t> ps_program);
+ShaderKey vs_stage_id(std::span<const uint8_t> vs_program,
+                      std::span<const uint32_t> vs_regs,
+                      std::span<const VertexSigEntry> signature);
+
+// Extended record payload (layout used by pipelines2.nwj and the list file).
+std::vector<uint8_t> serialize_record_ext(const PipelineRecord& r);
+bool parse_record_ext(std::span<const uint8_t> bytes, PipelineRecord& r);
 
 struct CacheStats {
     uint64_t hits = 0, misses = 0, corrupt = 0, stores = 0;
@@ -155,7 +184,10 @@ private:
 
 class PipelineJournal {
 public:
-    explicit PipelineJournal(std::filesystem::path file);
+    // ext = extended records (pipelines2.nwj: format_pack, raster_key, ids). The
+    // legacy file keeps its layout so older builds sharing a cache dir still
+    // read it; the extended one has its own magic and file name.
+    explicit PipelineJournal(std::filesystem::path file, bool ext = false);
     // Reads every valid record; a bad record ends the read (truncated tail);
     // `dropped` counts bytes ignored at the end.
     std::vector<PipelineRecord> read(uint64_t* dropped = nullptr) const;
@@ -167,6 +199,7 @@ public:
 private:
     void load_known();
     std::filesystem::path file_;
+    bool ext_ = false;
     mutable std::mutex mutex_;
     std::set<std::vector<uint8_t>> known_;
     bool loaded_ = false;
@@ -188,6 +221,7 @@ struct StageTranslators {
 
 struct PrewarmResult {
     uint64_t entries = 0, built = 0, skipped = 0, failed = 0;
+    uint64_t staged = 0;  // of `built`: assembled from scan stages (no tr/ or src/)
 };
 
 // Callback that builds the GPU pipeline for one record (the translation is
@@ -225,6 +259,18 @@ public:
     // Cache hit -> stored translation; miss -> translate (counted as a live
     // compile on non-prewarm threads), store, remember the source.
     LatteTranslation translate(const LatteShaderInput& input);
+    // pmprep: journal a built pipeline with its full key (format pack, raster
+    // word) and stamp-free shader ids (looked up from the src/ blob) into the
+    // extended journal. Deduplicated.
+    void note_pipeline_ext(const LatteTranslation& t, uint64_t pipeline_hash,
+                           uint32_t blend_word,
+                           std::span<const StreamDesc> streams,
+                           uint64_t format_pack, uint64_t raster_key);
+    // Records the prewarm replays: legacy journal + extended journal, plus the
+    // list named by NWIIU_PREWARM_LIST (default off) when it loads, deduped and
+    // filtered by the active gates (a record needing a gate that is off is not
+    // built). `list_status` (optional) says what happened with the list.
+    std::vector<PipelineRecord> replay_records(std::string* list_status = nullptr);
     // Journal a built pipeline (deduplicated).
     void note_pipeline(const LatteTranslation& t, uint64_t pipeline_hash,
                        uint32_t blend_word, std::span<const StreamDesc> streams);
@@ -253,11 +299,13 @@ public:
 
     ShaderDiskCache& disk() { return disk_; }
     PipelineJournal& journal() { return journal_; }
+    PipelineJournal& journal_ext() { return journal_ext_; }
     const std::string& stamp() const { return stamp_; }
 
 private:
     ShaderDiskCache disk_;
     PipelineJournal journal_;
+    PipelineJournal journal_ext_;
     std::string stamp_;
     Translator translator_;
     bool read_only_;

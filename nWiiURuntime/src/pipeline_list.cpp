@@ -1,0 +1,592 @@
+#include "runtime/pipeline_list.h"
+
+#include <algorithm>
+#include <cctype>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <set>
+#include <sstream>
+#include <unistd.h>
+
+namespace nwii::runtime::plist {
+
+using shcache::PipelineRecord;
+using shcache::ShaderKey;
+
+namespace {
+
+constexpr uint32_t kListMagic = 0x4C50574Eu;  // "NWPL"
+constexpr uint32_t kSigMagic = 0x4753574Eu;   // "NWSG"
+
+bool env_on(const char* name) {
+    const char* v = std::getenv(name);
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+template <typename T>
+void put(std::vector<uint8_t>& out, T v) {
+    const auto* p = reinterpret_cast<const uint8_t*>(&v);
+    out.insert(out.end(), p, p + sizeof(T));
+}
+
+struct Cursor {
+    std::span<const uint8_t> b;
+    size_t pos = 0;
+    bool bad = false;
+    template <typename T>
+    T get() {
+        T v{};
+        if (bad || sizeof(T) > b.size() - pos) {
+            bad = true;
+            return v;
+        }
+        std::memcpy(&v, b.data() + pos, sizeof(T));
+        pos += sizeof(T);
+        return v;
+    }
+};
+
+bool write_atomic(const std::filesystem::path& file, const std::vector<uint8_t>& bytes) {
+    std::error_code ec;
+    std::filesystem::create_directories(file.parent_path(), ec);
+    const auto tmp = file.string() + ".tmp" + std::to_string(::getpid());
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) {
+            return false;
+        }
+        out.write(reinterpret_cast<const char*>(bytes.data()),
+                  static_cast<std::streamsize>(bytes.size()));
+        if (!out) {
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, file, ec);
+    return !ec;
+}
+
+bool read_all(const std::filesystem::path& file, std::vector<uint8_t>& out) {
+    std::ifstream in(file, std::ios::binary | std::ios::ate);
+    if (!in) {
+        return false;
+    }
+    const auto size = in.tellg();
+    if (size < 0) {
+        return false;
+    }
+    out.resize(static_cast<size_t>(size));
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(out.data()), size);
+    return static_cast<bool>(in);
+}
+
+bool parse_hex_key(std::string_view s, ShaderKey& k) {
+    if (s.size() != 32) {
+        return false;
+    }
+    for (char c : s) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    const std::string text(s);
+    k.hi = std::strtoull(text.substr(0, 16).c_str(), nullptr, 16);
+    k.lo = std::strtoull(text.substr(16).c_str(), nullptr, 16);
+    return true;
+}
+
+bool zero(const ShaderKey& k) { return k.lo == 0 && k.hi == 0; }
+
+}  // namespace
+
+// ------------------------------------------------------------------- gates
+
+Gates gates_from_env() {
+    return {env_on("NWIIU_RASTER_STATE"), env_on("NWIIU_RT_FORMATS")};
+}
+
+std::optional<Gates> parse_gates(std::string_view text) {
+    Gates g;
+    size_t pos = 0;
+    while (pos <= text.size()) {
+        size_t end = text.find(',', pos);
+        if (end == std::string_view::npos) {
+            end = text.size();
+        }
+        const auto tok = text.substr(pos, end - pos);
+        if (tok == "all") {
+            g = {true, true};
+        } else if (tok == "raster") {
+            g.raster = true;
+        } else if (tok == "formats") {
+            g.formats = true;
+        } else if (!tok.empty() && tok != "none") {
+            return std::nullopt;
+        }
+        pos = end + 1;
+    }
+    return g;
+}
+
+bool allowed(const PipelineRecord& r, const Gates& g) {
+    return (r.raster_key == 0 || g.raster) && (r.format_pack == 0 || g.formats);
+}
+
+std::vector<PipelineRecord> filter(std::vector<PipelineRecord> records, const Gates& g) {
+    records.erase(std::remove_if(records.begin(), records.end(),
+                                 [&](const PipelineRecord& r) { return !allowed(r, g); }),
+                  records.end());
+    return records;
+}
+
+std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>& sources) {
+    std::vector<PipelineRecord> out;
+    std::map<std::vector<uint8_t>, size_t> index;
+    for (const auto& list : sources) {
+        for (const auto& r : list) {
+            // identity = the extended payload without the ids and without the
+            // translation key: the pipeline hash is a content hash of the
+            // shader words (translator-stamp free), while the key changes with
+            // every translator edit, so the same pipeline seen by two builds
+            // is one entry (the first key is kept; the ids resolve the rest).
+            PipelineRecord id = r;
+            id.vs_id = {};
+            id.ps_id = {};
+            id.key = {};
+            const auto bytes = shcache::serialize_record_ext(id);
+            const auto [it, inserted] = index.emplace(bytes, out.size());
+            if (inserted) {
+                out.push_back(r);
+            } else {
+                auto& have = out[it->second];
+                if (zero(have.vs_id) && zero(have.ps_id)) {
+                    have.vs_id = r.vs_id;
+                    have.ps_id = r.ps_id;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// -------------------------------------------------------------------- list
+
+std::vector<uint8_t> serialize_list(const std::vector<PipelineRecord>& records,
+                                    const Gates& built_for) {
+    std::vector<uint8_t> body;
+    for (const auto& r : records) {
+        const auto payload = shcache::serialize_record_ext(r);
+        put<uint32_t>(body, static_cast<uint32_t>(payload.size()));
+        body.insert(body.end(), payload.begin(), payload.end());
+    }
+    std::vector<uint8_t> out;
+    put<uint32_t>(out, kListMagic);
+    put<uint32_t>(out, kListVersion);
+    put<uint32_t>(out, kPipelineKeyVersion);
+    put<uint32_t>(out, shcache::kFormatVersion);
+    put<uint32_t>(out, built_for.bits());
+    put<uint64_t>(out, records.size());
+    put<uint64_t>(out, body.size());
+    put<uint64_t>(out, shcache::fnv64(body.data(), body.size()));
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::string parse_list(std::span<const uint8_t> bytes, std::vector<PipelineRecord>& out,
+                       ListInfo* info) {
+    Cursor c{bytes};
+    if (c.get<uint32_t>() != kListMagic || c.bad) {
+        return "not a pipeline list";
+    }
+    ListInfo li;
+    li.list_version = c.get<uint32_t>();
+    li.key_version = c.get<uint32_t>();
+    li.format_version = c.get<uint32_t>();
+    li.gate_bits = c.get<uint32_t>();
+    li.count = c.get<uint64_t>();
+    const uint64_t body_size = c.get<uint64_t>();
+    const uint64_t sum = c.get<uint64_t>();
+    if (c.bad) {
+        return "truncated header";
+    }
+    if (info != nullptr) {
+        *info = li;
+    }
+    if (li.list_version != kListVersion) {
+        return "list version " + std::to_string(li.list_version) + " != " +
+               std::to_string(kListVersion);
+    }
+    if (li.key_version != kPipelineKeyVersion) {
+        return "pipeline key version " + std::to_string(li.key_version) + " != " +
+               std::to_string(kPipelineKeyVersion);
+    }
+    if (li.format_version != shcache::kFormatVersion) {
+        return "shader cache format " + std::to_string(li.format_version) + " != " +
+               std::to_string(shcache::kFormatVersion);
+    }
+    if (body_size != bytes.size() - c.pos) {
+        return "truncated body";
+    }
+    const auto body = bytes.subspan(c.pos);
+    if (shcache::fnv64(body.data(), body.size()) != sum) {
+        return "checksum mismatch";
+    }
+    std::vector<PipelineRecord> records;
+    Cursor b{body};
+    while (b.pos < body.size()) {
+        const uint32_t len = b.get<uint32_t>();
+        if (b.bad || len > body.size() - b.pos) {
+            return "damaged record frame";
+        }
+        PipelineRecord r;
+        if (!shcache::parse_record_ext(body.subspan(b.pos, len), r)) {
+            return "damaged record";
+        }
+        b.pos += len;
+        records.push_back(std::move(r));
+    }
+    if (records.size() != li.count) {
+        return "record count mismatch";
+    }
+    out = std::move(records);
+    return {};
+}
+
+bool write_list(const std::filesystem::path& file, const std::vector<PipelineRecord>& records,
+                const Gates& g) {
+    return write_atomic(file, serialize_list(records, g));
+}
+
+std::string read_list(const std::filesystem::path& file, std::vector<PipelineRecord>& out,
+                      ListInfo* info) {
+    std::vector<uint8_t> bytes;
+    if (!read_all(file, bytes)) {
+        return "cannot read " + file.string();
+    }
+    return parse_list(bytes, out, info);
+}
+
+// ------------------------------------------------------------- cache dir
+
+bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
+    if (!zero(r.vs_id) && !zero(r.ps_id)) {
+        return true;
+    }
+    try {
+        shcache::ShaderDiskCache disk(cache_dir);
+        shcache::ShaderSource src;
+        if (!disk.has_source(r.key) || !disk.load_source(r.key, src)) {
+            return false;
+        }
+        const auto inputs = latte_vertex_inputs(src.fetch_program, src.vs_regs);
+        const auto sig = shcache::vertex_signature(inputs);
+        r.vs_id = shcache::vs_stage_id(src.vs_program, src.vs_regs, sig);
+        r.ps_id = shcache::ps_stage_id(src.ps_program);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
+
+std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir) {
+    shcache::PipelineJournal legacy(dir / "pipelines.nwj");
+    shcache::PipelineJournal ext(dir / "pipelines2.nwj", true);
+    auto records = merge({legacy.read(), ext.read()});
+    for (auto& r : records) {
+        fill_ids(dir, r);
+    }
+    return records;
+}
+
+// ------------------------------------------------------------- stage index
+
+void StageIndex::set_ps(const ShaderKey& id, const ShaderKey& stage) { ps_[id] = stage; }
+void StageIndex::set_vs(const ShaderKey& id, const ShaderKey& stage) { vs_[id] = stage; }
+std::optional<ShaderKey> StageIndex::ps(const ShaderKey& id) const {
+    const auto it = ps_.find(id);
+    return it == ps_.end() ? std::nullopt : std::optional<ShaderKey>(it->second);
+}
+std::optional<ShaderKey> StageIndex::vs(const ShaderKey& id) const {
+    const auto it = vs_.find(id);
+    return it == vs_.end() ? std::nullopt : std::optional<ShaderKey>(it->second);
+}
+
+std::string StageIndex::serialize(std::string_view stamp) const {
+    std::string out = "NWSI " + std::to_string(shcache::kFormatVersion) + " " +
+                      std::string(stamp) + "\n";
+    for (const auto& [id, key] : ps_) {
+        out += "P " + id.hex() + " " + key.hex() + "\n";
+    }
+    for (const auto& [id, key] : vs_) {
+        out += "V " + id.hex() + " " + key.hex() + "\n";
+    }
+    return out;
+}
+
+bool StageIndex::parse(std::string_view text, std::string_view stamp) {
+    ps_.clear();
+    vs_.clear();
+    std::istringstream in{std::string(text)};
+    std::string line;
+    if (!std::getline(in, line) ||
+        line != "NWSI " + std::to_string(shcache::kFormatVersion) + " " + std::string(stamp)) {
+        return false;
+    }
+    std::map<ShaderKey, ShaderKey> ps, vs;
+    while (std::getline(in, line)) {
+        if (line.size() != 2 + 32 + 1 + 32 || line[1] != ' ' || line[34] != ' ' ||
+            (line[0] != 'P' && line[0] != 'V')) {
+            return false;
+        }
+        ShaderKey id, key;
+        if (!parse_hex_key(std::string_view(line).substr(2, 32), id) ||
+            !parse_hex_key(std::string_view(line).substr(35, 32), key)) {
+            return false;
+        }
+        (line[0] == 'P' ? ps : vs)[id] = key;
+    }
+    ps_ = std::move(ps);
+    vs_ = std::move(vs);
+    return true;
+}
+
+bool StageIndex::load(const std::filesystem::path& file, std::string_view stamp) {
+    std::vector<uint8_t> bytes;
+    if (!read_all(file, bytes)) {
+        return false;
+    }
+    return parse(std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size()),
+                 stamp);
+}
+
+bool StageIndex::save(const std::filesystem::path& file, std::string_view stamp) const {
+    const auto text = serialize(stamp);
+    return write_atomic(file, std::vector<uint8_t>(text.begin(), text.end()));
+}
+
+// -------------------------------------------------------------- signatures
+
+std::vector<SigRecord> signatures_from_cache(const std::filesystem::path& dir) {
+    std::vector<std::filesystem::path> blobs;
+    std::error_code ec;
+    for (std::filesystem::directory_iterator it(dir / "src", ec), end; !ec && it != end;
+         it.increment(ec)) {
+        if (it->path().extension() == ".nwsrc") {
+            blobs.push_back(it->path());
+        }
+    }
+    std::sort(blobs.begin(), blobs.end());
+    shcache::ShaderDiskCache disk(dir);
+    struct Less {
+        bool operator()(const std::pair<ShaderKey, std::vector<shcache::VertexSigEntry>>& a,
+                        const std::pair<ShaderKey, std::vector<shcache::VertexSigEntry>>& b) const {
+            if (!(a.first == b.first)) {
+                return a.first < b.first;
+            }
+            return std::lexicographical_compare(
+                a.second.begin(), a.second.end(), b.second.begin(), b.second.end(),
+                [](const auto& x, const auto& y) {
+                    return std::tie(x.semantic, x.components, x.dst_sel) <
+                           std::tie(y.semantic, y.components, y.dst_sel);
+                });
+        }
+    };
+    std::map<std::pair<ShaderKey, std::vector<shcache::VertexSigEntry>>, SigRecord, Less> found;
+    for (const auto& b : blobs) {
+        ShaderKey key;
+        if (!parse_hex_key(b.stem().string(), key)) {
+            continue;
+        }
+        shcache::ShaderSource src;
+        if (!disk.load_source(key, src)) {
+            continue;
+        }
+        try {
+            auto inputs = latte_vertex_inputs(src.fetch_program, src.vs_regs);
+            const auto prog = shcache::program_id(src.vs_program);
+            auto sig = shcache::vertex_signature(inputs);
+            found.emplace(std::make_pair(prog, std::move(sig)), SigRecord{prog, std::move(inputs)});
+        } catch (const std::exception&) {
+        }
+    }
+    std::vector<SigRecord> out;
+    for (auto& [k, v] : found) {
+        out.push_back(std::move(v));
+    }
+    return out;
+}
+
+std::vector<uint8_t> serialize_signatures(const std::vector<SigRecord>& s) {
+    std::vector<uint8_t> body;
+    for (const auto& r : s) {
+        put<uint64_t>(body, r.vs_program.lo);
+        put<uint64_t>(body, r.vs_program.hi);
+        put<uint32_t>(body, static_cast<uint32_t>(r.inputs.size()));
+        for (const auto& i : r.inputs) {
+            put<uint32_t>(body, i.semantic);
+            put<uint32_t>(body, i.buffer);
+            put<uint32_t>(body, i.offset);
+            put<uint32_t>(body, i.data_format);
+            put<uint32_t>(body, i.num_format);
+            put<uint8_t>(body, i.is_signed ? 1 : 0);
+            for (uint32_t d : i.dst_sel) {
+                put<uint32_t>(body, d);
+            }
+            put<uint32_t>(body, i.endian);
+        }
+    }
+    std::vector<uint8_t> out;
+    put<uint32_t>(out, kSigMagic);
+    put<uint32_t>(out, kSigVersion);
+    put<uint32_t>(out, shcache::kFormatVersion);
+    put<uint64_t>(out, s.size());
+    put<uint64_t>(out, body.size());
+    put<uint64_t>(out, shcache::fnv64(body.data(), body.size()));
+    out.insert(out.end(), body.begin(), body.end());
+    return out;
+}
+
+std::string parse_signatures(std::span<const uint8_t> bytes, std::vector<SigRecord>& out) {
+    Cursor c{bytes};
+    if (c.get<uint32_t>() != kSigMagic || c.bad) {
+        return "not a signature file";
+    }
+    const uint32_t ver = c.get<uint32_t>(), fmt = c.get<uint32_t>();
+    const uint64_t count = c.get<uint64_t>(), size = c.get<uint64_t>(), sum = c.get<uint64_t>();
+    if (c.bad) {
+        return "truncated header";
+    }
+    if (ver != kSigVersion || fmt != shcache::kFormatVersion) {
+        return "signature file version mismatch";
+    }
+    if (size != bytes.size() - c.pos) {
+        return "truncated body";
+    }
+    const auto body = bytes.subspan(c.pos);
+    if (shcache::fnv64(body.data(), body.size()) != sum) {
+        return "checksum mismatch";
+    }
+    Cursor b{body};
+    std::vector<SigRecord> recs;
+    for (uint64_t k = 0; k < count; ++k) {
+        SigRecord r;
+        r.vs_program.lo = b.get<uint64_t>();
+        r.vs_program.hi = b.get<uint64_t>();
+        const uint32_t n = b.get<uint32_t>();
+        if (b.bad || n > 64) {
+            return "damaged record";
+        }
+        for (uint32_t i = 0; i < n; ++i) {
+            LatteVertexInput in;
+            in.semantic = b.get<uint32_t>();
+            in.buffer = b.get<uint32_t>();
+            in.offset = b.get<uint32_t>();
+            in.data_format = b.get<uint32_t>();
+            in.num_format = b.get<uint32_t>();
+            in.is_signed = b.get<uint8_t>() != 0;
+            for (auto& d : in.dst_sel) {
+                d = b.get<uint32_t>();
+            }
+            in.endian = b.get<uint32_t>();
+            r.inputs.push_back(in);
+        }
+        if (b.bad) {
+            return "damaged record";
+        }
+        recs.push_back(std::move(r));
+    }
+    if (b.pos != body.size()) {
+        return "trailing bytes";
+    }
+    out = std::move(recs);
+    return {};
+}
+
+bool write_signatures(const std::filesystem::path& file, const std::vector<SigRecord>& s) {
+    return write_atomic(file, serialize_signatures(s));
+}
+
+std::string read_signatures(const std::filesystem::path& file, std::vector<SigRecord>& out) {
+    std::vector<uint8_t> bytes;
+    if (!read_all(file, bytes)) {
+        return "cannot read " + file.string();
+    }
+    return parse_signatures(bytes, out);
+}
+
+// ---------------------------------------------------------------- coverage
+
+std::vector<LiveLine> parse_live_lines(std::string_view log) {
+    std::vector<LiveLine> out;
+    size_t pos = 0;
+    while (pos < log.size()) {
+        size_t end = log.find('\n', pos);
+        if (end == std::string_view::npos) {
+            end = log.size();
+        }
+        const std::string line(log.substr(pos, end - pos));
+        pos = end + 1;
+        const auto at = line.find("SHADER-LIVE ");
+        if (at == std::string::npos) {
+            continue;
+        }
+        const char* p = line.c_str() + at + 12;
+        LiveLine l;
+        if (std::strncmp(p, "pipeline ", 9) == 0) {
+            unsigned hi = 0, lo = 0, blend = 0;
+            if (std::sscanf(p + 9, "%8x%8x blend=%x", &hi, &lo, &blend) != 3) {
+                continue;
+            }
+            l.pipeline = true;
+            l.pipeline_hash = (static_cast<uint64_t>(hi) << 32) | lo;
+            l.blend = blend;
+            unsigned long long fmt = 0, raster = 0;
+            if (const char* f = std::strstr(p, " fmt=");
+                f != nullptr && std::sscanf(f, " fmt=%llx raster=%llx", &fmt, &raster) == 2) {
+                l.has_full = true;
+                l.format_pack = fmt;
+                l.raster_key = raster;
+            }
+            out.push_back(l);
+        } else if (std::strncmp(p, "translate ", 10) == 0) {
+            char hex[40] = {};
+            if (std::sscanf(p + 10, "%32s", hex) != 1 || !parse_hex_key(hex, l.key)) {
+                continue;
+            }
+            out.push_back(l);
+        }
+    }
+    return out;
+}
+
+Coverage coverage(const std::vector<LiveLine>& lines, const std::vector<PipelineRecord>& list) {
+    std::set<std::pair<uint64_t, uint32_t>> base;
+    std::set<std::tuple<uint64_t, uint32_t, uint64_t, uint64_t>> full;
+    std::set<ShaderKey> keys;
+    for (const auto& r : list) {
+        base.insert({r.pipeline_hash, r.blend_word});
+        full.insert({r.pipeline_hash, r.blend_word, r.format_pack, r.raster_key});
+        keys.insert(r.key);
+    }
+    Coverage c;
+    for (const auto& l : lines) {
+        if (l.pipeline) {
+            ++c.pipelines;
+            const bool b = base.count({l.pipeline_hash, l.blend}) != 0;
+            c.pipelines_covered += b ? 1 : 0;
+            if (l.has_full) {
+                ++c.pipelines_exact;
+                c.pipelines_exact_covered +=
+                    full.count({l.pipeline_hash, l.blend, l.format_pack, l.raster_key}) != 0 ? 1 : 0;
+            }
+        } else {
+            ++c.translates;
+            c.translates_covered += keys.count(l.key) != 0 ? 1 : 0;
+        }
+    }
+    return c;
+}
+
+}  // namespace nwii::runtime::plist

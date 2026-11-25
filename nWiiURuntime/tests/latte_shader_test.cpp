@@ -958,6 +958,20 @@ void test_sample_lb_applies_bias() {
                   "SAMPLE_LB adds the signed 1.3.3 lod_bias field");
 }
 
+void test_sample_c_gate() {
+    auto ps = pixel_program();
+    put_word(ps, 16, 0x18u);
+    unsetenv("NWIIU_TEX_SAMPLE_C");
+    bool threw = false;
+    try { nwii::runtime::translate_pixel_stage(ps); } catch (const std::exception&) { threw = true; }
+    test::require(threw, "SAMPLE_C unsupported with the gate off");
+    setenv("NWIIU_TEX_SAMPLE_C", "1", 1);
+    const auto glsl = nwii::runtime::translate_pixel_stage(ps).glsl;
+    test::require(has(glsl, "cmpd = texture(tex0, vec2(") && has(glsl, ".w <= cmpd ? 1.0 : 0.0"),
+                  "SAMPLE_C compares src.w against the depth texel");
+    unsetenv("NWIIU_TEX_SAMPLE_C");
+}
+
 void test_fetch4_gathers() {
     auto ps = pixel_program();
     put_word(ps, 16, 0x0Fu);
@@ -1278,6 +1292,7 @@ int main() {
     test_pixel_depth_export_type_zero_base_61();
     test_vertex_point_size_position_export();
     test_sample_lb_applies_bias();
+    test_sample_c_gate();
     test_program_extent_covers_trailing_fetch_clauses();
     test_pixel_output_mask_scans_exports();
     test_depth_view_translation_compiles();

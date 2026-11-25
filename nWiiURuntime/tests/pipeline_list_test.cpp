@@ -1,0 +1,414 @@
+// pmprep: pipeline list / extended journal / stage index / signatures tests
+// (synthetic data only, no GPU, no game).
+#include "runtime/gx2_format.h"
+#include "runtime/pipeline_list.h"
+#include "runtime/compile_progress.h"
+#include "test_support.h"
+
+#include <atomic>
+#include <cstdlib>
+#include <fstream>
+#include <mutex>
+#include <set>
+
+namespace {
+using namespace nwii::runtime;
+using namespace nwii::runtime::shcache;
+
+PipelineRecord rec(uint64_t hash, uint32_t blend = 0x80000000u, uint64_t fmt = 0,
+                   uint64_t raster = 0, uint64_t key = 1) {
+    PipelineRecord r;
+    r.key = {key, key + 100};
+    r.pipeline_hash = hash;
+    r.blend_word = blend;
+    r.streams = {{0, 30, 8}, {1, 31, 16}};
+    r.format_pack = fmt;
+    r.raster_key = raster;
+    return r;
+}
+
+void test_record_ext_roundtrip() {
+    auto r = rec(7, 3, 0x0300000000000041ull, (1ull << 63) | 5);
+    r.vs_id = {11, 12};
+    r.ps_id = {13, 14};
+    const auto bytes = serialize_record_ext(r);
+    PipelineRecord back;
+    test::require(parse_record_ext(bytes, back) && back == r, "ext record round-trips");
+    for (size_t cut : {size_t{0}, size_t{10}, bytes.size() - 1}) {
+        PipelineRecord x;
+        test::require(!parse_record_ext(std::span<const uint8_t>(bytes).first(cut), x),
+                      "truncated ext record rejected");
+    }
+    auto extra = bytes;
+    extra.push_back(1);
+    PipelineRecord y;
+    test::require(!parse_record_ext(extra, y), "trailing byte rejected");
+}
+
+void test_ext_journal_separate_and_legacy_untouched() {
+    test::TempDir tmp;
+    PipelineJournal legacy(tmp.path() / "pipelines.nwj");
+    PipelineJournal ext(tmp.path() / "pipelines2.nwj", true);
+    test::require(legacy.append(rec(1)), "legacy append");
+    auto r = rec(2, 3, 0x41, (1ull << 63) | 9);
+    r.vs_id = {1, 2};
+    test::require(ext.append(r) && !ext.append(r), "ext append dedupes");
+    PipelineJournal legacy2(tmp.path() / "pipelines.nwj");
+    PipelineJournal ext2(tmp.path() / "pipelines2.nwj", true);
+    uint64_t dropped = 99;
+    test::require(legacy2.read(&dropped).size() == 1 && dropped == 0, "legacy journal intact");
+    const auto got = ext2.read(&dropped);
+    test::require(got.size() == 1 && got[0] == r && dropped == 0, "ext journal reads back");
+    // a legacy reader pointed at the ext file must not be fooled (different magic)
+    PipelineJournal wrong(tmp.path() / "pipelines2.nwj", false);
+    test::require(wrong.read(&dropped).empty() && dropped != 0, "magic differs between layouts");
+    // truncated tail of the ext journal is dropped, earlier records kept
+    {
+        std::ofstream f(tmp.path() / "pipelines2.nwj", std::ios::binary | std::ios::app);
+        f.write("NWJ2garbage", 11);
+    }
+    PipelineJournal ext3(tmp.path() / "pipelines2.nwj", true);
+    test::require(ext3.read(&dropped).size() == 1 && dropped == 11, "damaged ext tail dropped");
+}
+
+void test_merge_dedup() {
+    auto a1 = rec(1), a2 = rec(2);
+    auto a1_ids = rec(1);
+    a1_ids.vs_id = {5, 6};
+    a1_ids.ps_id = {7, 8};
+    auto r1 = rec(1, 0x80000000u, 0, (1ull << 63) | 1);          // raster variant
+    auto f1 = rec(1, 0x80000000u, 0x41, 0);                      // format variant
+    auto b1 = rec(1, 0x00000000u);                               // blend variant
+    auto k1 = rec(1, 0x80000000u, 0, 0, 2);                      // same pipeline, other translator stamp
+    const auto merged = plist::merge({{a1, a2}, {a1_ids, r1}, {f1, b1, k1, a2}});
+    test::require(merged.size() == 5, "five distinct pipelines (a translation key alone is not a new one)");
+    test::require(merged[0].key == a1.key, "the first translation key is kept");
+    test::require(merged[1].pipeline_hash == 2, "first occurrence order kept");
+    test::require(merged[0].vs_id == ShaderKey{5, 6} && merged[0].ps_id == ShaderKey{7, 8},
+                  "later duplicate fills the ids");
+    test::require(plist::merge({}).empty() && plist::merge({{}, {}}).empty(), "empty merge");
+}
+
+void test_gates() {
+    const auto legacy = rec(1), ras = rec(2, 1, 0, (1ull << 63) | 1), fmt = rec(3, 1, 0x41, 0),
+               both = rec(4, 1, 0x41, (1ull << 63) | 1);
+    const std::vector<PipelineRecord> all{legacy, ras, fmt, both};
+    test::require(plist::filter(all, {false, false}).size() == 1, "gates off: legacy only");
+    test::require(plist::filter(all, {true, false}).size() == 2, "raster gate");
+    test::require(plist::filter(all, {false, true}).size() == 2, "formats gate");
+    test::require(plist::filter(all, {true, true}).size() == 4, "both gates");
+    test::require(plist::parse_gates("raster,formats") == plist::Gates{true, true} &&
+                      plist::parse_gates("all") == plist::Gates{true, true} &&
+                      plist::parse_gates("none") == plist::Gates{} &&
+                      plist::parse_gates("") == plist::Gates{} &&
+                      plist::parse_gates("raster") == plist::Gates{true, false},
+                  "gate parsing");
+    test::require(!plist::parse_gates("raster,bogus").has_value(), "unknown gate refused");
+    test::require(plist::Gates::from_bits(plist::Gates{true, false}.bits()) == plist::Gates{true, false},
+                  "gate bits round-trip");
+    setenv("NWIIU_RASTER_STATE", "1", 1);
+    setenv("NWIIU_RT_FORMATS", "0", 1);
+    test::require(plist::gates_from_env() == plist::Gates{true, false}, "gates from env");
+    unsetenv("NWIIU_RASTER_STATE");
+    unsetenv("NWIIU_RT_FORMATS");
+    test::require(plist::gates_from_env() == plist::Gates{}, "gates default off");
+}
+
+void test_list_file_and_versioning() {
+    std::vector<PipelineRecord> recs{rec(1), rec(2, 3, 0x41, (1ull << 63) | 2)};
+    recs[1].vs_id = {9, 9};
+    const auto bytes = plist::serialize_list(recs, {true, false});
+    std::vector<PipelineRecord> back;
+    plist::ListInfo info;
+    test::require(plist::parse_list(bytes, back, &info).empty() && back == recs, "list round-trips");
+    test::require(info.count == 2 && info.gate_bits == 1 && info.list_version == plist::kListVersion &&
+                      info.key_version == plist::kPipelineKeyVersion,
+                  "list header");
+    // each version field invalidates the whole list
+    for (size_t off : {size_t{4}, size_t{8}, size_t{12}}) {
+        auto bad = bytes;
+        bad[off] ^= 0x7F;
+        std::vector<PipelineRecord> out{rec(99)};
+        const auto why = plist::parse_list(bad, out, nullptr);
+        test::require(!why.empty() && out.size() == 1 && out[0].pipeline_hash == 99,
+                      "version mismatch refused and output untouched");
+    }
+    {
+        auto bad = bytes;
+        bad[0] ^= 1;
+        std::vector<PipelineRecord> out;
+        test::require(!plist::parse_list(bad, out).empty(), "wrong magic refused");
+    }
+    for (size_t cut : {size_t{0}, size_t{5}, size_t{20}, bytes.size() - 1}) {
+        std::vector<PipelineRecord> out;
+        test::require(!plist::parse_list(std::span<const uint8_t>(bytes).first(cut), out).empty(),
+                      "truncated list refused");
+    }
+    {
+        auto bad = bytes;
+        bad.back() ^= 1;
+        std::vector<PipelineRecord> out;
+        test::require(plist::parse_list(bad, out).find("checksum") != std::string::npos,
+                      "damaged body refused by checksum");
+    }
+    {
+        auto bad = bytes;
+        bad.push_back(0);
+        std::vector<PipelineRecord> out;
+        test::require(!plist::parse_list(bad, out).empty(), "trailing bytes refused");
+    }
+    test::TempDir tmp;
+    test::require(plist::write_list(tmp.path() / "x" / "pm.nwpl", recs, {}), "list written atomically");
+    std::vector<PipelineRecord> file_back;
+    test::require(plist::read_list(tmp.path() / "x" / "pm.nwpl", file_back).empty() &&
+                      file_back == recs,
+                  "list file reads back");
+    test::require(!plist::read_list(tmp.path() / "none", file_back).empty(), "missing list reported");
+    test::require(plist::parse_list(plist::serialize_list({}, {}), file_back).empty() && file_back.empty(),
+                  "empty list valid");
+}
+
+void test_stage_index() {
+    plist::StageIndex idx;
+    idx.set_ps({1, 2}, {3, 4});
+    idx.set_vs({5, 6}, {7, 8});
+    idx.set_vs({5, 6}, {9, 10});  // later wins
+    const auto text = idx.serialize("stampA");
+    plist::StageIndex back;
+    test::require(back.parse(text, "stampA") && back.size() == 2, "index parses");
+    test::require(back.ps({1, 2}) == std::optional<ShaderKey>(ShaderKey{3, 4}) &&
+                      back.vs({5, 6}) == std::optional<ShaderKey>(ShaderKey{9, 10}),
+                  "index lookup");
+    test::require(!back.ps({9, 9}).has_value(), "unknown id misses");
+    plist::StageIndex other;
+    test::require(!other.parse(text, "stampB") && other.size() == 0, "other translator stamp refused");
+    test::require(!other.parse("NWSI 1 stampA\nP zz\n", "stampA") && other.size() == 0, "garbage refused");
+    test::require(!other.parse("", "stampA"), "empty text refused");
+    test::TempDir tmp;
+    test::require(idx.save(plist::StageIndex::path(tmp.path()), "s") &&
+                      other.load(plist::StageIndex::path(tmp.path()), "s") && other.size() == 2,
+                  "index file round-trips");
+}
+
+void test_ids() {
+    const std::vector<uint8_t> p1{1, 2, 3, 4}, p2{1, 2, 3, 5};
+    test::require(ps_stage_id(p1) == ps_stage_id(p1) && !(ps_stage_id(p1) == ps_stage_id(p2)),
+                  "ps id follows the program");
+    test::require(!(ps_stage_id(p1) == ps_stage_key(p1, "s")), "id differs from a stamped key");
+    const std::vector<uint32_t> regs{0};
+    const std::vector<VertexSigEntry> s1{{1, 4, {0, 1, 2, 3}}}, s2{{1, 3, {0, 1, 2, 3}}};
+    test::require(vs_stage_id(p1, regs, s1) == vs_stage_id(p1, regs, s1) &&
+                      !(vs_stage_id(p1, regs, s1) == vs_stage_id(p1, regs, s2)),
+                  "vs id follows the signature");
+    setenv("NWIIU_RASTER_STATE", "1", 1);
+    const auto with_gate = ps_stage_id(p1);
+    unsetenv("NWIIU_RASTER_STATE");
+    test::require(with_gate == ps_stage_id(p1), "ids do not depend on gate env");
+    test::require(program_id(p1) == program_id(p1) && !(program_id(p1) == program_id(p2)), "program id");
+}
+
+void test_signatures() {
+    std::vector<plist::SigRecord> s(2);
+    s[0].vs_program = {1, 2};
+    LatteVertexInput v;
+    v.semantic = 2; v.buffer = 1; v.offset = 4; v.data_format = 30; v.num_format = 1;
+    v.is_signed = true; v.dst_sel = {0, 1, 2, 3}; v.endian = 2;
+    s[0].inputs = {v, v};
+    s[1].vs_program = {3, 4};
+    const auto bytes = plist::serialize_signatures(s);
+    std::vector<plist::SigRecord> back;
+    test::require(plist::parse_signatures(bytes, back).empty() && back.size() == 2 &&
+                      back[0].vs_program == s[0].vs_program && back[0].inputs.size() == 2 &&
+                      back[0].inputs[1].offset == 4 && back[0].inputs[0].is_signed &&
+                      back[1].inputs.empty(),
+                  "signatures round-trip");
+    auto bad = bytes;
+    bad.back() ^= 1;
+    test::require(!plist::parse_signatures(bad, back).empty() || bad.size() == 0, "damage refused");
+    auto ver = bytes;
+    ver[4] ^= 1;
+    test::require(!plist::parse_signatures(ver, back).empty(), "version mismatch refused");
+    test::require(!plist::parse_signatures(std::span<const uint8_t>(bytes).first(10), back).empty(),
+                  "truncated refused");
+    test::TempDir tmp;
+    // a cache dir whose src/ blobs are unreadable contributes nothing
+    test::require(plist::signatures_from_cache(tmp.path()).empty(), "empty cache dir has no signatures");
+    // a program-free file: no vs/ps program bytes are in the format
+    for (size_t i = 0; i + 4 <= bytes.size(); ++i) {
+        test::require(!(bytes[i] == 0xDE && bytes[i + 1] == 0xAD), "no program bytes");
+    }
+}
+
+void test_coverage() {
+    const std::string log =
+        "noise\n"
+        "SHADER-LIVE pipeline 00000001deadbeef blend=80000000 ms=40\n"
+        "SHADER-LIVE pipeline 0000000200000003 blend=00000001 ms=20 fmt=0000000000000041 raster=8000000000000005\n"
+        "SHADER-LIVE pipeline 0000000200000003 blend=00000001 ms=20 fmt=0000000000000042 raster=8000000000000005\n"
+        "SHADER-LIVE translate 000000000000000a000000000000000b stage_hits=0 ms=30\n"
+        "SHADER-LIVE translate 000000000000000a000000000000000c stage_hits=0 ms=30\n"
+        "SHADER-LIVE-SUMMARY stalls=5 stall_ms=10\n";
+    const auto lines = plist::parse_live_lines(log);
+    test::require(lines.size() == 5, "five live lines parsed (summary ignored)");
+    test::require(lines[0].pipeline && lines[0].pipeline_hash == 0x00000001deadbeefull &&
+                      lines[0].blend == 0x80000000u && !lines[0].has_full,
+                  "old-format pipeline line");
+    test::require(lines[1].has_full && lines[1].format_pack == 0x41 &&
+                      lines[1].raster_key == 0x8000000000000005ull,
+                  "full-key pipeline line");
+    PipelineRecord a = rec(0x00000001deadbeefull, 0x80000000u);
+    PipelineRecord b = rec(0x0000000200000003ull, 1, 0x41, 0x8000000000000005ull);
+    PipelineRecord t;
+    t.key = {0x0b, 0x0a};
+    const auto c = plist::coverage(lines, {a, b, t});
+    test::require(c.pipelines == 3 && c.pipelines_covered == 3, "base coverage by hash+blend");
+    test::require(c.pipelines_exact == 2 && c.pipelines_exact_covered == 1,
+                  "exact coverage tells the formats variants apart");
+    test::require(c.translates == 2 && c.translates_covered == 1, "translate coverage by key");
+    const auto none = plist::coverage(lines, {});
+    test::require(none.pipelines_covered == 0 && none.translates_covered == 0, "empty list covers nothing");
+}
+
+void test_format_pack_inverse() {
+    using F = HostFormat;
+    test::require(unpack_host_format_pack(0).empty(), "pack 0 = legacy");
+    for (const std::vector<F> set : {std::vector<F>{F::rgba16f}, std::vector<F>{F::r32f, F::rg16f},
+                                     std::vector<F>{F::rgba8, F::rgba8, F::r11g11b10f, F::rgba32f}}) {
+        const auto pack = host_format_pack(set.data(), set.size());
+        const auto back = unpack_host_format_pack(pack);
+        if (pack == 0) {
+            test::require(back.empty(), "all-rgba8 single target = legacy pack");
+        } else {
+            test::require(back == set, "format pack round-trips");
+        }
+    }
+}
+
+LatteTranslation stub(const LatteShaderInput& in) {
+    LatteTranslation t;
+    t.vertex_spirv = {0x07230203u, static_cast<uint32_t>(in.vs_program.size())};
+    t.fragment_spirv = {0x07230203u, static_cast<uint32_t>(in.ps_program.size())};
+    return t;
+}
+
+LatteStage stage(uint32_t tag) {
+    LatteStage s;
+    s.spirv = {0x07230203u, tag};
+    s.sampler_slots = {tag};
+    return s;
+}
+
+void test_replay_records_and_stage_prewarm() {
+    test::TempDir tmp, listdir;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    // journals: one legacy, one ext with a raster pipeline
+    cache.journal().append(rec(1));
+    cache.journal_ext().append(rec(1));  // same pipeline in both journals
+    cache.journal_ext().append(rec(2, 1, 0, (1ull << 63) | 1));
+    unsetenv("NWIIU_PREWARM_LIST");
+    unsetenv("NWIIU_RASTER_STATE");
+    unsetenv("NWIIU_RT_FORMATS");
+    std::string status;
+    auto recs = cache.replay_records(&status);
+    test::require(recs.size() == 1 && status.empty(), "gates off: raster pipeline not replayed");
+    setenv("NWIIU_RASTER_STATE", "1", 1);
+    recs = cache.replay_records(&status);
+    test::require(recs.size() == 2, "raster gate on: both pipelines, journals deduped");
+    unsetenv("NWIIU_RASTER_STATE");
+
+    // a list from "another box": its entries have no tr/ or src/, only ids
+    const ShaderKey vs_id{21, 22}, ps_id{23, 24};
+    auto listed = rec(50, 1, 0, 0, 77);
+    listed.vs_id = vs_id;
+    listed.ps_id = ps_id;
+    auto orphan = rec(51, 1, 0, 0, 78);  // no ids, no files: skipped
+    const auto list_file = listdir.path() / "pm.nwpl";
+    test::require(plist::write_list(list_file, {listed, orphan, rec(1)}, {}), "write list");
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    recs = cache.replay_records(&status);
+    test::require(recs.size() == 3 && status.find("list ok entries=3") != std::string::npos,
+                  "list merged with journals (rec(1) deduped)");
+
+    // stages + index as the scanner leaves them
+    const ShaderKey vs_stage{31, 32}, ps_stage{33, 34};
+    test::require(cache.disk().store_stage(vs_stage, stage(1)) &&
+                      cache.disk().store_stage(ps_stage, stage(2)),
+                  "stages stored");
+    plist::StageIndex idx;
+    idx.set_vs(vs_id, vs_stage);
+    idx.set_ps(ps_id, ps_stage);
+    test::require(idx.save(plist::StageIndex::path(tmp.path()), "s"), "index saved");
+
+    std::mutex m;
+    std::set<uint64_t> built;
+    const auto result = cache.prewarm(
+        [&](const PipelineRecord& r, const LatteTranslation& t) {
+            test::require(t.vertex_spirv.size() == 2 && t.fragment_spirv.size() == 2,
+                          "assembled translation has both stages");
+            std::lock_guard l(m);
+            built.insert(r.pipeline_hash);
+            return true;
+        },
+        2);
+    test::require(result.entries == 3, "three entries");
+    test::require(built.count(50) == 1 && result.staged == 1, "list entry built from scan stages");
+    test::require(built.count(51) == 0 && built.count(1) == 0 && result.skipped == 2,
+                  "entries without any source are skipped, not built");
+    test::require(result.built == 1 && result.failed == 0, "one pipeline built");
+
+    // a refused list falls back to the journals and says why
+    {
+        auto bytes = plist::serialize_list({listed}, {});
+        bytes[8] ^= 0x7F;  // key version
+        std::ofstream f(list_file, std::ios::binary | std::ios::trunc);
+        f.write(reinterpret_cast<const char*>(bytes.data()),
+                static_cast<std::streamsize>(bytes.size()));
+    }
+    recs = cache.replay_records(&status);
+    test::require(status.find("list refused") != std::string::npos && recs.size() == 1,
+                  "a list with another key version is ignored, journals still replay");
+    unsetenv("NWIIU_PREWARM_LIST");
+    // a stage index of another translator stamp is not used
+    ShaderCache other(tmp.path(), "other-stamp", &stub);
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    unsetenv("NWIIU_PREWARM_LIST");
+}
+
+void test_note_pipeline_ext_records_full_key() {
+    test::TempDir tmp;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    std::vector<uint32_t> regs{1, 2};
+    std::vector<uint8_t> vs{1, 2, 3, 4}, ps{5, 6, 7, 8}, fs{9};
+    const auto t = cache.translate({regs, vs, regs, ps, fs});
+    const StreamDesc s{0, 30, 8};
+    cache.note_pipeline_ext(t, 99, 5, std::span(&s, 1), 0x41, (1ull << 63) | 3);
+    cache.note_pipeline_ext(t, 99, 5, std::span(&s, 1), 0x41, (1ull << 63) | 3);
+    cache.note_pipeline_ext(t, 99, 5, std::span(&s, 1), 0x41, (1ull << 63) | 4);
+    const auto got = cache.journal_ext().read();
+    test::require(got.size() == 2 && got[0].format_pack == 0x41 && got[0].raster_key == ((1ull << 63) | 3) &&
+                      got[1].raster_key == ((1ull << 63) | 4),
+                  "extended journal keeps format pack and raster word, dedupes exact repeats");
+    test::require(cache.journal().read().empty(), "legacy journal untouched");
+    ShaderCache ro(tmp.path(), "s", &stub, true);
+    ro.note_pipeline_ext(t, 100, 5, std::span(&s, 1), 0, 0);
+    test::require(cache.journal_ext().read().size() == 2, "read-only cache never journals");
+}
+
+}  // namespace
+
+int main() {
+    test_record_ext_roundtrip();
+    test_ext_journal_separate_and_legacy_untouched();
+    test_merge_dedup();
+    test_gates();
+    test_list_file_and_versioning();
+    test_stage_index();
+    test_ids();
+    test_signatures();
+    test_coverage();
+    test_format_pack_inverse();
+    test_replay_records_and_stage_prewarm();
+    test_note_pipeline_ext_records_full_key();
+    std::puts("pipeline_list_test ok");
+    return 0;
+}

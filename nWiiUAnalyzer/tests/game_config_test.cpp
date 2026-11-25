@@ -199,6 +199,24 @@ void test_checked_in_color_splash_profile_loads() {
                   "color splash profile is permissive about the dump hash");
     test::require(config.hle_hooks.empty(), "color splash has no native hooks");
 }
+// The checked-in Wind Waker HD profile must stay equal to the built-in default
+// (kWwhdEuV0 + default_hle_hooks), which the Cemu port scripts rely on.
+void test_checked_in_wwhd_profile_matches_builtin_target() {
+    const auto path =
+        std::filesystem::path(NWIIU_CONFIGS_DIR) / "wwhd-eu-v0.toml";
+    const GameConfig config = nwiiu::analyzer::load_game_config(path);
+    const auto& builtin = nwiiu::analyzer::kWwhdEuV0;
+    test::require(config.target_prefix() == "wwhd", "wwhd target prefix");
+    test::require(config.target.product_code == builtin.product_code,
+                  "wwhd product code");
+    test::require(config.target.title_id == builtin.title_id, "wwhd title id");
+    test::require(config.target.sha256 == builtin.sha256, "wwhd sha256");
+    test::require(config.target.entry_point == builtin.entry_point,
+                  "wwhd entry point");
+    test::require(config.hle_hooks.size() == 1 &&
+                      config.hle_hooks.at(0x0275F480u) == "Yaz0Decode",
+                  "wwhd Yaz0Decode hook");
+}
 } // namespace
 
 int main() {
@@ -212,4 +230,5 @@ int main() {
     test_malformed_input_names_the_line();
     test_load_reads_a_file_and_records_its_path();
     test_checked_in_color_splash_profile_loads();
+    test_checked_in_wwhd_profile_matches_builtin_target();
 }

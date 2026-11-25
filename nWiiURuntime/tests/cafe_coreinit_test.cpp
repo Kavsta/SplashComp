@@ -365,11 +365,11 @@ void test_exact_import_registration() {
     auto image = make_image();
     image.imports.emplace(kImportBase,
                           nwii::runtime::ImportTarget{"coreinit",
-                                                       "OSWaitEventWithTimeout"});
+                                                       "OSNotAnImplementedImport"});
     Machine machine(image);
     test::require(invoke(machine, kImportBase).category ==
                       StopCategory::missing_hle,
-                  "unimplemented timed event waits stay hidden");
+                  "unimplemented imports stay hidden");
 }
 
 void test_default_heap_data_import_handlers() {
@@ -434,6 +434,23 @@ void test_ghs_file_lock_pointer() {
     invoke(machine, kImportBase + 4, {9});
     test::require(image.memory.read32(abi::kGhsErrno, 0) == 9,
                   "GHS errno setter updates runtime storage");
+}
+
+// Wind Waker HD's .dimport_coreinit is 0x90 bytes with _iob at +0x70, so the
+// array runs past the section end; the HLE must map only the uncovered tail
+// (and not collide with the section itself or the next import section).
+void test_iob_import_tail_past_section_end() {
+    auto image = make_image();
+    constexpr uint32_t data_import = 0xC000A970;
+    image.memory.map(0xC000A900, 0x90, {true, true, false});
+    image.memory.map(0xC000A9C0, 0x40, {true, true, false});
+    image.memory.write32(data_import, data_import, 0);
+    image.imports.emplace(
+        data_import, nwii::runtime::ImportTarget{"coreinit", "_iob"});
+    Machine machine(image);
+    test::require(image.memory.read32(data_import, 0) == abi::kGhsIob,
+                  "_iob data import patched when the section ends mid-array");
+    image.memory.validate_range(data_import, 0x30, 0, nwii::runtime::MemoryAccess::write);
 }
 
 void test_thread_time_exception_and_debug_handlers() {
@@ -2486,6 +2503,7 @@ int main() {
     test_default_heap_data_import_handlers();
     test_thread_time_exception_and_debug_handlers();
     test_ghs_file_lock_pointer();
+    test_iob_import_tail_past_section_end();
     test_memcpy_memset_and_ghs_pointer_abi();
     test_scalar_preflights_reject_split_objects_atomically();
     test_os_get_system_info();

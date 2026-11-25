@@ -122,6 +122,21 @@ inline uint64_t host_format_pack(const HostFormat* formats, size_t count) {
     return pack | (count > 1 ? static_cast<uint64_t>(count) << 56 : 0);
 }
 
+// Inverse of host_format_pack (pmprep: the pipeline journal stores the pack).
+// 0 = the legacy single RGBA8 target = no entries (callers pass {}). A pack of
+// one non-RGBA8 target has no count field, so it decodes as one format.
+inline std::vector<HostFormat> unpack_host_format_pack(uint64_t pack) {
+    std::vector<HostFormat> out;
+    if (pack == 0) {
+        return out;
+    }
+    const uint64_t count = std::clamp<uint64_t>(pack >> 56, 1, 8);
+    for (uint64_t i = 0; i < count; ++i) {
+        out.push_back(static_cast<HostFormat>((pack >> (i * 5)) & 31u));
+    }
+    return out;
+}
+
 // ---- host texel -> RGBA8 (readback of non-RGBA8 targets) -----------------
 inline float half_to_float(uint16_t h) {
     const uint32_t sign = (h >> 15) & 1u, exp = (h >> 10) & 0x1Fu,

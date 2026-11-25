@@ -2,6 +2,7 @@
 #include "runtime/env_cache.h"
 
 #include "runtime/cafe_runtime.h"
+#include "runtime/cafe_swkbd.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
@@ -110,12 +111,20 @@ CafeCoreinit::CafeCoreinit(
     }
     for (const auto& [address, import] : image_.imports) {
         if (import.module == "coreinit" && import.symbol == "_iob") {
-          try {
-    memory_.validate_range(address, abi::kGhsIobEntrySize * 3, 0,
-                           MemoryAccess::write);
-} catch (const GuestFault&) {
-    memory_.map(address + abi::kGhsIobEntrySize,
-                abi::kGhsIobEntrySize * 2, {true, true, false});
+          // _iob needs three 16-byte entries of data-import space. Map only
+// the entries the image's own .dimport_coreinit section does not
+// already cover, so a section that ends mid-array (Wind Waker HD:
+// 0x90 bytes, _iob at +0x70) does not collide with itself.
+for (uint32_t entry = 0; entry < 3; ++entry) {
+    const uint32_t entry_address =
+        address + entry * abi::kGhsIobEntrySize;
+    try {
+        memory_.validate_range(entry_address, abi::kGhsIobEntrySize, 0,
+                               MemoryAccess::write);
+    } catch (const GuestFault&) {
+        memory_.map(entry_address, abi::kGhsIobEntrySize,
+                    {true, true, false});
+    }
 }
 memory_.patch32(address, abi::kGhsIob);
         }
@@ -2116,6 +2125,15 @@ runtime.register_handler(
         kErreulaStub, ImportTarget{"erreula", "unrendered_stub"});
 image_.imports.try_emplace(
     kOSExitThreadStub, ImportTarget{"coreinit", "OSExitThread"});
+    {
+        auto keyboard = std::make_shared<CafeSwkbd>(CafeSwkbd::Config::from_env());
+        for (uint32_t i = 0; i < CafeSwkbd::stub_count(); ++i) {
+            image_.imports.try_emplace(
+                CafeSwkbd::stub_address_at(i),
+                ImportTarget{"swkbd", CafeSwkbd::stub_symbol(i)});
+        }
+        CafeSwkbd::register_handlers(runtime, std::move(keyboard));
+    }
     runtime.register_handler(
         "erreula", "unrendered_stub",
         [](CPUContext& cpu, GuestMemory&) {
@@ -2692,7 +2710,20 @@ runtime.register_handler(
                 cpu.gpr[3] = export_not_found;
                 return HleAction::return_to_lr;
             }
-            memory.write32(cpu.gpr[6], kErreulaStub, cpu.pc);
+            uint32_t stub = kErreulaStub;
+            if (cpu.gpr[3] == kSwkbdHandle) {
+                std::string name;
+                for (uint32_t i = 0; i < 256; ++i) {
+                    const char c = static_cast<char>(
+                        memory.read8(cpu.gpr[5] + i, cpu.pc));
+                    if (c == 0) break;
+                    name.push_back(c);
+                }
+                if (const uint32_t mapped = CafeSwkbd::stub_address(name)) {
+                    stub = mapped;
+                }
+            }
+            memory.write32(cpu.gpr[6], stub, cpu.pc);
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });

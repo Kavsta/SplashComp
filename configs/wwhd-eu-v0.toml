@@ -1,0 +1,26 @@
+# The Legend of Zelda: The Wind Waker HD (Wii U, EU v0, WUP-P-BCZP) game profile.
+#
+# Mirrors the built-in default profile (nwiiu::analyzer::kWwhdEuV0 and
+# default_hle_hooks()); this file lets it be passed with --config like any other
+# title. Game-specific behaviour belongs here or in the runtime environment,
+# not hard-coded in the runtime.
+project_name  = "Wind Waker HD"
+target_prefix = "wwhd"
+
+[target]
+product_code = "WUP-P-BCZP"
+title_id     = "0005000010143600"
+sha256       = "f9f461738949a09481dc1a31c01ad27db813c4c6058fdd7d015624a4146bbf0b"
+entry_point  = 0x028EA9E0
+
+[hle_hooks]
+"0275F480" = "Yaz0Decode"
+
+# Runtime environment conventions shared with the Color Splash profile (the
+# runtime has no per-profile environment support yet, so export when launching):
+#   NWIIU_IDLE_SKIP=1          skip idle sleeps in virtual time
+#   NWIIU_SWKBD=1              system keyboard HLE (New Game name entry waits on swkbd);
+#                              NWIIU_SWKBD_TEXT=Link pre-types the name, NWIIU_SWKBD_TRACE=1 logs;
+#                              pad: A/PLUS = OK, B = delete, UP/DOWN = cycle last char, RIGHT = append
+#   NWIIU_DL_PATCH_SHADERS=1   Color Splash only (PM4 display-list shaders); WWHD
+#                              uses the plain GX2 shader path, leave it off first

@@ -58,6 +58,8 @@ struct Options {
     bool dry_run = false;
     bool write_pairs = true;              // pair (tr/ + src/) entries from harvested fetches
     std::filesystem::path signatures_from;  // cache dir whose src/ blobs give vertex inputs
+    std::filesystem::path signatures_file;  // pmprep: .nwsg from nwiiu_pipeline_merge sigs (no src/ blobs needed)
+    bool write_index = true;                // pmprep: write <cache>/st_index.nwsi (stamp-free id -> stage key)
     std::filesystem::path verify_journal;   // cache dir whose src/ blobs are checked (K5)
     shcache::StageTranslators stages;     // replaceable for tests
     bool test_reverse_listing = false;    // test hook: reverse directory listing before sorting
@@ -82,6 +84,7 @@ struct Report {
     size_t pair_written = 0, pair_cached = 0;
     size_t stage_writes = 0;    // st/ files written by this run
     size_t blobs_harvested = 0, blobs_failed = 0;
+    size_t sig_records = 0, sig_matched = 0, index_entries = 0;  // pmprep
     size_t verify_blobs = 0, verify_pair_hit = 0, verify_vs_hit = 0, verify_ps_hit = 0;
     bool interrupted = false;  // test hook fired
     std::vector<Failure> failures;
