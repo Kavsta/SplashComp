@@ -1193,12 +1193,17 @@ void test_skip_drc_guest_scan_copy() {
     executor.run(cpu, 1);
     const bool drc_untouched = image.memory.read32(kDrcBuffer, 0) == 0;
     cpu.pc = kCopyColorToScanImport;
+    cpu.gpr[3] = kColorBuffer;
     cpu.gpr[4] = 1;
-    executor.run(cpu, 1);
+    executor.run(cpu, 2);
     unsetenv("NWIIU_SCAN_SKIP_DRC_GUEST");
-    test::require(drc_untouched && image.memory.read32(kTvBuffer, 0) != 0 &&
-                      runtime.gx2().state().scan_copy_count == 2,
-                  "SKIP_DRC_GUEST leaves the DRC scan buffer, TV still written");
+    test::require(drc_untouched, "SKIP_DRC_GUEST leaves the DRC scan buffer");
+    std::vector<uint8_t> frame(640 * 480 * 4);
+    test::require(runtime.gx2().copy_scan_buffer(1, frame) &&
+                      (frame[0] | frame[1] | frame[2]) != 0,
+                  "SKIP_DRC_GUEST: TV still written");
+    test::require(runtime.gx2().state().scan_copy_count == 2,
+                  "SKIP_DRC_GUEST: copies still counted");
 }
 
 void test_set_tv_scale_records_observed_dimensions() {
@@ -3938,6 +3943,7 @@ int main() {
     test_set_drc_buffer_records_observed_scan_buffer();
     test_set_scan_buffer_enable_state();
     test_copy_color_buffer_records_scan_target();
+    test_skip_drc_guest_scan_copy();
     test_set_tv_scale_records_observed_dimensions();
     test_set_drc_scale_records_observed_dimensions();
     test_set_swap_interval_records_observed_interval();
