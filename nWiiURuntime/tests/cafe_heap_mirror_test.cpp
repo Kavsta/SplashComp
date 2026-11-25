@@ -27,8 +27,9 @@ std::vector<uint8_t> snapshot(ExecutionImage& image, uint32_t base,
 
 // Run the same pseudo-random alloc/free sequence and return the heap
 // metadata bytes (heap header + every block header ever touched).
-std::vector<uint8_t> run(bool incremental, uint32_t seed) {
+std::vector<uint8_t> run(bool incremental, uint32_t seed, bool delta = false) {
     CafeCoreinit::set_incremental_mirror(incremental);
+    CafeCoreinit::set_delta_mirror(delta ? 1 : 0);
     auto image = make_image();
     CafeCoreinit coreinit(image);
     std::mt19937 rng(seed);
@@ -49,6 +50,12 @@ std::vector<uint8_t> run(bool incremental, uint32_t seed) {
             const size_t i = rng() % live.size();
             coreinit.free_expanded(abi::kMem2Heap, live[i], 0);
             live.erase(live.begin() + static_cast<long>(i));
+        }
+        if (step % 7 == 3 && !live.empty()) {
+            // pmspeed3: resize (shrink / grow) exercises the other mirror paths.
+            const uint32_t target = live[rng() % live.size()];
+            coreinit.resize_expanded(abi::kMem2Heap, target,
+                                     0x8 + (rng() % 0x500), 0);
         }
         if (step % 50 == 0) {
             // Guest scribbles over a freed address' old header region.
@@ -83,6 +90,14 @@ int main() {
         test::require(!full.empty() && full == incr,
                             "incremental heap mirror == full rewrite");
     }
+    // pmspeed3: delta mirror (touched headers only) == full rewrite.
+    for (uint32_t seed : {1u, 2u, 3u, 7u, 11u, 12u, 99u}) {
+        const auto full = run(false, seed);
+        const auto delta = run(true, seed, true);
+        test::require(!full.empty() && full == delta,
+                      "delta heap mirror == full rewrite");
+    }
+    CafeCoreinit::set_delta_mirror(-1);
     CafeCoreinit::set_incremental_mirror(true);
     return 0;
 }

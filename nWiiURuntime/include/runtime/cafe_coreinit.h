@@ -21,6 +21,9 @@ public:
     // pmcpu: incremental expanded-heap mirroring (default on;
     // NWIIU_HEAP_MIRROR_FULL=1 or this setter restores the full rewrite).
     static void set_incremental_mirror(bool on);
+    // pmspeed3: NWIIU_HEAP_MIRROR_DELTA=1 rewrites only the block headers an
+    // alloc/free/resize touched (default off); -1 follows the env var.
+    static void set_delta_mirror(int mode);
 
     explicit CafeCoreinit(
         ExecutionImage& image,
@@ -129,6 +132,10 @@ private:
         };
         mutable std::unordered_map<uint32_t, MirrorRec> mirror_shadow{};
         mutable uint32_t mirror_generation{0};
+        // pmspeed3 delta mirror: block addresses whose header may have changed
+        // since the last mirror, and whether a full mirror primed the shadow.
+        mutable std::vector<uint32_t> mirror_dirty{};
+        mutable bool mirror_primed{false};
     };
     struct UnitHeap {
         uint32_t handle;

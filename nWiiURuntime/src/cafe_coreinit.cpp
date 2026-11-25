@@ -319,10 +319,131 @@ void CafeCoreinit::mirror_block(const ExpandedHeap& heap, uint32_t block,
     memory_.write_bytes(block, bytes, pc);
 }
 
+
+namespace {
+std::atomic<int> g_delta_mirror{-1};
+bool delta_mirror_enabled() {
+    const int forced = g_delta_mirror.load(std::memory_order_relaxed);
+    if (forced >= 0) {
+        return forced != 0;
+    }
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_HEAP_MIRROR_DELTA");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+// Marks the free blocks at indices [lo, hi] (clamped) as possibly changed.
+template <typename Heap>
+void mark_free_window(const Heap& heap, size_t lo, size_t hi) {
+    if (!delta_mirror_enabled() || heap.free.empty()) {
+        return;
+    }
+    hi = std::min(hi, heap.free.size() - 1);
+    for (size_t i = lo; i <= hi; ++i) {
+        heap.mirror_dirty.push_back(heap.free[i].address);
+    }
+}
+template <typename Heap>
+void mark_free_around(const Heap& heap, size_t index) {
+    mark_free_window(heap, index > 0 ? index - 1 : 0, index + 1);
+}
+template <typename Heap, typename It>
+void mark_alloc_around(const Heap& heap, It it) {
+    if (!delta_mirror_enabled()) {
+        return;
+    }
+    heap.mirror_dirty.push_back(it->first - abi::kExpandedBlockSize);
+    if (it != heap.allocated.begin()) {
+        heap.mirror_dirty.push_back(std::prev(it)->first -
+                                    abi::kExpandedBlockSize);
+    }
+    auto next = std::next(it);
+    if (next != heap.allocated.end()) {
+        heap.mirror_dirty.push_back(next->first - abi::kExpandedBlockSize);
+    }
+}
+} // namespace
+
+void CafeCoreinit::set_delta_mirror(int mode) {
+    g_delta_mirror.store(mode, std::memory_order_relaxed);
+}
+
 void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
     if (!heap.mirror_blocks) {
         return;
     }
+    if (delta_mirror_enabled() && heap.mirror_primed) {
+        // Only the touched headers (and their list neighbours) changed.
+        const uint32_t free_head =
+            heap.free.empty() ? 0 : heap.free.front().address;
+        const uint32_t free_tail =
+            heap.free.empty() ? 0 : heap.free.back().address;
+        abi::write_u32(memory_, heap.handle, abi::kExpandedHeapFreeListOffset,
+                       free_head, pc);
+        abi::write_u32(memory_, heap.handle,
+                       abi::kExpandedHeapFreeListOffset + 4, free_tail, pc);
+        const uint32_t used_head =
+            heap.allocated.empty()
+                ? 0
+                : heap.allocated.begin()->first - abi::kExpandedBlockSize;
+        const uint32_t used_tail =
+            heap.allocated.empty()
+                ? 0
+                : heap.allocated.rbegin()->first - abi::kExpandedBlockSize;
+        abi::write_u32(memory_, heap.handle, abi::kExpandedHeapUsedListOffset,
+                       used_head, pc);
+        abi::write_u32(memory_, heap.handle,
+                       abi::kExpandedHeapUsedListOffset + 4, used_tail, pc);
+        auto& dirty = heap.mirror_dirty;
+        std::sort(dirty.begin(), dirty.end());
+        dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
+        for (const uint32_t address : dirty) {
+            const auto fpos = std::lower_bound(
+                heap.free.begin(), heap.free.end(), address,
+                [](const FreeBlock& b, uint32_t v) { return b.address < v; });
+            if (fpos != heap.free.end() && fpos->address == address) {
+                const size_t index =
+                    static_cast<size_t>(fpos - heap.free.begin());
+                ExpandedHeap::MirrorRec rec{
+                    0,
+                    fpos->size - abi::kExpandedBlockSize,
+                    index == 0 ? 0 : heap.free[index - 1].address,
+                    index + 1 == heap.free.size() ? 0
+                                                  : heap.free[index + 1].address,
+                    abi::kExpandedFreeTag,
+                    0};
+                mirror_block(heap, address, rec, pc);
+                continue;
+            }
+            const auto allocation =
+                heap.allocated.find(address + abi::kExpandedBlockSize);
+            if (allocation != heap.allocated.end()) {
+                const auto next = std::next(allocation);
+                ExpandedHeap::MirrorRec rec{
+                    allocation->second.from_end ? uint32_t{1} << 31 : 0,
+                    allocation->second.size,
+                    allocation == heap.allocated.begin()
+                        ? 0
+                        : std::prev(allocation)->first -
+                              abi::kExpandedBlockSize,
+                    next == heap.allocated.end()
+                        ? 0
+                        : next->first - abi::kExpandedBlockSize,
+                    abi::kExpandedUsedTag,
+                    0};
+                mirror_block(heap, address, rec, pc);
+                continue;
+            }
+            // No longer a block: the guest may reuse the memory, so a later
+            // identical header must be rewritten.
+            heap.mirror_shadow.erase(address);
+        }
+        dirty.clear();
+        return;
+    }
+    heap.mirror_dirty.clear();
+    heap.mirror_primed = true;
     const bool incremental = incremental_mirror_enabled();
     ++heap.mirror_generation;
     const uint32_t free_head =
@@ -1139,6 +1260,7 @@ uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
             allocation_end = block_end;
         }
 
+        mark_free_around(heap, index);
         heap.free.erase(heap.free.begin() + static_cast<ptrdiff_t>(index));
         size_t insert = index;
         if (allocation_start > block.address) {
@@ -1152,11 +1274,13 @@ uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
                 heap.free.begin() + static_cast<ptrdiff_t>(insert),
                 {allocation_end, block_end - allocation_end});
         }
-        heap.allocated.emplace(
+        mark_free_window(heap, index > 0 ? index - 1 : 0, insert);
+        const auto placed = heap.allocated.emplace(
             result,
             ExpandedAllocation{allocation_start,
                                allocation_end - allocation_start,
                                allocation_end - result, alignment < 0});
+        mark_alloc_around(heap, placed.first);
         mirror_expanded(heap, pc);
         if (result == 0x4DEACB80u &&
             NWII_CACHED_GETENV("NWIIU_COLOR_TABLE_TRACE") != nullptr) {
@@ -1189,6 +1313,7 @@ void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
     }
     const FreeBlock released{allocation->second.raw_address,
                              allocation->second.raw_size};
+    mark_alloc_around(heap, allocation);
     heap.allocated.erase(allocation);
     const auto position = std::lower_bound(
         heap.free.begin(), heap.free.end(), released.address,
@@ -1196,6 +1321,10 @@ void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
             return block.address < value;
         });
     size_t index = static_cast<size_t>(position - heap.free.begin());
+    mark_free_window(heap, index > 0 ? index - 1 : 0, index);
+    if (delta_mirror_enabled()) {
+        heap.mirror_dirty.push_back(released.address);
+    }
     heap.free.insert(position, released);
     if (index > 0 &&
         heap.free[index - 1].address + heap.free[index - 1].size ==
@@ -1211,6 +1340,7 @@ void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
         heap.free.erase(heap.free.begin() +
                         static_cast<ptrdiff_t>(index + 1));
     }
+    mark_free_around(heap, index);
     mirror_expanded(heap, pc);
 }
 
@@ -1240,10 +1370,15 @@ uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
         const FreeBlock released{wanted_end, current_end - wanted_end};
         block.raw_size = wanted_end - block.raw_address;
         block.size = new_size;
+        mark_alloc_around(heap, found);
         const auto position = std::lower_bound(
             heap.free.begin(), heap.free.end(), released.address,
             [](const FreeBlock& f, uint32_t v) { return f.address < v; });
         const size_t index = static_cast<size_t>(position - heap.free.begin());
+        mark_free_window(heap, index > 0 ? index - 1 : 0, index);
+        if (delta_mirror_enabled()) {
+            heap.mirror_dirty.push_back(released.address);
+        }
         heap.free.insert(position, released);
         if (index + 1 < heap.free.size() &&
             heap.free[index].address + heap.free[index].size ==
@@ -1252,6 +1387,7 @@ uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
             heap.free.erase(heap.free.begin() +
                             static_cast<ptrdiff_t>(index + 1));
         }
+        mark_free_around(heap, index);
         mirror_expanded(heap, pc);
         return new_size;
     }
@@ -1271,12 +1407,15 @@ uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
         }
         block.raw_size += take;
         block.size = block.raw_address + block.raw_size - address;
+        mark_alloc_around(heap, found);
+        mark_free_around(heap, index);
         if (take == f.size) {
             heap.free.erase(heap.free.begin() + static_cast<ptrdiff_t>(index));
         } else {
             f.address += take;
             f.size -= take;
         }
+        mark_free_around(heap, index);
         mirror_expanded(heap, pc);
         return block.size;
     }
