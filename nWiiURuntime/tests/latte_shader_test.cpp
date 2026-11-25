@@ -1100,6 +1100,36 @@ void test_spi_map_locations() {
                   "vertex stage remaps interpolant locations (NWIIU_SPI_MAP)");
 }
 
+void test_spi_map_pixel_inputs() {
+    // PS inputs with compacted semantics 0,1,4,5 and a 0xFE entry (water shader)
+    std::vector<uint32_t> regs(41, 0);
+    regs[4] = 5;
+    regs[5] = 0x100u;
+    regs[6] = 0x101u;
+    regs[7] = 0x104u;
+    regs[8] = 0x105u;
+    regs[9] = 0x2FEu;
+    int32_t loc[30];
+    uint32_t def[30];
+    const uint32_t n = nwii::runtime::latte_ps_in_locations(regs, loc, def);
+    test::require(n == 5 && loc[0] == 0 && loc[1] == 1 && loc[2] == 4 && loc[3] == 5 &&
+                      loc[4] == -1 && def[4] == 2,
+                  "PS input i maps to the location of its semantic");
+    regs[5] = 0x104u;  // duplicate semantic 4: second holder is a constant
+    nwii::runtime::latte_ps_in_locations(regs, loc, def);
+    test::require(loc[0] == 4 && loc[2] == -1, "duplicate PS semantic maps once");
+    std::vector<uint8_t> prog(16);
+    put_word(prog, 0, cf_export(0, 0, 0));
+    put_word(prog, 4, cf_export_word(true));
+    regs[5] = 0x100u;
+    const auto glsl = nwii::runtime::translate_pixel_stage(prog, regs).glsl;
+    test::require(has(glsl, "layout(location=4) in vec4 v2;") &&
+                      has(glsl, "R[2] = v2;") && !has(glsl, "in vec4 v4;") &&
+                      has(glsl, "R[4] = vec4(1.0, 1.0, 1.0, 0.0);"),
+                  "pixel stage declares semantic locations and defaults (NWIIU_SPI_MAP)");
+    test::require(!has(glsl, "R[5] = "), "inputs past the entry count are not set");
+}
+
 void test_depth_view_translation_compiles() {
     const auto t = nwii::runtime::latte_depth_view_translation();
     test::require(!t.vertex_spirv.empty() && t.vertex_spirv[0] == 0x07230203u &&
@@ -1156,6 +1186,7 @@ int main() {
     test_depth_view_translation_compiles();
     test_export_burst();
     test_spi_map_locations();
+    test_spi_map_pixel_inputs();
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();
     test_tex_inside_pushed_region_is_exec_guarded();

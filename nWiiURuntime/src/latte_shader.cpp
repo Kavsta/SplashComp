@@ -1423,7 +1423,32 @@ std::string latte_alpha_test_glsl() {
            "  }\n";
 }
 
-LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
+uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30],
+                               uint32_t defaults[30]) {
+    for (uint32_t i = 0; i < 30; ++i) {
+        out[i] = -1;
+        defaults[i] = 0;
+    }
+    if (ps_regs.size() < 5) {
+        return 0;
+    }
+    const uint32_t n = std::min<uint32_t>({ps_regs[4], 30u,
+                                           static_cast<uint32_t>(ps_regs.size() - 5)});
+    bool used[30] = {};
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t word = ps_regs[5 + i];
+        const uint32_t sem = word & 0xFFu;
+        defaults[i] = (word >> 8) & 3u;
+        if (sem < 30 && !used[sem]) {
+            used[sem] = true;
+            out[i] = static_cast<int32_t>(sem);
+        }
+    }
+    return n;
+}
+
+LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
+                                 std::span<const uint32_t> ps_regs) {
     LatteStage result;
     Emitter pixel_emitter("pixel", ps_program);
     std::ostringstream pixel_body;
@@ -1434,9 +1459,21 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
 
     std::ostringstream fragment;
     fragment << "#version 450\n";
+    int32_t ps_loc[30];
+    uint32_t ps_def[30];
+    uint32_t ps_inputs = 30;
+    const bool spi_map = latte_spi_map_enabled() && ps_regs.size() >= 5;
+    if (spi_map) {
+        ps_inputs = latte_ps_in_locations(ps_regs, ps_loc, ps_def);
+    }
     for (uint32_t location = 0; location < 30; ++location) {
-        fragment << "layout(location=" << location << ") in vec4 v"
-                 << location << ";\n";
+        if (!spi_map) {
+            fragment << "layout(location=" << location << ") in vec4 v"
+                     << location << ";\n";
+        } else if (location < ps_inputs && ps_loc[location] >= 0) {
+            fragment << "layout(location=" << ps_loc[location] << ") in vec4 v"
+                     << location << ";\n";
+        }
     }
     for (uint32_t location = 0; location < 8; ++location) {
         fragment << "layout(location=" << location << ") out vec4 outColor"
@@ -1471,8 +1508,16 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program) {
                     "  bool execActive=true, predicateState=false; "
                     "bool execStack[4]; int execStackIndex=0;\n"
                     "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n";
-        for (uint32_t location = 0; location < 30; ++location) {
-            fragment << "  R[" << location << "] = v" << location << ";\n";
+        for (uint32_t location = 0; location < ps_inputs; ++location) {
+            if (!spi_map || ps_loc[location] >= 0) {
+                fragment << "  R[" << location << "] = v" << location << ";\n";
+            } else if (ps_def[location] != 0) {
+                // DEFAULT_VAL: 1 = (0,0,0,1) 2 = (1,1,1,0) 3 = (1,1,1,1)
+                fragment << "  R[" << location << "] = vec4("
+                         << (ps_def[location] >= 2 ? "1.0, 1.0, 1.0" : "0.0, 0.0, 0.0")
+                         << ", " << (ps_def[location] != 2 ? "1.0" : "0.0")
+                         << ");\n";
+            }
         }
         fragment << pixel_body.str();
         if (alpha_test && NWII_CACHED_GETENV("NWIIU_ALPHA_TEST")[0] != '2') {
@@ -1510,7 +1555,7 @@ LatteTranslation assemble_latte(LatteStage vertex, LatteStage pixel,
 LatteTranslation translate_latte(const LatteShaderInput& input) {
     auto inputs = latte_vertex_inputs(input.fetch_program, input.vs_regs);
     LatteStage vertex = translate_vertex_stage(input.vs_program, input.vs_regs, inputs);
-    LatteStage pixel = translate_pixel_stage(input.ps_program);
+    LatteStage pixel = translate_pixel_stage(input.ps_program, input.ps_regs);
     return assemble_latte(std::move(vertex), std::move(pixel), std::move(inputs));
 }
 
