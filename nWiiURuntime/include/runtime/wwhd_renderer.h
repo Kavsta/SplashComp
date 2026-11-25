@@ -13,6 +13,7 @@
 #include "runtime/gx2_rt_mip.h"
 #include "runtime/target_dump.h"
 #include "runtime/gx2_scan_convert.h"
+#include "runtime/scan_async.h"
 #include "runtime/gx2_sampler.h"
 #include "runtime/gx2_surface_cache.h"
 #include "runtime/gx2_surface_copy.h"
@@ -144,6 +145,10 @@ public:
         for (const auto& [address, target] : targets_) {
             (void)address;
             SDL_DestroyTexture(target.texture);
+        }
+        try {
+            scan_async_drain();
+        } catch (...) {
         }
         for (auto& scan : scan_targets_) {
             SDL_DestroyTexture(scan.texture);
@@ -4833,6 +4838,54 @@ private:
     }
     uint32_t scan_formats_logged_{};
 
+    static bool scan_async_on() {
+        static const bool on =
+            scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_ASYNC"));
+        return on;
+    }
+
+    // Resolves the oldest in-flight scan readback: encode + upload into its
+    // scan texture. Blocks on the fence only when `wait` is set.
+    bool scan_async_resolve_oldest(bool wait) {
+        const auto index = scan_ring_.oldest();
+        if (!index) {
+            return false;
+        }
+        auto& slot = scan_slots_[*index];
+        if (!wait && !gpu_->async_read_ready(slot.read)) {
+            return false;
+        }
+        auto& destination = scan_targets_[slot.scan_target];
+        const bool keep = destination.texture != nullptr &&
+                          destination.width == slot.width &&
+                          destination.height == slot.height &&
+                          destination.static_texture;
+        gpu_->finish_download_async(
+            slot.read, [&](const uint8_t* raw, size_t) {
+                if (!keep) {
+                    return;  // the scan target was resized meanwhile
+                }
+                destination.pixels = encode_raw_to_srgb_rgba8(
+                    slot.format, slot.bytes_per_texel, raw,
+                    static_cast<size_t>(slot.width) * slot.height);
+            });
+        scan_ring_.resolved();
+        if (keep &&
+            !SDL_UpdateTexture(destination.texture, nullptr,
+                               destination.pixels.data(),
+                               static_cast<int>(slot.width * 4))) {
+            fail("SDL GPU scan async upload");
+        }
+        return true;
+    }
+    // Brings the scan textures/pixels fully up to date (frame dumps, shutdown,
+    // any synchronous scan writer).
+    void scan_async_drain() {
+        while (!scan_ring_.empty()) {
+            scan_async_resolve_oldest(true);
+        }
+    }
+
     static bool scan_skip_drc_on() {
         static const bool on = scan_srgb_enabled(
             NWII_CACHED_GETENV("NWIIU_SCAN_SKIP_DRC"));
@@ -4900,6 +4953,34 @@ private:
                 }
             }
             std::vector<uint8_t> pixels;
+            if (scan_async_on() && scan_target == 1 &&
+                scan_xfer == ScanTransfer::encode &&
+                !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
+                const auto& t = gpu_source->second;
+                // Resolve whatever the GPU has finished; block only when every
+                // slot is still in flight.
+                while (scan_async_resolve_oldest(false)) {
+                }
+                if (!scan_ring_.free_slot()) {
+                    ++scan_async_blocked_;
+                    scan_async_resolve_oldest(true);
+                }
+                const auto index = *scan_ring_.free_slot();
+                auto& slot = scan_slots_[index];
+                slot.read = gpu_->begin_download_raw_async(t);
+                slot.format = t.format;
+                slot.bytes_per_texel = WwhdGpu::texel_bytes(t.format);
+                slot.scan_target = scan_target;
+                slot.width = t.width;
+                slot.height = t.height;
+                scan_ring_.submitted();
+                if (destination.pixels.empty()) {
+                    scan_async_drain();  // nothing to show yet: first frame sync
+                }
+                return;
+            }
+            // Any synchronous writer must not be overtaken by older frames.
+            scan_async_drain();
             if (scan_xfer == ScanTransfer::encode &&
                 !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
@@ -4965,6 +5046,7 @@ private:
                     fail("SDL GPU scan view");
                 }
             }
+            scan_async_drain();
             if (gpu_copy_on_) {
                 flush_gpu_clear(candidate_key);
             }
@@ -5005,6 +5087,7 @@ private:
             }
             return;
         }
+        scan_async_drain();
         const auto source = targets_.find(target_key(value));
         if (source == targets_.end()) {
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
@@ -5346,6 +5429,7 @@ private:
         }();
         if (const char* dir = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP");
             dir != nullptr && swap_count_ % dump_interval == 0) {
+            scan_async_drain();  // dumps always show the current swap's frame
             std::filesystem::create_directories(dir);
             std::fprintf(stderr,
                          "FRAME swap=%llu scan1=%p %ux%u bytes=%zu draw_count=%llu "
@@ -6203,6 +6287,18 @@ private:
              LatteTranslation>
         ready_translations_;
     std::array<Target, 5> scan_targets_{};
+    // pmspeed2 NWIIU_SCAN_ASYNC: fenced scan readbacks in flight.
+    struct ScanAsyncSlot {
+        WwhdGpu::AsyncRead read;
+        HostFormat format{};
+        uint32_t bytes_per_texel{};
+        uint32_t scan_target{};
+        uint32_t width{};
+        uint32_t height{};
+    };
+    ScanAsyncRing<3> scan_ring_;
+    std::array<ScanAsyncSlot, 3> scan_slots_{};
+    uint64_t scan_async_blocked_{};
     Target feedback_target_;
     std::set<std::string> dumped_;
     uint64_t swap_count_{};

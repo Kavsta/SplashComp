@@ -227,6 +227,11 @@ target_link_libraries(gx2_draw_prep_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_draw_prep_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_draw_prep_test COMMAND gx2_draw_prep_test)
 
+add_executable(scan_async_test tests/scan_async_test.cpp)
+target_link_libraries(scan_async_test PRIVATE nwiiu_runtime)
+target_include_directories(scan_async_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME scan_async_test COMMAND scan_async_test)
+
 add_executable(boot_trace_test tests/boot_trace_test.cpp)
 target_link_libraries(boot_trace_test PRIVATE nwiiu_runtime)
 target_include_directories(boot_trace_test PRIVATE ../nWiiUAnalyzer/tests)

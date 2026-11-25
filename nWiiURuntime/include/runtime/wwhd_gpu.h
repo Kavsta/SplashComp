@@ -1346,6 +1346,56 @@ public:
         return bytes;
     }
 
+    // pmspeed2 NWIIU_SCAN_ASYNC: readback in the texture's own format that
+    // does not wait for the GPU. begin_ submits the copy with a fence;
+    // ready_() polls it; finish_() waits if needed and hands the mapped bytes
+    // to `consume` before releasing the buffers.
+    struct AsyncRead {
+        SDL_GPUTransferBuffer* transfer{};
+        SDL_GPUFence* fence{};
+        size_t size{};
+    };
+    AsyncRead begin_download_raw_async(Texture texture) {
+        flush();
+        AsyncRead read;
+        read.size = static_cast<size_t>(texture.width) * texture.height *
+                    texel_bytes(texture.format);
+        read.transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD,
+                                        read.size);
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureRegion source{texture.handle, 0, 0, 0, 0, 0,
+                                          texture.width, texture.height, 1};
+        const SDL_GPUTextureTransferInfo destination{
+            read.transfer, 0, texture.width, texture.height};
+        SDL_DownloadFromGPUTexture(copy, &source, &destination);
+        SDL_EndGPUCopyPass(copy);
+        read.fence = SDL_SubmitGPUCommandBufferAndAcquireFence(command);
+        if (read.fence == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, read.transfer);
+            fail("SDL_SubmitGPUCommandBufferAndAcquireFence");
+        }
+        return read;
+    }
+    bool async_read_ready(const AsyncRead& read) {
+        return SDL_QueryGPUFence(device_, read.fence);
+    }
+    template <typename Consume>
+    void finish_download_async(AsyncRead& read, Consume&& consume) {
+        if (!SDL_WaitForGPUFences(device_, true, &read.fence, 1)) {
+            fail("SDL_WaitForGPUFences");
+        }
+        void* mapped = SDL_MapGPUTransferBuffer(device_, read.transfer, false);
+        if (mapped == nullptr) {
+            fail("SDL_MapGPUTransferBuffer async");
+        }
+        consume(static_cast<const uint8_t*>(mapped), read.size);
+        SDL_UnmapGPUTransferBuffer(device_, read.transfer);
+        SDL_ReleaseGPUTransferBuffer(device_, read.transfer);
+        SDL_ReleaseGPUFence(device_, read.fence);
+        read = AsyncRead{};
+    }
+
     // Raw texel bytes of a w x h region (pmfix3 TARGET_PROBE).
     std::vector<uint8_t> download_region_raw(Texture texture, uint32_t x, uint32_t y,
                                              uint32_t w, uint32_t h) {
