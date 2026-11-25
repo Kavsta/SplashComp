@@ -35,6 +35,16 @@ title_id = "000500001F600B00"
 #   NWIIU_CUBE=1          cube maps as 6-layer arrays (water / environment lighting)
 #   NWIIU_TEX_SRGB=1      sRGB-typed textures linearised on sampling (needs RT_FORMATS)
 #   NWIIU_TEX_MIPS=1      GPU mip chain for textures the guest gave mips
+#   NWIIU_SCAN_SRGB=1     GX2SetTVBuffer format is sRGB-typed (0x41A): the colour-buffer ->
+#                         scan-buffer copy encodes linear to sRGB (fixes the uniformly dark
+#                         title/harbour; the native movie then skips its own 2.2 power)
+#   NWIIU_COMP_REPLICATE=1  R8 / BC4 textures replicate their channel on selectors G,B,A
+#                         (Latte semantics; fixes the red harbour water). Do NOT use bit 2
+#                         (=3): BC5 alpha-reads-G tints the scene blue.
+# Diagnosed on this title but NOT needed (default off, no visible effect on Color Splash):
+#   NWIIU_MRT_BLEND=1 (per-target blend), NWIIU_MUL_NONIEEE=1 (Latte legacy MUL 0*x=0).
+# Tools (default off): NWIIU_TARGET_DUMP / _PROBE / NWIIU_DRAW_INPUT_DUMP / NWIIU_EXIT_SWAP /
+#   NWIIU_SWAP_LOG, see work/pmrecomp notes.
 
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
