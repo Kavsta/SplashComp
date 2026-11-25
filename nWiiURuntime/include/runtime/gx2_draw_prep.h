@@ -187,6 +187,9 @@ struct InputFmt {
     uint32_t endian{};
     uint32_t num_format{};
     bool is_signed{};
+    // NWIIU_VTX_INT: integer-typed (scaled/int) narrow attributes carry the
+    // integer in the register bits (legacy path; skinning bone indices).
+    bool int_bits{};
 };
 
 // Half float -> float, bit-identical to the legacy ldexp implementation
@@ -303,6 +306,12 @@ void decode_vertices(const Mem& mem, const InputFmt& in, uint32_t address,
                                      : raw / 255.0f)
                               : (sgn ? static_cast<float>(static_cast<int8_t>(raw))
                                      : static_cast<float>(raw));
+            }
+        }
+        if (in.int_bits && in.data_format != 32 && in.data_format != 16) {
+            for (uint32_t c = 0; c < n; ++c) {
+                const int32_t as_int = static_cast<int32_t>(val[c]);
+                std::memcpy(&val[c], &as_int, 4);
             }
         }
         for (uint32_t c = 0; c < 4; ++c) {

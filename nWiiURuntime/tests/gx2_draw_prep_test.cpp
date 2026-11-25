@@ -576,7 +576,41 @@ static void test_translation_cap() {
     test::require(drawprep::parse_translation_cap("8192x") == 512, "translation cap");
 }
 
+void test_int_bits_matches_legacy_vtx_int() {
+    // pmspeed2: NWIIU_VTX_INT reinterpretation (skinning indices) in the range
+    // decoder; the Toad bug of VTX_RANGE/VTX_CACHE.
+    FakeMem mem;
+    mem.randomise(11);
+    for (uint32_t df : kFormats) {
+        if (!is_narrow_format(df)) continue;
+        InputFmt plain{df, 4, 2, 1, false};
+        InputFmt ints = plain;
+        ints.int_bits = true;
+        const uint32_t pitch = stream_pitch(df), verts = 20;
+        std::vector<uint8_t> a(verts * pitch), b(verts * pitch);
+        decode_vertices(mem, plain, 0x1000, 24, verts, 0, verts, a.data());
+        decode_vertices(mem, ints, 0x1000, 24, verts, 0, verts, b.data());
+        const uint32_t n = narrow_components(df);
+        for (uint32_t v = 0; v < verts; ++v) {
+            for (uint32_t c = 0; c < 4; ++c) {
+                float f;
+                std::memcpy(&f, &a[v * pitch + c * 4], 4);
+                uint32_t expect;
+                std::memcpy(&expect, &f, 4);
+                if (c < n && df != 32 && df != 16) {
+                    const int32_t i = static_cast<int32_t>(f);
+                    std::memcpy(&expect, &i, 4);
+                }
+                uint32_t got;
+                std::memcpy(&got, &b[v * pitch + c * 4], 4);
+                test::require(got == expect, "int_bits reinterprets integer components only");
+            }
+        }
+    }
+}
+
 int main() {
+    test_int_bits_matches_legacy_vtx_int();
     test_stream_cache_dynamic_reverify();
     test_translation_cap();
     test_half_float_all_values();

@@ -3139,7 +3139,9 @@ private:
                     range_mode ? max_index - range_first + 1 : vertices;
                 const drawprep::InputFmt fmt{input.data_format, input.offset,
                                              input.endian, input.num_format,
-                                             input.is_signed};
+                                             input.is_signed,
+                                             vtx_int_on_ &&
+                                                 vertex_attr_is_int(true, input.num_format)};
                 const uint32_t available =
                     source.stride == 0 ? 0u : source.size / source.stride;
                 const uint32_t stream_first = range_mode ? range_first : 0u;
