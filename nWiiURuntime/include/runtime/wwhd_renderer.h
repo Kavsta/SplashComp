@@ -6,6 +6,7 @@
 #include "runtime/execution_image.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_bcn.h"
+#include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_format.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
@@ -2068,7 +2069,23 @@ private:
         return mask;
     }
 
+    // NWIIU_SHADER_MEMO=1: at most one full hash per (vs, ps, fs) per swap
+    // (cheap fingerprint check per draw; GX2Invalidate shader mode clears).
     uint64_t shader_content_hash(const Gx2State& state) {
+        if (shader_memo_on_) {
+            const auto t0 = prep_clock();
+            const uint64_t hash = shader_memo_.resolve(
+                mem_,
+                drawprep::ShaderTriple{state.vertex_shader_address,
+                                       state.pixel_shader_address,
+                                       state.fetch_shader_address},
+                swap_count_);
+            prep_ns_shader_ += prep_since(t0);
+            // pmspeed: the memo hashes program bytes only; the cube mask
+            // changes the translation (NWIIU_CUBE), so mix it in.
+            const uint32_t cube = ps_cube_mask(state);
+            return cube == 0 ? hash : (hash ^ cube) * 1099511628211ull;
+        }
         uint64_t h = 1469598103934665603ull;
         h ^= ps_cube_mask(state);
         h *= 1099511628211ull;
@@ -2699,7 +2716,93 @@ private:
         return found->second;
     }
 
+    static drawprep::DrawDesc drawprep_desc(const Gx2DrawState& d) {
+        return {d.indexed, d.mode, d.count, d.index_type, d.indices, d.offset};
+    }
+
+    // NWIIU_PREP_STATS=1: one stderr line per 150 swaps with the B gates'
+    // counters (decoded vs legacy vertex counts, memo/cache hit rates).
+    void prep_stats_tick(const Gx2State&) {
+        ++prep_draws_;
+        if (swap_count_ - prep_stats_swap_ < 150 ||
+            NWII_CACHED_GETENV("NWIIU_PREP_STATS") == nullptr) {
+            return;
+        }
+        prep_stats_swap_ = swap_count_;
+        const auto& c = stream_cache_.stats();
+        const auto& m = shader_memo_.stats();
+        std::fprintf(
+            stderr,
+            "PREP-STATS swap=%llu draws=%llu fallback=%llu verts_decoded=%llu "
+            "verts_legacy=%llu cache_hit=%llu cache_miss=%llu cache_stale=%llu "
+            "cache_entries=%zu cache_bytes=%zu memo_hit=%llu memo_rehash=%llu "
+            "memo_inval=%llu cache_inval=%llu cache_evict=%llu unbounded_inv=%llu "
+            "ms_shader_hash=%.1f ms_stream_prep=%.1f\n",
+            static_cast<unsigned long long>(swap_count_),
+            static_cast<unsigned long long>(prep_draws_),
+            static_cast<unsigned long long>(prep_fallback_draws_),
+            static_cast<unsigned long long>(prep_verts_decoded_),
+            static_cast<unsigned long long>(prep_verts_legacy_),
+            static_cast<unsigned long long>(c.hits),
+            static_cast<unsigned long long>(c.misses),
+            static_cast<unsigned long long>(c.stale), stream_cache_.size(),
+            stream_cache_.bytes(), static_cast<unsigned long long>(m.hits),
+            static_cast<unsigned long long>(m.rehashes),
+            static_cast<unsigned long long>(m.invalidated),
+            static_cast<unsigned long long>(c.invalidated),
+            static_cast<unsigned long long>(c.evicted),
+            static_cast<unsigned long long>(prep_unbounded_invalidates_),
+            prep_ns_shader_ / 1e6, prep_ns_streams_ / 1e6);
+    }
+
+    // GX2Invalidate calls since the last draw -> memo / cache invalidation by
+    // range (shader bit -> memo, attribute bit -> stream cache).
+    void prep_drain_invalidates(const Gx2State& state) {
+        if (!shader_memo_on_ && !vtx_cache_on_) {
+            return;
+        }
+        if (prep_stats_on_ && prep_inv_logged_ < 80 &&
+            prep_seen_invalidates_ != state.invalidate_seq) {
+            for (uint64_t i = prep_seen_invalidates_;
+                 i < state.invalidate_seq && prep_inv_logged_ < 80; ++i) {
+                const auto& r = state.invalidate_ring[i % state.invalidate_ring.size()];
+                if (swap_count_ >= 4460) {
+                    std::fprintf(stderr, "PREP-INV swap=%llu draw=%llu mode=%X buf=%08X size=%X\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count),
+                                 r.mode, r.buffer, r.size);
+                    ++prep_inv_logged_;
+                }
+            }
+        }
+        drawprep::drain_invalidates(
+            prep_seen_invalidates_, state.invalidate_seq,
+            state.invalidate_ring,
+            [&](uint32_t mode, uint32_t begin, uint32_t end) {
+                if ((mode & 0x8u) != 0) {
+                    shader_memo_.invalidate_range(begin, end);
+                }
+                if ((mode & 0x1u) != 0) {
+                    stream_cache_.invalidate_range(begin, end);
+                }
+            },
+            [&](uint32_t mode) {
+                if ((mode & 0x8u) != 0) {
+                    shader_memo_.invalidate_all();
+                }
+                if ((mode & 0x1u) != 0) {
+                    stream_cache_.invalidate_all();
+                }
+            },
+            [&](uint32_t mode) {
+                if ((mode & 0x9u) != 0) {
+                    ++prep_unbounded_invalidates_;
+                }
+            });
+    }
+
     const LatteTranslation& cached_shader(const Gx2State& state) {
+        prep_drain_invalidates(state);
         const uint64_t content = shader_content_hash(state);
         current_shader_hash_ = content;
         const auto key = std::tuple{
@@ -2924,11 +3027,39 @@ private:
                 translated.ps_sampler_slots.size());
         }
 
-        const auto source_indices = draw_indices(state.last_draw);
+        // NWIIU_VTX_RANGE=1: indices read once (min/max in the same pass), only
+        // vertices [min_index, max_index] decoded, triangles rebased by
+        // min_index. Falls back to the legacy whole-buffer path for a
+        // pathological range.
+        std::vector<uint32_t> legacy_source_indices;
+        drawprep::IndexRange index_range;
+        bool range_mode = false;
+        if (vtx_range_on_) {
+            index_range = drawprep::read_indices(
+                mem_, drawprep_desc(state.last_draw), prep_source_indices_);
+            range_mode = !index_range.empty &&
+                         index_range.max_index - index_range.min_index <
+                             drawprep::max_range_vertices;
+        }
+        if (range_mode || vtx_cache_on_ || shader_memo_on_) {
+            prep_stats_tick(state);
+        }
+        if (!range_mode) {
+            legacy_source_indices = draw_indices(state.last_draw);
+            if (vtx_range_on_) {
+                ++prep_fallback_draws_;
+            }
+        }
+        const std::vector<uint32_t>& source_indices =
+            range_mode ? prep_source_indices_ : legacy_source_indices;
         const uint32_t max_index = source_indices.empty()
                                        ? 0
-                                       : *std::max_element(source_indices.begin(),
-                                                           source_indices.end());
+                                       : (range_mode
+                                              ? index_range.max_index
+                                              : *std::max_element(
+                                                    source_indices.begin(),
+                                                    source_indices.end()));
+        const uint32_t range_first = range_mode ? index_range.min_index : 0;
         std::vector<WwhdGpu::VertexStream> streams;
         streams.reserve(translated.vertex_inputs.size());
         for (const auto& input : translated.vertex_inputs) {
@@ -2978,6 +3109,56 @@ private:
                                           : source.size / source.stride;
             WwhdGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
+            if (range_mode || vtx_cache_on_) {
+                const auto prep_t0 = prep_clock();
+                struct PrepTimer {
+                    WwhdRenderer* self;
+                    std::chrono::steady_clock::time_point t0;
+                    ~PrepTimer() { self->prep_ns_streams_ += self->prep_since(t0); }
+                } prep_timer{this, prep_t0};
+                // VTX_CACHE alone: whole bound buffer through the fast kernels
+                // (legacy extent), cached by raw-byte signature.
+                const uint32_t range_count =
+                    range_mode ? max_index - range_first + 1 : vertices;
+                const drawprep::InputFmt fmt{input.data_format, input.offset,
+                                             input.endian, input.num_format,
+                                             input.is_signed};
+                const uint32_t available =
+                    source.stride == 0 ? 0u : source.size / source.stride;
+                const uint32_t stream_first = range_mode ? range_first : 0u;
+                prep_verts_legacy_ += vertices;
+                prep_verts_decoded_ += range_count;
+                const auto decode_into = [&](std::vector<uint8_t>& out) {
+                    out.assign(static_cast<size_t>(range_count) * stream.pitch,
+                               0);
+                    drawprep::decode_vertices(mem_, fmt, source.address,
+                                              source.stride, available,
+                                              stream_first, range_count,
+                                              out.data());
+                };
+                if (vtx_cache_on_) {
+                    const drawprep::StreamKey key{
+                        source.address, source.stride, input.offset,
+                        input.data_format, input.endian, input.num_format,
+                        input.is_signed ? 1u : 0u, stream_first, range_count,
+                        available};
+                    const auto signature = [&] {
+                        return drawprep::raw_stream_signature(mem_, key);
+                    };
+                    if (const auto* hit =
+                            stream_cache_.find(key, swap_count_, signature)) {
+                        stream.data = *hit;
+                    } else {
+                        decode_into(stream.data);
+                        stream_cache_.insert(key, stream.data, signature(),
+                                             swap_count_);
+                    }
+                } else {
+                    decode_into(stream.data);
+                }
+                streams.push_back(std::move(stream));
+                continue;
+            }
             stream.data.resize(static_cast<size_t>(vertices) *
                                stream.pitch);
             if (narrow) {
@@ -3114,12 +3295,18 @@ private:
             }
         }
 
-        const auto triangles =
-            triangle_indices(state.last_draw.mode, source_indices);
         std::vector<uint32_t> indices;
-        indices.reserve(triangles.size());
-        for (const int index : triangles) {
-            indices.push_back(static_cast<uint32_t>(index));
+        if (range_mode) {
+            drawprep::expand_triangles(state.last_draw.mode, source_indices,
+                                       range_first, prep_triangles_);
+            indices = prep_triangles_;
+        } else {
+            const auto triangles =
+                triangle_indices(state.last_draw.mode, source_indices);
+            indices.reserve(triangles.size());
+            for (const int index : triangles) {
+                indices.push_back(static_cast<uint32_t>(index));
+            }
         }
         const TargetKey output_key =
             target_key(color_surface(state.color_buffers[0].args[0]));
@@ -5951,6 +6138,38 @@ private:
              LatteTranslation>
         shader_translations_;
     uint64_t current_shader_hash_{};
+    // pmrender2 B gates (default off, gate off = legacy path bit for bit).
+    static bool prep_gate(const char* name) {
+        const char* v = std::getenv(name);
+        return v != nullptr && v[0] != '\0' && !(v[0] == '0' && v[1] == '\0');
+    }
+    bool shader_memo_on_{prep_gate("NWIIU_SHADER_MEMO")};
+    bool vtx_range_on_{prep_gate("NWIIU_VTX_RANGE")};
+    bool vtx_cache_on_{prep_gate("NWIIU_VTX_CACHE")};
+    drawprep::ShaderMemo shader_memo_;
+    drawprep::StreamCache stream_cache_;
+    uint64_t prep_seen_invalidates_{};
+    uint32_t prep_inv_logged_{};
+    uint64_t prep_unbounded_invalidates_{};
+    bool prep_stats_on_{std::getenv("NWIIU_PREP_STATS") != nullptr};
+    uint64_t prep_ns_shader_{}, prep_ns_streams_{};
+    std::chrono::steady_clock::time_point prep_clock() const {
+        return prep_stats_on_ ? std::chrono::steady_clock::now()
+                              : std::chrono::steady_clock::time_point{};
+    }
+    uint64_t prep_since(std::chrono::steady_clock::time_point t0) const {
+        return prep_stats_on_
+                   ? static_cast<uint64_t>(
+                         std::chrono::duration_cast<std::chrono::nanoseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count())
+                   : 0;
+    }
+    std::vector<uint32_t> prep_source_indices_;
+    std::vector<uint32_t> prep_triangles_;
+    uint64_t prep_stats_swap_{};
+    uint64_t prep_verts_decoded_{}, prep_verts_legacy_{}, prep_draws_{},
+        prep_fallback_draws_{};
     LatteTranslation uncached_shader_;
     std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,

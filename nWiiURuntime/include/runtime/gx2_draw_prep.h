@@ -1,0 +1,820 @@
+#pragma once
+// Pure draw-preparation helpers for the GX2 -> SDL_GPU path (pmrender2
+// package B). Nothing here touches SDL, the GPU or renderer state; guest
+// memory is reached through a `Mem` template parameter with the same
+// read8/read16/read32(address, pc) shape as GuestMemory, so the unit tests
+// drive it with a synthetic memory.
+//
+//   NWIIU_SHADER_MEMO  ShaderMemo        per-draw shader content hash memo
+//   NWIIU_VTX_RANGE    read_indices / expand_triangles / decode_vertices /
+//                      read_ranges       used-range decode, one pass
+//   NWIIU_VTX_CACHE    StreamCache       decoded-stream cache
+//
+// read_ranges() is the shared "which guest bytes does this draw read" function:
+// the renderer decodes exactly these ranges in VTX_RANGE mode and pmrt's render
+// thread capture calls the same function (see NOTES "pmr2b:").
+#include "runtime/latte_shader.h"
+
+#include <algorithm>
+#include <bit>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <map>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <tuple>
+#include <vector>
+
+namespace nwii::runtime::drawprep {
+
+// ---------------------------------------------------------------- formats
+inline bool is_narrow_format(uint32_t df) {
+    return df == 1 || df == 25 || df == 32 || df == 16 || df == 26 ||
+           df == 7 || df == 15 || df == 31;
+}
+// Components the narrow path reads (rest are 0,0,0,1).
+inline uint32_t narrow_components(uint32_t df) {
+    return df == 1 ? 1u : (df == 16 || df == 7 || df == 15) ? 2u : 4u;
+}
+// Float components of the wide (32-bit float) formats; 0 = unsupported.
+inline uint32_t wide_components(uint32_t df) {
+    switch (df) {
+    case 13: case 14: return 1;
+    case 29: case 30: return 2;
+    case 47: case 48: return 3;
+    case 34: case 35: return 4;
+    default: return 0;
+    }
+}
+inline bool supported_format(uint32_t df) {
+    return is_narrow_format(df) || wide_components(df) != 0;
+}
+// Guest bytes one vertex element of this format occupies. 0 = unsupported.
+inline uint32_t element_bytes(uint32_t df) {
+    if (const uint32_t w = wide_components(df); w != 0) {
+        return w * 4;
+    }
+    switch (df) {
+    case 1: return 1;
+    case 7: return 2;
+    case 16: case 15: case 25: case 26: return 4;
+    case 32: case 31: return 8;
+    default: return 0;
+    }
+}
+// Bytes per vertex in the decoded (float) stream.
+inline uint32_t stream_pitch(uint32_t df) {
+    return is_narrow_format(df) ? 16u : wide_components(df) * 4u;
+}
+
+// ---------------------------------------------------------------- indices
+struct DrawDesc {
+    bool indexed{};
+    uint32_t mode{};
+    uint32_t count{};
+    uint32_t index_type{};  // 0/1 little-endian u16/u32 byte reads, 4 BE u16, else BE u32
+    uint32_t indices{};     // guest address
+    uint32_t offset{};      // base vertex, added to every index
+};
+
+struct IndexRange {
+    bool empty{true};
+    uint32_t min_index{};  // after DrawDesc::offset
+    uint32_t max_index{};
+};
+
+inline uint32_t index_size(const DrawDesc& d) {
+    return d.index_type == 0 || d.index_type == 4 ? 2u : 4u;
+}
+
+// Reads the draw's indices (offset applied) into `out` and returns their
+// min/max in the same pass. Same value decoding as the legacy draw_indices().
+template <class Mem>
+IndexRange read_indices(const Mem& mem, const DrawDesc& d,
+                        std::vector<uint32_t>& out) {
+    out.resize(d.count);
+    IndexRange r;
+    if (d.count == 0) {
+        return r;
+    }
+    uint32_t lo = std::numeric_limits<uint32_t>::max();
+    uint32_t hi = 0;
+    if (!d.indexed) {
+        for (uint32_t i = 0; i < d.count; ++i) {
+            out[i] = i + d.offset;
+        }
+        lo = out.front();  // sequential, but offset may wrap: take real min/max
+        hi = lo;
+        for (uint32_t v : out) {
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+    } else {
+        const uint32_t size = index_size(d);
+        for (uint32_t i = 0; i < d.count; ++i) {
+            const uint32_t a = d.indices + i * size;
+            uint32_t v;
+            if (d.index_type == 0) {
+                v = mem.read8(a, 0) | (mem.read8(a + 1, 0) << 8);
+            } else if (d.index_type == 4) {
+                v = mem.read16(a, 0);
+            } else if (d.index_type == 1) {
+                v = mem.read8(a, 0) | (mem.read8(a + 1, 0) << 8) |
+                    (mem.read8(a + 2, 0) << 16) |
+                    (static_cast<uint32_t>(mem.read8(a + 3, 0)) << 24);
+            } else {
+                v = mem.read32(a, 0);
+            }
+            v += d.offset;
+            out[i] = v;
+            lo = std::min(lo, v);
+            hi = std::max(hi, v);
+        }
+    }
+    r.empty = false;
+    r.min_index = lo;
+    r.max_index = hi;
+    return r;
+}
+
+// Triangle list for primitive `mode` straight into uint32, every index
+// reduced by `rebase`. Same primitive handling (and the same exception for
+// an unsupported mode) as the legacy triangle_indices().
+inline void expand_triangles(uint32_t mode, std::span<const uint32_t> src,
+                             uint32_t rebase, std::vector<uint32_t>& out) {
+    out.clear();
+    const auto tri = [&](uint32_t a, uint32_t b, uint32_t c) {
+        out.push_back(a - rebase);
+        out.push_back(b - rebase);
+        out.push_back(c - rebase);
+    };
+    if (mode == 4) {
+        out.resize(src.size());
+        for (size_t i = 0; i < src.size(); ++i) {
+            out[i] = src[i] - rebase;
+        }
+    } else if (mode == 6) {
+        if (src.size() >= 3) {
+            out.reserve((src.size() - 2) * 3);
+        }
+        for (size_t i = 2; i < src.size(); ++i) {
+            if ((i & 1u) == 0) {
+                tri(src[i - 2], src[i - 1], src[i]);
+            } else {
+                tri(src[i - 1], src[i - 2], src[i]);
+            }
+        }
+    } else if (mode == 0x13 || mode == 0x11) {
+        out.reserve(src.size() / 4 * 6);
+        for (size_t i = 0; i + 3 < src.size(); i += 4) {
+            tri(src[i], src[i + 1], src[i + 2]);
+            tri(src[i], src[i + 2], src[i + 3]);
+        }
+    } else {
+        throw std::runtime_error("unsupported GX2 primitive mode " +
+                                 std::to_string(mode));
+    }
+}
+
+// ---------------------------------------------------------------- vertices
+struct InputFmt {
+    uint32_t data_format{};
+    uint32_t offset{};
+    uint32_t endian{};
+    uint32_t num_format{};
+    bool is_signed{};
+};
+
+// Half float -> float, bit-identical to the legacy ldexp implementation
+// (including the quiet NaN the legacy code returns and its sign flip).
+inline float half_to_float(uint16_t h) {
+    const uint32_t sign = (static_cast<uint32_t>(h) >> 15) & 1u;
+    const uint32_t exponent = (h >> 10) & 0x1Fu;
+    const uint32_t mantissa = h & 0x3FFu;
+    uint32_t bits;
+    if (exponent == 0) {
+        // mantissa * 2^-24, exact in float
+        const float v = static_cast<float>(mantissa) * 0x1p-24f;
+        bits = std::bit_cast<uint32_t>(v);
+    } else if (exponent == 31) {
+        bits = mantissa ? 0x7FC00000u : 0x7F800000u;
+    } else {
+        bits = ((exponent + 112u) << 23) | (mantissa << 13);
+    }
+    return std::bit_cast<float>(bits | (sign << 31));
+}
+
+inline uint32_t swap_word(uint32_t w, uint32_t endian) {
+    switch (endian) {
+    case 0:
+        return ((w & 0x000000FFu) << 24) | ((w & 0x0000FF00u) << 8) |
+               ((w & 0x00FF0000u) >> 8) | ((w & 0xFF000000u) >> 24);
+    case 1: return (w << 16) | (w >> 16);
+    case 2: return w;
+    default: throw std::runtime_error("invalid Latte vertex endian mode");
+    }
+}
+
+// Decodes vertices [first, first + count) of one input into `out`
+// (count * stream_pitch bytes, pre-sized by the caller). Vertices at or past
+// `available` (the legacy buffer vertex count; ignored when stride == 0) are
+// left as the caller initialised them (zero). The format/endian switches are
+// hoisted out of the vertex loop.
+template <class Mem>
+void decode_vertices(const Mem& mem, const InputFmt& in, uint32_t address,
+                     uint32_t stride, uint32_t available, uint32_t first,
+                     uint32_t count, uint8_t* out) {
+    const uint32_t pitch = stream_pitch(in.data_format);
+    const uint32_t limit =
+        stride == 0 ? first + count : std::min(first + count, available);
+    if (limit <= first) {
+        return;
+    }
+    const auto put = [](uint8_t* dst, float v) { std::memcpy(dst, &v, 4); };
+    const auto base_of = [&](uint32_t v) {
+        return address + v * stride + in.offset;
+    };
+    if (!is_narrow_format(in.data_format)) {
+        const uint32_t comps = wide_components(in.data_format);
+        (void)swap_word(0, in.endian);  // throws for an invalid endian, like legacy
+        const uint32_t e = in.endian;
+        for (uint32_t v = first; v < limit; ++v) {
+            const uint32_t b = base_of(v);
+            uint8_t* dst = out + static_cast<size_t>(v - first) * pitch;
+            for (uint32_t c = 0; c < comps; ++c) {
+                const uint32_t w = swap_word(mem.read32(b + c * 4, 0), e);
+                std::memcpy(dst + c * 4, &w, 4);
+            }
+        }
+        return;
+    }
+    const uint32_t n = narrow_components(in.data_format);
+    const bool sgn = in.is_signed;
+    const bool norm = in.num_format == 0;
+    for (uint32_t v = first; v < limit; ++v) {
+        const uint32_t b = base_of(v);
+        uint8_t* dst = out + static_cast<size_t>(v - first) * pitch;
+        float val[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+        if (in.data_format == 25) {
+            const uint32_t packed = swap_word(mem.read32(b, 0), in.endian);
+            for (uint32_t c = 0; c < 4; ++c) {
+                const uint32_t bits = c == 3 ? 2u : 10u;
+                const uint32_t shift = c * 10u;
+                const uint32_t mask = (1u << bits) - 1u;
+                const uint32_t raw = (packed >> shift) & mask;
+                const int32_t sv =
+                    static_cast<int32_t>(raw ^ (1u << (bits - 1))) -
+                    static_cast<int32_t>(1u << (bits - 1));
+                val[c] = sgn
+                    ? (norm ? std::max(-1.0f,
+                                       static_cast<float>(sv) /
+                                           static_cast<float>(
+                                               (1u << (bits - 1)) - 1u))
+                            : static_cast<float>(sv))
+                    : (norm ? static_cast<float>(raw) /
+                                  static_cast<float>(mask)
+                            : static_cast<float>(raw));
+            }
+        } else if (in.data_format == 32 || in.data_format == 16) {
+            for (uint32_t c = 0; c < n; ++c) {
+                val[c] = half_to_float(mem.read16(b + c * 2, 0));
+            }
+        } else if (in.data_format == 15 || in.data_format == 31) {
+            for (uint32_t c = 0; c < n; ++c) {
+                const uint16_t raw = mem.read16(b + c * 2, 0);
+                if (norm) {
+                    val[c] = sgn ? std::max(-1.0f,
+                                            static_cast<int16_t>(raw) / 32767.0f)
+                                 : raw / 65535.0f;
+                } else {
+                    val[c] = sgn ? static_cast<float>(static_cast<int16_t>(raw))
+                                 : static_cast<float>(raw);
+                }
+            }
+        } else {
+            for (uint32_t c = 0; c < n; ++c) {
+                const uint8_t raw = mem.read8(b + c, 0);
+                val[c] = norm ? (sgn ? std::max(-1.0f,
+                                                static_cast<int8_t>(raw) / 127.0f)
+                                     : raw / 255.0f)
+                              : (sgn ? static_cast<float>(static_cast<int8_t>(raw))
+                                     : static_cast<float>(raw));
+            }
+        }
+        for (uint32_t c = 0; c < 4; ++c) {
+            put(dst + c * 4, val[c]);
+        }
+    }
+}
+
+// ------------------------------------------------------------ read ranges
+struct ByteRange {
+    uint32_t begin{};
+    uint32_t end{};  // exclusive
+    bool operator==(const ByteRange&) const = default;
+};
+
+// One vertex input as the range function sees it: the bound attribute buffer
+// plus the input's offset and format.
+struct InputRef {
+    uint32_t buffer_address{};
+    uint32_t buffer_size{};
+    uint32_t stride{};
+    uint32_t offset{};
+    uint32_t data_format{};
+};
+
+// Largest decoded range the used-range path accepts; beyond it the renderer
+// keeps the legacy whole-buffer decode (a corrupt index must not allocate GBs).
+inline constexpr uint32_t max_range_vertices = 1u << 22;
+
+// Vertices the legacy decode would produce for one buffer.
+inline uint32_t legacy_vertices(const InputRef& in, uint32_t max_index) {
+    return in.stride == 0 ? max_index + 1 : in.buffer_size / in.stride;
+}
+
+inline void merge_ranges(std::vector<ByteRange>& r) {
+    std::sort(r.begin(), r.end(), [](const ByteRange& a, const ByteRange& b) {
+        return a.begin < b.begin;
+    });
+    size_t w = 0;
+    for (size_t i = 0; i < r.size(); ++i) {
+        if (r[i].end <= r[i].begin) {
+            continue;
+        }
+        if (w > 0 && r[i].begin <= r[w - 1].end) {
+            r[w - 1].end = std::max(r[w - 1].end, r[i].end);
+        } else {
+            r[w++] = r[i];
+        }
+    }
+    r.resize(w);
+}
+
+// The guest byte ranges one draw reads, given the already computed index
+// range: the index buffer (indexed draws) plus, per input, the elements of
+// vertices [min_index, max_index] clamped to the buffer's vertex count
+// (stride 0: the single constant element). Sorted, disjoint, merged.
+// Instancing does not change the set (the renderer has no instance-step
+// attributes). `index_range.empty` -> index buffer only (nothing is drawn).
+inline std::vector<ByteRange>
+read_ranges_for(const DrawDesc& d, const IndexRange& index_range,
+                std::span<const InputRef> inputs) {
+    std::vector<ByteRange> r;
+    if (d.indexed && d.count != 0) {
+        r.push_back({d.indices, d.indices + d.count * index_size(d)});
+    }
+    if (!index_range.empty) {
+        for (const InputRef& in : inputs) {
+            const uint32_t eb = element_bytes(in.data_format);
+            if (eb == 0) {
+                continue;
+            }
+            if (in.stride == 0) {
+                r.push_back({in.buffer_address + in.offset,
+                             in.buffer_address + in.offset + eb});
+                continue;
+            }
+            const uint32_t avail = in.buffer_size / in.stride;
+            if (index_range.min_index >= avail) {
+                continue;
+            }
+            const uint32_t last = std::min(index_range.max_index, avail - 1);
+            r.push_back({in.buffer_address + in.offset +
+                             index_range.min_index * in.stride,
+                         in.buffer_address + in.offset + last * in.stride + eb});
+        }
+    }
+    merge_ranges(r);
+    return r;
+}
+
+// Convenience for capture callers: reads the indices from `mem` (live guest
+// memory), then returns the ranges. `index_scratch` is reused between calls.
+template <class Mem>
+std::vector<ByteRange> read_ranges(const Mem& mem, const DrawDesc& d,
+                                   std::span<const InputRef> inputs,
+                                   std::vector<uint32_t>& index_scratch,
+                                   IndexRange* index_range_out = nullptr) {
+    const IndexRange ir = read_indices(mem, d, index_scratch);
+    if (index_range_out != nullptr) {
+        *index_range_out = ir;
+    }
+    return read_ranges_for(d, ir, inputs);
+}
+
+// ----------------------------------------------------------- stream cache
+struct StreamKey {
+    uint32_t address{};
+    uint32_t stride{};
+    uint32_t offset{};
+    uint32_t data_format{};
+    uint32_t endian{};
+    uint32_t num_format{};
+    uint32_t is_signed{};
+    uint32_t first{};
+    uint32_t count{};
+    uint32_t available{};
+    auto tuple() const {
+        return std::tuple{address, stride, offset, data_format, endian,
+                          num_format, is_signed, first, count, available};
+    }
+    bool operator<(const StreamKey& o) const { return tuple() < o.tuple(); }
+};
+
+inline uint64_t mix64(uint64_t h, uint64_t v) {
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 32;
+    return h;
+}
+
+// Signature of exactly the guest bytes a StreamKey decodes from.
+template <class Mem>
+uint64_t raw_stream_signature(const Mem& mem, const StreamKey& k) {
+    const uint32_t eb = element_bytes(k.data_format);
+    const uint32_t limit =
+        k.stride == 0 ? k.first + k.count : std::min(k.first + k.count, k.available);
+    uint64_t h = 0xCBF29CE484222325ull;
+    if (limit <= k.first) {
+        return h;
+    }
+    const uint32_t vertices = k.stride == 0 ? 1u : limit - k.first;
+    for (uint32_t v = 0; v < vertices; ++v) {
+        const uint32_t a =
+            k.address + (k.stride == 0 ? 0u : (k.first + v) * k.stride) + k.offset;
+        uint32_t i = 0;
+        for (; i + 4 <= eb; i += 4) {
+            h = mix64(h, mem.read32(a + i, 0));
+        }
+        for (; i < eb; ++i) {
+            h = mix64(h, mem.read8(a + i, 0));
+        }
+    }
+    return h;
+}
+
+struct StreamCacheStats {
+    uint64_t hits{};
+    uint64_t misses{};
+    uint64_t stale{};       // present but the raw bytes changed
+    uint64_t evicted{};
+    uint64_t invalidated{};
+};
+
+// Decoded vertex streams keyed by what they were decoded from. Each entry's
+// raw-byte signature is re-verified at most once per swap (like textures);
+// attribute-buffer invalidates clear everything. Bounded by entries and bytes,
+// least recently used swap evicted first.
+class StreamCache {
+public:
+    explicit StreamCache(size_t max_entries = 4096,
+                         size_t max_bytes = 96u << 20)
+        : max_entries_(max_entries), max_bytes_(max_bytes) {}
+
+    // `signature` is called only when the entry was last verified in an
+    // earlier swap. Returns the decoded bytes or null.
+    template <class SigFn>
+    const std::vector<uint8_t>* find(const StreamKey& key, uint64_t swap,
+                                     SigFn&& signature) {
+        const auto it = map_.find(key);
+        if (it == map_.end()) {
+            ++stats_.misses;
+            return nullptr;
+        }
+        Entry& e = it->second;
+        if (e.verified_swap != swap) {
+            if (signature() != e.signature) {
+                ++stats_.stale;
+                ++stats_.misses;
+                bytes_ -= e.data.size();
+                map_.erase(it);
+                return nullptr;
+            }
+            e.verified_swap = swap;
+        }
+        e.used_swap = swap;
+        e.tick = ++tick_;
+        ++stats_.hits;
+        return &e.data;
+    }
+
+    void insert(const StreamKey& key, std::vector<uint8_t> data, uint64_t signature,
+                uint64_t swap) {
+        insert_impl(key, std::move(data), signature, swap);
+    }
+
+    // Guest wrote [begin, end): drops every stream decoded from an overlapping
+    // byte range (GX2Invalidate attribute-buffer mode).
+    void invalidate_range(uint32_t begin, uint32_t end) {
+        for (auto it = map_.begin(); it != map_.end();) {
+            const ByteRange r = source_range(it->first);
+            if (r.begin < end && begin < r.end) {
+                bytes_ -= it->second.data.size();
+                it = map_.erase(it);
+                ++stats_.invalidated;
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    static ByteRange source_range(const StreamKey& k) {
+        const uint32_t eb = element_bytes(k.data_format);
+        if (k.stride == 0) {
+            return {k.address + k.offset, k.address + k.offset + eb};
+        }
+        const uint32_t limit = std::min(k.first + k.count, k.available);
+        if (limit <= k.first) {
+            return {k.address, k.address};
+        }
+        return {k.address + k.offset + k.first * k.stride,
+                k.address + k.offset + (limit - 1) * k.stride + eb};
+    }
+
+private:
+    void insert_impl(const StreamKey& key, std::vector<uint8_t> data,
+                     uint64_t signature, uint64_t swap) {
+        if (data.size() > max_bytes_ / 4) {
+            return;  // never let one stream flush the cache
+        }
+        if (const auto old = map_.find(key); old != map_.end()) {
+            bytes_ -= old->second.data.size();
+            map_.erase(old);
+        }
+        bytes_ += data.size();
+        Entry e;
+        e.data = std::move(data);
+        e.signature = signature;
+        e.verified_swap = swap;
+        e.used_swap = swap;
+        e.tick = ++tick_;
+        map_.emplace(key, std::move(e));
+        while (map_.size() > max_entries_ || bytes_ > max_bytes_) {
+            evict_one();
+        }
+    }
+
+public:
+    void invalidate_all() {
+        stats_.invalidated += map_.size();
+        map_.clear();
+        bytes_ = 0;
+    }
+
+    size_t size() const { return map_.size(); }
+    size_t bytes() const { return bytes_; }
+    const StreamCacheStats& stats() const { return stats_; }
+
+private:
+    struct Entry {
+        std::vector<uint8_t> data;
+        uint64_t signature{};
+        uint64_t verified_swap{};
+        uint64_t used_swap{};
+        uint64_t tick{};
+    };
+    void evict_one() {
+        auto victim = map_.begin();
+        for (auto it = map_.begin(); it != map_.end(); ++it) {
+            if (std::tie(it->second.used_swap, it->second.tick) <
+                std::tie(victim->second.used_swap, victim->second.tick)) {
+                victim = it;
+            }
+        }
+        bytes_ -= victim->second.data.size();
+        map_.erase(victim);
+        ++stats_.evicted;
+    }
+    size_t max_entries_;
+    size_t max_bytes_;
+    size_t bytes_{};
+    uint64_t tick_{};
+    std::map<StreamKey, Entry> map_;
+    StreamCacheStats stats_;
+};
+
+// ------------------------------------------------------- invalidate log
+// Consumes a ring of GX2Invalidate records (`Record{mode, buffer, size}`;
+// `seq` counts all calls ever made, the ring keeps the last N) exactly once.
+// `on_range(mode, begin, end)` is called per ranged record; `on_all(mode)` when
+// records were lost to ring overflow. Unbounded records (size 0 or
+// 0xFFFFFFFF, e.g. Color Splash's GX2Invalidate(0xF, 0, -1) before every
+// draw group) are NOT applied: they carry no range, honouring them would wipe
+// the memo/cache per draw, and both are already re-verified by content once
+// per swap. `on_unbounded(mode)` just counts them. A guest that rewrites a
+// vertex buffer or shader inside a swap and only signals it with an unbounded
+// invalidate is therefore stale until the next swap (gates stay off by
+// default for that reason).
+template <class Ring, class OnRange, class OnAll, class OnUnbounded>
+void drain_invalidates(uint64_t& seen, uint64_t seq, const Ring& ring,
+                       OnRange&& on_range, OnAll&& on_all,
+                       OnUnbounded&& on_unbounded) {
+    if (seen == seq) {
+        return;
+    }
+    if (seq - seen > ring.size()) {
+        seen = seq;
+        on_all(~0u);
+        return;
+    }
+    for (; seen < seq; ++seen) {
+        const auto& r = ring[seen % ring.size()];
+        if (r.size == 0 || r.size == 0xFFFFFFFFu) {
+            on_unbounded(r.mode);
+        } else {
+            on_range(r.mode, r.buffer, r.buffer + r.size);
+        }
+    }
+}
+
+// ------------------------------------------------------------ shader memo
+struct ShaderTriple {
+    uint32_t vs{};
+    uint32_t ps{};
+    uint32_t fs{};
+    auto tuple() const { return std::tuple{vs, ps, fs}; }
+    bool operator<(const ShaderTriple& o) const { return tuple() < o.tuple(); }
+};
+
+// Descriptor layout (same offsets the legacy hash uses).
+struct ShaderLayout {
+    uint32_t size_offset;
+    uint32_t data_offset;
+    uint32_t regs_bytes;
+};
+inline constexpr ShaderLayout vs_layout{0xD0, 0xD4, 0xD0};
+inline constexpr ShaderLayout ps_layout{0xA4, 0xA8, 0xA4};
+inline constexpr ShaderLayout fs_layout{0x08, 0x0C, 0};
+
+// The legacy shader_content_hash, verbatim, over a Mem.
+template <class Mem>
+uint64_t shader_content_hash(const Mem& mem, const ShaderTriple& t) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint32_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    const auto program = [&](uint32_t descriptor, const ShaderLayout& l) {
+        for (uint32_t i = 0; i < l.regs_bytes / 4; ++i) {
+            mix(mem.read32(descriptor + i * 4, 0));
+        }
+        const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+        mix(size);
+        for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
+            mix(mem.read32(data + i, 0));
+        }
+    };
+    program(t.vs, vs_layout);
+    program(t.ps, ps_layout);
+    program(t.fs, fs_layout);
+    return h;
+}
+
+// FNV over one program (descriptor register words, size, program words): the
+// per-component piece of shader_content_hash.
+template <class Mem>
+uint64_t shader_component_hash(const Mem& mem, uint32_t descriptor,
+                               const ShaderLayout& l) {
+    uint64_t h = 1469598103934665603ull;
+    const auto mix = [&h](uint32_t v) {
+        h ^= v;
+        h *= 1099511628211ull;
+    };
+    for (uint32_t i = 0; i < l.regs_bytes / 4; ++i) {
+        mix(mem.read32(descriptor + i * 4, 0));
+    }
+    const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+    const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+    mix(size);
+    for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
+        mix(mem.read32(data + i, 0));
+    }
+    return h;
+}
+
+inline uint64_t combine_shader_hashes(uint64_t vs, uint64_t ps, uint64_t fs) {
+    uint64_t h = 0x9AE16A3B2F90404Full;
+    h = mix64(h, vs);
+    h = mix64(h, ps);
+    h = mix64(h, fs);
+    return h;
+}
+
+// Uncached reference of what ShaderMemo returns (NOT equal to the legacy
+// whole-triple FNV: each program is hashed on its own so it can be memoised
+// independently; only used as an in-memory identity).
+template <class Mem>
+uint64_t shader_combined_hash(const Mem& mem, const ShaderTriple& t) {
+    return combine_shader_hashes(
+        shader_component_hash(mem, t.vs, vs_layout),
+        shader_component_hash(mem, t.ps, ps_layout),
+        shader_component_hash(mem, t.fs, fs_layout));
+}
+
+// Cheap identity check of one program: size, data pointer, a few register
+// words and a spread of program words. Equal fingerprint within the same swap
+// and no overlapping GX2Invalidate = same component hash.
+template <class Mem>
+uint64_t shader_fingerprint(const Mem& mem, uint32_t descriptor,
+                            const ShaderLayout& l) {
+    uint64_t h = 0x84222325CBF29CE4ull;
+    const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+    const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+    h = mix64(h, size);
+    h = mix64(h, data);
+    const uint32_t regs = l.regs_bytes / 4;
+    for (uint32_t i = 0; i < 4 && regs != 0; ++i) {
+        h = mix64(h, mem.read32(descriptor + (i * (regs - 1) / 3) * 4, 0));
+    }
+    const uint32_t words = std::min<uint32_t>(size, 0x10000) / 4;
+    if (words != 0) {
+        for (uint32_t i = 0; i < 8; ++i) {
+            h = mix64(h, mem.read32(data + (i * (words - 1) / 7) * 4, 0));
+        }
+    }
+    return h;
+}
+
+struct ShaderMemoStats {
+    uint64_t hits{};      // component lookups answered from the memo
+    uint64_t rehashes{};  // component hashes computed
+    uint64_t invalidated{};
+};
+
+// Memo of per-program content hashes keyed by descriptor address. Every draw
+// re-checks a cheap fingerprint; a full hash is taken at most once per
+// program per swap (and again after an overlapping GX2Invalidate).
+class ShaderMemo {
+public:
+    template <class Mem>
+    uint64_t resolve(const Mem& mem, const ShaderTriple& t, uint64_t swap) {
+        return combine_shader_hashes(component(mem, t.vs, vs_layout, 0, swap),
+                                     component(mem, t.ps, ps_layout, 1, swap),
+                                     component(mem, t.fs, fs_layout, 2, swap));
+    }
+    // A guest write (GX2Invalidate shader mode) to [begin, end): drops every
+    // entry whose descriptor or program overlaps it.
+    void invalidate_range(uint32_t begin, uint32_t end) {
+        for (auto it = map_.begin(); it != map_.end();) {
+            bool hit = false;
+            for (const ByteRange& r : it->second.ranges) {
+                if (r.begin < end && begin < r.end) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (hit) {
+                it = map_.erase(it);
+                ++stats_.invalidated;
+            } else {
+                ++it;
+            }
+        }
+    }
+    void invalidate_all() {
+        stats_.invalidated += map_.size();
+        map_.clear();
+    }
+    size_t size() const { return map_.size(); }
+    const ShaderMemoStats& stats() const { return stats_; }
+
+private:
+    struct Entry {
+        uint64_t fingerprint{};
+        uint64_t hash{};
+        uint64_t swap{};
+        ByteRange ranges[2]{};
+    };
+    template <class Mem>
+    uint64_t component(const Mem& mem, uint32_t descriptor,
+                       const ShaderLayout& l, uint32_t kind, uint64_t swap) {
+        const uint64_t fp = shader_fingerprint(mem, descriptor, l);
+        const auto key = std::pair{descriptor, kind};
+        const auto it = map_.find(key);
+        if (it != map_.end() && it->second.swap == swap &&
+            it->second.fingerprint == fp) {
+            ++stats_.hits;
+            return it->second.hash;
+        }
+        Entry e;
+        e.fingerprint = fp;
+        e.hash = shader_component_hash(mem, descriptor, l);
+        e.swap = swap;
+        ++stats_.rehashes;
+        const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
+        const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+        e.ranges[0] = {descriptor, descriptor + l.regs_bytes +
+                                       std::max(l.size_offset, l.data_offset) + 4};
+        e.ranges[1] = {data, data + std::min<uint32_t>(size, 0x10000)};
+        map_[key] = e;
+        return e.hash;
+    }
+    std::map<std::pair<uint32_t, uint32_t>, Entry> map_;
+    ShaderMemoStats stats_;
+};
+
+}  // namespace nwii::runtime::drawprep
