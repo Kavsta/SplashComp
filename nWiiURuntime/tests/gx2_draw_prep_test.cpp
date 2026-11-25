@@ -547,6 +547,25 @@ void test_invalidate_log_drain() {
 }
 }  // namespace
 
+static void test_stream_cache_dynamic_reverify() {
+    FakeMem mem;
+    mem.randomise(2);
+    StreamCache cache(8, 1u << 20);
+    const StreamKey k{0x2000, 16, 0, 34, 2, 0, 0, 0, 8, 8};
+    int sigs = 0;
+    const auto sig = [&] { ++sigs; return raw_stream_signature(mem, k); };
+    cache.insert(k, std::vector<uint8_t>(128, 7), raw_stream_signature(mem, k), 1);
+    mem.write32(0x2000 + 4, 0x11111111);
+    test::require(cache.find(k, 2, sig) == nullptr, "stale at swap boundary");
+    // re-decoded entry: now dynamic, verified on EVERY use
+    cache.insert(k, std::vector<uint8_t>(128, 8), raw_stream_signature(mem, k), 2);
+    sigs = 0;
+    test::require(cache.find(k, 2, sig) != nullptr && sigs == 1, "dynamic verifies in same swap");
+    test::require(cache.find(k, 2, sig) != nullptr && sigs == 2, "and again");
+    mem.write32(0x2000 + 4, 0x22222222);  // CPU rewrites inside the swap
+    test::require(cache.find(k, 2, sig) == nullptr, "mid-swap rewrite detected");
+}
+
 static void test_translation_cap() {
     test::require(drawprep::parse_translation_cap(nullptr) == 512, "translation cap");
     test::require(drawprep::parse_translation_cap("") == 512, "translation cap");
@@ -558,6 +577,7 @@ static void test_translation_cap() {
 }
 
 int main() {
+    test_stream_cache_dynamic_reverify();
     test_translation_cap();
     test_half_float_all_values();
     test_decode_matches_legacy_for_every_format();

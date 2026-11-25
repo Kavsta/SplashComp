@@ -22,6 +22,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -486,10 +487,15 @@ public:
             return nullptr;
         }
         Entry& e = it->second;
-        if (e.verified_swap != swap) {
+        // pmspeed: a stream that was ever found stale is rewritten by the CPU
+        // (skinned characters, ring buffers), possibly several times inside one
+        // swap, so its bytes are re-verified on every use, not once per swap.
+        const bool dynamic = dynamic_.count(key) != 0;
+        if (dynamic || e.verified_swap != swap) {
             if (signature() != e.signature) {
                 ++stats_.stale;
                 ++stats_.misses;
+                dynamic_.insert(key);
                 bytes_ -= e.data.size();
                 map_.erase(it);
                 return nullptr;
@@ -594,6 +600,7 @@ private:
     size_t bytes_{};
     uint64_t tick_{};
     std::map<StreamKey, Entry> map_;
+    std::set<StreamKey> dynamic_;  // keys that went stale at least once
     StreamCacheStats stats_;
 };
 
