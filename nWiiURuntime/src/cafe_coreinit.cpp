@@ -2,6 +2,7 @@
 #include "runtime/env_cache.h"
 
 #include "runtime/cafe_runtime.h"
+#include "runtime/cafe_swkbd.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
@@ -2124,6 +2125,15 @@ runtime.register_handler(
         kErreulaStub, ImportTarget{"erreula", "unrendered_stub"});
 image_.imports.try_emplace(
     kOSExitThreadStub, ImportTarget{"coreinit", "OSExitThread"});
+    {
+        auto keyboard = std::make_shared<CafeSwkbd>(CafeSwkbd::Config::from_env());
+        for (uint32_t i = 0; i < CafeSwkbd::stub_count(); ++i) {
+            image_.imports.try_emplace(
+                CafeSwkbd::stub_address_at(i),
+                ImportTarget{"swkbd", CafeSwkbd::stub_symbol(i)});
+        }
+        CafeSwkbd::register_handlers(runtime, std::move(keyboard));
+    }
     runtime.register_handler(
         "erreula", "unrendered_stub",
         [](CPUContext& cpu, GuestMemory&) {
@@ -2700,7 +2710,20 @@ runtime.register_handler(
                 cpu.gpr[3] = export_not_found;
                 return HleAction::return_to_lr;
             }
-            memory.write32(cpu.gpr[6], kErreulaStub, cpu.pc);
+            uint32_t stub = kErreulaStub;
+            if (cpu.gpr[3] == kSwkbdHandle) {
+                std::string name;
+                for (uint32_t i = 0; i < 256; ++i) {
+                    const char c = static_cast<char>(
+                        memory.read8(cpu.gpr[5] + i, cpu.pc));
+                    if (c == 0) break;
+                    name.push_back(c);
+                }
+                if (const uint32_t mapped = CafeSwkbd::stub_address(name)) {
+                    stub = mapped;
+                }
+            }
+            memory.write32(cpu.gpr[6], stub, cpu.pc);
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });

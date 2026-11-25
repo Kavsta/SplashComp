@@ -17,7 +17,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp
                                   src/cafe_filesystem.cpp src/cafe_olv.cpp
-                                  src/cafe_padscore.cpp src/cafe_act.cpp
+                                  src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/flightrec.cpp
@@ -281,3 +281,14 @@ add_executable(nwiiu_shader_scan tools/shader_scan.cpp)
 target_link_libraries(nwiiu_shader_scan PRIVATE nwiiu_runtime)
 add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
 target_link_libraries(nwiiu_pipeline_merge PRIVATE nwiiu_runtime)
+
+add_executable(cafe_swkbd_test tests/cafe_swkbd_test.cpp)
+target_link_libraries(cafe_swkbd_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_swkbd_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_swkbd_test COMMAND cafe_swkbd_test)
+
+add_executable(cafe_fs_trace_test tests/cafe_fs_trace_test.cpp)
+target_link_libraries(cafe_fs_trace_test PRIVATE nwiiu_runtime)
+target_include_directories(cafe_fs_trace_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME cafe_fs_trace_on COMMAND cafe_fs_trace_test on)
+add_test(NAME cafe_fs_trace_off COMMAND cafe_fs_trace_test off)
