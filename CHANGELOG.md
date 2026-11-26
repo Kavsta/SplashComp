@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-11-26 (macOS movie and post-movie investigation)
+
+- VideoToolbox now receives the guest presentation timestamp for H.264 access
+  units, and each queued movie callback gets its own argument storage.
+- Color Splash filesystem paths now resolve relative to each client's current
+  directory; startup, input, audio, H.264, and callback diagnostics were added
+  for local investigation.
+- Added a macOS launch helper for the generated native runner.
+- The controlled native run decoded 2,500 1280x720 movie frames through
+  83.416 seconds; H264DECEnd and H264DECClose succeeded. The guest then stopped
+  in coreinit.OSLockMutex with address 0 before a post-movie scene appeared.
+  See RENDERING-HANDOFF.md.
+- This handoff did not run a fresh build or CTest. The current app was the
+  existing native build; git diff --check passed.
+
 Changes on the fork's working line (`wiiu/main`). Everything below is dated
 2026-11-25 unless noted. Gates are default off unless stated; every change that
 landed here ships with synthetic-data unit tests. Numbers are from Apple M5-class

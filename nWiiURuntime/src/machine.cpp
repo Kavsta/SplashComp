@@ -1,11 +1,14 @@
 #include "runtime/machine.h"
 #include "runtime/env_cache.h"
+#include "runtime/startup_trace.h"
+#include <map>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
 #include <atomic>
+#include <cstring>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -17,6 +20,25 @@ thread_local Machine::Thread* Machine::current_ = nullptr;
 thread_local uint64_t Machine::slice_start_instruction_count_ = 0;
 thread_local uint32_t Machine::current_core_ = 0;
 thread_local bool Machine::requeue_self_ = false;
+
+namespace {
+
+bool callback_trace_enabled(uint32_t function) {
+    static const char* const filter =
+        NWII_CACHED_GETENV("NWIIU_CALLBACK_TRACE");
+    if (filter == nullptr) {
+        return false;
+    }
+    if ((filter[0] == '1' && filter[1] == '\0') ||
+        std::strcmp(filter, "all") == 0) {
+        return true;
+    }
+    char* end = nullptr;
+    const unsigned long address = std::strtoul(filter, &end, 16);
+    return end != filter && *end == '\0' && address == function;
+}
+
+}  // namespace
 
 Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                  std::optional<std::filesystem::path> save_root,
@@ -312,18 +334,44 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
     pending_callbacks_.push_back(
         {function, argument,
          external || current_ == nullptr ? 0 : current_->address});
+    if (callback_trace_enabled(function)) {
+        std::fprintf(stderr,
+                     "CALLBACK-TRACE queued function=%08X argument=%08X "
+                     "depth=%zu owner=%08X external=%d\n",
+                     function, argument, pending_callbacks_.size(),
+                     external || current_ == nullptr ? 0 : current_->address,
+                     external ? 1 : 0);
+    }
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_QUEUE_TRACE") != nullptr) {
+        static size_t peak_depth = 0;
+        const size_t depth = pending_callbacks_.size();
+        if (depth > peak_depth) {
+            peak_depth = depth;
+            if (depth >= 4) {
+                std::fprintf(stderr,
+                             "CALLBACK-QUEUE peak=%zu function=%08X "
+                             "owner=%08X external=%d\n",
+                             depth, function,
+                             external || current_ == nullptr
+                                 ? 0
+                                 : current_->address,
+                             external ? 1 : 0);
+            }
+        }
+    }
 }
 
 void Machine::begin_callback(Thread& candidate) {
     const auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();
     cafe_runtime_.prepare_audio_frame(callback.argument);
-    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_TRACE") != nullptr) {
+    if (callback_trace_enabled(callback.function)) {
         std::fprintf(stderr,
                      "CALLBACK begin function=%08X thread=%08X saved_pc=%08X "
-                     "sp=%08X r3=%08X\n",
+                     "sp=%08X r3=%08X argument=%08X queue_depth=%zu\n",
                      callback.function, candidate.address, candidate.cpu.pc,
-                     candidate.cpu.gpr[1], candidate.cpu.gpr[3]);
+                     candidate.cpu.gpr[1], candidate.cpu.gpr[3],
+                     callback.argument, pending_callbacks_.size());
     }
     callback_saved_context_ = candidate.cpu;
     active_callback_ = callback;
@@ -350,11 +398,12 @@ bool Machine::return_from_callback() {
         current_->address != callback_thread_address_) {
         return false;
     }
-    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_TRACE") != nullptr) {
+    if (callback_trace_enabled(active_callback_->function)) {
         std::fprintf(stderr,
-                     "CALLBACK return thread=%08X callback_pc=%08X "
-                     "restore_pc=%08X sp=%08X r3=%08X\n",
-                     current_->address, current_->cpu.pc,
+                     "CALLBACK return function=%08X thread=%08X argument=%08X "
+                     "callback_pc=%08X restore_pc=%08X sp=%08X r3=%08X\n",
+                     active_callback_->function, current_->address,
+                     active_callback_->argument, current_->cpu.pc,
                      callback_saved_context_->pc,
                      callback_saved_context_->gpr[1],
                      callback_saved_context_->gpr[3]);
@@ -631,8 +680,30 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             before > std::numeric_limits<uint64_t>::max() - allowance
                 ? std::numeric_limits<uint64_t>::max()
                 : before + allowance;
+        const auto profile_start = startup_trace::enabled()
+            ? startup_trace::Clock::now() : startup_trace::Clock::time_point{};
+        const uint32_t profile_pc = current_->cpu.pc;
         auto slice = executor_.run_slice(current_->cpu, endpoint,
                                          current_->address);
+        if (startup_trace::enabled()) {
+            static thread_local std::map<std::pair<uint32_t, uint32_t>, double> costs;
+            static thread_local double last_report = 0;
+            const double ms = std::chrono::duration<double, std::milli>(
+                startup_trace::Clock::now() - profile_start).count();
+            costs[{current_->address, profile_pc}] += ms;
+            const double now = startup_trace::elapsed_ms();
+            if (now - last_report >= 1000) {
+                std::vector<std::pair<std::pair<uint32_t, uint32_t>, double>> ranked(costs.begin(), costs.end());
+                std::sort(ranked.begin(), ranked.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                std::fprintf(stderr, "STARTUP-SLICES t_ms=%.3f window_ms=%.3f", now, now - last_report);
+                for (size_t i = 0; i < std::min<size_t>(8, ranked.size()); ++i) {
+                    std::fprintf(stderr, " thread=%08X pc=%08X ms=%.3f", ranked[i].first.first, ranked[i].first.second, ranked[i].second);
+                }
+                std::fputc('\n', stderr);
+                dump_threads(std::cerr);
+                costs.clear(); last_report = now;
+            }
+        }
         const uint64_t delta = current_->cpu.instruction_count - before;
         executed += delta;
         coreinit_.advance_ticks(delta);

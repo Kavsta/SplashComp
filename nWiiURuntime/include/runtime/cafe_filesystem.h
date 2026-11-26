@@ -83,7 +83,7 @@ private:
         bool allow_missing, int32_t& detail) const noexcept;
     std::optional<ResolvedPath> resolve_content(
         std::string_view guest_path, bool allow_missing,
-        int32_t& detail) const noexcept;
+        int32_t& detail, uint32_t client = 0) const noexcept;
     std::optional<ResolvedPath> resolve_save(uint8_t slot,
                                              std::string_view guest_path,
                                              bool allow_missing,

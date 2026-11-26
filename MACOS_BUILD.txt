@@ -96,6 +96,15 @@ Run it from Terminal so startup errors are visible:
 
     ./build/color-splash/paper-mario-color-splash-native
 
+For the standard Color Splash profile, cache, and movie settings, the
+repository also provides a launch helper:
+
+    ./tools/run-color-splash-macos.sh "/absolute/path/to/the/game"
+
+Pass the game directory or the full path to code/main.rpx. Runner options can
+follow the game path. Run it from Terminal to keep startup and guest-stop
+messages visible.
+
 The target needs substantial disk space and compile time because it generates
 and compiles many C++ source shards. Use fewer parallel jobs (`-j2`) if the Mac
 runs low on memory. Generated code and builds live under ignored `export/` and

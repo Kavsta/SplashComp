@@ -26,6 +26,14 @@ swaps (presented frames) per second.
 | Paper Mario: Color Splash | Title screen renders and matches a reference renderer (Cemu) closely: grid mean difference about 3/255 at swap 600 with `NWIIU_SCAN_SRGB=1` (not pixel-exact). Opening movie plays (brighter and closer to the reference after the sRGB fixes; frame-exact comparison not possible). Port Prisma harbour renders about 2/255 from the reference except water, and reaches **controllable Mario** (HUD, walking, camera, "Read" prompt, hammer press) within 150 s. Paper characters no longer hatch or flicker with `NWIIU_POS_INVARIANT=2`. | With `NWIIU_SWAP_PACE=1`: held at 29.95-29.99 swaps/s (the console rate; interval 2) with the guest clock tied to wall time. Uncapped (`NWIIU_SWAP_PACE=0`), harbour: 20 swaps/s with no speed gates, 34-35 with the speed set, 39.0 with `NWIIU_GMEM_FAST=1`, 40.8 with `SCAN_GUEST_LAZY` + `VTX_VIEW` as well (M5 test machine; frames byte-identical across these sets). | First battle, painting/paint use and leaving the harbour have **not been reached** in a run yet (runs are 150 s capped and no save is available to continue from). First visit to a new area stutters while shaders compile (169 frames over 50 ms in a cold-cache run, 15 warm); boat close-up runs 22-25 swaps/s. Water and movie colour are close, not exact. |
 | The Wind Waker HD (EU v0) | Title, file select, name entry (`NWIIU_SWKBD`), Outset cutscene and HUD render correctly with the profile gates. | With `NWIIU_SWAP_PACE=1`: 29.97-29.99 flips/s on a 16 GB base M5 (the slower of the two test machines). Uncapped Outset cutscene, 150 s: median 20.6 fps without `NWIIU_GMEM_FAST`, 32.4 with it (about +50 % swaps; +-20 % box noise). | Walking out of the house is not yet shown (the scripted pad scripts do not get past the dialogue). Placeholder glyphs ("no"/"ha") leak into some layout text. No 2x run done. `NWIIU_POS_INVARIANT=1` is required or black tiles appear on characters. |
 
+Latest local check (2026-11-26): a controlled native run decoded 2,500
+1280x720 frames from gojika_op.mp4 through timestamp 83.416 s, and
+H264DECEnd and H264DECClose returned success. After the movie, that run stopped
+in coreinit.OSLockMutex with a null mutex argument before reaching a verified
+post-movie scene. Earlier controllable-harbour results came from a separate
+run. This controlled run stops earlier, so the current transition still needs
+verification. See RENDERING-HANDOFF.md.
+
 Not verified: other titles, non-macOS hosts, Intel Macs, and anything later in
 either game than described above. A passing build does not mean a game is playable.
 
@@ -173,6 +181,14 @@ builds the movie textures straight from the host frame. `NWIIU_NATIVE_MOVIE=2`
 additionally presents the decoded frame directly when a game frame is nothing
 but the movie (a matrix can be chosen with `NWIIU_NATIVE_MOVIE_MATRIX=bt601_full|bt601|bt709`).
 The game keeps driving decode, timing, audio and end of movie. Default off.
+
+For a standard macOS launch with the Color Splash profile, use the helper after
+building the native runner:
+
+    ./tools/run-color-splash-macos.sh /absolute/path/to/the/game
+
+It accepts either the game directory or the full path to code/main.rpx. Add
+runner options after the game path when needed.
 
 ## Scope and limitations
 

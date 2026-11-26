@@ -58,9 +58,10 @@ constexpr int32_t kErrorInvalidPath = -0x30022;
 constexpr int32_t kErrorInvalidFile = -0x30026;
 constexpr int32_t kErrorInvalidDir = -0x30027;
 
-constexpr std::array<std::pair<std::string_view, std::string_view>, 28>
+constexpr std::array<std::pair<std::string_view, std::string_view>, 29>
     kImports{{
         {"coreinit", "FSAddClient"},
+        {"coreinit", "FSChangeDir"},
         {"coreinit", "FSCloseDir"},
         {"coreinit", "FSCloseFile"},
         {"coreinit", "FSDelClient"},
@@ -296,8 +297,8 @@ void test_exact_imports_and_end_to_end_io() {
     test::require(fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1,
                                                1, content_handle, 0,
                                                kAllErrors}) == kPermission &&
-                      fixture.call("FSGetLastErrorCodeForViewer", {kClientA}) ==
-                          kErrorPermission,
+                      fixture.call("FSGetLastError", {kClientA}) == kErrorPermission &&
+                      fixture.call("FSGetLastErrorCodeForViewer", {kClientA}) == 0,
                   "content handle remains read-only");
     test::require(fixture.call("FSCloseFile", {kClientA, kCmdA,
                                                content_handle,
@@ -312,6 +313,29 @@ void test_exact_imports_and_end_to_end_io() {
                                                fixture.handle(),
                                                kAllErrors}) == kOk,
                   "case-insensitive content handle closes");
+
+    fixture.string(kPath, "Common/test.bin");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                               kHandle, kAllErrors}) == kOk,
+                  "relative content path opens against client cwd");
+    fixture.call("FSCloseFile", {kClientA, kCmdA, fixture.handle(), kAllErrors});
+    fixture.string(kPath, "Common");
+    test::require(fixture.call("FSChangeDir", {kClientA, kCmdA, kPath, kAllErrors}) == kOk,
+                  "relative chdir resolves against client cwd");
+    fixture.string(kPath, "test.bin");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat,
+                                             kAllErrors}) == kOk,
+                  "relative stat follows changed client cwd");
+    fixture.string(kPath, "/vol/content");
+    fixture.call("FSChangeDir", {kClientA, kCmdA, kPath, kAllErrors});
+    test::require(fixture.call("FSGetCwd", {kClientA, kCmdA, kBuffer, 64,
+                                             kAllErrors}) == kOk &&
+                      fixture.guest_string(kBuffer) == "/vol/content/",
+                  "root chdir returns a slash-terminated cwd without dot");
+    fixture.string(kPath, fixture.guest_string(kBuffer) + "Common/test.bin");
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat,
+                                             kAllErrors}) == kOk,
+                  "appending an asset to cwd preserves its directory boundary");
 
     fixture.string(kPath, "/vol/content/Common");
     test::require(fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle,

@@ -1,5 +1,6 @@
 #include "runtime/cafe_filesystem.h"
 #include "runtime/env_cache.h"
+#include "runtime/startup_trace.h"
 
 #include "runtime/cafe_abi.h"
 #include "runtime/cafe_runtime.h"
@@ -397,7 +398,19 @@ std::optional<std::filesystem::path> CafeFilesystem::resolve_under(
 
 std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
     std::string_view guest_path, bool allow_missing,
-    int32_t& detail) const noexcept {
+    int32_t& detail, uint32_t client) const noexcept {
+    // Cemu iosu_fsa.cpp __FSATranslatePath resolves relative paths against
+    // the client's working directory (the sound archive uses this form).
+    std::string absolute;
+    if (!guest_path.empty() && guest_path.front() != '/') {
+        const auto cwd = current_directories_.find(client);
+        if (cwd == current_directories_.end()) {
+            detail = kErrorInvalidPath;
+            return std::nullopt;
+        }
+        absolute = cwd->second + "/" + std::string(guest_path);
+        guest_path = absolute;
+    }
     constexpr std::string_view prefix = "/vol/content";
     if (guest_path != prefix &&
         !(guest_path.size() > prefix.size() &&
@@ -761,7 +774,7 @@ int32_t CafeFilesystem::open_file(
     const auto resolved = save
                               ? resolve_save(slot, guest_path, parsed->create,
                                              detail)
-                              : resolve_content(guest_path, false, detail);
+                              : resolve_content(guest_path, false, detail, client);
     if (!resolved) {
         return finish(client, detail, error_mask);
     }
@@ -856,7 +869,7 @@ int32_t CafeFilesystem::open_directory(
     }
     int32_t detail{};
     const auto resolved = save ? resolve_save(slot, guest_path, false, detail)
-                               : resolve_content(guest_path, false, detail);
+                               : resolve_content(guest_path, false, detail, client);
     if (!resolved) {
         return finish(client, detail, error_mask);
     }
@@ -879,9 +892,10 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     auto bind = [this, &runtime](std::string module, std::string symbol,
                                  auto operation) {
         runtime.register_handler(
-            std::move(module), std::move(symbol),
-            [this, operation = std::move(operation)](CPUContext& cpu,
+            std::move(module), symbol,
+            [this, name = symbol, operation = std::move(operation)](CPUContext& cpu,
                                                      GuestMemory&) {
+                startup_trace::Operation timing(name);
                 try {
                     cpu.gpr[3] = as_guest(operation(cpu));
                 } catch (const GuestFault&) {
@@ -980,7 +994,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidPath, mask);
         }
         int32_t detail{};
-        const auto resolved = resolve_content(*path, false, detail);
+        const auto resolved = resolve_content(*path, false, detail, client);
         if (!resolved) {
             return finish(client, detail, mask);
         }
@@ -990,7 +1004,18 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                                         : kErrorNotDir,
                           mask);
         }
-        current_directories_[client] = *path;
+        // Cemu's FSA changeDir stores a normalized directory ending in '/'.
+        // lexically_relative(root, root) is ".": storing "/vol/content/."
+        // lets callers append "sound/..." into the nonexistent ".sound/...".
+        const auto relative = resolved->path.lexically_relative(content_root_);
+        std::string cwd = "/vol/content/";
+        if (relative != "." && !relative.empty()) {
+            cwd += relative.generic_string();
+            if (cwd.back() != '/') {
+                cwd += '/';
+            }
+        }
+        current_directories_[client] = std::move(cwd);
         return success(client);
     });
     bind("coreinit", "FSGetCwd", [this](CPUContext& cpu) {
@@ -1027,9 +1052,18 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
              if (!fs_initialized_) {
                  return kErrorNotInit;
              }
-             const auto error = last_errors_.find(cpu.gpr[3]);
-             return error == last_errors_.end() ? kErrorInvalidClient
-                                                : error->second;
+             // Cemu coreinit_FS.cpp returns no viewer error. Ordinary command
+             // failures (including absent saves) remain in FSGetLastError;
+             // they are not system error-viewer codes.
+             const int32_t result = clients_.contains(cpu.gpr[3]) ? kErrorOk : kErrorInvalidClient;
+             if (NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr) {
+                 static unsigned traces = 0;
+                 if (traces++ < 32) {
+                     std::fprintf(stderr, "FSVIEW client=%08X result=%d caller=%08X\n",
+                                  cpu.gpr[3], result, cpu.lr);
+                 }
+             }
+             return result;
          });
     bind("coreinit", "FSGetVolumeState", [this](CPUContext& cpu) {
         return fs_initialized_ && clients_.contains(cpu.gpr[3]) ? 1 : 11;
@@ -1047,7 +1081,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                           mask);
         }
         int32_t detail{};
-        const auto resolved = resolve_content(*path, false, detail);
+        const auto resolved = resolve_content(*path, false, detail, client);
         if (!resolved) {
             return finish(client, detail, mask);
         }
@@ -1139,8 +1173,9 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorPermission, mask);
         }
         static uint32_t trace_count = 0;
+        const bool movie_read = file.path.extension() == ".mp4";
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
-                                trace_count++ < 128;
+                                (trace_count++ < 128 || movie_read);
         const uint64_t trace_position = file.position;
         const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
@@ -1238,8 +1273,9 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorPermission, mask);
         }
         static uint32_t trace_count = 0;
+        const bool movie_read = file.path.extension() == ".mp4";
         const bool trace_read = NWII_CACHED_GETENV("NWIIU_FS_TRACE") != nullptr &&
-                                trace_count++ < 128;
+                                (trace_count++ < 128 || movie_read);
         const uint64_t total = static_cast<uint64_t>(cpu.gpr[6]) * cpu.gpr[7];
         if (cpu.gpr[6] == 0 || total == 0) {
             return success(client);

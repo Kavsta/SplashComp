@@ -1,3 +1,4 @@
+#include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
@@ -695,9 +696,11 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                     if (cpu.gpr[3] == 0) {
                         // pad 0 is always connected (Cemu VPADRead);
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
-                        const uint32_t held =
-                            vpad_buttons_ | scripted_pad_buttons(
-                                gx2_.state().swap_count);
+                        const uint32_t input_swap = gx2_.state().swap_count;
+                        const uint32_t scripted =
+                            scripted_pad_buttons(input_swap);
+                        const uint32_t host_buttons = vpad_buttons_;
+                        const uint32_t held = host_buttons | scripted;
                         memory.write32(cpu.gpr[4], held, cpu.pc);
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
@@ -736,11 +739,18 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                             }
                             ++calls;
                         }
-                        if (held != 0 && NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
-                            static uint32_t pad_trace = 0;
-                            if (pad_trace++ < 40) {
-                                std::fprintf(stderr, "PAD hold=%08X swap=%u lr=%08X\n",
-                                             held, gx2_.state().swap_count, cpu.lr);
+                        if (NWII_CACHED_GETENV("NWIIU_PAD_TRACE") != nullptr) {
+                            static uint32_t previous_host = ~0u;
+                            static uint32_t previous_script = ~0u;
+                            if (host_buttons != previous_host ||
+                                scripted != previous_script) {
+                                std::fprintf(stderr,
+                                             "PAD state=%08X host=%08X "
+                                             "script=%08X swap=%u lr=%08X\n",
+                                             held, host_buttons, scripted,
+                                             input_swap, cpu.lr);
+                                previous_host = host_buttons;
+                                previous_script = scripted;
                             }
                         }
                         vpad_last_buttons_ = held;
@@ -1092,11 +1102,15 @@ bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
 
 void CafeRuntime::mix_audio_frame() {
     std::array<int64_t, kAudioFrameSamples> mixed{};
+    const bool trace_audio =
+        NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr;
+    uint32_t active_voices = 0;
     for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
         auto& voice = ax_voices_[index];
         if (!voice.acquired || !voice.playing) {
             continue;
         }
+        ++active_voices;
         for (uint32_t sample_index = 0;
              sample_index < kAxSamples && voice.playing; ++sample_index) {
             const int64_t sample =
@@ -1123,8 +1137,34 @@ void CafeRuntime::mix_audio_frame() {
         for (uint32_t index = 0; index < kAxSamples; ++index) {
             int32_t sample = 0;
             if (slot < 2) {
+                const int64_t raw = mixed[index * 2 + slot];
+                if (trace_audio) {
+                    static uint32_t frames = 0;
+                    static uint32_t active_voice_total = 0;
+                    static uint64_t clipped_sample_total = 0;
+                    static uint64_t peak_total = 0;
+                    const uint64_t magnitude = static_cast<uint64_t>(
+                        raw < 0 ? -raw : raw);
+                    peak_total = std::max(peak_total, magnitude);
+                    clipped_sample_total += raw < INT16_MIN || raw > INT16_MAX;
+                    if (index == 0 && slot == 0) {
+                        active_voice_total += active_voices;
+                    }
+                    if (index == kAxSamples - 1 && slot == 1 &&
+                        ++frames == 100) {
+                        std::fprintf(
+                            stderr,
+                            "AUDIO-MIX frames=%u active-voices-avg=%u "
+                            "clipped-samples=%llu peak=%llu\n",
+                            frames, active_voice_total / frames,
+                            static_cast<unsigned long long>(clipped_sample_total),
+                            static_cast<unsigned long long>(peak_total));
+                        frames = active_voice_total = 0;
+                        clipped_sample_total = peak_total = 0;
+                    }
+                }
                 sample = static_cast<int32_t>(std::clamp<int64_t>(
-                    mixed[index * 2 + slot], INT16_MIN, INT16_MAX));
+                    raw, INT16_MIN, INT16_MAX));
             }
             image_.memory.write32(samples + index * 4,
                                   static_cast<uint32_t>(sample), 0);
@@ -1192,7 +1232,12 @@ void CafeRuntime::service_audio_frame() {
     if (machine_ == nullptr) {
         return;
     }
-    audio_sample_phase_ += 800;
+    // 800 stereo samples cover one 60 Hz vblank. Color Splash requests a
+    // swap interval of two (30 Hz), so its audio callbacks must advance twice
+    // as far per rendered frame to keep Cafe audio at 48 kHz.
+    const uint32_t interval =
+        std::clamp(gx2_.state().swap_interval, 1u, 4u);
+    audio_sample_phase_ += 800 * interval;
     while (audio_sample_phase_ >= kAxSamples) {
         audio_sample_phase_ -= kAxSamples;
         machine_->queue_callback(app_frame_callback_, 0, true);
@@ -1259,6 +1304,12 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
                 return handler(cpu, memory);
             };
         }
+    }
+    if (startup_trace::enabled()) {
+        handler = [name = module + "::" + symbol, inner = std::move(handler)](CPUContext& cpu, GuestMemory& memory) {
+            startup_trace::Operation timing(name);
+            return inner(cpu, memory);
+        };
     }
     auto module_it = handlers_.try_emplace(std::move(module)).first;
     if (module_it->first == "snd_core") {

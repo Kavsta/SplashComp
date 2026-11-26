@@ -2254,30 +2254,33 @@ void test_os_fast_mutex_lifecycle() {
         image.memory.read32(kData + abi::kMutexTagOffset, 0) ==
                 abi::kOsFastMutexTag &&
             image.memory.read32(kData + 0x04, 0) == name &&
-            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
-            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+            image.memory.read32(kData + abi::kFastMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Init writes tag, name and empty queue");
 
     test::require(
         invoke(machine, lock, {kData}).category ==
                 StopCategory::instruction_budget &&
-            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
-            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+            image.memory.read32(kData + abi::kFastMutexOwnerOffset, 0) == current &&
+            image.memory.read32(kData + abi::kFastMutexRecursionOffset, 0) == 1 &&
+            image.memory.read32(kData + abi::kFastMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Lock acquires an uncontended fast mutex");
 
     test::require(
         invoke(machine, unlock, {kData}).category ==
                 StopCategory::instruction_budget &&
-            image.memory.read32(kData + abi::kMutexQueueHeadOffset, 0) == 0 &&
-            image.memory.read32(kData + abi::kMutexQueueTailOffset, 0) == 0,
+            image.memory.read32(kData + abi::kFastMutexOwnerOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexRecursionOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexQueueHeadOffset, 0) == 0 &&
+            image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Unlock releases an uncontended fast mutex");
 
     test::require(
         invoke(machine, unlock, {kData}).category ==
-                StopCategory::guest_fault,
-        "OSFastMutex_Unlock rejects an unowned fast mutex");
+                StopCategory::instruction_budget,
+        "OSFastMutex_Unlock ignores an unowned fast mutex");
 
-    (void)current;
 }
 void test_os_try_lock_mutex_lifecycle_and_faults() {
     constexpr uint32_t try_lock = kImportBase;

@@ -1,43 +1,34 @@
-# wiiu/main: the integrated working line
+# Color Splash working line
 
-`wiiu/main` (on the `computerguy526/Paper-Mario-Color-Splash-Recomp` fork) is the
-integrated, working version of this project: Paper Mario: Color Splash and
-The Wind Waker HD profiles in one code line. It is upstream `main` plus the
-fork's hardening, memory-path, Wind Waker HD bring-up and frame-dump work, with
-the history kept (merges, no rebase). The fork's `main` still mirrors upstream.
+Updated 2026-11-26.
 
-## How this fork relates to upstream
+## Repositories
 
-- Upstream is `Kavsta/Paper-Mario-Color-Splash-Recomp`. This fork
-  (`computerguy526/Paper-Mario-Color-Splash-Recomp`) is private; its `main`
-  only mirrors upstream `main` and is never developed on.
-- `wiiu/main` (the fork's default branch) is the working line: upstream `main` plus
-  the hardening, guest-memory, Wind Waker HD, frame-dump, profile, loading card,
-  2x/MetalFX and pacing work. History is kept with merges, no rebase.
-- Upstream pull requests are optional. When wanted, cut a branch from `wiiu/main`
-  with only the commits for that change and open the PR against upstream `main`
-  (from the fork).
-- Upstream authors' commits keep their original authorship.
-- See [`CHANGELOG.md`](CHANGELOG.md) for what the line contains and
-  [`docs/env.md`](docs/env.md) for the gates.
+- The user's repository, `Kavsta/Paper-Mario-Color-Splash-Recomp`, is the
+  publication target and canonical home for this project.
+- The friend repository, `computerguy526/Paper-Mario-Color-Splash-Recomp`, is
+  the source of the integrated `wiiu/main` line brought into this checkout.
+  Its baseline here is commit `f202a32`.
+- The current local branch is `codex/friend-eu-rebuild`. Its changes are being
+  carried forward for publication to the user's repository `main`; the friend
+  repository is not the push destination.
 
-Contents merged: `pm/hardening` (tests, env parsing, fixes), `pm/gmem`
-(guest-memory fast paths), `wwhd/bringup` (WWHD profile and renderer gates),
-`pm/flickfix` (frame-dump window/crop and the POS_INVARIANT note), upstream `main`,
-then the loading card / `NWIIU_PROFILE` / 2x / MetalFX work and 30 fps pacing.
+Do not check or synchronize either remote during ordinary work. The user will
+request any future repository synchronization or publication explicitly. Never
+force-push or discard local work to resolve a remote conflict.
 
-## Quick start
+## Project contents
 
-See the README. Short form:
-
-```sh
-NWIIU_PROFILE=color-splash-fast NWIIU_LOAD_OVERLAY=1 <your launch command>   # Color Splash
-NWIIU_PROFILE=wwhd-fast <your launch command>                                # Wind Waker HD
-```
+The integrated line includes the Color Splash and Wind Waker HD profiles,
+shared Wii U analysis/recompilation/runtime code, the native runner, and the
+optional Cemu port. See [`CHANGELOG.md`](CHANGELOG.md) for the imported work,
+[`RENDERING-HANDOFF.md`](RENDERING-HANDOFF.md) for the current Color Splash
+run, and [`TODO.md`](TODO.md) for the next steps.
 
 ## Build
 
-Same as the README: install the Homebrew dependencies, then
+Install the Homebrew dependencies listed in the README, then configure and
+build the host tools:
 
 ```sh
 export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
@@ -47,20 +38,13 @@ cmake --build build -j4
 ctest --test-dir build --output-on-failure
 ```
 
-Game builds: see `MACOS_BUILD.txt`. Game files and keys never go in the repo.
+For game-specific macOS builds and launch instructions, see
+[`MACOS_BUILD.txt`](MACOS_BUILD.txt). Game files and keys are never stored in
+the repository.
 
-## Recommended gate sets
+## Recommended rendering profiles
 
-Rendering and speed gates are environment variables, all default off. The
-recommended set per game is listed in the comment block of its profile:
-
-- Color Splash: `configs/color-splash.toml` (correctness set, speed set,
-  `NWIIU_POS_INVARIANT=2` is needed to avoid z-fighting on paper characters).
-- Wind Waker HD: `configs/wwhd-eu-v0.toml` (`NWIIU_POS_INVARIANT=1` is
-  required; plus the rendering and speed sets listed there).
-
-## Branching rule
-
-New work branches from `wiiu/main`. Upstream PRs are cut from it when wanted
-(branch from `wiiu/main`, keep just the commits for that change, open the PR to
-upstream `main`). Do not develop on `main`; it only mirrors upstream.
+- Color Splash: `configs/color-splash.toml`; the recommended profile and
+  optional speed gates are documented there.
+- Wind Waker HD: `configs/wwhd-eu-v0.toml`; this profile documents the required
+  position-invariant setting and optional rendering gates.

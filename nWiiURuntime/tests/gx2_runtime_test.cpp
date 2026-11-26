@@ -2302,13 +2302,14 @@ void test_end_display_list_returns_size_and_clears_active_buffer() {
 }
 
 void test_display_list_counts_hle_commands() {
+    constexpr uint32_t control_import = kFlushImport;
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
     image.imports.emplace(
         kBeginDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
     image.imports.emplace(
-        kFlushImport, nwii::runtime::ImportTarget{"gx2", "GX2Flush"});
+        control_import, nwii::runtime::ImportTarget{"gx2", "GX2SetCullOnlyControl"});
     image.imports.emplace(
         kEndDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
@@ -2325,13 +2326,15 @@ void test_display_list_counts_hle_commands() {
     begin.gpr[3] = kDisplayList;
     begin.gpr[4] = 0x200;
     executor.run(begin, 1);
-    CPUContext flush;
-    flush.pc = kFlushImport;
-    flush.lr = kReturn;
-    executor.run(flush, 1);
-    flush.pc = kFlushImport;
-    flush.instruction_count = 0;
-    executor.run(flush, 1);
+    CPUContext control;
+    control.pc = control_import;
+    control.lr = kReturn;
+    control.gpr[3] = 1;
+    executor.run(control, 1);
+    control.pc = control_import;
+    control.gpr[3] = 2;
+    control.instruction_count = 0;
+    executor.run(control, 1);
     CPUContext end;
     end.pc = kEndDisplayListImport;
     end.lr = kReturn;
@@ -2344,7 +2347,8 @@ void test_display_list_counts_hle_commands() {
     executor.run(call, 1);
 
     test::require(
-        end.gpr[3] == 8 && runtime.gx2().state().flush_count == 1,
+        end.gpr[3] == 8 && runtime.gx2().state().cull_only_control.valid &&
+            runtime.gx2().state().cull_only_control.args[0] == 1,
         "GX2 display lists replay a command-aligned prefix");
 }
 

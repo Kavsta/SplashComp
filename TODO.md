@@ -1,106 +1,62 @@
 # Project backlog
 
-- [ ] Finish H.264 playback integration. The macOS VideoToolbox backend in
-  `nWiiURuntime/src/h264_runtime.cpp` now decodes Annex B access units to NV12
-  and queues guest frame callbacks. A synthetic 32x32 red-frame check decoded
-  successfully (Y=81, output pitch=256); a game run decoded 607 1280x720 frames
-  and ended normally at 10 billion instructions. Visible playback is still
-  unverified: movie draws using VS `6001E700` / PS `6001EA20` fall back with
-  `unbound GX2 uniform block`. The diagnostic now reports shader stage, block
-  index, vector, validity, address and size, and pixel block binds can be
-  traced with `NWIIU_UNIFORM_TRACE`. The captured fragment shader reads only
-  `b[0].x`; the vertex shader has no uniform reads, pointing to fragment
-  uniform state rather than vertex fetch or movie texture setup. The focused
-  trace now shows the failing synthetic PS object has zero uniform-block
-  metadata, while the shader-mode HLE toggles register mode (1) and then
-  overwrites it with block mode (0) when the fake shader object is rebound.
-  `GX2SetPixelUniformBlock` is observed for slots 7–9, but never slot 0. Cemu's
-  implementation shows uniform blocks are PM4 `IT_SET_RESOURCE` packets;
-  `apply_patched_shader_list` currently parses context-register packets only.
-  This makes lost/reconstructed PM4 resource state the leading hypothesis, but
-  the run has not yet proved that the relevant display list contains a slot-0
-  descriptor. See `RENDERING-HANDOFF.md` for evidence and the next diagnostic.
-  Seek/rebegin behavior,
-  callback timing, cropping and buffered output still need validation.
-  The implementation uses VideoToolbox on Apple platforms; other hosts still
-  return a decoder error. Background evidence from the earlier stub run:
-  A targeted
-  Color Splash run pressed A at swaps 950–957, opened
-  `/vol/content/movie/gojika_op.mp4`, then called `H264DECInitParam` once and
-  `H264DECSetBitstream`/`H264DECExecute` 45 times each. Those functions
-  currently return `INVALID_PARAM` without decoding or invoking an output
-  callback. The scan output was black during this period. This strongly
-  identifies missing movie decoding as a cause of the black movie, but does
-  not establish why the game did not progress beyond it within the budget.
-  The captured import/file trace is `/tmp/colorsplash-import-investigation.log`.
-  Cemu's `h264_avc/H264Dec.cpp` and `H264DecBackendAVC.cpp` describe the guest
-  ABI, frame output callback and decoding backend. Implement those semantics
-  using an available host decoder; do not treat a successful return as a
-  substitute for delivering decoded frames.
-- [ ] Repair the existing `gx2_runtime_test` assertion
-  `GX2 display lists replay a command-aligned prefix`. The same failure was
-  reproduced with `gx2_runtime.cpp` from HEAD before the decoder changes,
-  compiled separately into the test, so this failure is not introduced by
-  H.264 integration. See `/tmp/gx2-before-decoder-test.log`.
-- [ ] Add a native controller configuration interface with device selection,
-  button mapping, and saved profiles, with usability comparable to Dolphin or
-  Cemu. Feed the selected controller into the native runtime's VPAD input.
-- [ ] Resolve the Color Splash rendering chain. A caller turns an absent
-  optional `+0x24` texture pointer into address `0x4`; `GX2InitTextureRegs`
-  previously wrote into reserved low guest memory, enabling the later
-  `0xFFE80000` read fault. The HLE now rejects the observed null-derived
-  texture pointer `0x4`;
-  a 1-billion-instruction headless run reached its budget without that fault.
-  The run still shows repeated null transform writes to addresses `0x0`–`0x2C`,
-  but a later windowed run displayed coherent Color Splash title-screen art;
-  its log reached 108 presented frames with 378 draws and no guest fault. An
-  earlier autoshot showed malformed graphics. Inspect later frames and gameplay
-  before calling rendering stable.
-  New trace shows the source resource object is non-null, but its length at
-  `+0x14` is zero; guest code passes that zero length into the parser, which
-  still constructs the empty `0x5C` object. `0x000CC270` is a separate guest
-  address; this run did not hit the existing read probe there.
-  The EU and USA `data_btl.elf.lz` and `data_btl_map.elf.lz` files have matching
-  SHA-256 hashes, so a region-only asset difference is ruled out for this path.
-  Filesystem handling now distinguishes the two access patterns: explicit
-  `.bfres.lz` `FSReadFileWithPos` reads stay raw for the guest LZ decoder, while
-  a localized alias request without `.lz` is host-decoded when it resolves to
-  a `.bfres.lz` file. The `BootBg.EUR_` alias was verified to return the full
-  991,232-byte decoded BFRES and the parser saw `FRES` magic. Startup advanced
-  beyond the prior `Mask_HP` and `BootBg` faults. The latest run still presents
-  frames, but then faults at `0x026A4DB8` reading halfword from `0xA2A9A764`.
-  Registers show the parser's current candidate pointer at `0xA2A9A740`,
-  outside the runtime's configured MEM1/MEM2/framebuffer guest mappings. This
-  is a separate bad-pointer/data-structure problem, not an absent MEM2 mapping.
-  The faulting candidate is formed by adding the row's stored relative offset
-  `0x68000300` to `0x3AA9A440`. The enclosing resource is the explicitly read
-  `Effect/Common.bfres.lz`: its PMCS header and LZ stream independently decode
-  to a 25,843,200-byte `FRES` file, matching the guest's requested body size.
-  That row value is not a valid relative offset. A focused write trace then
-  proved the cause: the guest LZ routine writes expanded output over unread
-  compressed input because both occupy overlapping ranges in the same buffer.
-  A diagnostic build stages the 12,845,009-byte compressed stream in guest
-  scratch memory for this one asset; the same parser then walks all 86 rows
-  with valid offsets and advances past the previous fault without crashing.
-  This is a confirmed decoder-buffer overlap issue, not bad table metadata or
-  missing MEM2. The title scene is coherent through swap 89; the font-atlas
-  corruption and large triangle first appear at swap 90 with auto-button input
-  disabled. The suspicious draw is GX2 primitive mode `0x13` (RECTS), count
-  208, using the font atlas. Cemu's Metal path confirms that this mode consumes
-  three indices per rectangle and synthesizes the fourth corner. A targeted
-  constant-indexed shader path now expands the draw into 69 quads, and the
-  triangle-list renderer submits them as two triangles each. The run still
-  shows atlas/line corruption, so this is not yet a rendering fix; next trace
-  the generated corner ordering, shader uniform mapping, and sampled texture
-  state against Cemu. The RGBA8 `GX2CopySurface` format (`0x16`) is now accepted;
-  the latest observed run passes that call and stops later in a display list
-  at `GX2ClearColor: unsupported GX2 color clear surface` (PC `0xC0004E98`, LR
-  `0x02384C9C`). Investigate that clear-surface descriptor before another
-  visual run. WWHD Recomp documents RECT primitives as an unimplemented gap
-  because WWHD does not use them, so it has no drop-in fix for this title;
-  Cemu's Metal implementation remains the relevant reference.
-- [ ] Implement the Paper Mario HLE imports currently reported missing (82
-  import slots, 81 unique symbols). Static analysis found 372 direct call
-  sites. Start with coreinit allocation/thread/file APIs, then LZMA, audio,
-  GX2/DMAE, and finally BOSS/sysapp/H.264; check runtime reachability and
-  expected ABI behavior before registering each implementation.
+Updated 2026-11-26. Work from the Color Splash native status in
+RENDERING-HANDOFF.md.
+
+## Highest priority
+
+- [ ] Diagnose the post-movie guest fault. The controlled native run completed
+  H.264 playback and decoder shutdown, then called coreinit.OSLockMutex at
+  0xC0004708 with a null mutex argument. The return address is 0x024353B4;
+  code at 0x024353B0 in guest routine 0x02435358 passes r31 as the argument.
+  The routine also checks sndcore2.AXUserIsProtected. Trace its AXUserBegin,
+  AXUserEnd, and AXUserIsProtected calls, including guest thread and PC, before
+  changing mutex handling.
+- [ ] Check the callback backlog at the movie boundary. The final logged H.264
+  callback enqueue reported pending depth 1,855. Use NWIIU_CALLBACK_QUEUE_TRACE
+  to identify which callback producers contribute and whether the relevant
+  guest thread drains them.
+- [ ] Verify the 30 fps audio callback cadence. The current runtime advances
+  audio by 800 samples times the GX2 swap interval. Compare that behavior and
+  AX protection state with the callback contract before changing it.
+
+## Rendering, audio, and gameplay
+
+- [ ] Re-run the same title-to-movie-to-gameplay route after the mutex fix,
+  with automatic input disabled. Confirm a fresh scene after the movie and
+  playable controller input.
+- [ ] Confirm audible output and check clipping and pacing during the movie and
+  post-movie scene. The latest trace showed decoder shutdown succeeding, but
+  did not establish audible output.
+- [ ] Compare the mode-1 guest texture path with mode-2 direct presentation
+  using identical input. Mode 2 previously left the movie's final frame on
+  screen while swaps continued; the controlled mode-1 run reached the end of
+  the movie and then hit the mutex fault. These runs are not an apples-to-apples
+  comparison yet.
+- [ ] Recheck title and scene rendering at later gameplay points. Earlier work
+  documented controllable Mario in Port Prisma; the latest controlled run did
+  not reach gameplay.
+- [ ] Keep the older PM4 IT_SET_RESOURCE / pixel-uniform-block investigation
+  available as historical context. The latest test displayed movie frames
+  through the game's texture path, so this is not the current stop.
+
+## Runtime quality and tools
+
+- [ ] Run focused runtime tests and the full CTest suite after the post-movie
+  fix. The current handoff did not run CTest or a fresh build.
+- [ ] Audit HLE stubs as the game reaches more code. The latest run reported
+  zero missing HLE imports; this does not verify every HLE implementation's
+  behavior.
+- [ ] Build a native controller configuration interface with device
+  selection, button mapping, and saved profiles comparable to Dolphin or Cemu.
+- [ ] After Color Splash is stable enough to serve as a baseline, extract the
+  title-independent runtime pieces into the general Wii U macOS recomp tool.
+
+## Verified in the latest controlled run
+
+- [x] Title screen input opened /vol/content/movie/gojika_op.mp4.
+- [x] VideoToolbox delivered 2,500 frames at 1280x720 through timestamp
+  83.416 seconds; H264DECEnd and H264DECClose returned success.
+- [x] The run reported zero missing HLE imports.
+- [ ] The game did not reach a verified post-movie scene in this run; it stopped
+  with invalid mutex at address 0. See RENDERING-HANDOFF.md for the trace.

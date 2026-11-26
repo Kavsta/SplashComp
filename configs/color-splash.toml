@@ -22,6 +22,8 @@ title_id = "000500001F600B00"
 #                              recomp runs faster than the console). NWIIU_SWAP_PACE=0 = uncapped
 #                              benchmarking; NWIIU_FPS_CAP=<n> optional extra hard cap;
 #                              NWIIU_SWAP_PACE_STATS=1 logs flips/s + flip-interval histogram.
+#   NWIIU_HOST_THREADS=3     macOS startup: let Cafe workers run during host vblank waits;
+#                              tools/run-color-splash-macos.sh enables this (override with 0).
 #   NWIIU_ASYNC_RENDER=1       optional, async GX2 renderer (default off)
 #   NWIIU_NATIVE_MOVIE=2       optional, native movie path (1 = texture bytes from the
 #                              host frame, 2 = also present the decoded frame directly)

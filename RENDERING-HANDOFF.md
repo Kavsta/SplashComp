@@ -1,74 +1,116 @@
-# Rendering investigation handoff
+# Color Splash native handoff
 
-Updated 2026-11-24. This note records the current Color Splash rendering
-investigation and where the next work should resume.
+Updated 2026-11-26. This records the latest controlled macOS run and the next
+diagnostic for the Color Splash native build.
 
-## Current state
+## Progress since taking the friend's integrated line
 
-The game reaches its title screen and renders coherent title art. After input,
-the movie/transition rendering path still falls back to the software renderer
-with an `unbound GX2 uniform block` error. The latest diagnostic run ended at
-its configured 10-billion-instruction budget without a guest memory fault.
-The observed draw range is around draw 53,501.
+- The integrated source line from the friend repository is at commit
+  f202a32 before the local changes in this handoff.
+- The local changes carried into this handoff add guest presentation timestamps
+  for VideoToolbox, distinct storage for queued movie callback arguments,
+  relative content paths based on each filesystem client's working directory,
+  and startup, input, audio, H.264, and callback diagnostics.
+- Earlier work documented in the README reached the title screen, opening
+  movie, and a controllable Port Prisma scene in a separate run.
+- The latest controlled run visibly rendered the H.264 movie through the
+  game's texture path. It produced 2,500 frames at 1280x720, reaching timestamp
+  83.416 seconds. H264DECEnd and H264DECClose both returned success.
+- The latest run reported zero missing HLE imports. The UI swap loop held about
+  30 fps until the guest stopped.
 
-## Evidence collected
+## Current stop after the movie
 
-- Pixel shader `0x6001EA20` is a 232-byte synthetic object generated for a raw
-  PM4 shader display list. Its mode field is zero, its uniform-block count is
-  zero, and its uniform-block metadata pointer is null. The actual shader
-  program is carried separately in the display-list context registers.
-- The shader translation reaches pixel uniform bank 0, vector 0 (`b[0].x`).
-  The current renderer indexes `pixel_uniform_blocks` directly by that bank,
-  but the diagnostic has no valid slot-0 binding at the failing draw.
-- `GX2SetPixelUniformBlock` traces show regular writes to slots 7, 8, and 9,
-  but none to slot 0 in the captured run.
-- `GX2SetShaderModeEx` records the guest setting mode 1, followed by the
-  synthesized fake shader object's mode 0 when the PM4 shader list rebinds it.
-  This may be wrong state for the raw-PM4 path; verify how mode is meant to
-  persist before changing it.
-- `apply_patched_shader_list` in `nWiiURuntime/src/gx2_runtime.cpp` parses
-  type-3 `IT_SET_CONTEXT_REG` packets to reconstruct shader objects. It does
-  not currently decode type-3 `IT_SET_RESOURCE` packets or carry their
-  resource descriptors into GX2 state.
-- Cemu's official implementation of `GX2SetPixelUniformBlock` emits an
-  `IT_SET_RESOURCE` packet at `registerBase + index * 7`, with the physical
-  address, size-minus-one, and resource flags. This makes PM4 resource-state
-  loss a strong lead, not yet a proven root cause: the captured trace has not
-  established whether the failing list actually contains the needed slot-0
-  descriptor.
+Immediately after the final movie frames and decoder shutdown, the guest
+stopped with:
 
-## Next diagnostic, before a fix
+- PC 0xC0004708, which the RPX import table maps to coreinit.OSLockMutex.
+- LR 0x024353B4, returning to code at 0x024353B4.
+- Fault address 0x00000000, width 44, read access.
+- The call at 0x024353B0 in recomp_02435358 copies r31 into r3 and calls
+  OSLockMutex, so the mutex argument was null.
+- The same guest routine calls sndcore2.AXUserIsProtected earlier. The current
+  HLE handler reports whether the runtime-wide audio_protect_depth_ is positive.
+- At the last movie callback enqueue, the trace reported a pending callback
+  queue depth of 1,855. This may contribute to the state at transition, but the
+  trace does not yet identify which callback owns the null mutex.
 
-1. Add a narrow PM4 trace for `IT_SET_RESOURCE` in patched display lists.
-   Decode the register base and each 7-register resource descriptor using
-   Cemu's register definitions; print only pixel uniform-block registers and
-   their address/size words.
-2. Determine whether the target list contains a descriptor for slot 0 and
-   whether its address maps to the expected guest memory. Compare it with
-   neighboring slot 7/8/9 descriptors and the `GX2SetPixelUniformBlock` HLE
-   calls.
-3. Trace the active uniform mode at the exact draw, not only at shader-bind
-   calls. Establish whether the synthetic object's mode 0 is incorrectly
-   overwriting a guest-set mode 1.
-4. Only after those checks, implement the smallest state update needed for the
-   demonstrated descriptor/mode mismatch; rebuild and do one targeted log
-   run. Screenshots are not the priority for this diagnostic.
+This is a guest synchronization fault after the video, not a renderer crash or
+a missing import. The exact reason the guest passes a null mutex is not yet
+proved. Check AXUserBegin/AXUserEnd balance and whether the protection state is
+being observed on the intended guest thread before changing mutex behavior.
+Do not make OSLockMutex accept address zero.
 
-## Relevant source and docs
+## What went backwards, and what is known
 
-- Cemu GX2 implementation: [`GX2_shader_legacy.cpp`](https://github.com/cemu-project/Cemu/blob/main/src/Cafe/OS/libs/gx2/GX2_shader_legacy.cpp), especially `_GX2SubmitUniformBlock` and `GX2SetPixelUniformBlock`.
-- The same source shows shader program state is submitted as PM4 context-register packets, separate from uniform resources.
-- Local parser and synthetic shader construction: `nWiiURuntime/src/gx2_runtime.cpp`, `apply_patched_shader_list`.
-- Uniform-bank decode and GLSL constant access: `nWiiURuntime/src/latte_shader.cpp`.
-- Renderer uniform block lookup and fallback detail: `nWiiURuntime/include/runtime/wwhd_renderer.h`.
-- Diagnostic log: `/tmp/colorsplash-uniform-block-diagnostic.log`.
-- Captured synthetic shader object: `/tmp/colorsplash-uniform-shaders/ps_object_6001EA20.bin`.
+Compared with the earlier controllable Port Prisma milestone, the latest
+controlled run gets less far: it reaches the title and plays the opening movie,
+but stops at the movie boundary before a new gameplay scene appears. That is a
+real backward step in the currently demonstrated milestone, regardless of its
+cause.
 
-## Important caveats
+The available runs do not establish that the friend-branch changes caused a
+code regression. The Port Prisma result came from a separate earlier run, and
+the latest comparison changed movie mode and input. The run details below show
+why a same-build, same-input comparison is still needed before blaming a
+specific code change.
 
-Do not conclude yet that the guest block was corrupted or that increasing
-memory fixes this rendering issue. The log points to missing GPU resource
-state or incorrect mode propagation. Also do not assume that every PM4 shader
-display list owns its uniform bindings; GX2 HLE API calls and display-list
-state may both contribute. Preserve the existing broad diagnostics and limit
-the next game run to the first failing draw window.
+## Run differences that limit the comparison
+
+The earlier run used direct movie presentation (NWIIU_NATIVE_MOVIE=2) and had
+automatic input inherited by the app. It left the last movie image displayed
+while the swap counter continued, and the guest spent time in a repeated update
+loop. The “instruction budget exhausted” line there was a normal instruction
+slice result; it was not a guest fault.
+
+The controlled comparison used NWIIU_NATIVE_MOVIE=1, cleared inherited
+NWIIU_AUTO_START and NWIIU_AUTO_A, removed the timed pad script, and pressed
+Return once on the title screen. It completed the movie and exposed the
+OSLockMutex(0) fault. It reached farther through movie decoding, but stopped
+before gameplay. Neither run is a valid regression comparison against the
+earlier Port Prisma run because the build and test conditions were not held
+constant.
+
+## Reproduction evidence
+
+- The movie opened from /vol/content/movie/gojika_op.mp4.
+- Final logged frame: timestamp 83,416 ms, slot 2,499.
+- Decoder end and close completed before the guest fault.
+- There were no missing HLE imports.
+- The trace and frame screenshots remain outside the repository under
+  /private/tmp. Game files, generated output, and logs are not checked in.
+- The test used the already-built native runner; it did not run a fresh build or
+  the CTest suite.
+
+The most useful log is
+/private/tmp/colorsplash-gameplay-fallback-controlled.log. The RPX manifest
+used to map import 0xC0004708 is
+/private/tmp/colorsplash-fallback-manifest.json. These are local diagnostics,
+not handoff dependencies.
+
+## Next steps
+
+1. Reproduce with the same controlled input and movie setting. Enable
+   NWIIU_CALLBACK_QUEUE_TRACE and NWIIU_STOP_CONTEXT to capture queue growth
+   and guest thread state around the stop.
+2. Add a conditional trace for AXUserBegin, AXUserEnd, and AXUserIsProtected
+   that records the depth, guest thread, and PC. Verify whether the state is
+   balanced and whether the null argument is expected at this call site.
+3. Inspect the 30 fps audio callback cadence and the pending callback queue.
+   The recent service_audio_frame change advances 800 samples times the GX2
+   swap interval; verify that this matches the game’s callback contract.
+4. Make the smallest fix supported by those traces. Keep a null mutex as a
+   fault until the guest-side caller contract is understood.
+5. Run the same movie-to-gameplay route again. Confirm a fresh post-movie
+   scene, then validate audio and playable input.
+6. Run the focused runtime tests and the full CTest suite after the fix.
+
+## Older rendering lead
+
+An earlier build's movie shader path fell back with an unbound pixel uniform
+block for synthetic shader 0x6001EA20. The trace saw binds for slots 7 through
+9 but no slot 0, and the shader read b[0].x. Cemu's GX2 implementation showed
+that uniform blocks are submitted with PM4 IT_SET_RESOURCE packets. This was a
+useful lead for the earlier black movie image; the current run now displays
+movie frames through the game texture path. Keep the old PM4 work as historical
+context, not as the current post-movie failure.
