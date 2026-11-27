@@ -2308,7 +2308,7 @@ void test_display_list_counts_hle_commands() {
         kBeginDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
     image.imports.emplace(
-        kFlushImport, nwii::runtime::ImportTarget{"gx2", "GX2Flush"});
+        kFlushImport, nwii::runtime::ImportTarget{"gx2", "GX2SetSpecialState"});
     image.imports.emplace(
         kEndDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
@@ -2325,13 +2325,21 @@ void test_display_list_counts_hle_commands() {
     begin.gpr[3] = kDisplayList;
     begin.gpr[4] = 0x200;
     executor.run(begin, 1);
-    CPUContext flush;
-    flush.pc = kFlushImport;
-    flush.lr = kReturn;
-    executor.run(flush, 1);
-    flush.pc = kFlushImport;
-    flush.instruction_count = 0;
-    executor.run(flush, 1);
+    // GX2Flush executes immediately; use a state setter, which is recorded.
+    CPUContext first;
+    first.pc = kFlushImport;
+    first.lr = kReturn;
+    first.gpr[3] = 3;
+    first.gpr[4] = 4;
+    executor.run(first, 1);
+    CPUContext second;
+    second.pc = kFlushImport;
+    second.lr = kReturn;
+    second.gpr[3] = 5;
+    second.gpr[4] = 6;
+    executor.run(second, 1);
+    test::require(!runtime.gx2().state().special_state.valid,
+                  "recorded commands are deferred while a list is active");
     CPUContext end;
     end.pc = kEndDisplayListImport;
     end.lr = kReturn;
@@ -2344,7 +2352,10 @@ void test_display_list_counts_hle_commands() {
     executor.run(call, 1);
 
     test::require(
-        end.gpr[3] == 8 && runtime.gx2().state().flush_count == 1,
+        end.gpr[3] == 8 &&
+            runtime.gx2().state().special_state.valid &&
+            runtime.gx2().state().special_state.args[0] == 3 &&
+            runtime.gx2().state().special_state.args[1] == 4,
         "GX2 display lists replay a command-aligned prefix");
 }
 

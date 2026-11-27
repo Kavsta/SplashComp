@@ -30,11 +30,15 @@ Vulkan SDK, which includes MoltenVK, and follow its runtime setup instructions.
 2. Get the source
 -----------------
 
-Clone the private repository (the collaborator's GitHub account must have
-access):
+Clone the integrated working line, branch `wiiu/main` (the default branch of
+the fork; the collaborator's GitHub account must have access to the private
+repository). No submodules and no extra downloads are needed:
 
-    git clone https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp.git
+    git clone -b wiiu/main https://github.com/computerguy526/Paper-Mario-Color-Splash-Recomp.git
     cd Paper-Mario-Color-Splash-Recomp
+
+(The upstream Kavsta/Paper-Mario-Color-Splash-Recomp `main` does not contain
+the work on `wiiu/main`; see WORKING-LINE.md.)
 
 Do not clone the upstream nWiiURecomp repository for this game-specific work;
 it does not contain this project's current Color Splash changes.
@@ -52,9 +56,12 @@ They do not need game files or the graphical Vulkan runtime:
       -DCMAKE_PREFIX_PATH="$(brew --prefix)"
     cmake --build build -j4
 
-Optional: run the project's CTest suite:
+Run the project's CTest suite (84 tests, about 40 seconds, all should pass):
 
     ctest --test-dir build --output-on-failure
+
+`memory_fast_test` contains a wall-clock microbenchmark; it only fails the
+build when `NWIIU_BENCH_GATE=1` is set (use that on an otherwise idle machine).
 
 If CMake cannot find shaderc, check that this prints a version and that
 `PKG_CONFIG_PATH` includes Homebrew's shaderc pkg-config directory:

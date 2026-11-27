@@ -37,11 +37,6 @@
   ABI, frame output callback and decoding backend. Implement those semantics
   using an available host decoder; do not treat a successful return as a
   substitute for delivering decoded frames.
-- [ ] Repair the existing `gx2_runtime_test` assertion
-  `GX2 display lists replay a command-aligned prefix`. The same failure was
-  reproduced with `gx2_runtime.cpp` from HEAD before the decoder changes,
-  compiled separately into the test, so this failure is not introduced by
-  H.264 integration. See `/tmp/gx2-before-decoder-test.log`.
 - [ ] Add a native controller configuration interface with device selection,
   button mapping, and saved profiles, with usability comparable to Dolphin or
   Cemu. Feed the selected controller into the native runtime's VPAD input.
