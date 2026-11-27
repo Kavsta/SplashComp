@@ -1,6 +1,6 @@
 # Color Splash native handoff
 
-Updated 2026-11-26. This records the latest controlled macOS run and the next
+Updated 2026-11-27. This records the latest controlled macOS run and the next
 diagnostic for the Color Splash native build.
 
 ## Progress since taking the friend's integrated line
@@ -87,6 +87,36 @@ The most useful log is
 used to map import 0xC0004708 is
 /private/tmp/colorsplash-fallback-manifest.json. These are local diagnostics,
 not handoff dependencies.
+
+## 2026-11-27 follow-up: audio and plaza attempt
+
+- The user reported that the earlier local build had much better audio on the
+  first button press. The direct audio timing change in `a33bece` is in
+  `CafeRuntime::service_audio_frame()`: it advances `audio_sample_phase_` by
+  `800 * clamp(swap_interval, 1, 4)` instead of a fixed 800. Color Splash uses
+  swap interval 2, so this advances 1,600 samples per 30 Hz frame. That is the
+  strongest code-level explanation for the reported improvement, though no
+  isolated A/B run proved causality. The restored friend baseline `f202a32`
+  uses the fixed 800-sample increment, so it does not include this change.
+- This audio improvement did not translate into a clear movie-scene
+  improvement. The latest retained candidate run produced 2,500 decoded
+  1280x720 frames through 83.416 seconds, but 833 of 2,499 adjacent frame
+  timestamps moved backwards. Its callback queue peaked at 7,164 entries.
+  H264DECEnd and H264DECClose returned success, but the user still observed
+  choppy movie video and no substantial improvement in movie audio.
+- The plaza transition is still not verified. In the earlier controlled run,
+  the guest faulted on `OSLockMutex(0)` at PC `0xC0004708`, LR `0x024353B4`,
+  address 0, width 44, immediately after movie decoder shutdown. In the later
+  retained-candidate run, the log instead ended at the instruction budget at
+  PC `0x025E2104`; it did not contain the null-mutex fault, and the app process
+  was still present when checked. The user reported that the friend's build
+  also crashed on this Mac, but no matching friend-build log is available to
+  establish that it hit the same fault. Treat the comparison as a shared
+  failure symptom, not proof that the null-mutex stop is an anomaly.
+- There is no confirmed playable plaza scene from either run. The local work
+  is ahead in the specific first-button audio cadence and diagnostics, but
+  these results do not show an overall gameplay or movie-rendering lead over
+  the friend's build.
 
 ## Next steps
 
