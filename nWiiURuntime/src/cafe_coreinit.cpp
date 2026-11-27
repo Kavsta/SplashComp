@@ -8,12 +8,14 @@
 #include <algorithm>
 #include <atomic>
 #include <array>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <fstream>
 #include <stdexcept>
 #include <iterator>
+#include <set>
 #include <string>
 
 namespace nwii::runtime {
@@ -23,6 +25,79 @@ constexpr uint32_t kSwkbdHandle = 0x53574B42;
 constexpr uint32_t kErreulaStub = 0xC1000000;
 constexpr uint32_t kOSExitThreadStub = 0xC1000004;
 constexpr uint32_t kYaz0Decompress = 0x0275F480;
+
+// Opt-in queue provenance, including the original LR before an HLE reschedule.
+// Use 1 for all queues, movie for queues used by Mp4 threads, or a hex address.
+void trace_message_queue(GuestMemory& memory, Machine& machine,
+                         const CPUContext& cpu, const char* event,
+                         uint32_t queue, uint32_t message, uint32_t flags,
+                         uint32_t used, uint32_t size, bool has_message) {
+    static const char* setting = NWII_CACHED_GETENV("NWIIU_MESSAGE_QUEUE_TRACE");
+    if (setting == nullptr) return;
+    static const bool movie_only = std::string(setting) == "movie";
+    static const uint32_t filter = std::string(setting) == "1"
+        ? 0 : static_cast<uint32_t>(std::strtoul(setting, nullptr, 16));
+    if (filter != 0 && filter != queue) return;
+    const uint32_t thread = machine.current_thread_address();
+    std::string name;
+    try {
+        const uint32_t pointer = memory.read32(thread + abi::kOsThreadNameOffset, cpu.pc);
+        if (pointer != 0) {
+            for (uint32_t i = 0; i < 64; ++i) {
+                const char c = static_cast<char>(memory.read8(pointer + i, cpu.pc));
+                if (c == 0) break;
+                name.push_back(c);
+            }
+        }
+    } catch (const GuestFault&) {
+        name = "unreadable";
+    }
+    if (name == "Mp4 Core Thread" || name == "Mp4 Audio Thread")
+        machine.watch_movie_thread();
+    // Queue handlers run under the scheduler/HLE gate, including host-thread mode.
+    static std::set<uint32_t> movie_queues;
+    if (movie_only) {
+        if (name.starts_with("Mp4")) movie_queues.insert(queue);
+        if (!movie_queues.contains(queue)) return;
+    }
+    static std::atomic<uint32_t> count{};
+    const uint32_t index = count.fetch_add(1, std::memory_order_relaxed);
+    if (index >= 100000) {
+        if (index == 100000) std::fprintf(stderr, "MESSAGE-QUEUE trace limit reached\n");
+        return;
+    }
+    std::array<uint32_t, 4> callers{};
+    try {
+        uint32_t stack = cpu.gpr[1];
+        for (uint32_t i = 0; i < callers.size() && stack != 0; ++i) {
+            // Cafe PPC linkage stores the caller's LR at old-SP + 4.
+            const uint32_t previous = memory.read32(stack, cpu.pc);
+            if (previous <= stack) break;
+            callers[i] = memory.read32(previous + 4, cpu.pc);
+            stack = previous;
+        }
+    } catch (const GuestFault&) {
+        // Some leaf/borrowed contexts do not have a walkable guest stack.
+    }
+    std::array<uint32_t, 4> words{};
+    if (has_message) {
+        for (uint32_t i = 0; i < words.size(); ++i)
+            words[i] = memory.read32(message + i * 4, cpu.pc);
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    std::fprintf(stderr,
+                 "MESSAGE-QUEUE event=%s wall_ms=%llu ticks=%llu queue=%08X "
+                 "thread=%08X name=\"%s\" priority=%d pc=%08X lr=%08X "
+                 "flags=%u used=%u size=%u message=%08X words=%08X,%08X,%08X,%08X "
+                 "callers=%08X,%08X,%08X,%08X\n",
+                 event, static_cast<unsigned long long>(now),
+                 static_cast<unsigned long long>(machine.coreinit().ticks()),
+                 queue, thread, name.c_str(), machine.current_thread_priority(),
+                 cpu.pc, cpu.lr, flags, used, size, message,
+                 words[0], words[1], words[2], words[3],
+                 callers[0], callers[1], callers[2], callers[3]);
+}
 
 template <size_t Size>
 bool guest_string_equals(GuestMemory& memory, uint32_t address,
@@ -2118,6 +2193,8 @@ HleAction CafeCoreinit::send_message(CPUContext& cpu) {
         });
     if (used == size) {
         if ((flags & abi::kMessageFlagBlocking) == 0) {
+            trace_message_queue(memory_, *machine_, cpu, "send-full",
+                                queue, message, flags, used, size, true);
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         }
@@ -2128,6 +2205,8 @@ HleAction CafeCoreinit::send_message(CPUContext& cpu) {
             mirror_thread_queue(queue, abi::kMessageQueueSendQueueOffset,
                                 state.send_waiters, cpu.pc);
         }
+        trace_message_queue(memory_, *machine_, cpu, "send-block",
+                            queue, message, flags, used, size, true);
         machine_->block_current(queue);
         return HleAction::reschedule;
     }
@@ -2152,6 +2231,8 @@ HleAction CafeCoreinit::send_message(CPUContext& cpu) {
     }
     abi::write_u32(memory_, queue, abi::kMessageQueueUsedOffset, used + 1,
                    cpu.pc);
+    trace_message_queue(memory_, *machine_, cpu, "send",
+                        queue, message, flags, used, size, true);
     cpu.gpr[3] = 1;
     if (!state.recv_waiters.empty()) {
         const auto woken = std::min_element(state.recv_waiters.begin(),
@@ -2209,6 +2290,8 @@ HleAction CafeCoreinit::receive_message(CPUContext& cpu) {
         });
     if (used == 0) {
         if ((flags & abi::kMessageFlagBlocking) == 0) {
+            trace_message_queue(memory_, *machine_, cpu, "recv-empty",
+                                queue, message, flags, used, size, false);
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         }
@@ -2219,6 +2302,8 @@ HleAction CafeCoreinit::receive_message(CPUContext& cpu) {
             mirror_thread_queue(queue, abi::kMessageQueueRecvQueueOffset,
                                 state.recv_waiters, cpu.pc);
         }
+        trace_message_queue(memory_, *machine_, cpu, "recv-block",
+                            queue, message, flags, used, size, false);
         machine_->block_current(queue);
         return HleAction::reschedule;
     }
@@ -2237,6 +2322,8 @@ HleAction CafeCoreinit::receive_message(CPUContext& cpu) {
                    (first + 1) % size, cpu.pc);
     abi::write_u32(memory_, queue, abi::kMessageQueueUsedOffset, used - 1,
                    cpu.pc);
+    trace_message_queue(memory_, *machine_, cpu, "recv",
+                        queue, message, flags, used, size, true);
     cpu.gpr[3] = 1;
     if (!state.send_waiters.empty()) {
         const auto woken = std::min_element(state.send_waiters.begin(),

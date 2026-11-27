@@ -2819,7 +2819,39 @@ runtime.register_handler(
                 replay_address = previous->second.replay_address;
                 replay_capacity = previous->second.replay_capacity;
             }
-            const uint32_t required = static_cast<uint32_t>(payload_size);
+            // Keep capacities aligned so released neighbors can coalesce.
+            const uint32_t required =
+                (static_cast<uint32_t>(payload_size) + 15) & ~uint32_t{15};
+            const auto reuse_free_block = [&] {
+                auto best = replay_free_blocks_.end();
+                for (auto block = replay_free_blocks_.begin();
+                     block != replay_free_blocks_.end(); ++block) {
+                    if (block->second >= required &&
+                        (best == replay_free_blocks_.end() ||
+                         block->second < best->second)) {
+                        best = block;
+                    }
+                }
+                if (best == replay_free_blocks_.end()) return false;
+                replay_address = best->first;
+                replay_capacity = required;
+                // A merged free block may span many old lists. Reserving all
+                // of it for one small list strands the remainder until that
+                // list is retired and can exhaust the arena during gameplay.
+                best->first += required;
+                best->second -= required;
+                if (best->second == 0) replay_free_blocks_.erase(best);
+                return true;
+            };
+            if (required < replay_capacity) {
+                // Guest list addresses are recycled across frames and scenes.
+                // A smaller re-recording must not keep its old peak payload
+                // reservation alive; no command in the new list uses this tail.
+                replay_free_blocks_.emplace_back(replay_address + required,
+                                                 replay_capacity - required);
+                replay_capacity = required;
+                if (required == 0) replay_address = 0;
+            }
             if (required > replay_capacity) {
                 // A list that outgrew its replay block gives the old block
                 // back so re-recorded lists do not leak the bump arena.
@@ -2829,17 +2861,7 @@ runtime.register_handler(
                     replay_address = 0;
                     replay_capacity = 0;
                 }
-                bool reused = false;
-                for (auto block = replay_free_blocks_.begin();
-                     block != replay_free_blocks_.end(); ++block) {
-                    if (block->second >= required) {
-                        replay_address = block->first;
-                        replay_capacity = block->second;
-                        replay_free_blocks_.erase(block);
-                        reused = true;
-                        break;
-                    }
-                }
+                bool reused = reuse_free_block();
                 if (!reused) {
                     replay_data_cursor_ =
                         (replay_data_cursor_ + 15) & ~uint32_t{15};
@@ -2885,16 +2907,7 @@ runtime.register_handler(
                             merged.pop_back();
                         }
                         replay_free_blocks_ = std::move(merged);
-                        for (auto block = replay_free_blocks_.begin();
-                             block != replay_free_blocks_.end(); ++block) {
-                            if (block->second >= required) {
-                                replay_address = block->first;
-                                replay_capacity = block->second;
-                                replay_free_blocks_.erase(block);
-                                reused = true;
-                                break;
-                            }
-                        }
+                        reused = reuse_free_block();
                     }
                     if (!reused &&
                         required >
@@ -2923,6 +2936,37 @@ runtime.register_handler(
                 std::move(commands)};
             recorded_display_lists_[display_list.address].last_used =
                 state_.swap_count;
+            if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
+                static uint64_t last_report = std::numeric_limits<uint64_t>::max();
+                if (last_report == std::numeric_limits<uint64_t>::max() ||
+                    state_.swap_count - last_report >= 300) {
+                    last_report = state_.swap_count;
+                    uint64_t live = 0, payload = 0, free = 0;
+                    uint32_t largest = 0;
+                    for (const auto& [address, list] : recorded_display_lists_) {
+                        (void)address;
+                        live += list.replay_capacity;
+                        for (const auto& command : list.commands) {
+                            if (!command.data.empty()) {
+                                payload = (payload + 15) & ~uint64_t{15};
+                                payload += command.data.size();
+                            }
+                        }
+                    }
+                    for (const auto& block : replay_free_blocks_) {
+                        free += block.second;
+                        largest = std::max(largest, block.second);
+                    }
+                    std::fprintf(stderr,
+                        "DL-ARENA swap=%llu cursor=%u lists=%zu live=%llu "
+                        "payload=%llu free=%llu largest=%u\n",
+                        static_cast<unsigned long long>(state_.swap_count),
+                        replay_data_cursor_, recorded_display_lists_.size(),
+                        static_cast<unsigned long long>(live),
+                        static_cast<unsigned long long>(payload),
+                        static_cast<unsigned long long>(free), largest);
+                }
+            }
             if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLEND size=%u\n", size);
             }
@@ -4283,9 +4327,17 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                             clock::now().time_since_epoch())
                             .count());
                 },
-                [](int64_t when) {
-                    std::this_thread::sleep_until(
-                        clock::time_point(std::chrono::nanoseconds(when)));
+                [this](int64_t when) {
+                    // Diagnostic control: pacing while holding the HLE gate
+                    // prevents movie/audio workers on other cores using HLE.
+                    // Keep the vblank deadline and swap policy unchanged.
+                    if (NWII_CACHED_GETENV("NWIIU_PACER_UNLOCK_HLE") != nullptr &&
+                        machine_ != nullptr) {
+                        machine_->sleep_host_until(when);
+                    } else {
+                        std::this_thread::sleep_until(
+                            clock::time_point(std::chrono::nanoseconds(when)));
+                    }
                 },
                 SwapPacer::kNtscVblankNs, cap);
             // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.

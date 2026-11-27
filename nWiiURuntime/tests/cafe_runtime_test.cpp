@@ -2,6 +2,8 @@
 #include "runtime/executor.h"
 #include "test_support.h"
 
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -364,6 +366,51 @@ void test_vpad_read_reports_host_button_transitions() {
                   "VPADRead exposes a released host A button");
 }
 
+void test_vpad_read_reports_live_sticks_and_release() {
+    auto image = make_image();
+    constexpr uint32_t swap_import = 0xC0001040;
+    image.imports.emplace(swap_import,
+        nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    const auto read = [&] {
+        CPUContext cpu;
+        cpu.pc = kVpadRead;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0;
+        cpu.gpr[4] = kData;
+        cpu.gpr[5] = 1;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "live-stick VPADRead succeeds");
+    };
+    const auto axis = [&](uint32_t offset) {
+        return std::bit_cast<float>(image.memory.read32(kData + offset, 0));
+    };
+    cafe.set_vpad_buttons(0x8000);
+    cafe.set_vpad_sticks(1, 1, -0.5f, 0.25f);
+    read();
+    test::require(axis(0x0C) == 0.5f && axis(0x10) == -1.0f &&
+                      axis(0x14) == -0.5f && axis(0x18) == 0.25f,
+                  "an active scripted stick overrides only that live stick");
+    CPUContext swap;
+    swap.pc = swap_import;
+    swap.lr = kReturn;
+    test::require(executor.run(swap, 1).category == StopCategory::instruction_budget,
+                  "live-stick fixture advances past the scripted stick interval");
+    read();
+    test::require(std::abs(axis(0x0C) - 0.70710678f) < 0.000001f &&
+                      std::abs(axis(0x10) - 0.70710678f) < 0.000001f &&
+                      axis(0x14) == -0.5f && axis(0x18) == 0.25f &&
+                      image.memory.read32(kData, 0) == 0x8000,
+                  "live sticks reach VPAD without a script and normalize diagonals");
+    cafe.set_vpad_sticks(0, 0);
+    read();
+    test::require(axis(0x0C) == 0 && axis(0x10) == 0 &&
+                      axis(0x14) == 0 && axis(0x18) == 0,
+                  "releasing keyboard directions centers both live sticks");
+}
+
 void test_vpad_touch_calibration_matches_drc_resolution() {
     auto image = make_image();
     image.memory.write16(kData + 0x80, 4095, 0);
@@ -503,7 +550,7 @@ void test_vpad_scripted_left_stick() {
 int main() {
     {
         std::FILE* f = std::fopen("cafe_runtime_pad_script.tmp", "w");
-        std::fputs("0 LS:0.5:-1.0 1000000\n7 A 4\n", f);
+        std::fputs("0 LS:0.5:-1.0 1\n7 A 4\n", f);
         std::fclose(f);
         setenv("NWIIU_PAD_SCRIPT", "cafe_runtime_pad_script.tmp", 1);
     }
@@ -515,6 +562,7 @@ int main() {
     test_ax_user_protection_tracks_nesting();
     test_vpad_read_reports_disconnected_controller();
     test_vpad_read_reports_host_button_transitions();
+    test_vpad_read_reports_live_sticks_and_release();
     test_vpad_scripted_left_stick();
     test_vpad_touch_calibration_matches_drc_resolution();
     test_final_mix_capture_interleaves_guest_stereo();

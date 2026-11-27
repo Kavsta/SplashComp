@@ -2414,6 +2414,72 @@ void test_display_list_rerecord_reuses_transient_storage() {
                   "re-recording a display list retires its old payload");
 }
 
+void test_small_display_list_preserves_remainder_of_recycled_block() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 0x500, {true, true, false});
+    image.memory.map(kIndexData, 0x20000, {true, true, false});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invoke = [&](CPUContext& cpu) {
+        cpu.lr = kReturn;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "recycled display-list fixture imports succeed");
+    };
+    const auto record_and_call = [&](uint32_t list, uint32_t bytes) {
+        CPUContext begin;
+        begin.pc = kBeginDisplayListImport;
+        begin.gpr[3] = list;
+        begin.gpr[4] = 0x100;
+        invoke(begin);
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport;
+        draw.gpr[3] = 0x13;
+        draw.gpr[4] = bytes / 2;
+        draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        invoke(draw);
+        CPUContext end;
+        end.pc = kEndDisplayListImport;
+        invoke(end);
+        CPUContext call;
+        call.pc = kCallDisplayListImport;
+        call.gpr[3] = list;
+        call.gpr[4] = end.gpr[3];
+        invoke(call);
+        return runtime.gx2().state().last_draw.indices;
+    };
+    const uint32_t released = record_and_call(kDisplayList, 0x10000);
+    const uint32_t grown = record_and_call(kDisplayList, 0x20000);
+    image.memory.write16(kIndexData, 0x1111, 0);
+    const uint32_t small = record_and_call(kDisplayList + 0x100, 16);
+    image.memory.write16(kIndexData, 0x2222, 0);
+    const uint32_t medium = record_and_call(kDisplayList + 0x200, 0x8000);
+    test::require(small >= released && small + 16 <= released + 0x10000 &&
+                      medium >= small + 16 && medium + 0x8000 <= released + 0x10000,
+                  "small replay allocations leave the recycled block remainder usable");
+    test::require(image.memory.read16(small, 0) == 0x1111 &&
+                      image.memory.read16(medium, 0) == 0x2222,
+                  "recycled replay payloads remain independent");
+    record_and_call(kDisplayList, 16);
+    const uint32_t reused_tail = record_and_call(kDisplayList + 0x300, 0x18000);
+    test::require(reused_tail >= grown + 16 &&
+                      reused_tail + 0x18000 <= grown + 0x20000,
+                  "shrinking a replay payload retires its unused tail");
+    record_and_call(kDisplayList + 0x300, 0);
+    const uint32_t reused_empty = record_and_call(kDisplayList + 0x400, 0x18000);
+    test::require(reused_empty == reused_tail,
+                  "an empty re-recording releases its entire replay block");
+}
+
 void test_display_list_captures_transient_index_data() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
@@ -3999,6 +4065,7 @@ int main() {
     test_end_display_list_returns_size_and_clears_active_buffer();
     test_display_list_counts_hle_commands();
     test_display_list_rerecord_reuses_transient_storage();
+    test_small_display_list_preserves_remainder_of_recycled_block();
     test_display_list_captures_transient_index_data();
     test_display_list_payloads_survive_later_replays();
     test_display_list_captures_transient_uniform_data();

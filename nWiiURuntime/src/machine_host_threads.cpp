@@ -37,6 +37,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -183,6 +184,23 @@ struct Machine::HostThreads final : HleGate {
 
 void Machine::HostThreadsDeleter::operator()(HostThreads* host) const {
     delete host;
+}
+
+void Machine::sleep_host_until(int64_t deadline_ns) {
+    const auto deadline = std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(deadline_ns));
+    if (host_ == nullptr || current_ == nullptr) {
+        std::this_thread::sleep_until(deadline);
+        return;
+    }
+    // Keep this guest context running on its core; release only the global HLE
+    // gate. Reacquire it before the handler touches any shared runtime state.
+    struct Relock {
+        SpinThenBlockMutex& mutex;
+        ~Relock() { mutex.lock(); }
+    } relock{host_->big};
+    host_->big.unlock();
+    std::this_thread::sleep_until(deadline);
 }
 
 // ---- cooperative scheduler off the main thread ------------------
@@ -394,6 +412,7 @@ void Machine::host_worker(uint32_t worker) {
     const bool trace = NWII_CACHED_GETENV("NWIIU_HOST_THREADS_TRACE") != nullptr;
     const bool profile = NWII_CACHED_GETENV("NWIIU_THREAD_SLICE_PROFILE") != nullptr;
     std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_profile;
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_elapsed;
     auto profile_time = std::chrono::steady_clock::now();
 
     std::unique_lock lock(host.big);
@@ -488,15 +507,22 @@ void Machine::host_worker(uint32_t worker) {
         }
         ++host.busy;
         const uint32_t entry_pc = selected->cpu.pc;
+        const auto slice_start = profile ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
         lock.unlock();
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
+        const auto slice_end = profile ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
         lock.lock();
         --host.busy;
 
         const uint64_t delta = selected->cpu.instruction_count - before;
         if (profile) {
             slice_profile[{selected->address, entry_pc}] += delta;
+            slice_elapsed[{selected->address, entry_pc}] +=
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    slice_end - slice_start).count();
             const auto now = std::chrono::steady_clock::now();
             if (now - profile_time >= std::chrono::seconds(2)) {
                 std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> hot;
@@ -514,12 +540,43 @@ void Machine::host_worker(uint32_t worker) {
                                  static_cast<unsigned long long>(hot[i].first));
                 }
                 std::fprintf(stderr, "\n");
+                hot.clear();
+                for (const auto& [entry, elapsed] : slice_elapsed) {
+                    hot.push_back({elapsed, entry});
+                }
+                std::sort(hot.begin(), hot.end(), std::greater<>{});
+                std::fprintf(stderr, "THREAD-SLICE-TIME worker=%u wall_ms=%llu",
+                             worker, static_cast<unsigned long long>(ms));
+                for (size_t i = 0; i < std::min<size_t>(6, hot.size()); ++i) {
+                    std::fprintf(stderr, " thread=%08X pc=%08X elapsed_us=%llu",
+                                 hot[i].second.first, hot[i].second.second,
+                                 static_cast<unsigned long long>(hot[i].first));
+                }
+                std::fprintf(stderr, "\n");
                 slice_profile.clear();
+                slice_elapsed.clear();
                 profile_time = now;
             }
         }
         coreinit_.advance_ticks(delta);
         const uint64_t total = host.executed.fetch_add(delta) + delta;
+
+        if (NWII_CACHED_GETENV("NWIIU_GAMEPLAY_THREAD_TRACE") != nullptr) {
+            static auto last_snapshot = std::chrono::steady_clock::now();
+            static uint32_t snapshots{};
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_snapshot >= std::chrono::seconds(2) && snapshots < 240) {
+                last_snapshot = now;
+                ++snapshots;
+                std::cerr << "GAMEPLAY-THREADS swap="
+                          << cafe_runtime_.gx2().state().swap_count
+                          << " current=0x" << std::hex << selected->address
+                          << std::dec << " wall_ms="
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 now.time_since_epoch()).count() << '\n';
+                dump_threads(std::cerr);
+            }
+        }
 
         if (slice.category == SliceCategory::terminal) {
             if (slice.terminal->category == StopCategory::guest_exit) {

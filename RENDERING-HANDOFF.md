@@ -3,7 +3,285 @@
 Updated 2026-11-28. This note records the current Color Splash rendering and
 movie-transition investigations, and where the next work should resume.
 
+## Current focus: first controllable gameplay (2026-11-28)
+
+### First Plaza playtest: replay arena fault
+
+#### Follow-up: later exhaustion and keyboard movement
+
+The split-block fix passed the original failure point but the next manual run
+eventually exhausted the arena again after swap 9,600. See
+`/private/tmp/colorsplash-gameplay-replayfix-20261128.log`: PC/LR remained
+`C0004EB8` / `02363AA0`, scratch address `5FFFF3B0`, request 129,792 bytes.
+At swap 9,600 live reservations were 233,167,792 bytes for 103,308,268 bytes of
+current payload. Re-recorded display lists retained their previous peak-sized
+reservation even after shrinking. The allocator now also releases unused tails
+on shrink and the whole block for an empty payload. A regression failed at this
+specific shrink case before the follow-up fix and now passes, including empty
+re-recording, non-overlapping payloads and existing immutable-payload tests.
+This is still a bounded 256 MiB arena; no arena-size increase was used.
+
+The user also could not move with the keyboard. The input trace confirmed a
+left-arrow press as D-pad LEFT (`held=00000800`) with all four stick axes zero.
+The renderer only forwarded keyboard buttons, and VPADRead generated stick
+values exclusively from the test script. Added live stick state and normalized
+keyboard diagonals: WASD = left stick; IJKL = right stick; arrow keys retain
+D-pad behavior; Enter/Space = A; Escape = B; P = PLUS/pause. Scripted stick
+intervals override only the specified stick, then live input resumes. The ABI
+regression covers this precedence, normalized diagonals and centering on key
+release. Five focused Cafe/GX2/machine checks and the native rebuild pass.
+
+The current validation log is
+`/private/tmp/colorsplash-gameplay-keyboard-20261128.log`, with launcher
+`/private/tmp/colorsplash-gameplay-keyboard-launch-20261128.sh`. It retains
+normal movie shutdown, stops automated input after swap 6,308, and records
+manual button/stick changes, replay-memory totals and thread/callback state.
+The user later confirmed WASD movement in Plaza. The run passed both known
+arena-exhaustion points and reached swap 10,162 without a logged guest fault;
+longer runs and other scenes remain unverified.
+
+**Validation checkpoint:** the user confirmed WASD movement works. PAD-EVENT
+records show live cardinal and normalized diagonal stick values, then zero
+on release (for example swaps 8,919–8,937). The run passed both prior arena
+fault points and advanced beyond swap 10,000 with no logged guest fault.
+At swap 9,900 it reserved 125,338,320 bytes for 125,338,316 bytes of current
+payload, with 143,010,672 bytes free. This validates the reported repro longer
+than either previous run; it does not establish all-level or indefinite stability.
+
+The user reports **11–15 FPS in Plaza**. The logs agree and also contain lower
+windows (roughly 6–15 FPS during this playtest). The user also reports choppy
+Plaza audio and suspects it is related to the low frame rate. That relationship
+has not been measured independently and remains a hypothesis. Do not call the
+game smooth or fully playable. `/private/tmp/colorsplash-plaza-fps-sample-20261128.txt`
+is a three-second host sample taken near the end of the keyboard test. The
+renderer main thread is often waiting for asynchronous work, while a guest
+worker spends substantial sampled time in nested GX2 display-list replay and
+memory operations; other guest workers wait to enter the shared HLE gate. The
+render stats show roughly 0.7–1.0 GB/s of snapshot copies in sampled windows.
+These are leads for CPU-side command/snapshot cost and HLE contention, not a
+precise CPU/GPU time breakdown. The user has paused FPS work until their
+five-hour limit is available again. Resume profiling only when requested.
+The black Toad remains visually confirmed and unresolved.
+
+**End of keyboard playtest:** the user additionally reported graphical glitches
+during coin collection and a polygon stretching toward the background on first
+entering Plaza. They reported another crash after breaking three boxes. The
+launcher result shows this last exit was the configured **550-second wall-time
+cutoff**, not a recorded guest fault. The log advances through swap 10,162 and
+contains hammer/B input and a newly compiled effect shader near swap 10,100,
+with no STOP/guest-fault marker. Do not list box-breaking as a proven crash
+reproducer based on this run. Test it again without a short manual-play deadline.
+The graphical reports remain valid observations requiring a targeted capture.
+The process has stopped; no playtest or verification job remains running.
+
+The black Toad is visually confirmed in the single local frame
+`/private/tmp/colorsplash-gameplay-replayfix-frames-20261128/present_6600.png`.
+The surrounding Plaza and dialogue render; Toad is an opaque black silhouette.
+Do not claim the allocator fix resolves this separate rendering issue.
+
+The user confirmed the game reached Plaza, then reported a crash during a short
+manual playtest and that Toad appeared as a black shadow. The renderer issue is
+recorded separately; it has not been diagnosed or fixed.
+
+`/private/tmp/colorsplash-gameplay-transition-20261128.log` captures a structured
+guest fault, **not** the planned test cutoff or a macOS native crash:
+`GX2 display list replay arena exhausted`, PC `C0004EB8` (GX2EndDisplayList),
+LR `02363AA0`, scratch address `5FFFC250`, requested payload 126,576 bytes.
+The last swap checkpoint was 6,914. The allocator reported 15,097 recorded
+lists and 6,091 free blocks. Movie End/Close succeeded; app-callback cancellation
+had zero queued entries to remove. The old null-mutex fault did not recur in
+this run. This does not validate gameplay generally.
+
+The allocator consumed an entire recycled free block for any smaller request,
+including blocks merged from many retired lists. That can strand most of a
+large block behind one tiny live display list. A regression first failed with
+the old code: free a 64 KiB replay block, allocate a 16-byte list, then a 32 KiB
+list; the second list could not use the supposedly free remainder. The narrow
+fix aligns capacities to 16 bytes, selects a best-fitting free block and splits
+off the requested amount, retaining the remainder. The arena was not enlarged,
+and live payloads are not overwritten. Existing immutable-payload regressions
+and the new recycling regression pass. Native rebuild and five related
+machine/Cafe/GX2 checks pass.
+
+`NWIIU_DL_ARENA_STATS=1` reports reserved/payload/free bytes every 300 swaps.
+`NWIIU_PAD_EVENT_TRACE=1` logs up to 512 button/stick changes. The opt-in
+`NWIIU_GAMEPLAY_THREAD_TRACE=1` captures gated scheduler state every two seconds
+for up to 240 reports; running contexts on other host cores omit registers to
+avoid reading a CPU context concurrently with execution.
+
+The validation run is `/private/tmp/colorsplash-gameplay-replayfix-20261128.log`,
+launched by `/private/tmp/colorsplash-gameplay-replayfix-launch-20261128.sh`.
+Automatic A/START input ends after swap 6,308 so subsequent playtest input is
+manual. A single composited capture was made at swap 6,600 for the Toad report.
+The first fix's later exhaustion and subsequent validation are described above.
+
+All new probes clear inherited `NWIIU_*` settings before invoking their explicit
+launch configuration. The parent shell unexpectedly had AUTO_A, AUTO_START,
+GPU_DRAW_TRACE, SHADER_DUMP and SHADER_TRACE enabled; an initial short probe was
+stopped after discovering those settings. Their presence also limits comparison
+with earlier movie runs. The Cemu save folder for this title exists but, like
+the diagnostic save roots, contains no usable post-intro save.
+
+The user has explicitly deferred movie-scene quality and asked to focus on
+gameplay. Preserve the local movie diagnostics and leave their experimental
+controls off by default. Controlled playtests are monitored in the active task;
+check process state before starting another instance.
+
+The first milestone is a reproducible transition into **Port Prisma Plaza** and
+working movement/interaction. No retained log or note verifies that milestone.
+The older `/private/tmp/colorsplash-gameplay-fallback-controlled.log` completed
+movie shutdown, then stopped with `invalid mutex` in `OSLockMutex`, import PC
+`C0004708`, LR `024353B4`, address zero. That predates the queued-callback
+cancellation fix and is not proof of a current fault. The later
+`/private/tmp/colorsplash-postmovie-cancel-test-20261128.log` removed 634 stale
+movie audio callbacks but then stalled at approximately swap 8,360 with 1,297
+other callbacks pending. Its scripted A at 10,000 was never reached. Investigate
+this transition rather than continuing to tune frame cadence.
+
+The diagnostic save roots `colorsplash-postmovie-input-save`,
+`colorsplash-fresh-save` and `colorsplash-stop-context-save` exist but contain
+no save files. The old gameplay input script is
+`/private/tmp/colorsplash-gameplay-pad-script.txt`; its periodic START/A taps
+are an attempted skip/confirm sequence, not a verified route into gameplay.
+Do not reuse old launchers without replacing their executable paths: some
+still point to the friend checkout instead of this active cleanbuild worktree.
+
+Next: use a copied save root and the normal game skip/confirm path, log movie
+closure and subsequent main/loader progress, and capture a host-thread-safe
+guest snapshot if the transition stops. Verify movement, camera, interaction,
+scene changes and rendering in the first controllable scene. The general
+checkout's older handoff also notes a thread-local AXUserBegin/AXUserEnd
+protection mismatch; keep it as an unproven lead if a callback/sync wait is
+demonstrated. Do not assume it explains the stall without a current trace.
+
 ## Latest movie-shutdown investigation
+
+### Movie queue sender and audio dependency (local, 2026-11-28)
+
+Continued in the existing worktree at `c3cfc13` without applying the handoff
+patch again. Preserved the previous local diagnostics. No remote operations,
+commits or pushes were performed. Diagnostic boots use a copy of the existing
+save root: `/private/tmp/colorsplash-message-trace-save-20261128`.
+
+`NWIIU_MESSAGE_QUEUE_TRACE=movie` now traces queues encountered by named Mp4
+threads, then matching sends/receives from any thread. `1` traces all queues;
+a hexadecimal address filters one queue. Records include monotonic host time,
+guest ticks, queue occupancy, flags, result/event, thread/name, import PC, LR,
+four message words and four guest caller LRs. The trace stops at 100,000 records.
+The initial all-queue boot was stopped early because sound queue traffic was
+too noisy; use the movie filter for this investigation.
+
+The sender is **Mp4 Core Thread**, `4D974890` in these boots, feeding video
+queue `4D8A6870` and audio queue `4D8A4698`. Video receiver: `4D8A9348`.
+The video send stack is `02437C88 <- 024367A8 <- 0243295C <- 0270F3D0`;
+receive stack is `02437CC0 <- 02437928 <- 02437994`. Generated guest source
+shows that message word 0 is worker command **1**, sent by a virtual call in
+`024366F8` after preparing a shared work buffer. The receiver dispatches through
+its vtable in `024378D4`. Other message words are copied from a stack slot whose
+wrapper initializes only the first word; do not interpret those as proven payload.
+Video work records use two shared slots of size `0x2A0`; audio uses `0x320` slots.
+
+`/private/tmp/colorsplash-movie-queues-20261128.log` ended at swap 2,200:
+555 H.264 submissions, last PTS 18,485 ms, maximum submission gap 1,927 ms.
+There were 17 video queue waits above 500 ms, maximum 1,092 ms. The maximum
+matching send-to-receive delay was 27 ms: messages arrive late, then are received
+promptly. No missing HLE imports or guest fault was logged.
+
+`/private/tmp/colorsplash-movie-sender-waits-20261128.log` ended at swap 1,800:
+283 submissions, last PTS 9,542 ms, maximum gap 1,831 ms. Matching video messages
+were received within 1 ms. The core thread repeatedly calls OSSleepTicks returning
+to **02434984**, inside audio-buffer handoff function `02434904`. A 1,651 ms
+gap between video work sends contains 894 core-thread sleep/wake pairs there.
+The wait condition needs audio object `+0xB6 == 0`, `+0xB7 != 0`, `+0xB9 != 0`.
+Audio processing at `02434E40` sets `+0xB6` and `+0xB9`; it clears `+0xB6` on
+return at `024351B8`. Thus demux/video dispatch waits for the audio worker.
+
+`NWIIU_MOVIE_AUDIO_WAIT_TRACE=1` adds at most 1,000 snapshots, at 100 ms intervals
+per watched thread, of these guest wait-loop flags and the 64-slot PCM ring.
+It is Color Splash-specific and does not change the wait behavior. Baseline
+`/private/tmp/colorsplash-audio-buffer-waits-20261128.log` ended at swap 1,700:
+274 submissions / last PTS 9,142 ms over 18,954 ms of host movie time; maximum gap
+1,120 ms, 14 gaps above 500 ms. All 168 snapshots were of the core thread.
+The first probe used caller addresses rather than the audio sleep helper's
+return PC, so it did not capture audio-worker waits; that probe was corrected
+after this run. Ring occupancy in these snapshots never exceeded 34/64. The movie
+voice was stopped in 117 snapshots while the ring refilled, then restarted around
+32 occupied slots. This supports insufficient audio production, not a full-ring
+backpressure explanation. The audio worker is executing guest AAC routines at
+`0267D184` / `0267D500`, with outputs committed by `02434CF4`.
+
+A four-second host sample during this baseline is saved at
+`/private/tmp/colorsplash-movie-audio-host-sample-20261128.txt`. Of 916 samples
+on the worker for guest core 1, 390 are inside the swap pacer's host sleep under
+`Executor::run_slice`'s HLE gate. The guest core 2 worker has 323 samples waiting
+to enter that gate. These are sampled stacks, not precise CPU utilization.
+This supplies concrete evidence for a narrow lock-release control, rather than
+changing the swap rate or global guest priorities.
+
+`NWIIU_PACER_UNLOCK_HLE=1` is a new **default-off diagnostic control**: the
+existing pacer sleeps until the same deadline while releasing the host HLE gate,
+then reacquires it before touching shared runtime state. Its guest context stays
+running on its core. This is not yet a production pacing policy; concurrent
+pacer callers and shutdown still need validation. `machine_host_sleep_test`
+checks that another Cafe core can enter HLE during this sleep. It and the six
+related machine/coreinit/runtime/H.264/pacer checks pass. Native rebuild passed.
+Comparison boot is `/private/tmp/colorsplash-pacer-unlock-control-20261128.log`.
+It reached the same swap 1,700 cutoff with 315 submissions / last PTS 10,510 ms
+over 17,714 ms host movie time; maximum gap 917 ms, 14 gaps above 500 ms.
+The voice was stopped in 103/169 sampled waits, maximum PCM occupancy 34/64.
+The change helps progress but does **not** resolve the stalls. No guest fault
+or missing import was logged. Leave the control off by default.
+
+The launcher inherited `NWIIU_FS_TRACE=1`. `GuestMemory::init_store()` disables
+inline fast page accesses whenever `trace_env_set()` sees this switch, even
+though `color-splash-fast` sets `NWIIU_GMEM_FAST=1`. Host samples show expensive
+slow memory access in the guest audio transform (`02680128`, `02680320`) and
+final mix. A separate one-variable comparison removes FS_TRACE while keeping
+the unlock control and all movie diagnostics: launcher
+`/private/tmp/colorsplash-movie-fastmem-launch-20261128.sh`, log
+`/private/tmp/colorsplash-no-fs-trace-control-20261128.log`.
+This run reached swap 1,700 with 420 submissions / last PTS 14,046 ms over
+15,847 ms host movie time; maximum gap 701 ms, eight gaps above 500 ms.
+The corrected audio probe captured actual ring-full waits (64/64), while later
+voice stops still occurred (64/141 total sampled waits). This improves progress
+but does not establish smooth playback. The memory stress/benchmark test ran
+concurrently with this last comparison, so treat it as directional evidence,
+not a clean performance benchmark. Movie work was then deferred at user request.
+All 11 focused checks, including memory modes and the host-sleep regression,
+passed; the native target built. No missing import or guest fault was logged in
+the short movie controls. They did not validate movie shutdown or gameplay.
+
+Local helpers: `/private/tmp/colorsplash-message-trace-launch-20261128.sh`,
+`/private/tmp/colorsplash-queue-metrics-20261128.py`, and
+`/private/tmp/colorsplash-disasm-local.py`. Original local changes were also
+snapshotted to `/private/tmp/colorsplash-before-message-trace-20261128.patch`.
+Raw traces and generated guest source remain local and must not be committed.
+
+### Paused checkpoint after publishing c3cfc13
+
+The user requested a handoff to another account. No game process remains.
+Commit `c3cfc13` is published in friend draft PR #1. Four subsequent diagnostic
+files remain uncommitted: `machine.h`, `machine.cpp`, `machine_host_threads.cpp`
+and `h264_runtime.cpp`. They add movie-thread sleep/block/wake tracing and
+per-worker elapsed-slice reports; they do not implement a new playback fix.
+
+The latest run, `/private/tmp/colorsplash-movie-waits-20261128.log`, ended
+normally at its planned swap 2,200 cutoff with zero missing HLE imports. It
+identified the submitter as `Mp4 Video Thread`, guest thread `4D8A9148`, priority
+16, affinity mask 4. An 876 ms decode submission gap contains an 875 ms block
+at guest import `C0004728`, waiting on `4D8A6670`; another 636 ms gap includes
+635 ms waiting on that same object. The import manifest identifies C0004728
+as **coreinit::OSReceiveMessage**, not OSLockMutex or OSWaitCond. The wait object
+is therefore a guest message queue. Do not treat its absence of messages as
+proof of a broken queue implementation.
+
+Next identify the guest call site receiving from this queue, the sender thread
+and message meaning, and what delays the sender. Trace OSReceiveMessage /
+OSSendMessage for this queue with PC/LR, thread, flags and monotonic host time.
+The video thread also has short OSSleepTicks calls (C0004798), returning to
+02436130. Correlate those sleeps separately from the long receive waits.
+Elapsed slice reports include host scheduling and HLE lock waits, not pure CPU
+time. Avoid changing queue or scheduler behavior before the sender is known.
 
 ### Review snapshot scope
 

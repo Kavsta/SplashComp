@@ -5,6 +5,9 @@
 #include "test_support.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -94,6 +97,40 @@ void test_quantum_global_budget_ticks_and_fifo() {
                   "scheduler stop reports the last active thread");
     test::require(machine.coreinit().ticks() == 4,
                   "Cafe ticks advance by executed instruction deltas");
+}
+
+void test_host_sleep_allows_another_core_to_enter_hle() {
+    setenv("NWIIU_HOST_THREADS", "3", 1);
+    auto image = make_image();
+    image.imports.emplace(kSleep, nwii::runtime::ImportTarget{"test", "HostSleep"});
+    image.imports.emplace(kTryLock, nwii::runtime::ImportTarget{"test", "OtherCore"});
+    Machine machine(image);
+    machine.main_context().pc = kSleep;
+    machine.set_thread_affinity(machine.main_thread_address(), 1);
+    CPUContext second;
+    second.pc = kTryLock;
+    const uint32_t worker = machine.add_thread(second, 16);
+    machine.set_thread_affinity(worker, 4);
+    machine.block_thread(worker, kMutex);
+    std::atomic<bool> sleeping{}, progressed{};
+    machine.executor().register_hle(kSleep, [&](CPUContext&, GuestMemory&) {
+        sleeping = true;
+        machine.wake_thread(worker);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(100);
+        machine.sleep_host_until(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline.time_since_epoch()).count());
+        sleeping = false;
+        return HleAction::exit;
+    });
+    machine.executor().register_hle(kTryLock, [&](CPUContext&, GuestMemory&) {
+        progressed = sleeping.load();
+        machine.block_current(kMutex);
+        return HleAction::reschedule;
+    });
+    const auto stop = machine.run(100, 10);
+    test::require(stop.category == StopCategory::guest_exit && progressed,
+                  "a pacing sleep releases the HLE gate for another Cafe core");
 }
 
 void test_priority_selection() {
@@ -830,7 +867,11 @@ void test_an_unknown_hook_name_is_rejected_at_construction() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--host-sleep") {
+        test_host_sleep_allows_another_core_to_enter_hle();
+        return 0;
+    }
     test_quantum_global_budget_ticks_and_fifo();
     test_priority_selection();
     test_cross_core_affinity_scheduling();

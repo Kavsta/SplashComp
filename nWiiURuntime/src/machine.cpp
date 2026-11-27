@@ -150,17 +150,37 @@ extern std::atomic<bool> nwii_ring_dump_req;
 static std::atomic<bool> g_dump_threads_req{false};
 void Machine::dump_threads(std::ostream& output) const {
     for (const auto& item : threads_) {
+        // Other host cores may be updating a running CPU context. Scheduler
+        // fields are gated; report registers only for stopped/current contexts.
+        const bool registers_safe = item.state != ThreadState::running ||
+                                    &item == current_;
+        const auto reg = [&](uint32_t index) {
+            return registers_safe ? item.cpu.gpr[index] : 0;
+        };
         output << "THREAD address=0x" << std::hex << item.address
-               << " pc=0x" << item.cpu.pc << " lr=0x" << item.cpu.lr
+               << " pc=0x" << (registers_safe ? item.cpu.pc : 0)
+               << " lr=0x" << (registers_safe ? item.cpu.lr : 0)
+               << " registers_safe=" << registers_safe
                << " entry=0x"
                << image_.memory.read32(item.address + abi::kOsThreadEntryOffset,
-                                       item.cpu.pc)
+                                       0)
                << " priority=" << std::dec << item.priority
                << " affinity=" << unsigned(item.affinity)
                << " state=" << static_cast<int>(item.state)
                << " wait=0x" << std::hex << item.wait_object
-               << " sleeping=" << item.sleeping << '\n';
+               << " sleeping=" << item.sleeping
+               << " r3=0x" << reg(3) << " r29=0x" << reg(29)
+               << " r30=0x" << reg(30) << " r31=0x" << reg(31) << '\n';
     }
+    std::map<uint32_t, size_t> callbacks;
+    for (const auto& callback : pending_callbacks_) ++callbacks[callback.function];
+    output << "THREAD-CALLBACKS pending=" << std::dec << pending_callbacks_.size()
+           << " active=0x" << std::hex
+           << (active_callback_ ? active_callback_->function : 0)
+           << " borrowed_thread=0x" << callback_thread_address_;
+    for (const auto& [function, count] : callbacks)
+        output << " function=0x" << std::hex << function << " count=" << std::dec << count;
+    output << std::dec << '\n';
 }
 
 Machine::Thread& Machine::thread(uint32_t address) {
@@ -284,6 +304,9 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
 }
 
 void Machine::enqueue(Thread& candidate) {
+    if (candidate.state == ThreadState::waiting) {
+        trace_movie_thread(candidate, "wake");
+    }
     candidate.state = ThreadState::ready;
     candidate.wait_object = 0;
     candidate.sleeping = false;
@@ -292,6 +315,94 @@ void Machine::enqueue(Thread& candidate) {
     if (host_ != nullptr) {
         notify_host_threads();
     }
+}
+
+void Machine::watch_movie_thread() {
+    if (NWII_CACHED_GETENV("NWIIU_MOVIE_THREAD_TRACE") == nullptr ||
+        current_ == nullptr || !watched_movie_threads_.insert(current_->address).second) {
+        return;
+    }
+    std::string name;
+    try {
+        const uint32_t pointer = image_.memory.read32(
+            current_->address + abi::kOsThreadNameOffset, current_->cpu.pc);
+        if (pointer != 0) {
+            for (uint32_t i = 0; i < 64; ++i) {
+                const char c = static_cast<char>(image_.memory.read8(pointer + i, 0));
+                if (c == 0) break;
+                name.push_back(c);
+            }
+        }
+    } catch (const GuestFault&) {
+        name = "unreadable";
+    }
+    std::fprintf(stderr, "MOVIE-THREAD watch thread=%08X name=%s priority=%d affinity=%u\n",
+                 current_->address, name.c_str(), current_->priority,
+                 static_cast<unsigned>(current_->affinity));
+    trace_movie_thread(*current_, "submit");
+}
+
+void Machine::trace_movie_thread(const Thread& candidate, const char* event) {
+    if (!watched_movie_threads_.contains(candidate.address)) {
+        return;
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // Color Splash-specific probes, derived from the guest audio wait loops.
+    // Keep snapshots independent of the high-frequency sleep/wake trace limit.
+    if (NWII_CACHED_GETENV("NWIIU_MOVIE_AUDIO_WAIT_TRACE") != nullptr &&
+        &candidate == current_ && std::string_view(event) == "sleep" &&
+        (candidate.cpu.lr == 0x02434984 || candidate.cpu.lr == 0x0243493C ||
+         candidate.cpu.lr == 0x02434C78 || candidate.cpu.lr == 0x02434CC8)) {
+        static std::map<uint32_t, int64_t> last_snapshot;
+        static uint32_t snapshots{};
+        auto& last = last_snapshot[candidate.address];
+        if (now - last >= 100 && snapshots < 1000) {
+            last = now;
+            ++snapshots;
+            try {
+                const uint32_t object = candidate.cpu.gpr[31];
+                const uint32_t pcm = image_.memory.read32(object + 0xB0, 0);
+                const uint32_t write = image_.memory.read16(pcm + 0x54, 0);
+                const uint32_t read = image_.memory.read16(pcm + 0x56, 0);
+                uint32_t full = 0;
+                for (uint32_t i = 0; i < 64; ++i)
+                    full += image_.memory.read8(pcm + 0x5C + i * 8, 0) != 0;
+                const uint32_t voice = image_.memory.read32(pcm + 0x2C, 0);
+                std::fprintf(stderr,
+                    "MOVIE-AUDIO-WAIT wall_ms=%llu thread=%08X lr=%08X "
+                    "object=%08X flags=%02X,%02X,%02X,%02X,%02X,%02X "
+                    "pcm=%08X write=%u read=%u full=%u sample=%u voice=%08X "
+                    "offset=%u playing=%u\n",
+                    static_cast<unsigned long long>(now), candidate.address,
+                    candidate.cpu.lr, object,
+                    image_.memory.read8(object + 0xB4, 0),
+                    image_.memory.read8(object + 0xB5, 0),
+                    image_.memory.read8(object + 0xB6, 0),
+                    image_.memory.read8(object + 0xB7, 0),
+                    image_.memory.read8(object + 0xB8, 0),
+                    image_.memory.read8(object + 0xB9, 0), pcm, write, read, full,
+                    image_.memory.read32(pcm + 0x50, 0), voice,
+                    voice == 0 ? 0 : image_.memory.read32(voice + 0x40, 0),
+                    voice == 0 ? 0 : image_.memory.read32(voice + 4, 0));
+            } catch (const GuestFault&) {
+                std::fprintf(stderr, "MOVIE-AUDIO-WAIT unreadable thread=%08X\n",
+                             candidate.address);
+            }
+        }
+    }
+    if (movie_thread_trace_count_++ >= 10000) return;
+    const uint32_t pc = &candidate == current_ || candidate.state != ThreadState::running
+        ? candidate.cpu.pc : 0;
+    std::fprintf(stderr,
+                 "MOVIE-THREAD event=%s wall_ms=%llu thread=%08X pc=%08X lr=%08X "
+                 "state=%u wait=%08X sleeping=%u wake_tick=%llu ticks=%llu\n",
+                 event, static_cast<unsigned long long>(now), candidate.address,
+                 pc, pc == 0 ? 0 : candidate.cpu.lr,
+                 static_cast<unsigned>(candidate.state), candidate.wait_object,
+                 candidate.sleeping ? 1u : 0u,
+                 static_cast<unsigned long long>(candidate.wake_tick),
+                 static_cast<unsigned long long>(coreinit_.ticks()));
 }
 void Machine::ensure_callback_return_address() {
     if (callback_return_address_ == 0) {
@@ -953,6 +1064,7 @@ void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
             ? std::numeric_limits<uint64_t>::max()
             : now + delta_ticks;
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
+    trace_movie_thread(*current_, "sleep-on");
 }
 
 bool Machine::is_waiting_on(uint32_t thread_address,
@@ -992,6 +1104,7 @@ void Machine::block_thread(uint32_t thread_address, uint32_t wait_object) {
     blocked.state = ThreadState::waiting;
     blocked.wait_object = wait_object;
     coreinit_.set_thread_state(blocked.address, abi::kThreadWaiting);
+    trace_movie_thread(blocked, "block");
 }
 
 void Machine::wake_thread(uint32_t thread_address) {
@@ -1027,6 +1140,7 @@ void Machine::sleep_current(uint64_t delta_ticks) {
     current_->sleeping = true;
     current_->wake_tick = current_time_ticks() + delta_ticks;
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
+    trace_movie_thread(*current_, "sleep");
 }
 
 void Machine::wake_elapsed_sleepers() {

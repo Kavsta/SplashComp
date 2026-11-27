@@ -33,6 +33,7 @@ struct Decoder {
     uint32_t callback_slot{};
     bool per_frame{};
     std::vector<std::pair<uint32_t, uint32_t>> guest_calls;
+    uint64_t last_submit_ms{};
 #if defined(__APPLE__)
     CMVideoFormatDescriptionRef format{};
     VTDecompressionSessionRef session{};
@@ -320,6 +321,18 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
     bind("H264DECExecute", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
         auto* d = find(cpu, decoders); if (!d || !host || !d->length || d->length > 32*1024*1024) return kInvalid;
 #if defined(__APPLE__)
+        host->watch_movie_thread();
+        if (NWII_CACHED_GETENV("NWIIU_MOVIE_THREAD_TRACE") != nullptr) {
+            const uint64_t now = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            std::fprintf(stderr,
+                         "MOVIE-SUBMIT wall_ms=%llu thread=%08X pts_ms=%.3f gap_ms=%llu\n",
+                         static_cast<unsigned long long>(now), host->current_thread_address(),
+                         d->timestamp, static_cast<unsigned long long>(
+                             d->last_submit_ms == 0 ? 0 : now - d->last_submit_ms));
+            d->last_submit_ms = now;
+        }
         std::vector<uint8_t> bytes(d->length);
         memory.read_bytes(d->stream, bytes, cpu.pc);
         const auto status = d->decode(bytes, cpu.gpr[4]);

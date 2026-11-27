@@ -1,5 +1,42 @@
 # Project backlog
 
+- [x] Reach Plaza and verify live keyboard movement. The user confirmed WASD
+  works; input logs show cardinal/diagonal axes and centering on release.
+- [ ] Diagnose graphical glitches in Plaza: opaque black Toad, coin-collection
+  effects, and a polygon stretching into the background on scene entry. Capture
+  the relevant draws/vertex data and bindings, with bounded diagnostics.
+  The latest reported exit after three broken boxes was the 550-second harness
+  cutoff (last swap 10,162, no logged guest fault), so box-breaking is not yet
+  a proven crash trigger. Use an explicit manual end to the next user playtest.
+- [ ] Diagnose Plaza performance (user reports 11–15 FPS; logs include 6–15 FPS
+  windows). The host sample `colorsplash-plaza-fps-sample-20261128.txt` points
+  toward GX2 display-list/snapshot work and shared-HLE-gate contention while
+  the renderer often waits for commands. The user also reports choppy Plaza
+  audio alongside the low FPS and suspects the two are related; this has not
+  been independently measured. The user has paused FPS work until their
+  five-hour limit is available again. Resume profiling when requested, and
+  measure CPU-side costs before changing pacing or priorities.
+- [x] Fix the observed replay-arena exhaustion in Plaza. Two regressions first
+  failed against the old allocator and pass with best-fit splitting plus tail
+  release when lists shrink or become empty. Focused tests and a native build
+  pass. The latest manual run reached swap 10,162 without another logged guest
+  fault. This does not establish long-run or all-scene stability; keep that
+  validation open during later playtests.
+- [x] Reach controllable gameplay in Port Prisma Plaza and verify keyboard
+  movement. The user advanced dialogue and confirmed WASD movement. Movie
+  playback quality remains deferred at the user's request.
+- [ ] Resolve movie audio production stalls upstream of video dispatch. New
+  queue traces identify **Mp4 Core Thread** as the video sender; receives follow
+  sends within 1–31 ms in the focused runs. Long gaps occur while the core thread
+  sleeps at `02434984`, waiting for the audio worker to finish. Baseline PCM
+  snapshots show repeated voice stops/refills and at most 34/64 occupied slots.
+  A host sample shows swap pacing sleeping under the shared HLE gate while
+  another core waits to enter HLE. The default-off `NWIIU_PACER_UNLOCK_HLE=1`
+  control helped progress; removing inherited FS_TRACE helped further and
+  allowed the ring to fill, but long gaps remain. Defer further experiments
+  while gameplay is the priority. Eleven focused checks pass, including
+  `machine_host_sleep_test`. See the handoff for measurements, the last run's
+  concurrent memory benchmark limitation, and remaining validation.
 - [ ] Evaluate the synchronous H.264 and event-pump controls. Synchronous guest
   callback continuation is implemented under `NWIIU_H264_SYNC_CALLBACKS=1`;
   focused tests pass, but the initial game run did not improve decode progress

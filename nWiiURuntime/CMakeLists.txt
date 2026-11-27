@@ -151,6 +151,7 @@ add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME machine_test COMMAND machine_test)
+add_test(NAME machine_host_sleep_test COMMAND machine_test --host-sleep)
 
 add_executable(cafe_filesystem_test tests/cafe_filesystem_test.cpp)
 target_link_libraries(cafe_filesystem_test PRIVATE nwiiu_runtime)

@@ -228,6 +228,11 @@ public:
             buttons |= 1u << 3;
         }
         cafe_.set_vpad_buttons(buttons);
+        cafe_.set_vpad_sticks(
+            float(key[SDL_SCANCODE_D]) - float(key[SDL_SCANCODE_A]),
+            float(key[SDL_SCANCODE_W]) - float(key[SDL_SCANCODE_S]),
+            float(key[SDL_SCANCODE_L]) - float(key[SDL_SCANCODE_J]),
+            float(key[SDL_SCANCODE_I]) - float(key[SDL_SCANCODE_K]));
         return true;
     }
 

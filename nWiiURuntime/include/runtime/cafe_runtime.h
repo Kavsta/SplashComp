@@ -34,6 +34,7 @@ public:
         vpad_connected_ = true;
         vpad_buttons_ = buttons;
     }
+    void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
     Gx2Runtime& gx2() { return gx2_; }
     const Gx2Runtime& gx2() const { return gx2_; }
     CafeProcUi& proc_ui() { return proc_ui_; }
@@ -90,6 +91,7 @@ private:
     bool vpad_connected_{};
     uint32_t vpad_buttons_{};
     uint32_t vpad_last_buttons_{};
+    std::array<float, 4> vpad_sticks_{};
     CafeProcUi proc_ui_;
     CafePadscore padscore_;
     CafeAct act_;

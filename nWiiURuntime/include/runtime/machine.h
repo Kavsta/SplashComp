@@ -16,6 +16,7 @@
 #include <memory>
 #include <optional>
 #include <ostream>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -80,6 +81,7 @@ public:
     // Suspend the HLE return while callbacks run on its calling guest thread.
     bool call_guest_callbacks(CPUContext& cpu,
                              std::vector<std::pair<uint32_t, uint32_t>> calls);
+    void watch_movie_thread();
     bool return_from_callback();
     void clear_active_callback() {
         pending_callbacks_.clear();
@@ -101,6 +103,8 @@ public:
     void dump_threads(std::ostream& output) const;
     // Host threads running Cafe cores (NWIIU_HOST_THREADS); 0 = cooperative.
     uint32_t host_thread_count() const { return host_thread_count_; }
+    // Called from HLE with its gate held. Other Cafe cores may run while asleep.
+    void sleep_host_until(int64_t deadline_ns);
     // Host-thread mode: would OSYieldThread hand this core to another thread?
     bool yield_would_switch() const;
 
@@ -137,6 +141,7 @@ private:
     void enqueue(Thread& thread);
     void begin_callback(Thread& thread);
     void ensure_callback_return_address();
+    void trace_movie_thread(const Thread& thread, const char* event);
     void begin_synchronous_callback(CPUContext& cpu,
                                     const SynchronousCallbacks& batch);
     void wake_elapsed_sleepers();
@@ -191,6 +196,8 @@ private:
     uint32_t callback_return_address_{};
     std::map<uint32_t, std::vector<SynchronousCallbacks>> synchronous_callbacks_;
     size_t borrowed_sync_depth_{};
+    std::set<uint32_t> watched_movie_threads_;
+    uint32_t movie_thread_trace_count_{};
     uint32_t host_thread_count_{};
     std::unique_ptr<HostThreads, HostThreadsDeleter> host_;
     std::unique_ptr<CoopAsync, CoopAsyncDeleter> coop_async_;

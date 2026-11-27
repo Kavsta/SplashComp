@@ -43,6 +43,19 @@ constexpr uint32_t kAxVoiceBase = 0x01012000;
 constexpr uint32_t kAxVoiceSize = 0x58;
 }
 
+void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
+    vpad_connected_ = true;
+    vpad_sticks_ = {lx, ly, rx, ry};
+    for (size_t i = 0; i < vpad_sticks_.size(); i += 2) {
+        auto& x = vpad_sticks_[i];
+        auto& y = vpad_sticks_[i + 1];
+        x = std::isfinite(x) ? std::clamp(x, -1.0f, 1.0f) : 0.0f;
+        y = std::isfinite(y) ? std::clamp(y, -1.0f, 1.0f) : 0.0f;
+        const float length = std::sqrt(x * x + y * y);
+        if (length > 1.0f) { x /= length; y /= length; }
+    }
+}
+
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
     proc_ui_.register_handlers(*this);
@@ -801,12 +814,39 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         memory.write32(cpu.gpr[4], held, cpu.pc);
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
-                            float lx, ly, rx, ry;
-                            PadScript::sticks(
-                                scripted_pad().mask(gx2_.state().swap_count),
-                                lx, ly, rx, ry);
+                            float lx = vpad_sticks_[0], ly = vpad_sticks_[1];
+                            float rx = vpad_sticks_[2], ry = vpad_sticks_[3];
+                            const uint32_t mask = scripted_pad().mask(gx2_.state().swap_count);
+                            float slx, sly, srx, sry;
+                            PadScript::sticks(mask, slx, sly, srx, sry);
+                            if (mask & (PadScript::kLSU | PadScript::kLSD |
+                                        PadScript::kLSL | PadScript::kLSR)) {
+                                lx = slx; ly = sly;
+                            }
+                            if (mask & (PadScript::kRSU | PadScript::kRSD |
+                                        PadScript::kRSL | PadScript::kRSR)) {
+                                rx = srx; ry = sry;
+                            }
                             scripted_pad().left_stick(gx2_.state().swap_count, lx, ly);
                             const float axes[4] = {lx, ly, rx, ry};
+                            if (NWII_CACHED_GETENV("NWIIU_PAD_EVENT_TRACE") != nullptr) {
+                                static std::array<float, 4> previous_axes{};
+                                static uint32_t previous_buttons{}, events{};
+                                if (held != previous_buttons ||
+                                    !std::equal(std::begin(axes), std::end(axes),
+                                                previous_axes.begin())) {
+                                    if (events++ < 512) {
+                                        std::fprintf(stderr,
+                                            "PAD-EVENT swap=%llu thread=%08X lr=%08X "
+                                            "held=%08X lx=%.2f ly=%.2f rx=%.2f ry=%.2f\n",
+                                            static_cast<unsigned long long>(gx2_.state().swap_count),
+                                            machine_ == nullptr ? 0 : machine_->current_thread_address(),
+                                            cpu.lr, held, lx, ly, rx, ry);
+                                    }
+                                    previous_buttons = held;
+                                    std::copy(std::begin(axes), std::end(axes), previous_axes.begin());
+                                }
+                            }
                             for (uint32_t i = 0; i < 4; ++i) {
                                 uint32_t bits;
                                 std::memcpy(&bits, &axes[i], 4);
