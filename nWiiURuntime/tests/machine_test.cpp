@@ -582,6 +582,107 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
         "AX callback repeats on a serviced audio frame");
 }
 
+void test_synchronous_callbacks_preserve_caller_and_complete_batch() {
+    auto image = make_image();
+    constexpr uint32_t invoke = 0xC0002040;
+    constexpr std::array<uint32_t, 8> code{
+        0x4E800020, 0, 0, 0, 0, 0, 0, 0};
+    map_words(image, kCallback, code);
+    image.memory.map(image.stack_base, image.stack_top - image.stack_base,
+                     {true, true, false});
+    image.imports.emplace(invoke, nwii::runtime::ImportTarget{"test", "Invoke"});
+    image.imports.emplace(kCallback, nwii::runtime::ImportTarget{"test", "Callback"});
+    image.imports.emplace(kCallbackExit,
+        nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
+    Machine machine(image);
+    std::vector<uint32_t> arguments;
+    machine.executor().register_hle(invoke, [&](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 0xE4;
+        test::require(machine.call_guest_callbacks(cpu,
+                         {{kCallback, 17}, {kCallback, 29}}),
+                      "synchronous callback batch starts on a scheduled caller");
+        return HleAction::reschedule;
+    });
+    machine.executor().register_hle(kCallback, [&](CPUContext& cpu, GuestMemory&) {
+        test::require(machine.current_thread_address() == machine.main_thread_address(),
+                      "synchronous callback executes on the decode caller thread");
+        test::require(cpu.gpr[1] == image.stack_top - 0x420,
+                      "synchronous callback receives a fresh stack frame");
+        arguments.push_back(cpu.gpr[3]);
+        cpu.gpr[5] = 0xFFFFFFFF;
+        cpu.fpr[1][0] = 0;
+        return HleAction::return_to_lr;
+    });
+    auto& cpu = machine.main_context();
+    cpu.pc = invoke;
+    cpu.lr = kReturnA;
+    cpu.gpr[5] = 0x12345678;
+    cpu.fpr[1][0] = 0x4000000000000000ULL;
+    const auto stop = machine.run(4, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      arguments == std::vector<uint32_t>{17, 29},
+                  "all synchronous callbacks finish before the HLE returns");
+    test::require(cpu.pc == kReturnA + 16 && cpu.lr == kReturnA &&
+                      cpu.gpr[3] == 0xE4 && cpu.gpr[5] == 0x12345678 &&
+                      cpu.fpr[1][0] == 0x4000000000000000ULL &&
+                      cpu.gpr[1] == image.stack_top - 0x20 &&
+                      cpu.instruction_count == 4,
+                  "callback batch restores caller registers and preserves instruction accounting");
+}
+
+void test_multiple_app_audio_callbacks_survive_movie_registration() {
+    auto image = make_image();
+    constexpr uint32_t second_callback = kCallback + 0x40;
+    constexpr uint32_t deregister = 0xC0002030;
+    constexpr uint32_t frame_register = 0xC0002034;
+    constexpr std::array<uint32_t, 8> code{
+        0x4E800020, 0, 0, 0, 0, 0, 0, 0};
+    map_words(image, kCallback, code);
+    map_words(image, second_callback, code);
+    image.imports.emplace(kAudioRegister, nwii::runtime::ImportTarget{
+        "sndcore2", "AXRegisterAppFrameCallback"});
+    image.imports.emplace(deregister, nwii::runtime::ImportTarget{
+        "sndcore2", "AXDeregisterAppFrameCallback"});
+    image.imports.emplace(frame_register, nwii::runtime::ImportTarget{
+        "sndcore2", "AXRegisterFrameCallback"});
+    image.imports.emplace(kCallbackExit, nwii::runtime::ImportTarget{
+        "coreinit", "OSExitThread"});
+    Machine machine(image);
+    const auto call = [&](uint32_t address, uint32_t callback) {
+        CPUContext cpu;
+        cpu.pc = address;
+        cpu.lr = kReturnA;
+        cpu.gpr[3] = callback;
+        machine.executor().run(cpu, 1);
+        return cpu.gpr[3];
+    };
+    test::require(call(kAudioRegister, kCallback) == 0 &&
+                      call(kAudioRegister, second_callback) == 0,
+                  "sound engine and movie register independent AX callbacks");
+    machine.cafe_runtime().service_audio_frame();
+    const auto engine_count = machine.cancel_pending_callbacks(kCallback);
+    const auto movie_count = machine.cancel_pending_callbacks(second_callback);
+    test::require(engine_count == 5 && movie_count == 5,
+                  "each AX tick queues both app callbacks");
+    test::require(call(deregister, second_callback) == 0 &&
+                      call(deregister, second_callback) == uint32_t(-16) &&
+                      call(kAudioRegister, 0) == uint32_t(-17),
+                  "AX deregistration and null callback report expected errors");
+    test::require(call(frame_register, second_callback) == 0 &&
+                      call(frame_register, 0) == second_callback,
+                  "AX frame callback returns previous registration separately");
+    machine.cafe_runtime().service_audio_frame();
+    test::require(machine.cancel_pending_callbacks(kCallback) != 0 &&
+                      machine.cancel_pending_callbacks(second_callback) == 0,
+                  "removing movie callback preserves sound engine registration");
+    for (unsigned i = 1; i < 64; ++i) {
+        test::require(call(kAudioRegister, kCallback) == 0,
+                      "AX accepts 64 app registrations");
+    }
+    test::require(call(kAudioRegister, kCallback) == uint32_t(-15),
+                  "AX reports a full callback registration table");
+}
+
 void test_vsync_wait_advances_one_sixtieth_second() {
     auto image = make_image();
     image.imports.emplace(
@@ -742,6 +843,8 @@ int main() {
     test_message_wake_runs_lower_priority_thread_on_other_core();
     test_time_observes_current_slice_progress();
     test_audio_callback_runs_without_consuming_guest_thread();
+    test_multiple_app_audio_callbacks_survive_movie_registration();
+    test_synchronous_callbacks_preserve_caller_and_complete_batch();
     test_vsync_wait_advances_one_sixtieth_second();
     test_machine_binds_owned_filesystem_handlers();
     test_machine_binds_owned_proc_ui_handlers();

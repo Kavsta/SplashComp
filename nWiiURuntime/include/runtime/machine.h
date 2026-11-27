@@ -17,6 +17,8 @@
 #include <optional>
 #include <ostream>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace nwii::runtime {
 inline constexpr uint64_t kSchedulerQuantum = 10000;
@@ -75,6 +77,9 @@ public:
     void queue_callback(uint32_t function, uint32_t argument,
                         bool external = false);
     uint64_t cancel_pending_callbacks(uint32_t function);
+    // Suspend the HLE return while callbacks run on its calling guest thread.
+    bool call_guest_callbacks(CPUContext& cpu,
+                             std::vector<std::pair<uint32_t, uint32_t>> calls);
     bool return_from_callback();
     void clear_active_callback() {
         pending_callbacks_.clear();
@@ -83,6 +88,7 @@ public:
         callback_saved_context_.reset();
         active_callback_.reset();
         callback_thread_address_ = 0;
+        synchronous_callbacks_.clear();
     }
     void block_current(uint32_t wait_object);
     void sleep_current_on(uint32_t wait_object, uint64_t delta_ticks);
@@ -117,6 +123,11 @@ private:
         uint32_t function;
         uint32_t argument;
         uint32_t owner_thread;
+        uint64_t queued_ns{};
+    };
+    struct SynchronousCallbacks {
+        CPUContext saved;
+        std::deque<std::pair<uint32_t, uint32_t>> calls;
     };
 
 
@@ -125,6 +136,9 @@ private:
     Thread* select_ready(uint32_t excluded_thread = 0);
     void enqueue(Thread& thread);
     void begin_callback(Thread& thread);
+    void ensure_callback_return_address();
+    void begin_synchronous_callback(CPUContext& cpu,
+                                    const SynchronousCallbacks& batch);
     void wake_elapsed_sleepers();
     bool wake_earliest_sleeper();
     ExecutionStop scheduler_stop(StopCategory category, const char* reason,
@@ -175,6 +189,8 @@ private:
     std::optional<PendingCallback> active_callback_;
     uint32_t callback_thread_address_{};
     uint32_t callback_return_address_{};
+    std::map<uint32_t, std::vector<SynchronousCallbacks>> synchronous_callbacks_;
+    size_t borrowed_sync_depth_{};
     uint32_t host_thread_count_{};
     std::unique_ptr<HostThreads, HostThreadsDeleter> host_;
     std::unique_ptr<CoopAsync, CoopAsyncDeleter> coop_async_;

@@ -348,6 +348,20 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
         }
         return selected;
     };
+    // Diagnostic control: a borrowed audio/decoder callback otherwise inherits
+    // an arbitrary app thread's priority. Test callback starvation without
+    // changing the priorities or fairness of ordinary guest threads.
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_RUN_TO_RETURN") != nullptr &&
+        callback_saved_context_) {
+        auto& callback_thread = thread(callback_thread_address_);
+        if (callback_thread.state == ThreadState::ready &&
+            (callback_thread.affinity & (1u << core)) != 0 &&
+            (callback_thread.pinned_core >= 3 ||
+             callback_thread.pinned_core == core) &&
+            core_available(callback_thread, core)) {
+            return &callback_thread;
+        }
+    }
     // Same callback rule as the cooperative loop: a queued guest callback
     // borrows a ready thread once its owner cannot run.
     if (!pending_callbacks_.empty() && !callback_saved_context_) {
@@ -378,6 +392,9 @@ void Machine::host_worker(uint32_t worker) {
     }
     size_t next_core = 0;
     const bool trace = NWII_CACHED_GETENV("NWIIU_HOST_THREADS_TRACE") != nullptr;
+    const bool profile = NWII_CACHED_GETENV("NWIIU_THREAD_SLICE_PROFILE") != nullptr;
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_profile;
+    auto profile_time = std::chrono::steady_clock::now();
 
     std::unique_lock lock(host.big);
     while (true) {
@@ -470,6 +487,7 @@ void Machine::host_worker(uint32_t worker) {
             }
         }
         ++host.busy;
+        const uint32_t entry_pc = selected->cpu.pc;
         lock.unlock();
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
@@ -477,6 +495,29 @@ void Machine::host_worker(uint32_t worker) {
         --host.busy;
 
         const uint64_t delta = selected->cpu.instruction_count - before;
+        if (profile) {
+            slice_profile[{selected->address, entry_pc}] += delta;
+            const auto now = std::chrono::steady_clock::now();
+            if (now - profile_time >= std::chrono::seconds(2)) {
+                std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> hot;
+                for (const auto& [entry, instructions] : slice_profile) {
+                    hot.push_back({instructions, entry});
+                }
+                std::sort(hot.begin(), hot.end(), std::greater<>{});
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now.time_since_epoch()).count();
+                std::fprintf(stderr, "THREAD-SLICE worker=%u wall_ms=%llu",
+                             worker, static_cast<unsigned long long>(ms));
+                for (size_t i = 0; i < std::min<size_t>(6, hot.size()); ++i) {
+                    std::fprintf(stderr, " thread=%08X pc=%08X insns=%llu",
+                                 hot[i].second.first, hot[i].second.second,
+                                 static_cast<unsigned long long>(hot[i].first));
+                }
+                std::fprintf(stderr, "\n");
+                slice_profile.clear();
+                profile_time = now;
+            }
+        }
         coreinit_.advance_ticks(delta);
         const uint64_t total = host.executed.fetch_add(delta) + delta;
 

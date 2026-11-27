@@ -77,7 +77,8 @@ private:
     std::map<uint32_t, uint32_t> device_upsample_stages_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
              std::pair<uint32_t, uint32_t>> aux_callbacks_;
-    uint32_t app_frame_callback_{};
+    std::array<uint32_t, 64> app_frame_callbacks_{};
+    uint32_t frame_callback_{};
     uint32_t drcvs_mode_{};
     int32_t audio_protect_depth_{};
     uint32_t audio_sample_phase_{};

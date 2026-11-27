@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <csignal>
 #include <atomic>
+#include <chrono>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -292,11 +293,7 @@ void Machine::enqueue(Thread& candidate) {
         notify_host_threads();
     }
 }
-void Machine::queue_callback(uint32_t function, uint32_t argument,
-                             bool external) {
-    if (function == 0) {
-        return;
-    }
+void Machine::ensure_callback_return_address() {
     if (callback_return_address_ == 0) {
         const auto found = std::find_if(
             image_.imports.begin(), image_.imports.end(),
@@ -309,9 +306,81 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
         }
         callback_return_address_ = found->first;
     }
+}
+
+void Machine::queue_callback(uint32_t function, uint32_t argument,
+                             bool external) {
+    if (function == 0) {
+        return;
+    }
+    ensure_callback_return_address();
+    const bool stats = NWII_CACHED_GETENV("NWIIU_CALLBACK_STATS") != nullptr;
+    const uint64_t now = stats ? static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
     pending_callbacks_.push_back(
         {function, argument,
-         external || current_ == nullptr ? 0 : current_->address});
+         external || current_ == nullptr ? 0 : current_->address, now});
+    if (stats) {
+        static uint64_t last_report{};
+        if (now - last_report >= 2'000'000'000ULL) {
+            last_report = now;
+            std::map<uint32_t, std::pair<size_t, uint64_t>> groups;
+            for (const auto& pending : pending_callbacks_) {
+                auto& group = groups[pending.function];
+                ++group.first;
+                group.second = std::max(group.second, now - pending.queued_ns);
+            }
+            std::fprintf(stderr, "CALLBACK_STATS swap=%llu pending=%zu active=%08X",
+                         static_cast<unsigned long long>(cafe_runtime_.gx2().state().swap_count),
+                         pending_callbacks_.size(),
+                         active_callback_ ? active_callback_->function : 0);
+            if (active_callback_ && has_thread(callback_thread_address_)) {
+                const auto& borrowed = thread(callback_thread_address_);
+                std::fprintf(stderr, " thread=%08X state=%u priority=%d wait=%08X",
+                             borrowed.address, static_cast<unsigned>(borrowed.state),
+                             borrowed.priority, borrowed.wait_object);
+            }
+            for (const auto& [target, group] : groups) {
+                std::fprintf(stderr, " function=%08X count=%zu oldest_ms=%llu",
+                             target, group.first,
+                             static_cast<unsigned long long>(group.second / 1'000'000));
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+}
+
+void Machine::begin_synchronous_callback(CPUContext& cpu,
+                                        const SynchronousCallbacks& batch) {
+    const uint64_t instructions = cpu.instruction_count;
+    cpu = batch.saved;
+    cpu.instruction_count = instructions;
+    cpu.gpr[1] = (cpu.gpr[1] - 0x400u) & ~0xFu;
+    image_.memory.write32(cpu.gpr[1], 0, cpu.pc);
+    cpu.pc = batch.calls.front().first;
+    cpu.lr = callback_return_address_;
+    cpu.gpr[3] = batch.calls.front().second;
+}
+
+bool Machine::call_guest_callbacks(
+    CPUContext& cpu, std::vector<std::pair<uint32_t, uint32_t>> calls) {
+    if (calls.empty()) {
+        return false;
+    }
+    if (current_ == nullptr || &current_->cpu != &cpu) {
+        throw std::logic_error("synchronous callback requires the calling guest thread");
+    }
+    ensure_callback_return_address();
+    for (const auto& [function, argument] : calls) {
+        (void)argument;
+        image_.memory.validate(function, 4, cpu.pc, MemoryAccess::execute);
+    }
+    SynchronousCallbacks batch{cpu, {calls.begin(), calls.end()}};
+    batch.saved.pc = cpu.lr;
+    synchronous_callbacks_[current_->address].push_back(std::move(batch));
+    begin_synchronous_callback(cpu, synchronous_callbacks_.at(current_->address).back());
+    return true;
 }
 
 uint64_t Machine::cancel_pending_callbacks(uint32_t function) {
@@ -346,6 +415,9 @@ void Machine::begin_callback(Thread& candidate) {
                      candidate.cpu.gpr[1], candidate.cpu.gpr[3]);
     }
     callback_saved_context_ = candidate.cpu;
+    const auto synchronous = synchronous_callbacks_.find(candidate.address);
+    borrowed_sync_depth_ = synchronous == synchronous_callbacks_.end()
+        ? 0 : synchronous->second.size();
     active_callback_ = callback;
     callback_thread_address_ = candidate.address;
     // a callback borrows a guest thread at an arbitrary instruction,
@@ -366,6 +438,30 @@ void Machine::begin_callback(Thread& candidate) {
 }
 
 bool Machine::return_from_callback() {
+    if (current_ == nullptr) {
+        return false;
+    }
+    const auto synchronous = synchronous_callbacks_.find(current_->address);
+    const bool borrowed = callback_saved_context_ &&
+                          current_->address == callback_thread_address_;
+    if (synchronous != synchronous_callbacks_.end() &&
+        (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
+        auto& batch = synchronous->second.back();
+        batch.calls.pop_front();
+        if (!batch.calls.empty()) {
+            begin_synchronous_callback(current_->cpu, batch);
+        } else {
+            const uint64_t instructions = current_->cpu.instruction_count;
+            current_->cpu = std::move(batch.saved);
+            current_->cpu.instruction_count = instructions;
+            synchronous->second.pop_back();
+            if (synchronous->second.empty()) {
+                synchronous_callbacks_.erase(synchronous);
+            }
+        }
+        enqueue(*current_);
+        return true;
+    }
     if (current_ == nullptr || !callback_saved_context_ ||
         current_->address != callback_thread_address_) {
         return false;

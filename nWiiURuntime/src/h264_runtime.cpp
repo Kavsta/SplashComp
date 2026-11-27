@@ -7,6 +7,8 @@
 
 #include <algorithm>
 #include <bit>
+#include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -30,6 +32,7 @@ struct Decoder {
     double timestamp{};
     uint32_t callback_slot{};
     bool per_frame{};
+    std::vector<std::pair<uint32_t, uint32_t>> guest_calls;
 #if defined(__APPLE__)
     CMVideoFormatDescriptionRef format{};
     VTDecompressionSessionRef session{};
@@ -37,13 +40,14 @@ struct Decoder {
     std::deque<Request> requests;
     std::vector<uint8_t> sps, pps;
     std::vector<DecodedFrame> ready;
+    uint32_t timing_trace_count{};
     ~Decoder() {
         if (session) { VTDecompressionSessionInvalidate(session); CFRelease(session); }
         if (format) CFRelease(format);
     }
     static void output(void* context, void* request, OSStatus status,
                        VTDecodeInfoFlags, CVImageBufferRef image,
-                       CMTime, CMTime) {
+                       CMTime presentation_time, CMTime) {
         if (status || !image || !request) return;
         auto& self = *static_cast<Decoder*>(context);
         auto& req = *static_cast<Request*>(request);
@@ -51,7 +55,17 @@ struct Decoder {
         const uint32_t width = CVPixelBufferGetWidth(image);
         const uint32_t height = CVPixelBufferGetHeight(image);
         const uint32_t pitch = (width + 255u) & ~255u;
-        DecodedFrame frame{req.output, width, height, pitch, req.timestamp, {}};
+        const double timestamp = CMTIME_IS_VALID(presentation_time)
+            ? CMTimeGetSeconds(presentation_time) * 1000.0
+            : req.timestamp;
+        if (NWII_CACHED_GETENV("NWIIU_H264_TRACE") != nullptr &&
+            self.timing_trace_count++ < 160) {
+            std::fprintf(stderr,
+                         "H264-TIMING input_ms=%.3f output_ms=%.3f valid=%d\n",
+                         req.timestamp, timestamp,
+                         CMTIME_IS_VALID(presentation_time) ? 1 : 0);
+        }
+        DecodedFrame frame{req.output, width, height, pitch, timestamp, {}};
         frame.pixels.resize(static_cast<size_t>(pitch) * height * 3 / 2);
         for (size_t plane = 0; plane < 2; ++plane) {
             const auto* data = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddressOfPlane(image, plane));
@@ -113,7 +127,19 @@ struct Decoder {
         OSStatus status = CMBlockBufferCreateWithMemoryBlock(nullptr, nullptr, packet.size(), nullptr, nullptr, 0, packet.size(), 0, &block);
         if (!status) status = CMBlockBufferReplaceDataBytes(packet.data(), block, 0, packet.size());
         const size_t size = packet.size();
-        if (!status) status = CMSampleBufferCreateReady(nullptr, block, format, 1, 0, nullptr, 1, &size, &sample);
+        if (!status) {
+            // H.264 access units arrive in decode order, which can differ
+            // from presentation order when the stream contains B-frames.
+            // Without the guest PTS, VideoToolbox cannot reorder them and the
+            // movie visibly jumps even though every access unit decodes.
+            const CMTime presentation_time = std::isfinite(timestamp)
+                ? CMTimeMakeWithSeconds(timestamp / 1000.0, 1000000)
+                : kCMTimeInvalid;
+            const CMSampleTimingInfo timing{
+                kCMTimeInvalid, presentation_time, kCMTimeInvalid};
+            status = CMSampleBufferCreateReady(
+                nullptr, block, format, 1, 1, &timing, 1, &size, &sample);
+        }
         if (!status) {
             requests.push_back({destination, timestamp});
             status = VTDecompressionSessionDecodeFrame(session, sample, 0, &requests.back(), nullptr);
@@ -137,6 +163,15 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
                 cpu.gpr[3] = operation(cpu, memory, *decoders, machine);
                 if (NWII_CACHED_GETENV("NWIIU_H264_TRACE"))
                     std::fprintf(stderr, "H264-CALL %s context=%08X result=%08X\n", name, context, cpu.gpr[3]);
+                const auto decoder = decoders->find(context);
+                if (machine != nullptr && decoder != decoders->end() &&
+                    !decoder->second->guest_calls.empty()) {
+                    auto calls = std::move(decoder->second->guest_calls);
+                    decoder->second->guest_calls.clear();
+                    if (machine->call_guest_callbacks(cpu, std::move(calls))) {
+                        return HleAction::reschedule;
+                    }
+                }
                 return HleAction::return_to_lr;
             });
     };
@@ -187,9 +222,26 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
         }
         return 0;
     });
-    const auto deliver = [](Decoder& d, GuestMemory& memory, Machine* host, uint32_t pc) {
+    const auto deliver = [](Decoder& d, GuestMemory& memory, Machine* host,
+                            uint32_t pc, bool flush = false) {
 #if defined(__APPLE__)
-        for (auto& frame : d.ready) {
+        // Cemu H264DECExecute retains five frames in buffered mode. Cafe
+        // supplies B-frames in decode order; VideoToolbox's immediate output
+        // must be reordered before the guest sees the presentation queue.
+        // OUTPUT_PER_FRAME deliberately keeps its immediate callback behavior.
+        if (!d.per_frame) {
+            std::stable_sort(d.ready.begin(), d.ready.end(),
+                             [](const DecodedFrame& a, const DecodedFrame& b) {
+                                 return a.timestamp < b.timestamp;
+                             });
+        }
+        constexpr size_t kBufferedFrames = 5;
+        const size_t count = flush || d.per_frame
+            ? d.ready.size()
+            : (d.ready.size() > kBufferedFrames
+                   ? d.ready.size() - kBufferedFrames : 0);
+        for (size_t index = 0; index < count; ++index) {
+            auto& frame = d.ready[index];
             if (native_movie::enabled() && !native_movie::store().fallback()) {
                 // Keep the frame on the host; the guest buffer gets a tag per
                 // plane, which the game copies into its textures.
@@ -207,21 +259,62 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
                 }
                 memory.write_bytes(frame.output, frame.pixels, pc);
             }
-            // Dedicated work-buffer slots keep callback arguments alive across scheduler slices.
-            const uint32_t arg = d.work + 256 + (d.callback_slot++ % 16) * 192;
-            for (uint32_t off = 0; off < 192; off += 4) memory.write32(arg + off, 0, pc);
-            const uint32_t result = arg + 32;
-            memory.write32(arg, 1, pc); memory.write32(arg+4, arg+16, pc); memory.write32(arg+8, d.user, pc);
-            memory.write32(arg+16, result, pc); memory.write32(result, 100, pc);
-            memory.write64(result+8, std::bit_cast<uint64_t>(frame.timestamp), pc);
-            memory.write32(result+16, frame.width, pc); memory.write32(result+20, frame.height, pc);
-            memory.write32(result+24, frame.pitch, pc); memory.write32(result+0x44, frame.output, pc);
-            if (host && d.callback) host->queue_callback(d.callback, arg);
-            if (NWII_CACHED_GETENV("NWIIU_H264_TRACE")) std::fprintf(stderr, "H264-FRAME %ux%u pitch=%u output=%08X callback=%08X timestamp=%g\n", frame.width, frame.height, frame.pitch, frame.output, d.callback, frame.timestamp);
+            if (host && d.callback) {
+                // Cafe callbacks can queue faster than guest threads drain
+                // them. Give every frame a distinct argument block instead
+                // of overwriting entries still waiting in the callback queue.
+                constexpr uint32_t kCallbackArgumentOffset = 256;
+                constexpr uint32_t kCallbackArgumentBytes = 192;
+                const uint32_t slots = d.work_size > kCallbackArgumentOffset
+                    ? (d.work_size - kCallbackArgumentOffset) /
+                          kCallbackArgumentBytes
+                    : 0;
+                if (d.callback_slot >= slots) {
+                    std::fprintf(stderr,
+                                 "H264-CALLBACK-POOL-EXHAUSTED work=%08X "
+                                 "size=%08X frames=%u\n",
+                                 d.work, d.work_size, d.callback_slot);
+                    continue;
+                }
+                const uint32_t slot = d.callback_slot++;
+                const uint32_t arg = d.work + kCallbackArgumentOffset +
+                                     slot * kCallbackArgumentBytes;
+                for (uint32_t off = 0; off < kCallbackArgumentBytes; off += 4)
+                    memory.write32(arg + off, 0, pc);
+                const uint32_t result = arg + 32;
+                memory.write32(arg, 1, pc);
+                memory.write32(arg + 4, arg + 16, pc);
+                memory.write32(arg + 8, d.user, pc);
+                memory.write32(arg + 16, result, pc);
+                memory.write32(result, 100, pc);
+                memory.write64(result + 8,
+                               std::bit_cast<uint64_t>(frame.timestamp), pc);
+                memory.write32(result + 16, frame.width, pc);
+                memory.write32(result + 20, frame.height, pc);
+                memory.write32(result + 24, frame.pitch, pc);
+                memory.write32(result + 0x44, frame.output, pc);
+                const char* sync = NWII_CACHED_GETENV("NWIIU_H264_SYNC_CALLBACKS");
+                if (sync != nullptr && sync[0] == '1') {
+                    d.guest_calls.emplace_back(d.callback, arg);
+                } else {
+                    host->queue_callback(d.callback, arg, true);
+                }
+                if (NWII_CACHED_GETENV("NWIIU_H264_TRACE"))
+                    std::fprintf(stderr,
+                                 "H264-FRAME %ux%u pitch=%u output=%08X "
+                                 "callback=%08X callback_arg=%08X slot=%u "
+                                 "timestamp=%g wall_ms=%llu\n",
+                                 frame.width, frame.height, frame.pitch,
+                                 frame.output, d.callback, arg, slot,
+                                 frame.timestamp,
+                                 static_cast<unsigned long long>(
+                                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count()));
+            }
         }
-        d.ready.clear();
+        d.ready.erase(d.ready.begin(), d.ready.begin() + count);
 #else
-        (void)d; (void)memory; (void)host; (void)pc;
+        (void)d; (void)memory; (void)host; (void)pc; (void)flush;
 #endif
     };
     bind("H264DECExecute", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
@@ -242,7 +335,7 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
 #if defined(__APPLE__)
         if (d->session) { VTDecompressionSessionFinishDelayedFrames(d->session); VTDecompressionSessionWaitForAsynchronousFrames(d->session); }
 #endif
-        deliver(*d, memory, host, cpu.pc); return 0;
+        deliver(*d, memory, host, cpu.pc, true); return 0;
     });
 }
 }

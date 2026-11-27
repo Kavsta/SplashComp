@@ -53,6 +53,25 @@ constexpr int32_t kErrorTooBig = -0x3002A;
 constexpr int32_t kErrorOutOfRange = -0x3002B;
 constexpr int32_t kErrorOutOfResources = -0x3002C;
 
+template <typename Directories>
+std::optional<std::string> content_path_for_client(
+    const Directories& current_directories, uint32_t client,
+    std::string_view guest_path) {
+    if (guest_path.empty() || guest_path.front() == '/') {
+        return std::string{guest_path};
+    }
+    const auto cwd = current_directories.find(client);
+    if (cwd == current_directories.end()) {
+        return std::nullopt;
+    }
+    std::string absolute = cwd->second;
+    if (!absolute.empty() && absolute.back() != '/') {
+        absolute.push_back('/');
+    }
+    absolute.append(guest_path);
+    return absolute;
+}
+
 static bool g_stat_raw_lz = false;  // raw .lz stat unless alias
 std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
     if (path.extension() != ".lz" ||
@@ -758,10 +777,15 @@ int32_t CafeFilesystem::open_file(
         return finish(client, kErrorPermission, error_mask);
     }
     int32_t detail{};
-    const auto resolved = save
-                              ? resolve_save(slot, guest_path, parsed->create,
-                                             detail)
-                              : resolve_content(guest_path, false, detail);
+    std::optional<ResolvedPath> resolved;
+    if (save) {
+        resolved = resolve_save(slot, guest_path, parsed->create, detail);
+    } else if (const auto content_path = content_path_for_client(
+                   current_directories_, client, guest_path)) {
+        resolved = resolve_content(*content_path, false, detail);
+    } else {
+        detail = kErrorInvalidPath;
+    }
     if (!resolved) {
         return finish(client, detail, error_mask);
     }
@@ -855,8 +879,15 @@ int32_t CafeFilesystem::open_directory(
         return finish(client, kErrorInvalidBuffer, error_mask);
     }
     int32_t detail{};
-    const auto resolved = save ? resolve_save(slot, guest_path, false, detail)
-                               : resolve_content(guest_path, false, detail);
+    std::optional<ResolvedPath> resolved;
+    if (save) {
+        resolved = resolve_save(slot, guest_path, false, detail);
+    } else if (const auto content_path = content_path_for_client(
+                   current_directories_, client, guest_path)) {
+        resolved = resolve_content(*content_path, false, detail);
+    } else {
+        detail = kErrorInvalidPath;
+    }
     if (!resolved) {
         return finish(client, detail, error_mask);
     }
@@ -980,7 +1011,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidPath, mask);
         }
         int32_t detail{};
-        const auto resolved = resolve_content(*path, false, detail);
+        const auto content_path =
+            content_path_for_client(current_directories_, client, *path);
+        if (!content_path) {
+            return finish(client, kErrorInvalidPath, mask);
+        }
+        const auto resolved = resolve_content(*content_path, false, detail);
         if (!resolved) {
             return finish(client, detail, mask);
         }
@@ -990,7 +1026,15 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                                         : kErrorNotDir,
                           mask);
         }
-        current_directories_[client] = *path;
+        const auto relative = resolved->path.lexically_relative(content_root_);
+        std::string cwd = "/vol/content/";
+        if (relative != "." && !relative.empty()) {
+            cwd += relative.generic_string();
+            if (cwd.back() != '/') {
+                cwd.push_back('/');
+            }
+        }
+        current_directories_[client] = std::move(cwd);
         return success(client);
     });
     bind("coreinit", "FSGetCwd", [this](CPUContext& cpu) {
@@ -1047,7 +1091,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                           mask);
         }
         int32_t detail{};
-        const auto resolved = resolve_content(*path, false, detail);
+        const auto content_path =
+            content_path_for_client(current_directories_, client, *path);
+        if (!content_path) {
+            return finish(client, kErrorInvalidPath, mask);
+        }
+        const auto resolved = resolve_content(*content_path, false, detail);
         if (!resolved) {
             return finish(client, detail, mask);
         }

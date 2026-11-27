@@ -5,6 +5,7 @@
 #include "runtime/machine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdio>
@@ -148,6 +149,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.write32(voice + 0x1C, cpu.gpr[3], cpu.pc);
                 memory.write32(voice + 0x24, cpu.gpr[5], cpu.pc);
                 memory.write32(voice + 0x48, cpu.gpr[4], cpu.pc);
+                if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr &&
+                    index < 8) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE acquire_ex voice=%08X "
+                                 "priority=%08X callback=%08X\n",
+                                 voice, cpu.gpr[3], cpu.gpr[5]);
+                }
                 cpu.gpr[3] = voice;
                 return HleAction::return_to_lr;
             }
@@ -172,6 +180,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.write32(voice + 0x1C, cpu.gpr[3], cpu.pc);
                 memory.write32(voice + 0x24, cpu.gpr[5], cpu.pc);
                 memory.write32(voice + 0x48, cpu.gpr[4], cpu.pc);
+                if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr &&
+                    index < 8) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE acquire voice=%08X "
+                                 "priority=%08X callback=%08X\n",
+                                 voice, cpu.gpr[3], cpu.gpr[5]);
+                }
                 cpu.gpr[3] = voice;
                 return HleAction::return_to_lr;
             }
@@ -193,7 +208,24 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
          {"MIXInit", "MIXQuit", "MIXReleaseChannel", "MIXUpdateSettings",
           "AXFXSetHooks", "AXFXGetHooks"}) {
         register_handler("snduser2", name,
-                         [](CPUContext& cpu, GuestMemory&) {
+                         [name](CPUContext& cpu, GuestMemory&) {
+                             if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") !=
+                                 nullptr) {
+                                 static std::atomic<uint64_t> calls{};
+                                 const uint64_t sequence =
+                                     calls.fetch_add(
+                                         1, std::memory_order_relaxed) + 1;
+                                 if (sequence <= 128) {
+                                     std::fprintf(
+                                         stderr,
+                                         "AUDIO_HLE snduser2_stub seq=%llu "
+                                         "symbol=%s args=%08X/%08X/%08X\n",
+                                         static_cast<unsigned long long>(
+                                             sequence),
+                                         name, cpu.gpr[3], cpu.gpr[4],
+                                         cpu.gpr[5]);
+                                 }
+                             }
                              cpu.gpr[3] = 0;
                              return HleAction::return_to_lr;
                          });
@@ -245,6 +277,21 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             voice.end_offset = memory.read32(offsets + 8, cpu.pc);
             voice.current_offset = memory.read32(offsets + 0xC, cpu.pc);
             voice.data = memory.read32(offsets + 0x10, cpu.pc);
+            if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+                static std::atomic<uint64_t> calls{};
+                const uint64_t sequence =
+                    calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sequence <= 32) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE offsets seq=%llu voice=%08X "
+                                 "format=%04X loop=%u start=%08X "
+                                 "end=%08X data=%08X\n",
+                                 static_cast<unsigned long long>(sequence),
+                                 cpu.gpr[3], voice.format, voice.looping,
+                                 voice.current_offset, voice.end_offset,
+                                 voice.data);
+                }
+            }
             for (uint32_t offset = 0; offset < 0x14; offset += 2) {
                 memory.write16(cpu.gpr[3] + 0x34 + offset,
                                memory.read16(offsets + offset, cpu.pc), cpu.pc);
@@ -346,6 +393,22 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceState",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
+            if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr &&
+                cpu.gpr[4] != 0) {
+                static std::atomic<uint64_t> calls{};
+                const uint64_t sequence =
+                    calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sequence <= 64 || sequence % 120 == 0) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE play seq=%llu voice=%08X "
+                                 "format=%04X data=%08X offset=%08X "
+                                 "end=%08X volume=%u mix=%04X/%04X\n",
+                                 static_cast<unsigned long long>(sequence),
+                                 cpu.gpr[3], voice.format, voice.data,
+                                 voice.current_offset, voice.end_offset,
+                                 voice.volume, voice.mix[0], voice.mix[1]);
+                }
+            }
             voice.playing = cpu.gpr[4] != 0;
             memory.write32(cpu.gpr[3] + 4, voice.playing, cpu.pc);
             return HleAction::return_to_lr;
@@ -376,9 +439,25 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXSetVoiceDeviceMix",
         [this](CPUContext& cpu, GuestMemory& memory) {
             auto& voice = ax_voice(cpu.gpr[3]);
-            if (cpu.gpr[4] == 0 && cpu.gpr[5] == 0 && cpu.gpr[6] != 0) {
+            const bool apply_mix =
+                cpu.gpr[4] == 0 && cpu.gpr[5] == 0 && cpu.gpr[6] != 0;
+            if (apply_mix) {
                 voice.mix[0] = memory.read16(cpu.gpr[6], cpu.pc);
                 voice.mix[1] = memory.read16(cpu.gpr[6] + 0x10, cpu.pc);
+            }
+            if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+                static std::atomic<uint64_t> calls{};
+                const uint64_t sequence =
+                    calls.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (sequence <= 64) {
+                    std::fprintf(stderr,
+                                 "AUDIO_HLE device_mix seq=%llu voice=%08X "
+                                 "device=%08X bus=%08X ptr=%08X applied=%u "
+                                 "mix=%04X/%04X\n",
+                                 static_cast<unsigned long long>(sequence),
+                                 cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6],
+                                 apply_mix ? 1u : 0u, voice.mix[0], voice.mix[1]);
+                }
             }
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
@@ -482,15 +561,24 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXRegisterAppFrameCallback",
         [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t callback = cpu.gpr[3];
-            if (callback == 0 || (callback & 3) != 0) {
-                cpu.gpr[3] = static_cast<uint32_t>(-8);
+            if (callback == 0) {
+                cpu.gpr[3] = static_cast<uint32_t>(-17);
                 return HleAction::return_to_lr;
             }
-            memory.validate(callback, 4, cpu.pc, MemoryAccess::execute);
-            app_frame_callback_ = callback;
-            if (machine_ != nullptr) {
-                machine_->queue_callback(callback, 0);
+            if ((callback & 3) != 0) {
+                throw GuestFault("invalid AX callback", callback, 4,
+                                 cpu.pc, MemoryAccess::execute);
             }
+            memory.validate(callback, 4, cpu.pc, MemoryAccess::execute);
+            const auto free = std::find(app_frame_callbacks_.begin(),
+                                        app_frame_callbacks_.end(), 0);
+            if (free == app_frame_callbacks_.end()) {
+                cpu.gpr[3] = static_cast<uint32_t>(-15);
+                return HleAction::return_to_lr;
+            }
+            // Cemu ax_ist.cpp keeps 64 independent app registrations. A movie
+            // callback must not replace the sound engine's existing callback.
+            *free = callback;
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
@@ -506,10 +594,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 memory.validate(callback, 4, cpu.pc,
                                 MemoryAccess::execute);
             }
-            app_frame_callback_ = callback;
-            if (callback != 0 && machine_ != nullptr) {
-                machine_->queue_callback(callback, 0);
-            }
+            cpu.gpr[3] = std::exchange(frame_callback_, callback);
             return HleAction::return_to_lr;
         });
     register_handler(
@@ -583,10 +668,21 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         "snd_core", "AXDeregisterAppFrameCallback",
         [this](CPUContext& cpu, GuestMemory&) {
             const uint32_t callback = cpu.gpr[3];
-            if (app_frame_callback_ == callback) {
-                app_frame_callback_ = 0;
+            if (callback == 0) {
+                cpu.gpr[3] = static_cast<uint32_t>(-17);
+                return HleAction::return_to_lr;
             }
-            if (machine_ != nullptr) {
+            const auto registered = std::find(app_frame_callbacks_.begin(),
+                                              app_frame_callbacks_.end(), callback);
+            if (registered == app_frame_callbacks_.end()) {
+                cpu.gpr[3] = static_cast<uint32_t>(-16);
+                return HleAction::return_to_lr;
+            }
+            *registered = 0;
+            if (machine_ != nullptr &&
+                std::find(app_frame_callbacks_.begin(), app_frame_callbacks_.end(),
+                          callback) == app_frame_callbacks_.end() &&
+                frame_callback_ != callback) {
                 machine_->cancel_pending_callbacks(callback);
             }
             cpu.gpr[3] = 0;
@@ -1096,11 +1192,19 @@ bool CafeRuntime::advance_audio_voice(AxVoice& voice) {
 
 void CafeRuntime::mix_audio_frame() {
     std::array<int64_t, kAudioFrameSamples> mixed{};
+    uint32_t playing_voices = 0;
+    uint32_t voices_with_data = 0;
+    uint32_t voices_with_volume = 0;
+    uint32_t voices_with_route = 0;
     for (uint32_t index = 0; index < ax_voices_.size(); ++index) {
         auto& voice = ax_voices_[index];
         if (!voice.acquired || !voice.playing) {
             continue;
         }
+        ++playing_voices;
+        voices_with_data += voice.data != 0;
+        voices_with_volume += voice.volume != 0;
+        voices_with_route += voice.mix[0] != 0 || voice.mix[1] != 0;
         for (uint32_t sample_index = 0;
              sample_index < kAxSamples && voice.playing; ++sample_index) {
             const int64_t sample =
@@ -1134,6 +1238,26 @@ void CafeRuntime::mix_audio_frame() {
                                   static_cast<uint32_t>(sample), 0);
         }
     }
+    if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+        static std::atomic<uint64_t> mixed_frames{};
+        const uint64_t sequence =
+            mixed_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (sequence <= 128 || sequence % 120 == 0) {
+            uint32_t nonzero_samples = 0;
+            int64_t peak = 0;
+            for (const int64_t sample : mixed) {
+                nonzero_samples += sample != 0;
+                peak = std::max(peak, std::abs(sample));
+            }
+            std::fprintf(stderr,
+                         "AUDIO_MIX seq=%llu playing=%u data=%u volume=%u "
+                         "route=%u nonzero=%u peak=%lld\n",
+                         static_cast<unsigned long long>(sequence),
+                         playing_voices, voices_with_data, voices_with_volume,
+                         voices_with_route, nonzero_samples,
+                         static_cast<long long>(peak));
+        }
+    }
 }
 
 void CafeRuntime::prepare_audio_frame(uint32_t data) {
@@ -1154,13 +1278,30 @@ void CafeRuntime::capture_audio_frame(uint32_t data) {
 
     if (device == 0) {
         auto& frame = audio_frames_[audio_write_];
+        uint32_t nonzero_samples = 0;
+        int32_t peak = 0;
         for (uint32_t index = 0; index < kAxSamples; ++index) {
             for (uint32_t channel = 0; channel < 2; ++channel) {
                 const uint32_t address =
                     data + kAxSamplesOffset +
                     channel * kAxSampleStride + index * 4;
-                frame[index * 2 + channel] =
+                const auto sample =
                     static_cast<int16_t>(image_.memory.read32(address, 0));
+                frame[index * 2 + channel] = sample;
+                nonzero_samples += sample != 0;
+                peak = std::max(peak, std::abs(static_cast<int32_t>(sample)));
+            }
+        }
+        if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+            static std::atomic<uint64_t> captured_frames{};
+            const uint64_t sequence =
+                captured_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (sequence <= 128 || sequence % 120 == 0) {
+                std::fprintf(stderr,
+                             "AUDIO_CAPTURE seq=%llu nonzero=%u peak=%d "
+                             "queued=%zu\n",
+                             static_cast<unsigned long long>(sequence),
+                             nonzero_samples, peak, audio_count_);
             }
         }
         audio_write_ = (audio_write_ + 1) % audio_frames_.size();
@@ -1187,6 +1328,23 @@ bool CafeRuntime::pop_audio_frame(
         return false;
     }
     samples = audio_frames_[audio_read_];
+    if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+        static std::atomic<uint64_t> popped_frames{};
+        const uint64_t sequence =
+            popped_frames.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (sequence <= 128 || sequence % 120 == 0) {
+            uint32_t nonzero_samples = 0;
+            int32_t peak = 0;
+            for (const int16_t sample : samples) {
+                nonzero_samples += sample != 0;
+                peak = std::max(peak, std::abs(static_cast<int32_t>(sample)));
+            }
+            std::fprintf(stderr,
+                         "AUDIO_POP seq=%llu nonzero=%u peak=%d queued=%zu\n",
+                         static_cast<unsigned long long>(sequence),
+                         nonzero_samples, peak, audio_count_);
+        }
+    }
     audio_read_ = (audio_read_ + 1) % audio_frames_.size();
     --audio_count_;
     return true;
@@ -1196,10 +1354,14 @@ void CafeRuntime::service_audio_frame() {
     if (machine_ == nullptr) {
         return;
     }
-    audio_sample_phase_ += 800;
+    audio_sample_phase_ +=
+        800 * std::clamp(gx2_.state().swap_interval, 1u, 4u);
     while (audio_sample_phase_ >= kAxSamples) {
         audio_sample_phase_ -= kAxSamples;
-        machine_->queue_callback(app_frame_callback_, 0, true);
+        machine_->queue_callback(frame_callback_, 0, true);
+        for (const uint32_t callback : app_frame_callbacks_) {
+            machine_->queue_callback(callback, 0, true);
+        }
         for (size_t device = 0; device < final_mix_callbacks_.size();
              ++device) {
             machine_->queue_callback(final_mix_callbacks_[device],

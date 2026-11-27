@@ -174,6 +174,15 @@ public:
     WwhdRenderer& operator=(const WwhdRenderer&) = delete;
 
     bool pump_events() {
+        if (NWII_CACHED_GETENV("NWIIU_EVENT_PUMP_TRACE") != nullptr) {
+            const uint64_t now = SDL_GetTicks();
+            if (event_pump_ms_ != 0 && now - event_pump_ms_ > 100) {
+                std::fprintf(stderr, "EVENT-PUMP gap_ms=%llu swap=%llu\n",
+                             static_cast<unsigned long long>(now - event_pump_ms_),
+                             static_cast<unsigned long long>(swap_count_));
+            }
+            event_pump_ms_ = now;
+        }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
@@ -1408,6 +1417,22 @@ private:
     // Substitute tier: texture bytes from the host frame named by the tag.
     // Returns true when `pixels` was produced (or the frame is gone: then
     // `pixels` is left empty and the caller keeps its previous upload).
+    void trace_movie_upload(const Surface& value, const native_movie::Tag& tag) {
+        if (tag.plane != 0 ||
+            NWII_CACHED_GETENV("NWIIU_MOVIE_UPLOAD_TRACE") == nullptr) {
+            return;
+        }
+        const auto frame = native_movie::store().find(tag.serial);
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr,
+                     "MOVIE-UPLOAD wall_ms=%llu swap=%llu image=%08X "
+                     "serial=%u pts_ms=%.3f available=%u\n",
+                     static_cast<unsigned long long>(now),
+                     static_cast<unsigned long long>(swap_count_), value.image,
+                     tag.serial, frame ? frame->timestamp : -1.0, frame ? 1u : 0u);
+    }
+
     bool movie_pixels(const Surface& value, std::vector<uint8_t>& pixels) {
         const auto tag = movie_tag(value);
         if (!tag.has_value()) {
@@ -1759,6 +1784,7 @@ private:
         }
         if (const auto tag = movie_tag(value)) {
             movie_tex_serials_[key] = tag->serial;
+            trace_movie_upload(value, *tag);
         }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
             value.image == 0x1EB65000) {
@@ -1878,6 +1904,7 @@ private:
                 return;  // frame gone: keep the previous picture
             }
             last = tag->serial;
+            trace_movie_upload(value, *tag);
             flightrec::rec(flightrec::EvTexture, value.image,
                            uint64_t{value.width} << 32 | value.height,
                            value.format, 2);
@@ -6366,6 +6393,7 @@ private:
     // the command's snapshot in async mode).
     RenderMemory mem_{image_.memory};
     bool async_{};
+    uint64_t event_pump_ms_{};
     uint32_t async_frames_{2};
     std::mutex async_mutex_;
     std::condition_variable async_cv_;

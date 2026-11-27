@@ -5,6 +5,168 @@ movie-transition investigations, and where the next work should resume.
 
 ## Latest movie-shutdown investigation
 
+### Review snapshot scope
+
+The review update includes the pending movie/audio work from this cleanbuild
+checkout: relative content paths now resolve against each FS client's working
+directory, audio tracing is opt-in, and audio frame production accounts for
+the GX2 swap interval. These supporting edits were already present during the
+movie investigations below. The decoder PTS propagation and distinct callback
+argument slots are included with the newer ordering/continuation work, so the
+review snapshot contains their dependencies rather than only the last patch.
+Experimental callback scheduling and synchronous H.264 switches remain off by
+default. No game data, generated code, local traces or built app is included.
+
+### Synchronous movie callback control
+
+`NWIIU_H264_SYNC_CALLBACKS=1` now runs delivered H.264 output callbacks as a
+guest continuation on the calling decode thread. The HLE suspends its return,
+saves CPU state, lets callbacks execute in ordinary scheduler slices, and
+restores the caller's registers, stack, LR, return PC and result after the
+batch. Instruction accounting is preserved. End's buffered tail is one batch.
+Borrowed asynchronous callbacks can interrupt this continuation; nesting depth
+distinguishes their returns. No recursive guest execution occurs under the
+HLE gate. The switch is OFF by default pending game validation.
+
+The new machine regression checks same-thread execution, batch completion,
+register/stack restoration and instruction accounting. A separate
+`h264_sync_callback_test` verifies actual decoder output completes before
+Execute resumes and does not enter the external callback queue. All four
+focused tests (machine, Cafe runtime, H.264, synchronous H.264) passed.
+
+At swap 2,800, `/private/tmp/colorsplash-h264-sync-control-20261128.log`
+delivered 985 frames (last PTS 32,899 ms), no guest fault. Both sync mode and
+the prior callback scheduling control were enabled. This did not improve
+decode progress over the earlier scheduling-only run (1,045 frames); do not
+claim it fixed motion. User reports audio sounds good while video moves, but
+both still advance in bursts associated with the WINDOW TITLE refresh.
+
+That clarification prompted a separate main-thread event-loop investigation:
+`async_service()` consumes render commands but does not pump SDL/macOS events;
+the outer runner pumps only when Machine::run returns. The title changes every
+second. `NWIIU_EVENT_PUMP_TRACE=1` logs outer event-pump gaps over 100 ms.
+A temporary `NWIIU_ASYNC_EVENT_PUMP=1` control pumped SDL events after every
+asynchronous swap. At swap 2,800 it delivered 909 frames (last PTS 30,363 ms)
+without a guest fault. The user explicitly confirmed it still paused/jumped.
+The event-pump control was removed; do not pursue it as a supported fix based
+on the window-title correlation alone. The trace remains available.
+
+Next diagnostic: `NWIIU_MOVIE_UPLOAD_TRACE=1` logs movie luma texture serial,
+PTS and monotonic host time whenever a texture is created/refreshed. H264-FRAME
+also logs monotonic host time. Compare decode/output cadence with texture
+upload cadence in
+`/private/tmp/colorsplash-movie-delivery-upload-20261128.log` before changing
+texture caching or presentation. The cutoff is swap 2,200; this is not a
+full-movie/End validation run.
+
+That upload trace ended normally at swap 2,200. It logged 580 decoded output
+frames: median gap 2 ms, maximum 1,204 ms, with 27 gaps over 500 ms. Luma texture
+updates carrying a changed PTS had median gap 33 ms, maximum 1,320 ms, with 18
+gaps over 500 ms. The last upload carried PTS 18,584 ms, while the last decoded
+output carried 19,385 ms (normal decode-ahead remains). Upload PTS did not go
+backwards. This confirms bursty frame availability upstream of upload; it does
+not prove the renderer has no other issue.
+
+`NWIIU_THREAD_SLICE_PROFILE=1` adds an opt-in, per-worker guest profile at slice
+boundaries, reporting retired instructions attributed to each slice ENTRY PC
+and guest thread. These counts are sampled work, not function coverage, wall
+time attribution, or a complete execution trace. The run in
+`/private/tmp/colorsplash-movie-thread-profile-20261128.log` also ended normally
+at swap 2,200. Frequent entries are the final mix filter loop at
+`025BD28C..025BD320` and resource-decompression loops at `0233C794` /
+`0233CA14`, alongside synchronization/wait code. No evidence yet identifies
+which producer thread accounts for each one-second decode gap. Next correlate
+the movie decode caller's thread identity and blocked/running state with these
+gaps, and measure per-thread elapsed slice time. Do not rewrite VideoToolbox or
+optimize the decompressor without proving its ABI and timing contribution.
+
+### Callback backlog and silent-audio follow-up
+
+The user reports that the ordering fix still looks choppy and movie audio is
+absent. `NWIIU_CALLBACK_STATS=1` now reports pending callbacks grouped by
+function, oldest enqueue age, and the active callback's borrowed thread state.
+It is opt-in and does not change scheduling. The replay in
+`/private/tmp/colorsplash-callback-stats-20261128.log` reached its planned swap
+3,500 cutoff without a guest fault. At swap 1,648 it had 3,533 pending callbacks:
+1,170 app movie callbacks (`02435D74`), 1,169 each of the two final mix callbacks
+(`025BD190` and `025BD464`), and 25 movie output callbacks (`024375BC`). The
+oldest movie output callback was 3,317 ms old. Window FPS near 30 does not prove
+movie content is progressing at 30 fps. Audio captures also overrun the 16-frame
+output ring and include long runs of zero samples.
+
+Source comparison identified another concrete AX bug: registering the movie's
+app-frame callback overwrote the earlier sound-engine registration
+(`026E96E0`). Cemu `snd_core/ax_ist.cpp` and `ax.h` keep 64 independent app
+registrations and a separate frame callback. The local runtime now follows
+that model, preserves the other registrations on deregistration, returns the
+previous frame callback, and uses Cemu's null/full/not-found error values.
+Registration no longer synthesizes an immediate audio tick. Duplicate app
+registrations occupy separate slots, as in Cemu. Queued cancellation occurs
+only when no registration of that function remains. The machine, Cafe runtime
+and H.264 tests all passed, including a new multi-registration regression.
+
+The rebuilt comparison run
+`/private/tmp/colorsplash-audio-multicallback-verified-20261128.log` ended at the
+planned swap 2,800 cutoff with 638 movie frames, maximum sampled queue 5,143,
+and maximum reported oldest wait 3,871 ms. The final-mix callback was often
+READY at borrowed priorities 16 or 30, rather than blocked on a mutex.
+
+Diagnostic control `NWIIU_CALLBACK_RUN_TO_RETURN=1` makes the host scheduler
+prefer an active, ready borrowed callback on its eligible core, respecting
+affinity and pinning. It is OFF by default and is not a production scheduling
+policy. At the same swap 2,800 cutoff,
+`/private/tmp/colorsplash-callback-priority-control-20261128.log` delivered
+1,045 frames, with maximum sampled queue 53 and oldest reported wait 57 ms.
+Both runs ended normally without guest faults. These are log samples and
+movie decode progress, not measurements of distinct frames displayed.
+
+The user observed video and audio still advancing in roughly one-second
+bursts during the control run. Smooth playback is NOT fixed. The next concrete
+ABI mismatch is H.264 output callback timing: Cemu's `H264Dec.cpp` calls
+`H264DoFrameOutputCallback` / `PPCCoreCallback` as part of Execute before
+returning to the decode thread, whereas our `deliver()` queues external
+callbacks to execute later on unrelated borrowed threads. Investigate a
+synchronous guest callback continuation with preserved CPU context and
+scheduler-safe blocking; do not recursively run guest code while holding the
+host HLE gate. Preserve the buffered five-frame ordering and End flush.
+
+Cemu also executes audio on a dedicated driver thread and uses a bounded
+16-message audio frame queue; our generic callback deque is unbounded and
+callbacks borrow arbitrary guest threads. A proper audio callback execution
+context remains preferable to enabling the diagnostic priority control by
+default. Do not truncate movie callbacks or change global guest fairness.
+
+### Video ordering follow-up (2026-11-28, local changes)
+
+The actual opening MP4 is 2,500 frames / 83.416667 seconds, approximately
+29.97 fps, H.264 High profile with B-frame reorder depth reported as 2 by
+ffprobe. A temporary AVAssetReader harness fed its access units through the
+existing VideoToolbox decode path: all 2,500 decoded, but 833 output timestamps
+went backwards. Mean decode time was 0.97 ms (p95 1.52 ms); synchronous decode
+alone therefore does not explain the very slow playback observed in game.
+
+`H264DECExecute` now honors buffered mode (`OUTPUT_PER_FRAME == 0`) by retaining
+five decoded frames and delivering the earliest presentation timestamp first.
+End flushes all remaining frames; immediate per-frame mode stays immediate.
+Cemu's `H264Dec.cpp` documents the five-frame buffered behavior. This avoids
+publishing B-frames to the game's presentation queue in decode order. No
+asynchronous VideoToolbox work has been enabled.
+
+An isolated real-movie HLE replay then produced 2,500 callback result blocks
+with zero backward timestamps, including the final tail. Mean Execute time was
+0.79 ms (p95 1.28 ms); this is a separate sample, not a controlled speedup
+claim. The decoder regression test passes, including checks for five withheld
+frames, ascending timestamps, output-buffer identity and End flush. The test
+fixture now maps its main stack and executes imports directly so pending
+callbacks cannot replace the requested import during test setup.
+
+The rebuilt live-game run is logged at
+`/private/tmp/colorsplash-video-order-test-20261128.log`; it ended normally at the configured swap 4,500 cutoff. It delivered 988 movie
+frames with zero backward callback timestamps, no H264-ERROR and no guest
+fault. This covers about 33 seconds of movie content; it is not a complete
+playback or shutdown run. Visual smoothness, gameplay, audio synchronization
+and the earlier shutdown stall remain unverified.
+
 The native target rebuilt successfully with a targeted fix in
 `Machine::cancel_pending_callbacks()`: `AXDeregisterAppFrameCallback` now
 removes waiting instances of the callback being deregistered. A diagnostic

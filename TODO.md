@@ -1,5 +1,44 @@
 # Project backlog
 
+- [ ] Evaluate the synchronous H.264 and event-pump controls. Synchronous guest
+  callback continuation is implemented under `NWIIU_H264_SYNC_CALLBACKS=1`;
+  focused tests pass, but the initial game run did not improve decode progress
+  and user still sees audio/video bursts tied to window-title updates.
+  The temporary per-swap event-pump control did not improve motion by user
+  observation and was removed. Compare H264-FRAME host timestamps against
+  MOVIE-UPLOAD logs (`NWIIU_MOVIE_UPLOAD_TRACE=1`) to locate the remaining
+  batching. Synchronous callback and callback-priority controls remain
+  disabled by default. See the latest section in `RENDERING-HANDOFF.md`.
+  The output/upload trace confirms one-second gaps already exist between
+  decode submissions (median output gap 2 ms, maximum 1,204 ms); texture
+  uploads otherwise change around every 33 ms. Correlate guest movie-thread
+  waits with audio filter and resource-unpacking work from the opt-in
+  `NWIIU_THREAD_SLICE_PROFILE` report. Slice entry instruction counts are not
+  a wall-time profile or proof of the blocking cause.
+- [ ] Verify AX multi-registration fix and resolve callback backlog. The movie
+  used to replace the sound-engine app callback. The runtime now keeps 64 app
+  slots and a separate frame callback, matching Cemu; focused tests pass.
+  The prior trace showed 3,533 queued callbacks and 3.3-second-old movie output
+  callbacks, despite a near-30 FPS present loop. Inspect
+  `colorsplash-audio-multicallback-verified-20261128.log` and the active final
+  mix callback wait state. Investigate dedicated audio callback dispatch and
+  bounded AX frame scheduling; do not discard pending movie frame callbacks.
+  The diagnostic `NWIIU_CALLBACK_RUN_TO_RETURN=1` (default off) reduced maximum
+  sampled pending callbacks from 5,143 to 53 and oldest wait from 3,871 to 57 ms
+  at the same cutoff, delivering 1,045 rather than 638 decoded movie frames.
+  User still observes roughly one-second video/audio bursts. Synchronous H.264
+  callback continuation now exists and passes focused tests, but did not improve
+  decode progress in its first game comparison. Preserve CPU context,
+  buffering and End flush in further work.
+- [ ] Validate the buffered H.264 presentation-order fix visually and measure
+  live playback timing/audio. The real opening movie contains B-frames; the
+  old immediate output path produced 833 backward timestamps over 2,500
+  frames. Buffered mode now retains five frames, emits them by PTS, and flushes
+  the tail at End. An isolated full-movie HLE replay delivered all 2,500
+  callbacks in order, and decoder regressions pass. Live-game delivery also
+  advances in timestamp order; visual smoothness is not yet confirmed. The
+  isolated decoder takes about 1 ms/frame, so investigate callback delivery,
+  movie scheduling and audio rather than assuming decode throughput is slow.
 - [ ] Verify the post-movie callback cancellation and diagnose the remaining
   stall. `AXDeregisterAppFrameCallback` is now wired to remove queued instances
   of the matching guest callback. The rebuilt native target decoded all 2,500
