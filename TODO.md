@@ -1,5 +1,19 @@
 # Project backlog
 
+- [ ] Verify the post-movie callback cancellation and diagnose the remaining
+  stall. `AXDeregisterAppFrameCallback` is now wired to remove queued instances
+  of the matching guest callback. The rebuilt native target decoded all 2,500
+  movie frames; deregistering guest callback `0x02435D74` removed 634 queued
+  instances, with no active copy at that instant. The process then stopped
+  presenting swaps at 8,360 while still CPU-busy, before the scripted A press
+  at swap 10,000. The guest fault has not been shown fixed. Next summarize the
+  1,297 remaining queued callbacks by function and add a guest-thread snapshot
+  path that works with `NWIIU_HOST_THREADS=3`; do not cancel H.264 or mix
+  callbacks until their remaining counts and roles are known. The same run
+  confirms macOS VideoToolbox decodes all movie frames, but the current path
+  waits synchronously for each decode. Test asynchronous decode separately
+  after resolving the transition stall. Details are in
+  `RENDERING-HANDOFF.md`.
 - [ ] Finish H.264 playback integration. The macOS VideoToolbox backend in
   `nWiiURuntime/src/h264_runtime.cpp` now decodes Annex B access units to NV12
   and queues guest frame callbacks. A synthetic 32x32 red-frame check decoded

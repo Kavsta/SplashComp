@@ -314,6 +314,26 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
          external || current_ == nullptr ? 0 : current_->address});
 }
 
+uint64_t Machine::cancel_pending_callbacks(uint32_t function) {
+    if (function == 0) {
+        return 0;
+    }
+    const size_t removed = std::erase_if(
+        pending_callbacks_, [function](const PendingCallback& callback) {
+            return callback.function == function;
+        });
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_CANCEL_TRACE") != nullptr) {
+        const bool active = active_callback_.has_value() &&
+                            active_callback_->function == function;
+        std::fprintf(stderr,
+                     "CALLBACK cancel function=%08X removed=%zu remaining=%zu "
+                     "active=%u\n",
+                     function, removed, pending_callbacks_.size(),
+                     active ? 1u : 0u);
+    }
+    return static_cast<uint64_t>(removed);
+}
+
 void Machine::begin_callback(Thread& candidate) {
     const auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();

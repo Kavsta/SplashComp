@@ -74,6 +74,7 @@ public:
     void advance_idle_to(uint64_t target);
     void queue_callback(uint32_t function, uint32_t argument,
                         bool external = false);
+    uint64_t cancel_pending_callbacks(uint32_t function);
     bool return_from_callback();
     void clear_active_callback() {
         pending_callbacks_.clear();

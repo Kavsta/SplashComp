@@ -582,8 +582,12 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
     register_handler(
         "snd_core", "AXDeregisterAppFrameCallback",
         [this](CPUContext& cpu, GuestMemory&) {
-            if (app_frame_callback_ == cpu.gpr[3]) {
+            const uint32_t callback = cpu.gpr[3];
+            if (app_frame_callback_ == callback) {
                 app_frame_callback_ = 0;
+            }
+            if (machine_ != nullptr) {
+                machine_->cancel_pending_callbacks(callback);
             }
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;

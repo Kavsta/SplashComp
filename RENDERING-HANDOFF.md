@@ -1,7 +1,43 @@
 # Rendering investigation handoff
 
-Updated 2026-11-24. This note records the current Color Splash rendering
-investigation and where the next work should resume.
+Updated 2026-11-28. This note records the current Color Splash rendering and
+movie-transition investigations, and where the next work should resume.
+
+## Latest movie-shutdown investigation
+
+The native target rebuilt successfully with a targeted fix in
+`Machine::cancel_pending_callbacks()`: `AXDeregisterAppFrameCallback` now
+removes waiting instances of the callback being deregistered. A diagnostic
+replay decoded all 2,500 movie frames and reached `H264DECClose`; the callback
+at guest address `0x02435D74` was deregistered with **634 queued instances
+removed**, **1,297 other callbacks still queued**, and **no active instance**
+at that moment. This supports the stale-callback explanation for the earlier
+null-mutex guest fault, but does not prove it fixed the transition.
+
+The run stopped advancing swaps at 8,360 after movie shutdown, while the host
+process remained CPU-busy. It did not reach the scripted second A press at swap
+10,000, so this run neither confirmed nor disproved the post-movie fault. The
+guest-thread signal dump did not produce a dump in host-thread mode. Next, add
+a compact per-function summary of the 1,297 remaining callbacks and capture a
+host-thread-aware guest thread snapshot at the stall before changing more
+runtime behavior. The latest run log is
+`/private/tmp/colorsplash-postmovie-cancel-test-20261128.log` on the test Mac.
+
+The module compatibility alias is working: `snd_core` handlers are mirrored
+to `sndcore2`, and the guest's deregistration import reaches the handler. The
+remaining callback queue may include H.264 frame callbacks and audio mix
+callbacks; identify which entries remain before canceling other callback types.
+
+The pasted H.264 notes also match the implementation: macOS already uses a
+persistent VideoToolbox session, but each decode call uses synchronous flags
+and waits for asynchronous frames before returning. That is a strong
+movie-latency lead, separate from the callback/mutex fault. Apple documents
+the synchronous behavior when asynchronous decode is not requested, and
+Cemu's release notes describe reducing H.264 latency through asynchronous
+decoding: [VideoToolbox API](https://developer.apple.com/documentation/videotoolbox/vtdecompressionsessiondecodeframe%28_%3Asamplebuffer%3Aflags%3Ainfoflagsout%3Aoutputhandler%3A%29?changes=_2_1),
+[Cemu releases](https://github.com/cemu-project/Cemu/releases/). Investigate
+async decoding only after the queue stall is understood; do not bypass guest
+frame delivery or guest memory yet.
 
 ## Current state
 
