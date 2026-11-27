@@ -99,14 +99,48 @@ The generated executable is normally at:
 
     build/color-splash/paper-mario-color-splash-native
 
-Run it from Terminal so startup errors are visible:
+Run it from Terminal so startup errors are visible. The runner needs the game
+RPX and an instruction budget (it exits with "--max-instructions is required"
+otherwise), plus a save directory outside the repository:
 
-    ./build/color-splash/paper-mario-color-splash-native
+    NWIIU_PROFILE=color-splash ./build/color-splash/paper-mario-color-splash-native \
+      "$GAME_RPX" --max-instructions 4000000000 --save-root "$HOME/nwiiu-saves/color-splash"
 
 The target needs substantial disk space and compile time because it generates
 and compiles many C++ source shards. Use fewer parallel jobs (`-j2`) if the Mac
 runs low on memory. Generated code and builds live under ignored `export/` and
 `build*/` paths; do not add them to Git.
+
+Wind Waker HD (EU v0, experimental)
+-----------------------------------
+
+The same clone and the same section 3 tool build also generate The Legend of
+Zelda: The Wind Waker HD (WUP-P-BCZP, EU v0 dump). Use its main RPX
+(`cking.rpx` in the dump's `code` directory), the `configs/wwhd-eu-v0.toml`
+profile and the `wwhd` target prefix (also the CMake default):
+
+    export GAME_RPX="/absolute/path/to/cking.rpx"
+    ./build/nWiiURecomp/nwiiu-recompile \
+      --config configs/wwhd-eu-v0.toml \
+      "$GAME_RPX" export/wwhd
+
+    cmake -S . -B build/wwhd \
+      -DCMAKE_BUILD_TYPE=Release \
+      -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+      -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+      -DNWIIU_GENERATED_PROGRAM="$PWD/export/wwhd" \
+      -DNWIIU_GENERATED_PREFIX="wwhd"
+    cmake --build build/wwhd --target wwhd-native -j4
+
+The executable is `build/wwhd/wwhd-native`. Run it like the Color Splash runner
+(RPX, `--max-instructions`, `--save-root`) with `NWIIU_PROFILE=wwhd` (or
+`wwhd-fast`) exported, see README.md:
+
+    NWIIU_PROFILE=wwhd ./build/wwhd/wwhd-native "$GAME_RPX" \
+      --max-instructions 4000000000 --save-root "$HOME/nwiiu-saves/wwhd"
+
+Generation writes about 3750 shards (~700 MB) and the build needs several GB of disk; keep Color Splash and WWHD
+in separate `export/` and `build/` subdirectories as above.
 
 5. Troubleshooting
 ------------------
