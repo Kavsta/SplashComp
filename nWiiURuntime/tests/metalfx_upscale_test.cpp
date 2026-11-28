@@ -1,10 +1,12 @@
 #include "runtime/metalfx_upscale.h"
+#include "runtime/gx2_scan_convert.h"
 #include "test_support.h"
 
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <vector>
 
 namespace {
@@ -198,6 +200,92 @@ void test_scaler() {
                       std::abs(fo[mid + 2] - 30) <= 2,
                   "srgb mode keeps the encoded colour");
 }
+
+// pm-mfx step 3: GPU-input path (shared device). The input pass + scaler must
+// give what the CPU path gives: CPU encode_raw_to_srgb_rgba8 of an RG11B10F
+// frame -> upscale_to_surface. Synthetic gradients plus an inf/NaN block.
+void test_gpu_input() {
+    test::require(gpu_input_eligible(true, true, true, 2, true), "all preconditions = on");
+    test::require(!gpu_input_eligible(false, true, true, 2, true), "gate off");
+    test::require(!gpu_input_eligible(true, false, true, 2, true), "needs the zero-copy ring");
+    test::require(!gpu_input_eligible(true, true, false, 2, true), "needs the shared device");
+    test::require(!gpu_input_eligible(true, true, true, 1, true), "1x: nothing to scale");
+    test::require(!gpu_input_eligible(true, true, true, 2, false), "unsupported scan transfer");
+    if (!available()) {
+        std::printf("metalfx unavailable here: GPU-input part skipped\n");
+        return;
+    }
+    constexpr uint32_t W = 96, H = 54, S = 2;
+    const size_t n = static_cast<size_t>(W) * H;
+    std::vector<uint8_t> raw(n * 4);
+    for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+            uint32_t r = x * 1000 / (W - 1);                 // 0 .. ~1.5 (1.0 = 960)
+            uint32_t g = (x < W / 3 ? 300u : 900u) + y * 2;  // hard edge
+            uint32_t b = (x + y) * 470 / (W + H);            // 10-bit, 1.0 = 480
+            if (x < 6 && y < 6) {                            // inf / NaN corner
+                r = 31u << 6;
+                g = (31u << 6) | 1u;
+                b = 0;
+            }
+            const uint32_t w = (r & 0x7FFu) | ((g & 0x7FFu) << 11) | ((b & 0x3FFu) << 22);
+            std::memcpy(&raw[(static_cast<size_t>(y) * W + x) * 4], &w, 4);
+        }
+    }
+    const auto encoded = nwii::runtime::encode_raw_to_srgb_rgba8(
+        nwii::runtime::HostFormat::r11g11b10f, 4, raw.data(), n);
+    Spatial plain;
+    test::require(plain.upscale_texture_to_surface(reinterpret_cast<void*>(1), true) == -1,
+                  "no shared device: GPU input refused");
+    for (const float k : {0.0f, 0.3f}) {
+        Spatial cpu, gpu;
+        test::require(cpu.configure(W, H, W * S, H * S, Options{ColorMode::perceptual, k, true}),
+                      "CPU-input zero-copy configure");
+        test::require(gpu.use_default_device_for_test() && gpu.shared_device(), "shared device");
+        test::require(gpu.configure(W, H, W * S, H * S, Options{ColorMode::perceptual, k, true}) &&
+                          gpu.surface_mode(),
+                      "GPU-input configure");
+        void* tex = gpu.make_test_texture(W, H, 1, raw.data());
+        test::require(tex != nullptr, "RG11B10F test texture");
+        std::vector<uint8_t> want, got;
+        const int a = cpu.upscale_to_surface(encoded.data());
+        const int b = gpu.upscale_texture_to_surface(tex, true);
+        test::require(a >= 0 && b >= 0, "both paths ran");
+        test::require(cpu.read_surface(static_cast<uint32_t>(a), want) &&
+                          gpu.read_surface(static_cast<uint32_t>(b), got) && want.size() == got.size(),
+                      "read both rings");
+        int d = 0;
+        size_t off = 0;
+        for (size_t i = 0; i < want.size(); ++i) {
+            const int e = std::abs(int(want[i]) - int(got[i]));
+            off += e != 0;
+            d = std::max(d, e);
+        }
+        std::printf("GPU input vs CPU encode (sharpen %.1f): max diff %d, %zu/%zu bytes differ\n", k,
+                    d, off, want.size());
+        test::require(d <= 2, "GPU input pass + scaler equals the CPU encode path");
+        test::require(gpu.last_timing().upload_ms == 0.0 && gpu.last_timing().readback_ms == 0.0,
+                      "no upload, no readback");
+        // RGBA8 source without encode = plain copy of the values
+        const auto img = test_image(W, H);
+        void* t8 = gpu.make_test_texture(W, H, 0, img.data());
+        const int c = cpu.upscale_to_surface(img.data());
+        const int e = gpu.upscale_texture_to_surface(t8, false);
+        test::require(c >= 0 && e >= 0 && cpu.read_surface(static_cast<uint32_t>(c), want) &&
+                          gpu.read_surface(static_cast<uint32_t>(e), got),
+                      "RGBA8 copy input");
+        d = 0;
+        for (size_t i = 0; i < want.size(); ++i) {
+            d = std::max(d, std::abs(int(want[i]) - int(got[i])));
+        }
+        test::require(d <= 1, "RGBA8 GPU input equals the CPU upload");
+        void* small = gpu.make_test_texture(W - 1, H, 0, img.data());
+        test::require(gpu.upscale_texture_to_surface(small, false) == -1, "too small source refused");
+        Spatial::release_test_texture(small);
+        Spatial::release_test_texture(t8);
+        Spatial::release_test_texture(tex);
+    }
+}
 }  // namespace
 
 int main() {
@@ -205,5 +293,6 @@ int main() {
     test_sharpness_parse();
     test_sharpen_reference();
     test_scaler();
+    test_gpu_input();
     return 0;
 }

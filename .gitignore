@@ -67,3 +67,4 @@ log.txt
 *.csv
 *.ini
 *.log
+third_party/sdl3-patched/

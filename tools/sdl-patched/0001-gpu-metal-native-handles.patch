@@ -1,0 +1,38 @@
+diff -ru a/src/gpu/metal/SDL_gpu_metal.m b/src/gpu/metal/SDL_gpu_metal.m
+--- a/src/gpu/metal/SDL_gpu_metal.m	2026-10-25 15:52:21
++++ b/src/gpu/metal/SDL_gpu_metal.m	2026-11-28 19:58:53
+@@ -764,6 +764,19 @@
+     SDL_free(device);
+ }
+ 
++/* nWiiURecomp patch (pm-mfx 2026-11-28): native-handle access for MetalFX
++ * interop without new exported symbols. The device properties carry the
++ * MTLDevice, the MTLCommandQueue and a function pointer that returns the
++ * current MTLTexture of an SDL_GPUTexture (see "SDL.gpu.device.metal.*"). */
++static void *METAL_NWIIU_GetTextureHandle(SDL_GPUTexture *texture)
++{
++    MetalTextureContainer *container = (MetalTextureContainer *)texture;
++    if (container == NULL || container->activeTexture == NULL) {
++        return NULL;
++    }
++    return (__bridge void *)container->activeTexture->handle;
++}
++
+ static SDL_PropertiesID METAL_GetDeviceProperties(SDL_GPUDevice *device)
+ {
+     MetalRenderer *renderer = (MetalRenderer *)device->driverData;
+@@ -4606,6 +4619,14 @@
+         if (verboseLogs) {
+             SDL_LogInfo(SDL_LOG_CATEGORY_GPU, "Metal Device: %s", deviceName);
+         }
++
++        // nWiiURecomp patch: native handles (borrowed, owned by the renderer)
++        SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.metal.device",
++                               (__bridge void *)renderer->device);
++        SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.metal.command_queue",
++                               (__bridge void *)renderer->queue);
++        SDL_SetPointerProperty(renderer->props, "SDL.gpu.device.metal.texture_handle_fn",
++                               (void *)METAL_NWIIU_GetTextureHandle);
+ 
+         // Remember debug mode
+         renderer->debugMode = debugMode;

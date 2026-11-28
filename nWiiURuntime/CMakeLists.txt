@@ -344,6 +344,11 @@ find_package(SDL3 CONFIG QUIET)
 if(TARGET SDL3::SDL3)
     add_executable(nwiiu_shader_prepare tools/shader_prepare.cpp)
     target_link_libraries(nwiiu_shader_prepare PRIVATE nwiiu_runtime SDL3::SDL3)
+    # pm-mfx: tools/sdl-patched smoke test (skips cleanly on stock SDL)
+    add_executable(sdl_metal_handles_test tests/sdl_metal_handles_test.cpp)
+    target_link_libraries(sdl_metal_handles_test PRIVATE SDL3::SDL3)
+    target_include_directories(sdl_metal_handles_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME sdl_metal_handles_test COMMAND sdl_metal_handles_test)
 endif()
 
 # Offline static shader scanner (no GPU needed).

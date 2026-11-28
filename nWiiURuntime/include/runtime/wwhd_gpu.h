@@ -194,6 +194,24 @@ public:
         // proof line: which SDL_GPU driver really runs (vulkan = MoltenVK on macOS)
         std::fprintf(stderr, "GPU-DEVICE driver=%s backend=%s (NWIIU_GPU_BACKEND=metal|vulkan)\n",
                      SDL_GetGPUDeviceDriver(device_), msl::backend_name(backend_));
+        // pm-mfx: tools/sdl-patched exposes the Metal handles as device
+        // properties; stock SDL has none (proof line for the vendored build).
+        {
+            const SDL_PropertiesID props = SDL_GetGPUDeviceProperties(device_);
+            metal_device_ = SDL_GetPointerProperty(props, "SDL.gpu.device.metal.device", nullptr);
+            metal_queue_ =
+                SDL_GetPointerProperty(props, "SDL.gpu.device.metal.command_queue", nullptr);
+            metal_texture_fn_ = reinterpret_cast<void* (*)(SDL_GPUTexture*)>(
+                SDL_GetPointerProperty(props, "SDL.gpu.device.metal.texture_handle_fn", nullptr));
+            const bool patched =
+                metal_device_ != nullptr && metal_queue_ != nullptr && metal_texture_fn_ != nullptr;
+            if (!patched) {
+                metal_device_ = metal_queue_ = nullptr;
+                metal_texture_fn_ = nullptr;
+            }
+            std::fprintf(stderr, "SDL-METAL-HANDLES patched=%d sdl=%d\n", patched ? 1 : 0,
+                         SDL_GetVersion());
+        }
         SDL_GPUSamplerCreateInfo info{};
         info.min_filter = SDL_GPU_FILTER_LINEAR;
         info.mag_filter = SDL_GPU_FILTER_LINEAR;
@@ -1562,6 +1580,16 @@ public:
         return pixels;
     }
 
+    // pm-mfx step 3 (tools/sdl-patched only; nullptr on stock SDL / Vulkan):
+    // borrowed MTLDevice / MTLCommandQueue and the current MTLTexture of a target.
+    void* metal_device() const { return metal_device_; }
+    void* metal_queue() const { return metal_queue_; }
+    void* metal_texture(const Texture& texture) const {
+        return metal_texture_fn_ != nullptr && texture.handle != nullptr
+                   ? metal_texture_fn_(texture.handle)
+                   : nullptr;
+    }
+
 private:
     struct Rec {
         SDL_GPUGraphicsPipeline* pipeline{};
@@ -2314,6 +2342,9 @@ private:
 
     msl::Backend backend_{msl::Backend::vulkan};
     SDL_GPUDevice* device_{};
+    void* metal_device_{};
+    void* metal_queue_{};
+    void* (*metal_texture_fn_)(SDL_GPUTexture*){};
     SDL_GPUSampler* sampler_{};
     std::mutex pipelines_mutex_;  // prewarm workers insert concurrently
     using PipelineKey =

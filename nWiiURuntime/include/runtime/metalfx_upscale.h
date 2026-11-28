@@ -30,6 +30,13 @@
 //                                    (SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER):
 //                                    no N x readback and no N x SDL_UpdateTexture.
 //                                    Failure at configure = today's copy path.
+//   NWIIU_UPSCALE_GPU_INPUT=1        pm-mfx step 3 (with ZEROCOPY=1, Metal backend and
+//                                    the vendored tools/sdl-patched SDL): the scaler
+//                                    shares SDL_GPU's MTLDevice/queue and reads the
+//                                    TV colour target itself, so the 1x GPU->CPU
+//                                    readback, CPU sRGB encode and upload go away.
+//                                    Stock SDL / Vulkan / unsupported scan transfer =
+//                                    the ZEROCOPY path above.
 //
 // Implementation: src/metalfx_upscale.cpp (Objective-C++ on Apple, a stub that
 // reports unavailable elsewhere). Pure parse helpers below are unit tested.
@@ -149,6 +156,15 @@ inline bool parse_zerocopy(const char* text) {
     return text != nullptr && text[0] == '1' && text[1] == '\0';
 }
 
+// pm-mfx step 3: the GPU-input path runs only when every precondition holds
+// (gate on, zero-copy ring live, scaler on the SDL_GPU device, a real upscale,
+// and a scan transfer the input pass implements: none or linear->sRGB encode).
+// Anything else keeps the readback paths.
+inline bool gpu_input_eligible(bool gate, bool zero_copy_on, bool shared_device, uint32_t up,
+                               bool transfer_supported) {
+    return gate && zero_copy_on && shared_device && up > 1 && transfer_supported;
+}
+
 // Zero-copy ring size: the slot written this frame is never one the renderer
 // may still sample (it presented the previous slot).
 constexpr uint32_t kSurfaceRing = 3;
@@ -189,6 +205,29 @@ public:
     void* surface(uint32_t i) const;
     // CPU copy (RGBA8, out_w*out_h*4) of ring slot i, for frame dumps.
     bool read_surface(uint32_t i, std::vector<uint8_t>& rgba_out) const;
+
+    // pm-mfx step 3, NWIIU_UPSCALE_GPU_INPUT=1 (needs tools/sdl-patched):
+    // borrow the SDL_GPU MTLDevice + MTLCommandQueue (call before configure();
+    // false on nil or when another device is already in use). The scaler then
+    // reads the SDL_GPU texture directly: no 1x readback, no CPU encode, no upload.
+    bool use_device(void* mtl_device, void* mtl_queue);
+    bool shared_device() const;
+    // src: id<MTLTexture> of the shared device, at least in_w x in_h, any
+    // float-readable colour format. A compute pass copies it into the scaler
+    // input (srgb_encode: linear -> sRGB with alpha 1, the CPU
+    // encode_raw_to_srgb_rgba8 rule; else values and alpha as they are). The
+    // command buffer goes on the shared queue after the SDL_GPU work that
+    // rendered src, so no extra sync; waits for completion like
+    // upscale_to_surface(). Returns the ring slot or -1.
+    int upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode);
+    // Test helper (synthetic data): a shared-storage texture on the scaler's
+    // device; format 0 = RGBA8Unorm, 1 = RG11B10Float. Raw 4-byte texels.
+    // Returns a retained id<MTLTexture> (release with release_test_texture).
+    void* make_test_texture(uint32_t w, uint32_t h, int format, const uint8_t* raw) const;
+    static void release_test_texture(void* texture);
+    // Test helper: the system default device + a new queue as the "shared"
+    // device (what use_device() gets from the patched SDL at runtime).
+    bool use_default_device_for_test();
 
 private:
     struct Impl;

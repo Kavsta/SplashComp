@@ -5190,6 +5190,18 @@ private:
                                                                      : "none");
                 }
             }
+            // pm-mfx step 3 NWIIU_UPSCALE_GPU_INPUT: no readback at all; the
+            // scaler reads the target on the shared SDL_GPU Metal device.
+            if (SDL_Texture* zc = present_upscale_gpu(
+                    gpu_source->second, value.width * gpu_source->second.scale,
+                    value.height * gpu_source->second.scale, scan_up, scan_xfer)) {
+                destination.present = zc;
+                // 1x-size placeholder (dumps read the ring surface back)
+                destination.pixels.resize(static_cast<size_t>(value.width) *
+                                          gpu_source->second.scale * value.height *
+                                          gpu_source->second.scale * 4);
+                return;
+            }
             std::vector<uint8_t> pixels;
             if (scan_async_eligible(
                     scan_async_on(), scan_target,
@@ -6797,6 +6809,11 @@ private:
     std::array<SDL_Texture*, metalfx::kSurfaceRing> mfx_ring_tex_{};
     int mfx_zc_slot_{-1};
     bool mfx_zc_on_{};
+    // pm-mfx step 3 NWIIU_UPSCALE_GPU_INPUT=1
+    bool mfx_gpu_in_gate_{mfx_on_ && std::getenv("NWIIU_UPSCALE_GPU_INPUT") != nullptr &&
+                          std::string_view(std::getenv("NWIIU_UPSCALE_GPU_INPUT")) == "1"};
+    bool mfx_gpu_in_tried_{};
+    uint32_t mfx_gpu_in_fail_{};
     metalfx::Spatial mfx_;
     uint32_t mfx_in_w_{}, mfx_in_h_{};
     bool mfx_failed_{};
@@ -6855,6 +6872,21 @@ private:
         if (up <= 1) {
             return nullptr;
         }
+        ensure_mfx(in_w, in_h, up);
+        return upscale_cpu_input(in_w, in_h, up, pixels);
+    }
+    // (Re)configures the scaler for in_w x in_h -> up x (once per size).
+    void ensure_mfx(uint32_t in_w, uint32_t in_h, uint32_t up) {
+        if (!mfx_failed_ && !mfx_gpu_in_tried_) {
+            mfx_gpu_in_tried_ = true;
+            // pm-mfx step 3: borrow the SDL_GPU Metal device before the first configure
+            if (mfx_gpu_in_gate_ && mfx_options_.surface_out) {
+                const bool ok = mfx_.use_device(gpu_->metal_device(), gpu_->metal_queue());
+                std::fprintf(stderr, "METALFX gpu-input %s\n",
+                             ok ? "on (shared SDL_GPU MTLDevice, no 1x readback)"
+                                : "unavailable (stock SDL / not Metal): readback path");
+            }
+        }
         if (!mfx_failed_ &&
             (!mfx_.ready() || mfx_in_w_ != in_w || mfx_in_h_ != in_h)) {
             bool ok = mfx_.configure(in_w, in_h, in_w * up, in_h * up, mfx_options_);
@@ -6885,6 +6917,56 @@ private:
                 std::fprintf(stderr, "METALFX unavailable: nearest upscale\n");
             }
         }
+    }
+    void add_mfx_stats() {
+        if (!mfx_stats_) {
+            return;
+        }
+        const auto& t = mfx_.last_timing();
+        mfx_sum_.upload_ms += t.upload_ms;
+        mfx_sum_.gpu_ms += t.gpu_ms;
+        mfx_sum_.readback_ms += t.readback_ms;
+        if (++mfx_frames_ == 300) {
+            std::fprintf(stderr,
+                         "METALFX-STATS frames=300 upload_ms=%.3f gpu_ms=%.3f "
+                         "readback_ms=%.3f total_ms=%.3f input=%s\n",
+                         mfx_sum_.upload_ms / 300, mfx_sum_.gpu_ms / 300,
+                         mfx_sum_.readback_ms / 300,
+                         (mfx_sum_.upload_ms + mfx_sum_.gpu_ms + mfx_sum_.readback_ms) / 300,
+                         mfx_.shared_device() ? "gpu" : "cpu");
+            mfx_sum_ = {};
+            mfx_frames_ = 0;
+        }
+    }
+    // pm-mfx step 3: the scaler reads the SDL_GPU target directly (see
+    // metalfx::gpu_input_eligible). nullptr = not taken (caller reads back).
+    SDL_Texture* present_upscale_gpu(const WwhdGpu::Texture& source, uint32_t in_w,
+                                     uint32_t in_h, uint32_t up, ScanTransfer xfer) {
+        if (!mfx_gpu_in_gate_ || up <= 1 || mfx_failed_ ||
+            (xfer != ScanTransfer::none && xfer != ScanTransfer::encode)) {
+            return nullptr;
+        }
+        ensure_mfx(in_w, in_h, up);
+        if (!metalfx::gpu_input_eligible(mfx_gpu_in_gate_, mfx_zc_on_, mfx_.shared_device(), up,
+                                         true) ||
+            mfx_failed_) {
+            return nullptr;
+        }
+        scan_async_drain();  // older async frames must not land after this one
+        gpu_->flush();       // the frame's draws are on the shared queue before ours
+        mfx_zc_slot_ = mfx_.upscale_texture_to_surface(gpu_->metal_texture(source),
+                                                       xfer == ScanTransfer::encode);
+        if (mfx_zc_slot_ < 0) {
+            if (mfx_gpu_in_fail_++ < 4) {
+                std::fprintf(stderr, "METALFX gpu-input frame failed: readback path\n");
+            }
+            return nullptr;
+        }
+        add_mfx_stats();
+        return mfx_ring_tex_[static_cast<uint32_t>(mfx_zc_slot_)];
+    }
+    SDL_Texture* upscale_cpu_input(uint32_t in_w, uint32_t in_h, uint32_t up,
+                                   std::vector<uint8_t>& pixels) {
         std::vector<uint8_t> out;
         SDL_Texture* zc = nullptr;
         if (!mfx_failed_ && mfx_zc_on_) {
@@ -6896,23 +6978,7 @@ private:
             if (zc == nullptr) {
                 pixels = std::move(out);
             }
-            if (mfx_stats_) {
-                const auto& t = mfx_.last_timing();
-                mfx_sum_.upload_ms += t.upload_ms;
-                mfx_sum_.gpu_ms += t.gpu_ms;
-                mfx_sum_.readback_ms += t.readback_ms;
-                if (++mfx_frames_ == 300) {
-                    std::fprintf(stderr,
-                                 "METALFX-STATS frames=300 upload_ms=%.3f gpu_ms=%.3f "
-                                 "readback_ms=%.3f total_ms=%.3f\n",
-                                 mfx_sum_.upload_ms / 300, mfx_sum_.gpu_ms / 300,
-                                 mfx_sum_.readback_ms / 300,
-                                 (mfx_sum_.upload_ms + mfx_sum_.gpu_ms +
-                                  mfx_sum_.readback_ms) / 300);
-                    mfx_sum_ = {};
-                    mfx_frames_ = 0;
-                }
-            }
+            add_mfx_stats();
             return zc;
         }
         mfx_failed_ = true;

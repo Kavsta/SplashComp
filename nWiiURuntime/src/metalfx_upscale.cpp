@@ -40,6 +40,30 @@ kernel void pm_sharpen(texture2d<float, access::read> src [[texture(0)]],
 }
 )MSL";
 
+// pm-mfx step 3 input pass: SDL_GPU colour target -> scaler input (RGBA8
+// UNORM view). encode != 0: linear -> sRGB (the linear_to_srgb8 rule of
+// gx2_scan_convert.h: NaN/<=0 -> 0, >=1 -> 1), alpha 1; else a plain copy.
+const char* const kInputMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void pm_input(texture2d<float, access::read> src [[texture(0)]],
+                     texture2d<float, access::write> dst [[texture(1)]],
+                     constant uint& encode [[buffer(0)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+    if (gid.x >= dst.get_width() || gid.y >= dst.get_height()) return;
+    float4 c = src.read(gid);
+    if (encode != 0) {
+        float3 v = select(c.rgb, float3(0.0f), isnan(c.rgb));
+        v = clamp(v, 0.0f, 1.0f);
+        const float3 lo = 12.92f * v;
+        const float3 hi = 1.055f * powr(max(v, 1e-30f), 1.0f / 2.4f) - 0.055f;
+        v = select(hi, lo, v <= 0.0031308f);
+        c = float4(v, 1.0f);
+    }
+    dst.write(c, gid);
+}
+)MSL";
+
 double ms_since(std::chrono::steady_clock::time_point t0) {
     return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
         .count();
@@ -66,6 +90,10 @@ struct Spatial::Impl {
     id<MTLTexture> out_view = nil;   // UNORM view of out_tex (sharpen input)
     id<MTLTexture> sharp_tex = nil;  // sharpen output (read back instead of out_tex)
     id<MTLComputePipelineState> sharpen = nil;
+    // step 3: borrowed SDL_GPU device/queue + input pass
+    bool external = false;
+    id<MTLTexture> in_view = nil;  // UNORM view of in_tex (input pass target)
+    id<MTLComputePipelineState> input_pass = nil;
     // zero-copy ring (BGRA8 IOSurfaces wrapped by SDL renderer textures)
     CVPixelBufferRef ring_pb[kSurfaceRing] = {};
     id<MTLTexture> ring_tex[kSurfaceRing] = {};
@@ -104,6 +132,7 @@ bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t o
         m.out_tex = nil;
         m.out_view = nil;
         m.sharp_tex = nil;
+        m.in_view = nil;
         m.release_ring();
         if (in_w == 0 || in_h == 0 || out_w < in_w || out_h < in_h) {
             return false;
@@ -139,6 +168,9 @@ bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t o
                 texture2DDescriptorWithPixelFormat:fmt width:in_w height:in_h mipmapped:NO];
             ti.storageMode = MTLStorageModeShared;
             ti.usage = m.scaler.colorTextureUsage | MTLTextureUsageShaderRead;
+            if (m.external) {  // step 3 input pass writes it through a UNORM view
+                ti.usage |= MTLTextureUsageShaderWrite | MTLTextureUsagePixelFormatView;
+            }
             MTLTextureDescriptor* to = [MTLTextureDescriptor
                 texture2DDescriptorWithPixelFormat:fmt width:out_w height:out_h mipmapped:NO];
             to.storageMode = MTLStorageModeShared;
@@ -149,6 +181,10 @@ bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t o
             if (m.in_tex == nil || m.out_tex == nil) {
                 m.scaler = nil;
                 return false;
+            }
+            if (m.external) {
+                m.in_view = srgb ? [m.in_tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]
+                                 : m.in_tex;
             }
             if (options.sharpen > 0.0f) {
                 if (m.sharpen == nil) {
@@ -372,6 +408,140 @@ bool Spatial::read_surface(uint32_t i, std::vector<uint8_t>& rgba_out) const {
     return true;
 }
 
+bool Spatial::use_device(void* mtl_device, void* mtl_queue) {
+    auto& m = *impl_;
+    if (mtl_device == nullptr || mtl_queue == nullptr) {
+        return false;
+    }
+    id<MTLDevice> dev = (__bridge id<MTLDevice>)mtl_device;
+    if (m.device != nil && m.device != dev) {
+        return false;  // textures of another device already exist
+    }
+    if (@available(macOS 13.0, *)) {
+        if (![MTLFXSpatialScalerDescriptor supportsDevice:dev]) {
+            return false;
+        }
+    } else {
+        return false;
+    }
+    m.device = dev;
+    m.queue = (__bridge id<MTLCommandQueue>)mtl_queue;
+    m.external = true;
+    return true;
+}
+
+bool Spatial::shared_device() const { return impl_ && impl_->external; }
+
+bool Spatial::use_default_device_for_test() {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        id<MTLCommandQueue> q = dev != nil ? [dev newCommandQueue] : nil;
+        // the Impl keeps strong references after use_device()
+        return q != nil && use_device((__bridge void*)dev, (__bridge void*)q);
+    }
+}
+
+int Spatial::upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode) {
+    @autoreleasepool {
+        auto& m = *impl_;
+        if (m.scaler == nil || !m.ring_ok || !m.external || m.in_view == nil ||
+            mtl_src_texture == nullptr) {
+            return -1;
+        }
+        id<MTLTexture> src = (__bridge id<MTLTexture>)mtl_src_texture;
+        if (src.device != m.device || src.width < m.in_w || src.height < m.in_h ||
+            (src.usage & MTLTextureUsageShaderRead) == 0) {
+            return -1;
+        }
+        if (m.input_pass == nil) {
+            NSError* err = nil;
+            id<MTLLibrary> lib =
+                [m.device newLibraryWithSource:[NSString stringWithUTF8String:kInputMsl]
+                                       options:nil
+                                         error:&err];
+            id<MTLFunction> fn = [lib newFunctionWithName:@"pm_input"];
+            m.input_pass =
+                fn != nil ? [m.device newComputePipelineStateWithFunction:fn error:&err] : nil;
+            if (m.input_pass == nil) {
+                std::fprintf(stderr, "METALFX input pass kernel failed: %s\n",
+                             err != nil ? err.localizedDescription.UTF8String : "?");
+                return -1;
+            }
+        }
+        const uint32_t slot = next_surface(m.ring_slot);
+        const auto t0 = std::chrono::steady_clock::now();
+        id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+        {
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:m.input_pass];
+            [ce setTexture:src atIndex:0];
+            [ce setTexture:m.in_view atIndex:1];
+            const uint32_t encode = srgb_encode ? 1u : 0u;
+            [ce setBytes:&encode length:sizeof(encode) atIndex:0];
+            [ce dispatchThreadgroups:MTLSizeMake((m.in_w + 15) / 16, (m.in_h + 15) / 16, 1)
+               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce endEncoding];
+        }
+        m.scaler.inputContentWidth = m.in_w;
+        m.scaler.inputContentHeight = m.in_h;
+        const bool sharpen_pass = m.sharp_tex != nil && m.sharpen != nil;
+        if (!sharpen_pass) {
+            m.scaler.outputTexture = m.ring_tex[slot];
+        }
+        [m.scaler encodeToCommandBuffer:cb];
+        if (sharpen_pass) {
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:m.sharpen];
+            [ce setTexture:m.out_view atIndex:0];
+            [ce setTexture:m.ring_tex[slot] atIndex:1];
+            const float strength = m.options.sharpen;
+            [ce setBytes:&strength length:sizeof(strength) atIndex:0];
+            [ce dispatchThreadgroups:MTLSizeMake((m.out_w + 15) / 16, (m.out_h + 15) / 16, 1)
+               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce endEncoding];
+        }
+        [cb commit];
+        // Same queue as SDL_GPU: runs after the submitted frame; the SDL
+        // renderer samples the IOSurface next, so wait for completion.
+        [cb waitUntilCompleted];
+        m.timing.upload_ms = 0.0;
+        m.timing.gpu_ms = ms_since(t0);
+        m.timing.readback_ms = 0.0;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            return -1;
+        }
+        m.ring_slot = slot;
+        return static_cast<int>(slot);
+    }
+}
+
+void* Spatial::make_test_texture(uint32_t w, uint32_t h, int format, const uint8_t* raw) const {
+    const auto& m = *impl_;
+    if (m.device == nil || raw == nullptr) {
+        return nullptr;
+    }
+    MTLTextureDescriptor* d = [MTLTextureDescriptor
+        texture2DDescriptorWithPixelFormat:format == 1 ? MTLPixelFormatRG11B10Float
+                                                       : MTLPixelFormatRGBA8Unorm
+                                     width:w height:h mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> t = [m.device newTextureWithDescriptor:d];
+    if (t == nil) {
+        return nullptr;
+    }
+    [t replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:raw
+         bytesPerRow:static_cast<NSUInteger>(w) * 4];
+    return (__bridge_retained void*)t;
+}
+
+void Spatial::release_test_texture(void* texture) {
+    if (texture != nullptr) {
+        id<MTLTexture> t = (__bridge_transfer id<MTLTexture>)texture;
+        t = nil;
+    }
+}
+
 }  // namespace nwii::runtime::metalfx
 
 #else  // not Apple / not Objective-C++: the scaler is never available
@@ -391,6 +561,12 @@ bool Spatial::surface_mode() const { return false; }
 int Spatial::upscale_to_surface(const uint8_t*) { return -1; }
 void* Spatial::surface(uint32_t) const { return nullptr; }
 bool Spatial::read_surface(uint32_t, std::vector<uint8_t>&) const { return false; }
+bool Spatial::use_device(void*, void*) { return false; }
+bool Spatial::shared_device() const { return false; }
+bool Spatial::use_default_device_for_test() { return false; }
+int Spatial::upscale_texture_to_surface(void*, bool) { return -1; }
+void* Spatial::make_test_texture(uint32_t, uint32_t, int, const uint8_t*) const { return nullptr; }
+void Spatial::release_test_texture(void*) {}
 bool Spatial::upscale(const uint8_t*, std::vector<uint8_t>&) { return false; }
 }  // namespace nwii::runtime::metalfx
 
