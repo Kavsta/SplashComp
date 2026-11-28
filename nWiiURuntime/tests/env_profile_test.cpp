@@ -68,6 +68,20 @@ void test_swap_pace() {
                   "explicit NWIIU_SWAP_PACE=0 is not overridden");
 }
 
+// Paced Color Splash blocks the guest thread in GX2WaitForVsync (a host-only
+// wait plus yield starved lower-priority loader threads: boot hang on b2).
+// WWHD keeps the old behaviour until it is measured there.
+void test_pace_vsync_sleep() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_PACE_VSYNC_SLEEP", "1"),
+                      "color-splash profiles enable NWIIU_PACE_VSYNC_SLEEP");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_PACE_VSYNC_SLEEP", "1"),
+                      "wwhd profiles leave NWIIU_PACE_VSYNC_SLEEP off");
+    }
+}
+
 void test_wwhd() {
     const auto v = profile_vars("wwhd");
     test::require(has(v, "NWIIU_POS_INVARIANT", "1"), "wwhd: POS_INVARIANT=1 (required)");
@@ -111,6 +125,7 @@ int main() {
     test_color_splash();
     test_wwhd();
     test_swap_pace();
+    test_pace_vsync_sleep();
     test_user_values_win();
     return 0;
 }

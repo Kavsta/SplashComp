@@ -313,6 +313,24 @@ void test_pace_deferred_for_skip() {
     test::require(!pace_deferred_for_skip(4150, "4150", "1") && !pace_deferred_for_skip(9000, "4150", "1"),
                   "from the skip swap on: paced");
 }
+void test_ns_to_next_vblank_and_tie_ticks() {
+    // NWIIU_PACE_VSYNC_SLEEP turns a vsync wait into a guest sleep of
+    // ticks_for_ns(ns_to_next_vblank()): both must land on the vblank grid.
+    Fake f;
+    auto p = f.make();
+    const int64_t t0 = f.now;
+    test::require(p->ns_to_next_vblank() == kP, "at grid start the next vblank is one period away");
+    f.now = t0 + kP / 4;
+    test::require(p->ns_to_next_vblank() == kP - kP / 4, "mid-period: remaining time to the next vblank");
+    f.now = t0 + 3 * kP;
+    test::require(p->ns_to_next_vblank() == kP, "exactly on a vblank: the next one, never zero");
+    test::require(f.slept_to.empty(), "ns_to_next_vblank never sleeps the host");
+    nwii::runtime::GuestClockTie tie([&f] { return f.now; }, [&f](int64_t t) { if (t > f.now) f.now = t; });
+    const uint64_t one_vblank = tie.ticks_for_ns(kP);
+    // 62.15 MHz timebase / 59.94 Hz = 1,036,875 ticks per vblank.
+    test::require(one_vblank > 1036000 && one_vblank < 1037800, "one vblank in guest ticks at the Espresso timebase");
+    test::require(tie.ticks_for_ns(0) == 0 && tie.ticks_for_ns(-5) == 0, "no ticks for non-positive durations");
+}
 } // namespace
 
 int main() {
@@ -330,5 +348,6 @@ int main() {
     test_clock_tie_idle_heavy_ratio_10s();
     test_gx2_handlers_use_pacer();
     test_pace_deferred_for_skip();
+    test_ns_to_next_vblank_and_tie_ticks();
     return 0;
 }

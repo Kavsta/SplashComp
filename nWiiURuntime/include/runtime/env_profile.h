@@ -59,7 +59,7 @@ inline Vars profile_vars(std::string_view name) {
           "NWIIU_ALPHA_TEST", "NWIIU_VTX_INT", "NWIIU_SPI_MAP", "NWIIU_SHADER_MASK",
           "NWIIU_CUBE", "NWIIU_FETCH4", "NWIIU_TEX_SRGB", "NWIIU_TEX_MIPS",
           "NWIIU_SCAN_SRGB", "NWIIU_COMP_REPLICATE", "NWIIU_MRT_BLEND",
-          "NWIIU_MUL_NONIEEE"}) {
+          "NWIIU_MUL_NONIEEE", "NWIIU_PACE_VSYNC_SLEEP"}) {
         v.emplace_back(k, "1");
     }
     v.emplace_back("NWIIU_POS_INVARIANT", "2");

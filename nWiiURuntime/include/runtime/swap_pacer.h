@@ -108,6 +108,13 @@ public:
         return target;
     }
 
+    // Nanoseconds from now to the next vblank on the grid (always > 0). Used
+    // when a vsync wait blocks the guest thread instead of the host thread.
+    int64_t ns_to_next_vblank() {
+        const int64_t now = now_();
+        start(now);
+        return vblank_time(vblank_at(now) + 1) - now;
+    }
     uint64_t flips() const { return flips_; }
     uint64_t last_flip_vblank() const { return last_flip_vblank_; }
     int64_t period_ns() const { return period_ns_; }
@@ -186,6 +193,10 @@ public:
         return ticks0_ + (dt > 0 ? static_cast<uint64_t>(
                                        static_cast<double>(dt) * ticks_per_ns_)
                                  : 0);
+    }
+    // Guest ticks for a wall-clock duration at the tied timebase.
+    uint64_t ticks_for_ns(int64_t ns) const {
+        return ns > 0 ? static_cast<uint64_t>(static_cast<double>(ns) * ticks_per_ns_) : 0;
     }
     // Flip / vsync: new guest time >= wall target, never backwards.
     uint64_t clamp_forward(uint64_t current) const {

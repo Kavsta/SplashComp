@@ -2311,6 +2311,29 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2WaitForVsync", [this](CPUContext& cpu, GuestMemory&) {
             SwapPacer* const pacer = resolve_pacer();
+            // NWIIU_PACE_VSYNC_SLEEP=1 (paced + clock tie): block the guest
+            // thread until the next vblank like the hardware, instead of
+            // sleeping the host thread and then only yielding. A yield never
+            // lets lower-priority threads of that core run, so a title whose
+            // render loop waits for vsync starved its loader threads and hung
+            // at boot (Color Splash on b2: 2 draws/swap forever). The host
+            // wait now happens in the idle path (GuestClockTie::idle_to) when
+            // nothing else is runnable; GX2SwapScanBuffers still paces flips.
+            static const bool vsync_sleep = [] {
+                const char* v = NWII_CACHED_GETENV("NWIIU_PACE_VSYNC_SLEEP");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (pacer != nullptr && clock_tie_ != nullptr && vsync_sleep &&
+                machine_ != nullptr) {
+                machine_->clamp_clock_to_wall();
+                ++state_.vsync_wait_count;
+                state_.last_vsync =
+                    std::max<uint64_t>(1, machine_->current_time_ticks());
+                machine_->sleep_current(
+                    std::max<uint64_t>(1, clock_tie_->ticks_for_ns(pacer->ns_to_next_vblank())));
+                cpu.pc = cpu.lr;
+                return HleAction::reschedule;
+            }
             if (pacer != nullptr) {
                 const auto t_sleep = std::chrono::steady_clock::now();
                 pacer->wait_vsync();
