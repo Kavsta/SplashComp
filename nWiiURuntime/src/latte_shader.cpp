@@ -7,11 +7,14 @@
 #include <shaderc/shaderc.hpp>
 
 #include <algorithm>
+#include <cctype>
 #include <array>
 #include <cstddef>
 #include <cstdlib>
 #include <cstdint>
 #include <iomanip>
+#include <mutex>
+#include <optional>
 #include <set>
 #include <sstream>
 #include <stdexcept>
@@ -200,6 +203,22 @@ std::string source(const AluInstruction& instruction, uint32_t index,
     std::string value;
     if (selector < 128) {
         value = "R[" + std::to_string(selector) + "]." + kChannel[channel];
+    } else if (selector < 192 && relative && latte_kcache_rel_enabled() &&
+               ((instruction.w0 >> 26) & 7u) < 4u) {
+        // cemu-ref F2 NWIIU_KCACHE_REL: relative kcache read. The locked
+        // window (2 lines = 32 vec4 from the kcache base) is appended as one
+        // contiguous run of refs and indexed with AR (clamped to the window;
+        // Cemu binds the whole buffer, FULL_CBANK).
+        constexpr std::array<const char*, 4> kIndexChannel{"x", "y", "z", "w"};
+        const uint32_t cache = selector < 160 ? 0 : 1;
+        const uint32_t first = static_cast<uint32_t>(block_refs.size());
+        for (uint32_t v = 0; v < kLatteKcacheRelWindow; ++v) {
+            block_refs.push_back(LatteUniformBlockRef{kcache_banks[cache], kcache[cache] + v});
+        }
+        const uint32_t offset = selector - (cache == 0 ? 128 : 160);
+        value = "b[" + std::to_string(first) + " + clamp(" + std::to_string(offset) +
+                " + int(AR." + kIndexChannel[(instruction.w0 >> 26) & 7u] + "), 0, " +
+                std::to_string(kLatteKcacheRelWindow - 1) + ")]." + kChannel[channel];
     } else if (selector < 192) {
         const uint32_t cache = selector < 160 ? 0 : 1;
         const LatteUniformBlockRef ref{
@@ -1257,6 +1276,25 @@ LatteTranslation latte_depth_view_translation() {
     return result;
 }
 
+LatteTranslation latte_depth_bits_view_translation() {
+    LatteTranslation result = latte_depth_view_translation();
+    const std::string fragment =
+        "#version 450\n"
+        "layout(location=0) in vec4 v0;\n"
+        "layout(location=0) out vec4 outColor0;\n"
+        "layout(std140, set=3, binding=0) uniform PsRegs { vec4 c[1]; };\n"
+        "layout(set=2, binding=0) uniform sampler2D tex0;\n"
+        "void main() {\n"
+        "  float d = texelFetch(tex0, ivec2(gl_FragCoord.xy), 0).r;\n"
+        "  outColor0 = unpackUnorm4x8(floatBitsToUint(d)) + c[0] * 0.0;\n"
+        "}\n";
+    result.fragment_glsl = fragment;
+    result.fragment_spirv =
+        compile(fragment, shaderc_glsl_fragment_shader, "depth bits view pixel");
+    result.cache_key = {0xDE97F1E1D0000003ull, 0xDE97F1E1D0000004ull};
+    return result;
+}
+
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
     switch (endian) {
     case 0:
@@ -1419,6 +1457,21 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
     return result;
 }
 
+namespace {
+std::atomic<int> g_kcache_rel_override{-1};
+}
+
+void latte_set_kcache_rel_for_test(int value) { g_kcache_rel_override = value; }
+
+bool latte_kcache_rel_enabled() {
+    static const bool env_on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_KCACHE_REL");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    const int o = g_kcache_rel_override.load();
+    return o >= 0 ? o != 0 : env_on;
+}
+
 bool latte_alpha_test_enabled() {
     const char* v = NWII_CACHED_GETENV("NWIIU_ALPHA_TEST");
     return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -1427,6 +1480,79 @@ bool latte_alpha_test_enabled() {
 bool latte_sample_c_enabled() {
     const char* v = std::getenv("NWIIU_TEX_SAMPLE_C");  // read each call (tests)
     return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+namespace {
+std::atomic<int> g_discard_fragdepth_override{-1};
+}
+
+void latte_set_discard_fragdepth_for_test(int value) { g_discard_fragdepth_override = value; }
+
+int latte_discard_fragdepth_mode() {
+    static const int env_mode = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_DISCARD_FRAGDEPTH");
+        if (v == nullptr || v[0] == '\0' || v[0] == '0') return 0;
+        return v[0] == '2' ? 2 : 1;
+    }();
+    const int o = g_discard_fragdepth_override.load();
+    return o >= 0 ? (o == 0 ? 0 : (o == 2 ? 2 : 1)) : env_mode;
+}
+
+bool latte_discard_fragdepth_enabled() { return latte_discard_fragdepth_mode() != 0; }
+
+std::string latte_discard_fragdepth_declare(std::string glsl) {
+    if (latte_discard_fragdepth_mode() != 2 ||
+        glsl.find("  gl_FragDepth = gl_FragCoord.z;\n") == std::string::npos)
+        return glsl;
+    const auto at = glsl.find("void main() {\n");
+    if (at == std::string::npos) return glsl;
+    glsl.insert(at, "layout(depth_less) out float gl_FragDepth;\n");
+    return glsl;
+}
+
+uint64_t latte_ps_program_hash(std::span<const uint8_t> ps_program) {
+    uint64_t h = 14695981039346656037ull;  // FNV-1a 64 over the Latte PS bytes
+    for (const uint8_t b : ps_program) h = (h ^ b) * 1099511628211ull;
+    return h;
+}
+
+namespace {
+std::mutex g_fragdepth_ps_mutex;
+std::optional<std::string> g_fragdepth_ps_override;
+}
+
+void latte_set_discard_fragdepth_ps_for_test(const char* list) {
+    std::lock_guard lock(g_fragdepth_ps_mutex);
+    if (list == nullptr) g_fragdepth_ps_override.reset();
+    else g_fragdepth_ps_override = list;
+}
+
+std::string latte_discard_fragdepth_ps_list() {
+    {
+        std::lock_guard lock(g_fragdepth_ps_mutex);
+        if (g_fragdepth_ps_override) return *g_fragdepth_ps_override;
+    }
+    const char* v = NWII_CACHED_GETENV("NWIIU_DISCARD_FRAGDEPTH_PS");
+    return v != nullptr ? v : "";
+}
+
+bool latte_discard_fragdepth_ps_selected(uint64_t ps_hash) {
+    const std::string list = latte_discard_fragdepth_ps_list();
+    if (list.empty()) return true;  // no list: every discarding PS
+    char hex[17];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(ps_hash));
+    std::string lower;
+    for (const char c : list) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return ("," + lower + ",").find(std::string(",") + hex + ",") != std::string::npos;
+}
+
+std::string latte_discard_fragdepth_glsl(const std::string& body, bool alpha_test,
+                                         uint64_t ps_hash) {
+    if (!latte_discard_fragdepth_enabled()) return {};
+    if (!latte_discard_fragdepth_ps_selected(ps_hash)) return {};
+    const bool can_discard = alpha_test || body.find("discard") != std::string::npos;
+    if (!can_discard || body.find("gl_FragDepth") != std::string::npos) return {};
+    return "  gl_FragDepth = gl_FragCoord.z;\n";
 }
 
 namespace {
@@ -1683,6 +1809,11 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
                          << " = gl_FrontFacing ? 1.0 : 0.0;\n";
             }
         }
+        // NWIIU_DISCARD_FRAGDEPTH: explicit depth for shaders that can discard
+        fragment << latte_discard_fragdepth_glsl(
+            pixel_body.str(),
+            alpha_test && NWII_CACHED_GETENV("NWIIU_ALPHA_TEST")[0] != '2',
+            latte_ps_program_hash(ps_program));
         fragment << pixel_body.str();
         if (alpha_test && NWII_CACHED_GETENV("NWIIU_ALPHA_TEST")[0] != '2') {
             // NWIIU_ALPHA_TEST=2: declare the uniform only (A/B diagnostic)
@@ -1694,7 +1825,7 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
         }
     }
     fragment << "}\n";
-    result.glsl = fragment.str();
+    result.glsl = latte_discard_fragdepth_declare(fragment.str());
     result.spirv = compile(result.glsl, shaderc_glsl_fragment_shader, "Latte pixel");
     return result;
 }

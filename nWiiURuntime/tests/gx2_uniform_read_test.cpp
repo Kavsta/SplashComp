@@ -60,6 +60,30 @@ void test_tiny_and_invalid_blocks_read_as_zero() {
                                       fake_read) == std::array<uint32_t, 4>{},
                   "block marked invalid is zero");
 }
+void test_oor_read_gate_reads_memory_past_the_size() {
+    nwii::runtime::ub_oor_read_override() = 1;
+    Blocks blocks{};
+    blocks[3] = {true, 0x2000, 32};  // two vec4, ref at vector 3
+    const auto past = read_uniform_vector(blocks, LatteUniformBlockRef{3, 3}, fake_read);
+    test::require(past[0] == 0x2030 && past[3] == 0x203C,
+                  "UB_OOR_READ: vec4 past the bound size comes from memory");
+    blocks[1] = {true, 0x3000, 8};
+    test::require(read_uniform_vector(blocks, LatteUniformBlockRef{1, 0}, fake_read)[0] == 0x3000,
+                  "UB_OOR_READ: block smaller than a vec4 still reads memory");
+    blocks[2] = {false, 0x4000, 0x100};
+    test::require(read_uniform_vector(blocks, LatteUniformBlockRef{2, 0}, fake_read) ==
+                      std::array<uint32_t, 4>{},
+                  "UB_OOR_READ: unbound block stays zero");
+    blocks[4] = {true, 0, 0x100};
+    test::require(read_uniform_vector(blocks, LatteUniformBlockRef{4, 1}, fake_read) ==
+                      std::array<uint32_t, 4>{},
+                  "UB_OOR_READ: address 0 reads as zero");
+    nwii::runtime::ub_oor_read_override() = 0;
+    test::require(read_uniform_vector(blocks, LatteUniformBlockRef{3, 3}, fake_read) ==
+                      std::array<uint32_t, 4>{},
+                  "gate off: legacy zero past the size");
+    nwii::runtime::ub_oor_read_override() = -1;
+}
 }  // namespace
 
 int main() {
@@ -67,5 +91,6 @@ int main() {
     test_unbound_block_reads_as_zero();
     test_out_of_range_vector_reads_as_zero();
     test_tiny_and_invalid_blocks_read_as_zero();
+    test_oor_read_gate_reads_memory_past_the_size();
     return 0;
 }

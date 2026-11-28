@@ -2,11 +2,14 @@
 
 #include <spirv_cross_c.h>
 
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace nwii::runtime::msl {
 
@@ -80,13 +83,117 @@ bool safe_math_enabled() {
     return on;
 }
 
+bool fragdepth_is_fragcoord_z_only(const std::vector<uint32_t>& spirv) {
+    // SPIR-V opcodes / enums used here.
+    constexpr uint32_t kOpDecorate = 71, kOpConstant = 43, kOpAccessChain = 65,
+                       kOpLoad = 61, kOpStore = 62, kDecBuiltIn = 11,
+                       kBuiltInFragCoord = 15, kBuiltInFragDepth = 22;
+    if (spirv.size() < 5) return false;
+    uint32_t frag_depth = 0, frag_coord = 0;
+    std::vector<std::pair<uint32_t, uint32_t>> constants;      // id, value
+    std::vector<std::array<uint32_t, 3>> chains;               // id, base, index id
+    std::vector<std::pair<uint32_t, uint32_t>> loads;          // id, pointer
+    std::vector<std::pair<uint32_t, uint32_t>> stores;         // pointer, value
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t words = spirv[i] >> 16, op = spirv[i] & 0xFFFFu;
+        if (words == 0 || i + words > spirv.size()) return false;
+        const uint32_t* w = &spirv[i];
+        if (op == kOpDecorate && words >= 4 && w[2] == kDecBuiltIn) {
+            if (w[3] == kBuiltInFragDepth) frag_depth = w[1];
+            if (w[3] == kBuiltInFragCoord) frag_coord = w[1];
+        } else if (op == kOpConstant && words == 4) {
+            constants.push_back({w[2], w[3]});
+        } else if (op == kOpAccessChain && words == 5) {
+            chains.push_back({w[2], w[3], w[4]});
+        } else if (op == kOpLoad && words >= 4) {
+            loads.push_back({w[2], w[3]});
+        } else if (op == kOpStore && words >= 3) {
+            stores.push_back({w[1], w[2]});
+        }
+        i += words;
+    }
+    if (frag_depth == 0) return false;
+    bool any = false;
+    for (const auto& [ptr, value] : stores) {
+        if (ptr != frag_depth) continue;
+        any = true;
+        const std::pair<uint32_t, uint32_t>* ld = nullptr;
+        for (const auto& l : loads)
+            if (l.first == value) ld = &l;
+        if (ld == nullptr || frag_coord == 0) return false;
+        const std::array<uint32_t, 3>* ch = nullptr;
+        for (const auto& c : chains)
+            if (c[0] == ld->second) ch = &c;
+        if (ch == nullptr || (*ch)[1] != frag_coord) return false;
+        const std::pair<uint32_t, uint32_t>* k = nullptr;
+        for (const auto& c : constants)
+            if (c.first == (*ch)[2]) k = &c;
+        if (k == nullptr || k->second != 2) return false;
+    }
+    return any;
+}
+
+std::vector<uint32_t> strip_injected_fragdepth(const std::vector<uint32_t>& spirv) {
+    if (!fragdepth_is_fragcoord_z_only(spirv)) return spirv;
+    constexpr uint32_t kOpName = 5, kOpEntryPoint = 15, kOpExecutionMode = 16,
+                       kOpDecorate = 71, kOpVariable = 59, kOpStore = 62,
+                       kDecBuiltIn = 11, kBuiltInFragDepth = 22,
+                       kModeDepthReplacing = 12;
+    uint32_t fd = 0;
+    for (size_t i = 5; i < spirv.size(); i += spirv[i] >> 16) {
+        const uint32_t* w = &spirv[i];
+        if ((w[0] & 0xFFFFu) == kOpDecorate && (w[0] >> 16) >= 4 &&
+            w[2] == kDecBuiltIn && w[3] == kBuiltInFragDepth)
+            fd = w[1];
+    }
+    std::vector<uint32_t> out(spirv.begin(), spirv.begin() + 5);
+    out.reserve(spirv.size());
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t words = spirv[i] >> 16, op = spirv[i] & 0xFFFFu;
+        const uint32_t* w = &spirv[i];
+        i += words;
+        if ((op == kOpName || op == kOpDecorate || op == kOpStore) && w[1] == fd) continue;
+        if (op == kOpVariable && w[2] == fd) continue;
+        if (op == kOpExecutionMode && words >= 3 && w[2] == kModeDepthReplacing) continue;
+        if (op == kOpEntryPoint) {
+            // operands: model, id, literal name (nul-padded words), interface ids
+            size_t n = 3;
+            while (n < words) {  // the name ends in the word holding its nul byte
+                const uint32_t x = w[n++];
+                if ((x & 0xFFu) == 0 || (x & 0xFF00u) == 0 || (x & 0xFF0000u) == 0 ||
+                    (x & 0xFF000000u) == 0)
+                    break;
+            }
+            std::vector<uint32_t> ep(w, w + n);
+            for (size_t k = n; k < words; ++k)
+                if (w[k] != fd) ep.push_back(w[k]);
+            ep[0] = (static_cast<uint32_t>(ep.size()) << 16) | op;
+            out.insert(out.end(), ep.begin(), ep.end());
+            continue;
+        }
+        out.insert(out.end(), w, w + words);
+    }
+    return out;
+}
+
+bool keep_frag_depth(bool has_depth_target, bool injected_only, bool depth_test,
+                     uint32_t latte_depth_func, bool depth_write, bool need_write,
+                     bool color_write, int color_mode) {
+    if (!has_depth_target) return false;
+    if (!injected_only) return true;
+    if (need_write && !depth_write) return false;
+    if (color_mode == 1 && !color_write) return false;
+    if (color_mode == 2 && color_write) return false;
+    return depth_test && (latte_depth_func == 2 || latte_depth_func == 3);
+}
+
 std::string with_safe_math(std::string msl, bool enabled) {
     if (!enabled) return msl;
     return std::string(kSafeMathPrologue) + msl;
 }
 
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
-                         uint32_t sampler_count) {
+                         uint32_t sampler_count, bool frag_depth) {
     Ctx c;
     spvc_parsed_ir ir{};
     if (spvc_context_parse_spirv(c.ctx, spirv.data(), spirv.size(), &ir) !=
@@ -110,6 +217,10 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
     if (invariant_fp_math_for(pos_invariant_mode(), stage)) {
         spvc_compiler_options_set_bool(opts, SPVC_COMPILER_OPTION_MSL_INVARIANT_FP_MATH,
                                        SPVC_TRUE);
+    }
+    if (!frag_depth) {
+        spvc_compiler_options_set_bool(
+            opts, SPVC_COMPILER_OPTION_MSL_ENABLE_FRAG_DEPTH_BUILTIN, SPVC_FALSE);
     }
     spvc_compiler_install_compiler_options(comp, opts);
     const auto model = stage == Stage::vertex ? SpvExecutionModelVertex
@@ -136,12 +247,13 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
 }
 
 std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
-                      uint32_t sampler_count, Backend backend) {
+                      uint32_t sampler_count, Backend backend, bool frag_depth) {
     uint64_t h = fnv(spirv.data(), spirv.size() * sizeof(uint32_t));
     const uint32_t meta[4] = {static_cast<uint32_t>(stage), sampler_count,
                               static_cast<uint32_t>(backend),
                               kConverterVersion + (safe_math_enabled() ? 0x10000u : 0u) +
-                                  (static_cast<uint32_t>(pos_invariant_mode()) << 17)};
+                                  (static_cast<uint32_t>(pos_invariant_mode()) << 17) +
+                                  (frag_depth ? 0u : 0x100000u)};
     const uint64_t h2 = fnv(meta, sizeof meta, h ^ 0x9e3779b97f4a7c15ull);
     return std::string(backend_name(backend)) + "-" + hex64(h) + hex64(h2);
 }
@@ -192,11 +304,11 @@ bool store_cached(const std::filesystem::path& dir, const std::string& key,
 
 std::string convert_cached(const std::filesystem::path& dir,
                            const std::vector<uint32_t>& spirv, Stage stage,
-                           uint32_t sampler_count) {
-    if (dir.empty()) return spirv_to_msl(spirv, stage, sampler_count);
-    const auto key = cache_key(spirv, stage, sampler_count);
+                           uint32_t sampler_count, bool frag_depth) {
+    if (dir.empty()) return spirv_to_msl(spirv, stage, sampler_count, frag_depth);
+    const auto key = cache_key(spirv, stage, sampler_count, Backend::metal, frag_depth);
     if (auto hit = load_cached(dir, key)) return *hit;
-    auto text = spirv_to_msl(spirv, stage, sampler_count);
+    auto text = spirv_to_msl(spirv, stage, sampler_count, frag_depth);
     store_cached(dir, key, text);
     return text;
 }

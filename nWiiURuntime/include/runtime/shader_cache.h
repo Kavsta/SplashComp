@@ -78,6 +78,19 @@ struct ShaderSource {
 // version, from the build) and the debug env flags that change the output.
 ShaderKey content_key(const LatteShaderInput& input, std::string_view stamp);
 
+// pm-silhouette: prewarm decision for one journal record. A record written
+// under other gate salts names a stale translation; the renderer would keep the
+// prewarmed pipeline and never re-translate. With a source blob the key is
+// recomputed (`recomputed` = content_key of the source under the current
+// gates) and a stale record is re-keyed. Source-less records (another box,
+// prewarm lists, which plist::filter gates separately) keep the stored key.
+struct PrewarmPlan {
+    ShaderKey key{};       // translation key to load/build
+    bool rekeyed = false;  // the stored key was stale
+};
+PrewarmPlan plan_prewarm_record(const ShaderKey& stored, bool have_source,
+                                const ShaderKey& recomputed);
+
 // --- stage keys (the stage-level `st/` cache) ---
 // The translator reads exactly: for the pixel stage the PS program; for the
 // vertex stage the VS program, the semantic table in vs_regs and the surviving

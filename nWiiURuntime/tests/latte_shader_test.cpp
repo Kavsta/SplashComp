@@ -786,6 +786,37 @@ void test_uniform_block_source_records_compact_binding() {
         "kcache sources map to compact uniform-block entries");
 }
 
+void test_kcache_rel_gate_indexes_the_window() {
+    // MOV R1.x, KC0[2] with the relative bit (w0 bit 9) and index mode AR.x
+    auto vs = uniform_block_vertex_program();
+    put_word(vs, 16, alu_mov_word0(130, 0, true) | (1u << 9));
+    const auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    nwii::runtime::latte_set_kcache_rel_for_test(0);
+    const auto off = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    test::require(off.vertex_uniform_blocks == std::vector<LatteUniformBlockRef>{{3, 34}} &&
+                      off.vertex_glsl.find("b[0].x") != std::string::npos,
+                  "KCACHE_REL off: relative kcache read stays a fixed b[k]");
+    nwii::runtime::latte_set_kcache_rel_for_test(1);
+    const auto on = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    bool window = on.vertex_uniform_blocks.size() == nwii::runtime::kLatteKcacheRelWindow;
+    for (uint32_t v = 0; window && v < nwii::runtime::kLatteKcacheRelWindow; ++v) {
+        window = on.vertex_uniform_blocks[v] == LatteUniformBlockRef{3, 32 + v};
+    }
+    test::require(window, "KCACHE_REL on: the locked window is one contiguous ref run");
+    test::require(on.vertex_glsl.find("b[0 + clamp(2 + int(AR.x), 0, 31)].x") != std::string::npos,
+                  "KCACHE_REL on: AR-indexed block access");
+    test::require(!on.vertex_spirv.empty() && on.vertex_spirv.front() == 0x07230203u,
+                  "KCACHE_REL vertex shader compiles");
+    // a non-relative read is unchanged with the gate on
+    const auto plain = translate_latte(LatteShaderInput{
+        no_registers, uniform_block_vertex_program(), no_registers, ps, fs});
+    test::require(plain.vertex_uniform_blocks == std::vector<LatteUniformBlockRef>{{3, 32}},
+                  "KCACHE_REL on: absolute kcache read keeps the compact ref");
+    nwii::runtime::latte_set_kcache_rel_for_test(-1);
+}
+
 void test_execute_mask_control_flow_translates() {
     const auto vs = control_flow_vertex_program();
     const auto ps = pixel_program();
@@ -1195,6 +1226,83 @@ void test_depth_view_translation_compiles() {
 
 } // namespace
 
+void test_discard_fragdepth_gate() {
+    using nwii::runtime::latte_discard_fragdepth_glsl;
+    using nwii::runtime::latte_set_discard_fragdepth_for_test;
+    const std::string line = "  gl_FragDepth = gl_FragCoord.z;\n";
+    latte_set_discard_fragdepth_for_test(0);
+    test::require(latte_discard_fragdepth_glsl("  if (x) discard;\n", true).empty(),
+                  "discard fragdepth off: nothing emitted");
+    latte_set_discard_fragdepth_for_test(1);
+    test::require(latte_discard_fragdepth_glsl("  R[0] = v0;\n", true) == line,
+                  "alpha-tested shader gets explicit depth");
+    test::require(latte_discard_fragdepth_glsl("  if (R[0].x > 0.0) discard;\n", false) == line,
+                  "KILL shader gets explicit depth");
+    test::require(latte_discard_fragdepth_glsl("  outColor0 = R[0];\n", false).empty(),
+                  "shader that cannot discard keeps fixed-function depth (early-Z)");
+    test::require(latte_discard_fragdepth_glsl("  gl_FragDepth = R[1].x;\n  discard;\n", true)
+                      .empty(),
+                  "shader exporting depth is left alone");
+    // whole translation: the line sits in main() before the body and compiles
+    const auto vs = vertex_program();
+    const auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto on = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    const auto at = on.fragment_glsl.find(line);
+    test::require(at != std::string::npos && at > on.fragment_glsl.find("void main()") &&
+                      at < on.fragment_glsl.find("if (!pass) discard;"),
+                  "translated alpha-test PS writes gl_FragDepth before the body");
+    test::require(!on.fragment_spirv.empty() && on.fragment_spirv.front() == 0x07230203u,
+                  "discard-fragdepth pixel shader compiles");
+    test::require(on.vertex_glsl.find("gl_FragDepth") == std::string::npos,
+                  "vertex shader untouched");
+    latte_set_discard_fragdepth_for_test(0);
+    const auto off = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    test::require(off.fragment_glsl.find("gl_FragDepth") == std::string::npos,
+                  "gate off: legacy pixel shader text");
+    // mode 2: conservative redeclaration before main(), still compiles
+    latte_set_discard_fragdepth_for_test(2);
+    const auto less = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    const auto decl = less.fragment_glsl.find("layout(depth_less) out float gl_FragDepth;");
+    test::require(decl != std::string::npos && decl < less.fragment_glsl.find("void main()") &&
+                      less.fragment_glsl.find(line) != std::string::npos,
+                  "mode 2 declares depth_less and keeps the write");
+    test::require(!less.fragment_spirv.empty() && less.fragment_spirv != on.fragment_spirv,
+                  "mode 2 compiles to different SPIR-V");
+    test::require(nwii::runtime::latte_discard_fragdepth_declare("void main() {\n  o = v;\n}\n") ==
+                      "void main() {\n  o = v;\n}\n",
+                  "mode 2 leaves shaders without the injected write alone");
+    latte_set_discard_fragdepth_for_test(1);
+    test::require(on.fragment_glsl.find("depth_less") == std::string::npos, "mode 1 plain");
+    // NWIIU_DISCARD_FRAGDEPTH_PS: only listed pixel shaders (content hash) get the write
+    {
+        using nwii::runtime::latte_ps_program_hash;
+        using nwii::runtime::latte_set_discard_fragdepth_ps_for_test;
+        const uint64_t h = latte_ps_program_hash(ps);
+        test::require(h == latte_ps_program_hash(ps) && h != latte_ps_program_hash(vs),
+                      "ps hash stable and content-based");
+        char hex[17];
+        std::snprintf(hex, sizeof hex, "%016llX", static_cast<unsigned long long>(h));
+        latte_set_discard_fragdepth_ps_for_test((std::string("0123456789abcdef,") + hex).c_str());
+        test::require(latte_discard_fragdepth_glsl("  discard;\n", true, h) == line,
+                      "listed PS (upper-case hex in list) gets the write");
+        test::require(latte_discard_fragdepth_glsl("  discard;\n", true, h ^ 1).empty(),
+                      "unlisted PS keeps fixed-function depth");
+        const auto listed = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+        test::require(listed.fragment_glsl.find(line) != std::string::npos,
+                      "translation of the listed PS writes depth");
+        latte_set_discard_fragdepth_ps_for_test("0123456789abcdef");
+        const auto other = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+        test::require(other.fragment_glsl.find("gl_FragDepth") == std::string::npos,
+                      "translation of an unlisted PS is untouched");
+        latte_set_discard_fragdepth_ps_for_test(nullptr);
+        test::require(latte_discard_fragdepth_glsl("  discard;\n", true, h ^ 1) == line,
+                      "no list: every discarding PS");
+    }
+    latte_set_discard_fragdepth_for_test(-1);
+}
+
 void test_alpha_test_gate_adds_uniform_and_discard() {
     // NWIIU_ALPHA_TEST=1 is set before the first translation (main), so every
     // pixel shader here carries the alpha-test uniform + discard.
@@ -1315,6 +1423,15 @@ int main() {
     test_program_extent_covers_trailing_fetch_clauses();
     test_pixel_output_mask_scans_exports();
     test_depth_view_translation_compiles();
+    test_discard_fragdepth_gate();
+    test_kcache_rel_gate_indexes_the_window();
+    {
+        const auto t = nwii::runtime::latte_depth_bits_view_translation();
+        test::require(!t.fragment_spirv.empty() && t.fragment_spirv[0] == 0x07230203u &&
+                          t.fragment_glsl.find("floatBitsToUint") != std::string::npos &&
+                          t.ps_sampler_slots.size() == 1,
+                      "depth bits view compiles");
+    }
     test_export_burst();
     test_spi_map_locations();
     test_cube_slot_samples_as_array();

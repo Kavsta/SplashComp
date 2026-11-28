@@ -92,6 +92,32 @@ void test_depth_view_roundtrip() {
                   "grey stretch");
 }
 
+void test_depth_bits_roundtrip() {
+    // GLSL unpackUnorm4x8(bits) written to RGBA8 unorm stores the bytes as-is
+    // (R = bits & 0xFF); the CPU decode must give the same float back bit for bit.
+    const float values[] = {0.0f, 1.0f, 0.95f, 0.9974932f, 0.5f + 1e-7f, 1e-30f};
+    std::vector<uint8_t> view;
+    for (const float d : values) {
+        uint32_t bits;
+        std::memcpy(&bits, &d, 4);
+        for (int b = 0; b < 4; ++b) {
+            const float unorm = static_cast<float>((bits >> (8 * b)) & 0xFFu) / 255.0f;
+            view.push_back(static_cast<uint8_t>(std::lround(unorm * 255.0f)));
+        }
+    }
+    const auto back = depth_bits_to_floats(view.data(), std::size(values));
+    for (size_t i = 0; i < std::size(values); ++i) {
+        test::require(std::memcmp(&back[i], &values[i], 4) == 0, "depth bits exact");
+    }
+    // 1-ulp neighbours stay distinct (the 16-bit view could not tell them apart)
+    test::require(back[3] != std::nextafter(back[3], 2.0f), "ulp kept");
+    const auto v = depth_floats_to_view({0.0f, 1.0f});
+    float range[2];
+    const auto grey = depth_to_grey(v.data(), 2, range);
+    test::require(range[0] == 0.0f && range[1] == 1.0f && grey[0] == 0 && grey[4] == 255,
+                  "floats -> view -> grey");
+}
+
 void test_file_name() {
     test::require(dump_file_name("t", 1500, 335, 2, 0xF4519800u, 0x21A) ==
                       "t_1500_335_c2_F4519800_21A.png",
@@ -205,6 +231,7 @@ int main() {
     test_crc_and_png_layout();
     test_float_decode_and_tonemap();
     test_depth_view_roundtrip();
+    test_depth_bits_roundtrip();
     test_file_name();
     test_list_and_in_swap_specs();
     test_probe_points();

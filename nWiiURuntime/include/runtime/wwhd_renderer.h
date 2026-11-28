@@ -43,6 +43,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <unordered_set>
 #include <bit>
 #include <cmath>
 #include <limits>
@@ -2061,6 +2062,16 @@ private:
                                       bool bypass_cache = false) {
         const auto owned = read_shader_input(state);
         glsl_dump_ps(state.pixel_shader_address, owned.view());
+        if (const char* v = NWII_CACHED_GETENV("NWIIU_FRAGDEPTH_LOG"); v != nullptr && v[0] == '1') {
+            // address -> content hash, for building a NWIIU_DISCARD_FRAGDEPTH_PS list
+            static std::mutex m;
+            static std::unordered_set<uint32_t> seen;
+            std::lock_guard lock(m);
+            if (seen.insert(state.pixel_shader_address).second)
+                std::fprintf(stderr, "PS-HASH addr=%X hash=%016llx\n", state.pixel_shader_address,
+                             static_cast<unsigned long long>(
+                                 latte_ps_program_hash(owned.view().ps_program)));
+        }
         return translate_input(owned.view(), bypass_cache);
     }
 
@@ -2497,7 +2508,13 @@ private:
         }
         if (group.depth.handle != nullptr && (slot_mask & 0x100u) != 0) {
             try {
-                static const LatteTranslation view = latte_depth_view_translation();
+                // pm-silhouette NWIIU_TARGET_DUMP_DEPTH_BITS=1: exact float depth
+                // (<name>.f32 next to the PNG, little-endian floats, row-major).
+                static const bool depth_bits =
+                    mrt_active_enabled(NWII_CACHED_GETENV("NWIIU_TARGET_DUMP_DEPTH_BITS"));
+                static const LatteTranslation view = depth_bits
+                                                         ? latte_depth_bits_view_translation()
+                                                         : latte_depth_view_translation();
                 auto scratch = gpu_->create_target(group.depth.width,
                                                    group.depth.height);
                 WwhdGpu::Raster raster;
@@ -2511,16 +2528,25 @@ private:
                            std::span<const WwhdGpu::VertexStream>{}, indices,
                            zero, zero, std::span<const WwhdGpu::Texture>{},
                            sampled, {}, &raster);
-                const auto view_pixels = gpu_->download(scratch);
+                auto view_pixels = gpu_->download(scratch);
+                const size_t texels = static_cast<size_t>(scratch.width) * scratch.height;
+                std::vector<float> exact;
+                if (depth_bits) {
+                    exact = depth_bits_to_floats(view_pixels.data(), texels);
+                    view_pixels = depth_floats_to_view(exact);
+                }
                 float range[2];
-                const auto grey = depth_to_grey(
-                    view_pixels.data(),
-                    static_cast<size_t>(scratch.width) * scratch.height, range);
+                const auto grey = depth_to_grey(view_pixels.data(), texels, range);
                 const auto name = group.range
                     ? dump_file_name_indexed("d", group.swap, group.swap_index, 0,
                                              group.depth_image, 0, pre)
                     : dump_file_name("d", group.swap, group.last_draw,
                                      0, group.depth_image, 0);
+                if (depth_bits) {
+                    std::ofstream f32(dir / (name + ".f32"), std::ios::binary);
+                    f32.write(reinterpret_cast<const char*>(exact.data()),
+                              static_cast<std::streamsize>(exact.size() * sizeof(float)));
+                }
                 save(name, grey, scratch.width, scratch.height);
                 gpu_->release(scratch);
                 std::fprintf(stderr,

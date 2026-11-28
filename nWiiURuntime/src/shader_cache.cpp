@@ -288,6 +288,15 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_alpha_test_enabled()) {
         field("alpha-test", 11);
     }
+    if (latte_discard_fragdepth_enabled()) {
+        field("discard-fragdepth", 18);
+        if (latte_discard_fragdepth_mode() == 2) field("fragdepth-less", 15);
+        if (const auto ps = latte_discard_fragdepth_ps_list(); !ps.empty())
+            field(ps.data(), ps.size());
+    }
+    if (latte_kcache_rel_enabled()) {
+        field("kcache-rel", 11);
+    }
     if (latte_export_burst_enabled()) {
         field("export-burst", 13);
     }
@@ -319,6 +328,17 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     field(in.ps_program.data(), in.ps_program.size_bytes());
     field(in.fetch_program.data(), in.fetch_program.size_bytes());
     return ShaderKey{a, b};
+}
+
+PrewarmPlan plan_prewarm_record(const ShaderKey& stored, bool have_source,
+                                const ShaderKey& recomputed) {
+    PrewarmPlan plan;
+    plan.key = stored;
+    if (have_source && !(recomputed == stored)) {
+        plan.key = recomputed;
+        plan.rekeyed = true;
+    }
+    return plan;
 }
 
 namespace {
@@ -358,6 +378,15 @@ public:
         }
         if (latte_alpha_test_enabled()) {
             field("alpha-test", 11);
+        }
+        if (latte_discard_fragdepth_enabled()) {
+            field("discard-fragdepth", 18);
+            if (latte_discard_fragdepth_mode() == 2) field("fragdepth-less", 15);
+            if (const auto ps = latte_discard_fragdepth_ps_list(); !ps.empty())
+                field(ps.data(), ps.size());
+        }
+        if (latte_kcache_rel_enabled()) {
+            field("kcache-rel", 11);
         }
         if (latte_export_burst_enabled()) {
             field("export-burst", 13);
@@ -1137,6 +1166,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     if (records.empty()) {
         return result;
     }
+    std::atomic<uint64_t> rekeyed{0};
     const uint64_t start = progress::now_ms();
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> built{0}, skipped{0}, failed{0};
@@ -1155,18 +1185,22 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
             } else {
                 try {
                     LatteTranslation t;
-                    auto loaded = disk_.load(r.key, t);
-                    bool have = loaded == ShaderDiskCache::Load::hit;
-                    if (!have) {
-                        ShaderSource src;
-                        if (disk_.load_source(r.key, src)) {
-                            t = this->build(src.input(), r.key);
-                            t.cache_key = {r.key.lo, r.key.hi};
-                            if (!read_only_) {
-                                disk_.store(r.key, t);
-                            }
-                            have = true;
+                    ShaderSource src;
+                    const bool have_src = disk_.load_source(r.key, src);
+                    const auto plan = plan_prewarm_record(
+                        r.key, have_src,
+                        have_src ? content_key(src.input(), stamp_) : ShaderKey{});
+                    PipelineRecord rec = r;
+                    rec.key = plan.key;
+                    if (plan.rekeyed) rekeyed.fetch_add(1);
+                    bool have = disk_.load(rec.key, t) == ShaderDiskCache::Load::hit;
+                    if (!have && have_src) {
+                        t = this->build(src.input(), rec.key);
+                        t.cache_key = {rec.key.lo, rec.key.hi};
+                        if (!read_only_) {
+                            disk_.store(rec.key, t);
                         }
+                        have = true;
                     }
                     if (!have && have_index && !(r.vs_id == ShaderKey{}) &&
                         !(r.ps_id == ShaderKey{})) {
@@ -1188,7 +1222,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                         skipped.fetch_add(1);
                     } else if (!build) {
                         built.fetch_add(1);
-                    } else if (build(r, t)) {
+                    } else if (build(rec, t)) {
                         built.fetch_add(1);
                     } else {
                         failed.fetch_add(1);
@@ -1215,6 +1249,10 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.skipped = skipped;
     result.failed = failed;
     result.staged = staged;
+    if (rekeyed.load() != 0) {
+        std::fprintf(stderr, "SHADER-PREWARM-REKEY rekeyed=%llu (journal written under other gates)\n",
+                     static_cast<unsigned long long>(rekeyed.load()));
+    }
     if (!list_status.empty()) {
         std::fprintf(stderr, "SHADER-PREWARM-LIST built=%llu staged=%llu skipped=%llu failed=%llu\n",
                      static_cast<unsigned long long>(result.built),

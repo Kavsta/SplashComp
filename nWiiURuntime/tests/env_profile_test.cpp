@@ -82,6 +82,27 @@ void test_pace_vsync_sleep() {
     }
 }
 
+// Color Splash depth pre-pass + LEQUAL alpha-tested colour pass: explicit depth
+// for discarding pixel shaders (black characters otherwise). WWHD unmeasured.
+void test_discard_fragdepth() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH", "1"),
+                      "color-splash profiles enable NWIIU_DISCARD_FRAGDEPTH");
+        test::require(has(profile_vars(name), "NWIIU_GPU_BACKEND", "metal"),
+                      "color-splash profiles select the direct Metal backend");
+        test::require(has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH_PS", "d0ca8833446d8862"),
+                      "color-splash profiles restrict the depth write to the character PS");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH", "1"),
+                      "wwhd profiles leave NWIIU_DISCARD_FRAGDEPTH off");
+        test::require(!has(profile_vars(name), "NWIIU_GPU_BACKEND", "metal"),
+                      "wwhd profiles keep the default backend");
+        test::require(!has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH_PS", "d0ca8833446d8862"),
+                      "wwhd profiles have no PS list");
+    }
+}
+
 void test_wwhd() {
     const auto v = profile_vars("wwhd");
     test::require(has(v, "NWIIU_POS_INVARIANT", "1"), "wwhd: POS_INVARIANT=1 (required)");
@@ -126,6 +147,7 @@ int main() {
     test_wwhd();
     test_swap_pace();
     test_pace_vsync_sleep();
+    test_discard_fragdepth();
     test_user_values_win();
     return 0;
 }

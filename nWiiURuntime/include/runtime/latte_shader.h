@@ -124,6 +124,43 @@ uint32_t latte_ps_in_locations(std::span<const uint32_t> ps_regs, int32_t out[30
 // (shader-cache keys are salted).
 bool latte_alpha_test_enabled();
 
+// cemu-ref F2 NWIIU_KCACHE_REL=1 (default off, salted): honour the relative
+// bit on kcache selectors 128-191. The locked kcache window
+// (kLatteKcacheRelWindow vec4 from the kcache base) is appended to the
+// uniform refs as one run and read as b[first + clamp(off + AR.c, 0, N-1)].
+// Without the gate a relative kcache read is a fixed b[k] (legacy).
+inline constexpr uint32_t kLatteKcacheRelWindow = 32;
+bool latte_kcache_rel_enabled();
+void latte_set_kcache_rel_for_test(int value);  // -1 = follow the env gate
+
+// pm-silhouette NWIIU_DISCARD_FRAGDEPTH=1 (default off, salted): pixel shaders
+// that can discard (alpha test or KILL*) and do not export depth write
+// gl_FragDepth = gl_FragCoord.z. On Metal (MoltenVK and the MSL backend) the
+// fixed-function depth test of a discarding fragment rejected a bit-equal z
+// under LEQUAL (depth pre-pass + LEQUAL colour pass -> black characters in
+// Color Splash); the explicit, identical depth output passes. Costs early-Z on
+// those shaders only.
+// NWIIU_DISCARD_FRAGDEPTH mode: 0 off, 1 plain write, 2 conservative write
+// (layout(depth_less): Metal [[depth(less)]], keeps early-Z for LESS/LEQUAL).
+int latte_discard_fragdepth_mode();
+// Mode 2: redeclares gl_FragDepth with layout(depth_less) before main() when
+// the injected write is present; returns the text unchanged otherwise.
+std::string latte_discard_fragdepth_declare(std::string glsl);
+bool latte_discard_fragdepth_enabled();
+void latte_set_discard_fragdepth_for_test(int value);  // -1 = follow the env gate
+// The line inserted at the top of main() (empty when not applicable).
+// NWIIU_DISCARD_FRAGDEPTH_PS=<hex,hex>: restrict the injected write to these
+// pixel shaders (latte_ps_program_hash, FNV-1a 64 of the Latte PS bytes).
+// Empty/unset = every discarding PS. A per-title list (profile) keeps the cost
+// down: on Apple GPUs a shader depth write turns off early depth/HSR for the
+// draw, and the broad gate costs Color Splash 30 -> 20 fps (GPU bound).
+uint64_t latte_ps_program_hash(std::span<const uint8_t> ps_program);
+std::string latte_discard_fragdepth_ps_list();
+bool latte_discard_fragdepth_ps_selected(uint64_t ps_hash);
+void latte_set_discard_fragdepth_ps_for_test(const char* list);  // nullptr = env
+std::string latte_discard_fragdepth_glsl(const std::string& body, bool alpha_test,
+                                         uint64_t ps_hash = 0);
+
 // pmfix NWIIU_EXPORT_BURST=1 (default off; shader-cache keys are salted): a
 // CF export with BURST_COUNT n (w1 bits 17-20) exports n+1 consecutive
 // registers: array base+i takes R[gpr+i] with the same swizzle. The Color
@@ -172,6 +209,9 @@ uint32_t latte_pixel_output_mask(std::span<const uint8_t> program,
 // R = floor(d*255)/255, G = fract(d*255) so the depth can be rebuilt on the
 // CPU from an RGBA8 target. Built on demand, never used by the game path.
 LatteTranslation latte_depth_view_translation();
+// pm-silhouette NWIIU_TARGET_DUMP_DEPTH_BITS=1: same pass, but texelFetch and
+// the float's 32 bits packed into RGBA8 (R = low byte), so depth dumps are exact.
+LatteTranslation latte_depth_bits_view_translation();
 
 uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian);
 

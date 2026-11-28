@@ -79,6 +79,18 @@ title_id = "000500001F600B00"
 #                          vertex shaders whose position must round bit-identically; without it
 #                          the layered paper-character meshes z-fight (hatching). Mode 1 (all
 #                          stages, WWHD) fixes it too but costs ~10 % swap rate (35 -> 31).
+#   NWIIU_DISCARD_FRAGDEPTH=1  pixel shaders that can discard (alpha test / KILL) write
+#                          gl_FragDepth = gl_FragCoord.z. On Metal the fixed-function test of a
+#                          discarding fragment rejected a bit-equal z under LEQUAL, so the
+#                          alpha-tested G-buffer pass failed over the depth pre-pass: black
+#                          Toad/Mario/Peach silhouettes (pm-silhouette 2026-11-28). Bias / early-
+#                          test / state rules do not fix it; only a shader depth write on the
+#                          colour pass does, and that turns off early depth/HSR for the draw.
+#   NWIIU_DISCARD_FRAGDEPTH_PS=d0ca8833446d8862  restricts the write to these PS content hashes
+#                          (FNV-1a 64 of the Latte PS bytes; NWIIU_FRAGDEPTH_LOG=1 prints
+#                          PS-HASH addr= hash=). All discarding PS: 19.6 fps; character PS only:
+#                          30.0 fps, GPU 62 % (gate off 60 %), harbour + Plaza coloured.
+#   NWIIU_GPU_BACKEND=metal  direct SDL_GPU Metal (default in the profile); =vulkan = MoltenVK.
 # pmgmem (guest memory speedups; frame-identical, 114/114 frames, footprint +0.1 GB;
 # box 3 M5, harbour, NWIIU_POS_INVARIANT=2 in every arm: 34.0 ref / 35.0 gates off):
 #   NWIIU_GMEM_FAST=1      RECOMMENDED. 4 GiB arena + per-page attribute table, inline guest

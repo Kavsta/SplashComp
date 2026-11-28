@@ -354,6 +354,58 @@ void test_prewarm_replays_journal() {
     test::require(limited.entries == 5, "deadline run still accounts every entry");
 }
 
+// pm-silhouette: a journal written under other gate salts must not prewarm the
+// stale translations by their stored keys (the renderer keeps that pipeline and
+// never re-translates). Records with a source blob are re-keyed and rebuilt.
+void test_prewarm_rekeys_records_after_a_gate_change() {
+    test::TempDir tmp;
+    latte_set_discard_fragdepth_for_test(0);
+    std::vector<Fixture> fixtures(2);
+    {
+        ShaderCache cache(tmp.path(), "s", &stub_translate);
+        for (size_t i = 0; i < fixtures.size(); ++i) {
+            fixtures[i].vs_regs[0] = static_cast<uint32_t>(200 + i);
+            const auto t = cache.translate(fixtures[i].input());
+            const StreamDesc sd{0, 30, 8};
+            cache.note_pipeline(t, 2000 + i, 0x80000000u, std::span(&sd, 1));
+        }
+    }
+    const auto old_key = content_key(fixtures[0].input(), "s");
+    latte_set_discard_fragdepth_for_test(1);
+    const auto new_key = content_key(fixtures[0].input(), "s");
+    test::require(!(new_key == old_key), "a gate change changes the content key");
+    ShaderCache fresh(tmp.path(), "s", &stub_translate);
+    g_translations = 0;
+    std::mutex m;
+    std::set<uint64_t> keys;
+    const auto r = fresh.prewarm(
+        [&](const PipelineRecord& rec, const LatteTranslation&) {
+            std::lock_guard l(m);
+            keys.insert(rec.key.lo);
+            return true;
+        },
+        2);
+    test::require(r.built == 2 && r.skipped == 0, "both records prewarmed");
+    test::require(g_translations == 2, "re-keyed records are translated under the new gates");
+    test::require(keys.count(new_key.lo) == 1 && keys.count(old_key.lo) == 0,
+                  "build sees the current key, never the stale one");
+    LatteTranslation scratch;
+    test::require(fresh.disk().load(new_key, scratch) == ShaderDiskCache::Load::hit,
+                  "re-keyed translation stored under the new key");
+    g_translations = 0;
+    const auto again = fresh.prewarm(nullptr, 1);
+    test::require(again.built == 2 && g_translations == 0,
+                  "second prewarm loads the re-keyed translations");
+    latte_set_discard_fragdepth_for_test(-1);
+    const auto same = fresh.prewarm(nullptr, 1);
+    test::require(same.built == 2, "gates back: stored keys valid again");
+    test::require(!plan_prewarm_record(old_key, false, {}).rekeyed &&
+                      plan_prewarm_record(old_key, false, {}).key == old_key &&
+                      plan_prewarm_record(old_key, true, old_key).key == old_key &&
+                      plan_prewarm_record(old_key, true, new_key).rekeyed,
+                  "plan: re-key only records whose source gives another key");
+}
+
 void test_progress_state_machine() {
     using namespace progress;
     Overlay o;
@@ -412,6 +464,7 @@ int main() {
     test_corrupted_entry_recovery();
     test_journal_roundtrip_and_recovery();
     test_prewarm_replays_journal();
+    test_prewarm_rekeys_records_after_a_gate_change();
     test_progress_state_machine();
     return 0;
 }

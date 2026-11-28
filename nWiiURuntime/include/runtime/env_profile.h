@@ -59,10 +59,18 @@ inline Vars profile_vars(std::string_view name) {
           "NWIIU_ALPHA_TEST", "NWIIU_VTX_INT", "NWIIU_SPI_MAP", "NWIIU_SHADER_MASK",
           "NWIIU_CUBE", "NWIIU_FETCH4", "NWIIU_TEX_SRGB", "NWIIU_TEX_MIPS",
           "NWIIU_SCAN_SRGB", "NWIIU_COMP_REPLICATE", "NWIIU_MRT_BLEND",
-          "NWIIU_MUL_NONIEEE", "NWIIU_PACE_VSYNC_SLEEP"}) {
+          "NWIIU_MUL_NONIEEE", "NWIIU_PACE_VSYNC_SLEEP",
+          "NWIIU_DISCARD_FRAGDEPTH"}) {
         v.emplace_back(k, "1");
     }
     v.emplace_back("NWIIU_POS_INVARIANT", "2");
+    // pm-silhouette: only the paper-character G-buffer PS gets the explicit depth
+    // write (all discarding PS: 30 -> 20 fps on Metal, GPU bound). Hash list from
+    // the harbour + Plaza; extend with NWIIU_FRAGDEPTH_LOG=1 PS-HASH lines.
+    v.emplace_back("NWIIU_DISCARD_FRAGDEPTH_PS", "d0ca8833446d8862");
+    // direct SDL_GPU Metal device (MSL via SPIRV-Cross); NWIIU_GPU_BACKEND=vulkan
+    // opts back into MoltenVK (pm-silhouette 2026-11-28)
+    v.emplace_back("NWIIU_GPU_BACKEND", "metal");
     if (fast) {
         for (const char* k :
              {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",

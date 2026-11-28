@@ -47,8 +47,35 @@ std::vector<Binding> binding_table(Stage stage, uint32_t sampler_count);
 inline constexpr const char* kEntryPoint = "main0";
 
 // Throws std::runtime_error with the SPIRV-Cross message on failure.
+// pm-silhouette narrowing. True when the fragment SPIR-V writes gl_FragDepth
+// and every such write is the NWIIU_DISCARD_FRAGDEPTH line
+// (gl_FragDepth = gl_FragCoord.z: OpStore of an OpLoad of FragCoord[2]); a
+// shader that exports its own depth (Latte depth export) gives false.
+bool fragdepth_is_fragcoord_z_only(const std::vector<uint32_t>& spirv);
+// Keep the fragment depth output for this pipeline? Never without a depth
+// target (Metal rejects it). The injected FragCoord.z write only matters where
+// a discarding draw re-tests a bit-equal z, i.e. depth test EQUAL (2) or
+// LEQUAL (3); everywhere else it is dropped so the draw keeps early-Z
+// (the broad write cost 30 -> 20 fps in Color Splash). Native depth always kept.
+// Removes the injected depth write from fragment SPIR-V (both backends): the
+// OpStore, every instruction naming the FragDepth variable, its entry-point
+// interface slot and the DepthReplacing execution mode. Only meaningful when
+// fragdepth_is_fragcoord_z_only(); returns the input unchanged otherwise.
+std::vector<uint32_t> strip_injected_fragdepth(const std::vector<uint32_t>& spirv);
+// need_write (NWIIU_FRAGDEPTH_NEED_WRITE=1): also require depth write on.
+// color_mode (NWIIU_FRAGDEPTH_NEED_COLOR): 0 any, 1 only draws with a colour
+// write on (drop it for colour-masked depth pre-passes), 2 only colour-masked
+// pre-passes (cheap depth-only draws; the colour pass keeps early depth).
+bool keep_frag_depth(bool has_depth_target, bool injected_only, bool depth_test,
+                     uint32_t latte_depth_func, bool depth_write = true,
+                     bool need_write = false, bool color_write = true,
+                     int color_mode = 0);
+
+// frag_depth=false drops a fragment gl_FragDepth output (SPIRV-Cross
+// enable_frag_depth_builtin): Metal rejects a pipeline whose fragment shader
+// writes depth when it has no depth attachment (MoltenVK strips it itself).
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
-                         uint32_t sampler_count);
+                         uint32_t sampler_count, bool frag_depth = true);
 
 // Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
 // backend tag and the converter stamp (bump kConverterVersion on any change
@@ -70,7 +97,8 @@ bool invariant_fp_math_for(int mode, Stage stage);
 int parse_pos_invariant_mode(const char* value);
 std::string with_safe_math(std::string msl, bool enabled);
 std::string cache_key(const std::vector<uint32_t>& spirv, Stage stage,
-                      uint32_t sampler_count, Backend backend = Backend::metal);
+                      uint32_t sampler_count, Backend backend = Backend::metal,
+                      bool frag_depth = true);
 
 // Disk cache at <dir>/msl/<key>.nwmsl (checksummed). Corrupt -> miss.
 std::optional<std::string> load_cached(const std::filesystem::path& dir,
@@ -81,6 +109,6 @@ bool store_cached(const std::filesystem::path& dir, const std::string& key,
 // load_cached, else convert and store. `dir` empty = no disk cache.
 std::string convert_cached(const std::filesystem::path& dir,
                            const std::vector<uint32_t>& spirv, Stage stage,
-                           uint32_t sampler_count);
+                           uint32_t sampler_count, bool frag_depth = true);
 
 }  // namespace nwii::runtime::msl

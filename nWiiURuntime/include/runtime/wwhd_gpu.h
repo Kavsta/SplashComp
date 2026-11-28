@@ -191,6 +191,9 @@ public:
         if (device_ == nullptr) {
             fail("SDL_CreateGPUDevice");
         }
+        // proof line: which SDL_GPU driver really runs (vulkan = MoltenVK on macOS)
+        std::fprintf(stderr, "GPU-DEVICE driver=%s backend=%s (NWIIU_GPU_BACKEND=metal|vulkan)\n",
+                     SDL_GetGPUDeviceDriver(device_), msl::backend_name(backend_));
         SDL_GPUSamplerCreateInfo info{};
         info.min_filter = SDL_GPU_FILTER_LINEAR;
         info.mag_filter = SDL_GPU_FILTER_LINEAR;
@@ -1998,6 +2001,66 @@ private:
         // stall counters); prewarm threads are excluded by t_replay_thread.
         progress::LiveScope live_compile;
         const bool metal = backend_ == msl::Backend::metal;
+        // pm-silhouette narrowing (both backends): the injected
+        // gl_FragDepth = FragCoord.z (NWIIU_DISCARD_FRAGDEPTH) stays only for
+        // pipelines whose depth test is EQUAL/LEQUAL; elsewhere it is stripped
+        // from the SPIR-V so the draw keeps early-Z (broad: 30 -> 20 fps).
+        const auto raster_info = unpack_raster_key(raster_key);
+        const bool has_depth_target = raster_info && raster_info->has_depth;
+        const bool injected_depth =
+            msl::fragdepth_is_fragcoord_z_only(translated.fragment_spirv);
+        std::vector<uint32_t> stripped_fs;
+        const std::vector<uint32_t>* fs_spirv = &translated.fragment_spirv;
+        float fragdepth_bias = 0.0f;
+        if (injected_depth) {
+            static const bool need_write = [] {
+                const char* v = std::getenv("NWIIU_FRAGDEPTH_NEED_WRITE");
+                return v != nullptr && v[0] == '1';
+            }();
+            static const bool log_pipes = [] {
+                const char* v = std::getenv("NWIIU_FRAGDEPTH_LOG");
+                return v != nullptr && v[0] == '1';
+            }();
+            static const int color_mode = [] {
+                const char* v = std::getenv("NWIIU_FRAGDEPTH_NEED_COLOR");
+                return v == nullptr ? 0 : v[0] == '1' ? 1 : v[0] == '2' ? 2 : 0;
+            }();
+            bool color_write = !raster_info.has_value();  // no raster = default mask
+            if (raster_info) {
+                const size_t n = std::max<size_t>(formats.size(), 1);
+                for (size_t i = 0; i < n && i < 8; ++i)
+                    color_write = color_write ||
+                                  packed_write_mask(mrt_masks, raster_info->color_mask,
+                                                    static_cast<unsigned>(i)) != 0;
+            }
+            const bool keep = msl::keep_frag_depth(
+                has_depth_target, true, has_depth_target && raster_info->depth_test,
+                has_depth_target ? raster_info->depth_func : 0u,
+                has_depth_target && raster_info->depth_write, need_write, color_write,
+                color_mode);
+            if (log_pipes) {
+                std::fprintf(stderr,
+                             "FRAGDEPTH-PIPE ps=%08x target=%d test=%d func=%u write=%d "
+                             "color=%d keep=%d\n",
+                             std::get<1>(base_key), has_depth_target ? 1 : 0,
+                             has_depth_target && raster_info->depth_test ? 1 : 0,
+                             has_depth_target ? unsigned(raster_info->depth_func) : 0u,
+                             has_depth_target && raster_info->depth_write ? 1 : 0,
+                             color_write ? 1 : 0, keep ? 1 : 0);
+            }
+            // NWIIU_FRAGDEPTH_BIAS=<c> (diagnostic arm, default off): instead of
+            // the shader write, a kept pipeline gets a constant depth bias of c
+            // (D32F units; -1 = one ulp nearer under LEQUAL) and keeps early-Z.
+            static const float bias = [] {
+                const char* v = std::getenv("NWIIU_FRAGDEPTH_BIAS");
+                return v != nullptr ? static_cast<float>(std::atof(v)) : 0.0f;
+            }();
+            if (keep && bias != 0.0f) fragdepth_bias = bias;
+            if (!keep || bias != 0.0f) {
+                stripped_fs = msl::strip_injected_fragdepth(translated.fragment_spirv);
+                fs_spirv = &stripped_fs;
+            }
+        }
         std::string vertex_msl, fragment_msl;
         if (metal) {
             std::filesystem::path dir;
@@ -2008,9 +2071,12 @@ private:
             vertex_msl = msl::convert_cached(
                 dir, translated.vertex_spirv, msl::Stage::vertex,
                 static_cast<uint32_t>(translated.vs_sampler_slots.size()));
+            // No depth attachment: Metal refuses a pipeline whose fragment
+            // shader writes depth (a native Latte depth export too).
             fragment_msl = msl::convert_cached(
-                dir, translated.fragment_spirv, msl::Stage::fragment,
-                static_cast<uint32_t>(translated.ps_sampler_slots.size()));
+                dir, *fs_spirv, msl::Stage::fragment,
+                static_cast<uint32_t>(translated.ps_sampler_slots.size()),
+                has_depth_target);
         }
         const SDL_GPUShaderCreateInfo vertex_info{
             metal ? vertex_msl.size()
@@ -2025,10 +2091,9 @@ private:
             0};
         const SDL_GPUShaderCreateInfo fragment_info{
             metal ? fragment_msl.size()
-                  : translated.fragment_spirv.size() * sizeof(uint32_t),
+                  : fs_spirv->size() * sizeof(uint32_t),
             metal ? reinterpret_cast<const uint8_t*>(fragment_msl.data())
-                  : reinterpret_cast<const uint8_t*>(
-                        translated.fragment_spirv.data()),
+                  : reinterpret_cast<const uint8_t*>(fs_spirv->data()),
             metal ? msl::kEntryPoint : "main",
             metal ? SDL_GPU_SHADERFORMAT_MSL : SDL_GPU_SHADERFORMAT_SPIRV,
             SDL_GPU_SHADERSTAGE_FRAGMENT,
@@ -2146,6 +2211,13 @@ private:
             // geometry beyond the planes is clamped, not clipped (w<=0 is
             // still removed by the x/y planes).
             info.rasterizer_state.enable_depth_clip = false;
+            {   // NWIIU_DEPTH_CLIP=1 (diagnostic): clip instead of clamp
+                static const bool clip = [] {
+                    const char* v = std::getenv("NWIIU_DEPTH_CLIP");
+                    return v != nullptr && v[0] == '1';
+                }();
+                if (clip) info.rasterizer_state.enable_depth_clip = true;
+            }
             if (raster->has_depth) {
                 depth_format = depth_format_;
                 const auto face = [](const StencilFace& f) {
@@ -2178,6 +2250,10 @@ private:
                 ds.enable_depth_test = raster->depth_test;
                 ds.enable_depth_write = raster->depth_write;
                 ds.enable_stencil_test = raster->stencil_test;
+                if (fragdepth_bias != 0.0f) {
+                    info.rasterizer_state.enable_depth_bias = true;
+                    info.rasterizer_state.depth_bias_constant_factor = fragdepth_bias;
+                }
             }
         }
         info.target_info = {color.data(), color_count, depth_format,

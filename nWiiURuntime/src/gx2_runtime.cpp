@@ -28,11 +28,37 @@
 #include <unordered_map>
 #include <optional>
 #include <set>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <cmath>
 #include <chrono>
 #include <thread>
+
+
+namespace {
+// NWIIU_POLYOFS_LOG=1 (diagnostic): print each distinct polygon-offset call /
+// enable triple once (we do not apply GX2 polygon offset; pm-silhouette check).
+bool polyofs_log_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_POLYOFS_LOG");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+void polyofs_log(const char* what, const std::vector<double>& values) {
+    static std::mutex m;
+    static std::set<std::string> seen;
+    std::string line = std::string("POLYOFS ") + what;
+    for (const double v : values) {
+        char b[32];
+        std::snprintf(b, sizeof b, " %g", v);
+        line += b;
+    }
+    std::lock_guard lock(m);
+    if (seen.size() < 64 && seen.insert(line).second) std::fprintf(stderr, "%s\n", line.c_str());
+}
+}  // namespace
 
 namespace nwii::runtime {
 void register_h264_decoder(CafeRuntime& runtime, Machine*& machine);
@@ -2191,6 +2217,12 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
             std::copy(values.begin(), values.end(),
                       state_.polygon_offset.args.begin());
             state_.polygon_offset.valid = true;
+            if (polyofs_log_on()) {  // pm-silhouette: does the game use polygon offset?
+                const auto f5 = float_arguments<5>(cpu);
+                std::vector<double> v;
+                for (const auto bits : f5) v.push_back(std::bit_cast<float>(static_cast<uint32_t>(bits)));
+                polyofs_log("GX2SetPolygonOffset", v);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3744,6 +3776,11 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             const auto args = integer_arguments<9>(cpu, memory_);
             state_.polygon_control = {true, args};
+            if (polyofs_log_on()) {
+                polyofs_log("GX2SetPolygonControl(offset enables 6-8)",
+                            {static_cast<double>(args[6]), static_cast<double>(args[7]),
+                             static_cast<double>(args[8])});
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -3751,6 +3788,11 @@ runtime.register_handler(
         [this](CPUContext& cpu, GuestMemory&) {
             memory_.validate_range(cpu.gpr[3], 5 * sizeof(uint32_t), cpu.pc,
                                    MemoryAccess::read);
+            if (polyofs_log_on()) {
+                std::vector<double> w;
+                for (uint32_t i = 0; i < 5; ++i) w.push_back(memory_.read32(cpu.gpr[3] + 4 * i, cpu.pc));
+                polyofs_log("GX2SetPolygonOffsetReg(words)", w);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -4489,6 +4531,12 @@ runtime.register_handler(
             if (state_regs_on() && cpu.gpr[3] != 0) {
                 state_.polygon_control = {true, decode_polygon_control_reg(
                                                     memory_.read32(cpu.gpr[3], cpu.pc))};
+            }
+            if (polyofs_log_on() && cpu.gpr[3] != 0) {  // PA_SU_SC_MODE_CNTL bits 11-13
+                const uint32_t w = memory_.read32(cpu.gpr[3], cpu.pc);
+                polyofs_log("GX2SetPolygonControlReg(offset enables 11-13)",
+                            {static_cast<double>((w >> 11) & 1u), static_cast<double>((w >> 12) & 1u),
+                             static_cast<double>((w >> 13) & 1u)});
             }
             return HleAction::return_to_lr;
         });

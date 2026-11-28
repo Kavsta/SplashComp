@@ -143,5 +143,104 @@ int main() {
                   "pos invariant 1 all stages");
     test::require(invariant_fp_math_for(2, Stage::vertex) && !invariant_fp_math_for(2, Stage::fragment),
                   "pos invariant 2 vertex only");
+    // pm-silhouette on Metal: a discarding PS that writes gl_FragDepth keeps the
+    // [[depth(any)]] output for a pipeline with a depth target, and drops it
+    // (frag_depth=false) for one without (Metal rejects that pipeline).
+    {
+        const auto fd = compile("#version 450\nlayout(location=0) in vec4 v0;\n"
+                                "layout(location=0) out vec4 o;\n"
+                                "void main() { if (v0.w < 0.5) discard; o = v0;\n"
+                                "  gl_FragDepth = gl_FragCoord.z; }",
+                                shaderc_glsl_fragment_shader);
+        const auto with_depth = spirv_to_msl(fd, Stage::fragment, 0);
+        const auto no_depth = spirv_to_msl(fd, Stage::fragment, 0, false);
+        test::require(has(with_depth, "[[depth("), "frag depth kept with a depth target");
+        test::require(!has(no_depth, "[[depth("), "frag depth dropped without a depth target");
+        test::require(has(no_depth, "discard_fragment"), "discard kept");
+        test::require(cache_key(fd, Stage::fragment, 0) !=
+                          cache_key(fd, Stage::fragment, 0, Backend::metal, false),
+                      "key differs by frag depth");
+        test::require(cache_key(vs, Stage::vertex, 0) ==
+                          cache_key(vs, Stage::vertex, 0, Backend::metal, true),
+                      "default frag_depth=true keeps legacy keys");
+    }
+    // narrowing: injected FragCoord.z write detected; a native depth export is not.
+    {
+        const auto inj = compile("#version 450\nlayout(location=0) in vec4 v0;\n"
+                                 "layout(location=0) out vec4 o;\nvec4 R[4];\n"
+                                 "void main() { gl_FragDepth = gl_FragCoord.z; R[1] = v0;\n"
+                                 "  if (v0.w < 0.5) discard; o = R[1]; }",
+                                 shaderc_glsl_fragment_shader);
+        const auto native = compile("#version 450\nlayout(location=0) in vec4 v0;\n"
+                                    "layout(location=0) out vec4 o;\nvec4 R[4];\n"
+                                    "void main() { R[2] = v0; o = v0; gl_FragDepth = R[2].z; }",
+                                    shaderc_glsl_fragment_shader);
+        const auto mixed = compile("#version 450\nlayout(location=0) in vec4 v0;\n"
+                                   "layout(location=0) out vec4 o;\n"
+                                   "void main() { gl_FragDepth = gl_FragCoord.z; o = v0;\n"
+                                   "  if (v0.x > 0.5) gl_FragDepth = v0.y; }",
+                                   shaderc_glsl_fragment_shader);
+        const auto coord_x = compile("#version 450\nlayout(location=0) out vec4 o;\n"
+                                     "void main() { gl_FragDepth = gl_FragCoord.x; o = vec4(1.0); }",
+                                     shaderc_glsl_fragment_shader);
+        test::require(fragdepth_is_fragcoord_z_only(inj), "injected write detected");
+        test::require(!fragdepth_is_fragcoord_z_only(native), "native export not injected");
+        test::require(!fragdepth_is_fragcoord_z_only(mixed), "mixed writes not injected");
+        test::require(!fragdepth_is_fragcoord_z_only(coord_x), "FragCoord.x is not z");
+        test::require(!fragdepth_is_fragcoord_z_only(ps), "no depth write");
+        test::require(!fragdepth_is_fragcoord_z_only({1, 2, 3}), "garbage");
+        // rule table: no target -> drop; native -> keep; injected -> EQUAL/LEQUAL only
+        test::require(!keep_frag_depth(false, false, true, 3), "no target drops native");
+        test::require(!keep_frag_depth(false, true, true, 3), "no target drops injected");
+        test::require(keep_frag_depth(true, false, false, 1), "native kept always");
+        test::require(keep_frag_depth(true, true, true, 3), "injected kept for LEQUAL");
+        test::require(keep_frag_depth(true, true, true, 2), "injected kept for EQUAL");
+        test::require(!keep_frag_depth(true, true, true, 1), "injected dropped for LESS");
+        test::require(!keep_frag_depth(true, true, true, 7), "injected dropped for ALWAYS");
+        test::require(!keep_frag_depth(true, true, false, 3), "injected dropped, test off");
+        test::require(keep_frag_depth(true, true, true, 3, false, false), "write off kept by default");
+        test::require(!keep_frag_depth(true, true, true, 3, false, true), "need_write drops write off");
+        test::require(keep_frag_depth(true, true, true, 3, true, true), "need_write keeps write on");
+        test::require(keep_frag_depth(true, false, true, 1, false, true), "need_write leaves native");
+        test::require(!keep_frag_depth(true, true, true, 3, true, false, false, 1),
+                      "need_color drops a colour-masked pre-pass");
+        test::require(keep_frag_depth(true, true, true, 3, true, false, true, 1),
+                      "need_color keeps the colour pass");
+        test::require(keep_frag_depth(true, true, true, 3, true, false, false, 2) &&
+                          !keep_frag_depth(true, true, true, 3, true, false, true, 2),
+                      "color mode 2 keeps only the colour-masked pre-pass");
+        test::require(keep_frag_depth(true, true, true, 3, true, false, false, 0),
+                      "colour mask ignored without need_color");
+    }
+    // Vulkan + Metal narrowing: strip the injected write from the SPIR-V.
+    {
+        const auto inj = compile("#version 450\nlayout(location=0) in vec4 v0;\n"
+                                 "layout(location=0) out vec4 o;\n"
+                                 "void main() { gl_FragDepth = gl_FragCoord.z;\n"
+                                 "  if (v0.w < 0.5) discard; o = v0; }",
+                                 shaderc_glsl_fragment_shader);
+        const auto out = strip_injected_fragdepth(inj);
+        test::require(out.size() < inj.size(), "stripped is smaller");
+        test::require(!fragdepth_is_fragcoord_z_only(out), "no depth write left");
+        bool depth_word = false;  // no BuiltIn FragDepth decoration / DepthReplacing left
+        for (size_t i = 5; i < out.size(); i += out[i] >> 16) {
+            const uint32_t op = out[i] & 0xFFFFu, n = out[i] >> 16;
+            if (n == 0) break;
+            if (op == 71 && n >= 4 && out[i + 2] == 11 && out[i + 3] == 22) depth_word = true;
+            if (op == 16 && n >= 3 && out[i + 2] == 12) depth_word = true;
+        }
+        test::require(!depth_word, "FragDepth decoration and DepthReplacing removed");
+        const auto text = spirv_to_msl(out, Stage::fragment, 0);  // parses = valid enough
+        test::require(!has(text, "[[depth(") && has(text, "discard_fragment") &&
+                          has(text, "fragment main0"),
+                      "stripped shader converts, discard kept, no depth");
+        // shaders without the injected write are returned unchanged
+        test::require(strip_injected_fragdepth(ps) == ps, "no-depth shader unchanged");
+        const auto native = compile("#version 450\nlayout(location=0) in vec4 v0;\n"
+                                    "layout(location=0) out vec4 o;\n"
+                                    "void main() { o = v0; gl_FragDepth = v0.z; }",
+                                    shaderc_glsl_fragment_shader);
+        test::require(strip_injected_fragdepth(native) == native, "native export unchanged");
+    }
     return 0;
 }

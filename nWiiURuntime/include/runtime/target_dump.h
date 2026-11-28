@@ -411,6 +411,39 @@ inline float depth_from_view_texel(const uint8_t* rgba) {
     return (static_cast<float>(rgba[0]) + static_cast<float>(rgba[1]) / 255.0f) / 255.0f;
 }
 
+// Depth from the exact depth-bits view pass (unpackUnorm4x8(floatBitsToUint(d))).
+inline float depth_from_bits_texel(const uint8_t* rgba) {
+    const uint32_t bits = static_cast<uint32_t>(rgba[0]) | (static_cast<uint32_t>(rgba[1]) << 8) |
+                          (static_cast<uint32_t>(rgba[2]) << 16) |
+                          (static_cast<uint32_t>(rgba[3]) << 24);
+    float d;
+    std::memcpy(&d, &bits, sizeof d);
+    return d;
+}
+
+// Depth-bits view texels -> floats (one per texel).
+inline std::vector<float> depth_bits_to_floats(const uint8_t* view_rgba, size_t texels) {
+    std::vector<float> out(texels);
+    for (size_t i = 0; i < texels; ++i) {
+        out[i] = depth_from_bits_texel(view_rgba + i * 4);
+    }
+    return out;
+}
+
+// Floats -> the 16-bit view encoding depth_to_grey expects (R = floor(d*255), G = fraction).
+inline std::vector<uint8_t> depth_floats_to_view(const std::vector<float>& depth) {
+    std::vector<uint8_t> out(depth.size() * 4);
+    for (size_t i = 0; i < depth.size(); ++i) {
+        const float d = std::clamp(depth[i], 0.0f, 1.0f);
+        const float q = std::floor(d * 255.0f + 0.0001f);
+        out[i * 4] = static_cast<uint8_t>(q);
+        out[i * 4 + 1] = static_cast<uint8_t>(
+            std::clamp(d * 255.0f - q, 0.0f, 1.0f) * 255.0f + 0.5f);
+        out[i * 4 + 3] = 255;
+    }
+    return out;
+}
+
 // Depth buffer -> contrast-stretched grey RGBA8; returns min/max in `range`.
 inline std::vector<uint8_t> depth_to_grey(const uint8_t* view_rgba, size_t texels,
                                           float range[2]) {
