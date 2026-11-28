@@ -59,6 +59,11 @@ target_link_libraries(memory_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME memory_test COMMAND memory_test)
 
+add_executable(async_render_test tests/async_render_test.cpp)
+target_link_libraries(async_render_test PRIVATE nwiiu_runtime)
+target_include_directories(async_render_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME async_render_test COMMAND async_render_test)
+
 add_executable(memory_fast_test tests/memory_fast_test.cpp)
 target_link_libraries(memory_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_fast_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -117,6 +122,9 @@ add_executable(gx2_runtime_test tests/gx2_runtime_test.cpp)
 target_link_libraries(gx2_runtime_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_runtime_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_runtime_test COMMAND gx2_runtime_test)
+add_test(NAME gx2_surface_copy_table_test COMMAND gx2_runtime_test)
+set_tests_properties(gx2_surface_copy_table_test PROPERTIES
+    ENVIRONMENT "NWIIU_SURFACE_COPY_TABLE=1")
 
 add_executable(latte_surface_test tests/latte_surface_test.cpp)
 target_link_libraries(latte_surface_test PRIVATE nwiiu_runtime)
@@ -152,6 +160,10 @@ target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME machine_test COMMAND machine_test)
 add_test(NAME machine_host_sleep_test COMMAND machine_test --host-sleep)
+add_test(NAME machine_host_contention_park_test
+         COMMAND machine_test --host-contention-park)
+add_test(NAME machine_host_contention_yield_test
+         COMMAND machine_test --host-contention-yield)
 
 add_executable(cafe_filesystem_test tests/cafe_filesystem_test.cpp)
 target_link_libraries(cafe_filesystem_test PRIVATE nwiiu_runtime)

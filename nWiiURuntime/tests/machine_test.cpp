@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <thread>
 #include <type_traits>
 
 namespace {
@@ -44,6 +45,7 @@ constexpr uint32_t kCallbackExit = 0xC0002024;
 constexpr uint32_t kCallback = 0x02000400;
 constexpr uint32_t kCallbackMarker = 0x10001000;
 constexpr uint32_t kWaitForVsync = 0xC0002028;
+constexpr uint32_t kHleContention = 0xC0002030;
 
 void map_words(ExecutionImage& image, uint32_t address,
                std::array<uint32_t, 8> words) {
@@ -131,6 +133,74 @@ void test_host_sleep_allows_another_core_to_enter_hle() {
     const auto stop = machine.run(100, 10);
     test::require(stop.category == StopCategory::guest_exit && progressed,
                   "a pacing sleep releases the HLE gate for another Cafe core");
+}
+
+void test_host_hle_contention_preserves_progress(bool park) {
+    setenv("NWIIU_HOST_THREADS", "3", 1);
+    if (park) {
+        setenv("NWIIU_HLE_PARK", "1", 1);
+    } else {
+        unsetenv("NWIIU_HLE_PARK");
+    }
+    auto image = make_image();
+    image.imports.emplace(
+        kHleContention,
+        nwii::runtime::ImportTarget{"test", "HLEContention"});
+    Machine machine(image);
+    machine.main_context().pc = kHleContention;
+    machine.main_context().gpr[3] = 1;
+    machine.set_thread_affinity(machine.main_thread_address(), 2);
+
+    constexpr uint32_t kCoreCount = 3;
+    constexpr uint32_t kCallsPerCore = 32;
+    std::array<std::atomic<uint32_t>, kCoreCount> calls{};
+    std::atomic<uint32_t> in_flight{};
+    std::atomic<bool> overlap{};
+    std::atomic<bool> invalid_context{};
+    constexpr std::array<uint32_t, 2> cores{0, 2};
+    constexpr std::array<uint32_t, 2> threads{
+        abi::kDefaultThreadCore0, abi::kDefaultThreadCore2};
+    for (size_t index = 0; index < cores.size(); ++index) {
+        const uint32_t core = cores[index];
+        const uint32_t thread = threads[index];
+        auto& context = machine.context(thread);
+        context.pc = kHleContention;
+        context.gpr[3] = core;
+        machine.resume_thread(thread);
+    }
+    machine.executor().register_hle(
+        kHleContention,
+        [&](CPUContext& context, GuestMemory&) {
+            const uint32_t core = context.gpr[3];
+            if (core >= kCoreCount) {
+                invalid_context = true;
+                return nwii::runtime::HleAction::exit;
+            }
+            if (in_flight.fetch_add(1, std::memory_order_acq_rel) != 0) {
+                overlap = true;
+            }
+            // Hold the HLE gate long enough to make all three host cores
+            // contend on the same lock, then block each guest thread after
+            // its fixed share of work so the scheduler can finish cleanly.
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            const uint32_t completed = ++calls[core];
+            in_flight.fetch_sub(1, std::memory_order_release);
+            if (completed == kCallsPerCore) {
+                machine.block_current(kMutex + core * 4);
+            }
+            return nwii::runtime::HleAction::reschedule;
+        });
+
+    const auto stop = machine.run(100000, 64);
+    test::require(stop.category == StopCategory::deadlock &&
+                      !invalid_context.load(),
+                  "three contending Cafe cores finish by blocking cleanly");
+    test::require(!overlap.load() && in_flight.load() == 0,
+                  "HLE lock keeps shared runtime state exclusive");
+    for (const auto& count : calls) {
+        test::require(count.load() == kCallsPerCore,
+                  "contended HLE wait lets every Cafe core make progress");
+    }
 }
 
 void test_priority_selection() {
@@ -870,6 +940,14 @@ void test_an_unknown_hook_name_is_rejected_at_construction() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::string_view(argv[1]) == "--host-sleep") {
         test_host_sleep_allows_another_core_to_enter_hle();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--host-contention-park") {
+        test_host_hle_contention_preserves_progress(true);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--host-contention-yield") {
+        test_host_hle_contention_preserves_progress(false);
         return 0;
     }
     test_quantum_global_budget_ticks_and_fifo();

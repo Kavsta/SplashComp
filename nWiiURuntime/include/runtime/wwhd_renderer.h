@@ -6260,6 +6260,32 @@ private:
         command->state = state;
         async_capture(event, state, command->snapshot, command->refresh);
         command->snapshot.finalize(image_.memory);
+        if (NWII_CACHED_GETENV("NWIIU_ASYNC_CAPTURE_TRACE") != nullptr &&
+            event == Gx2Event::draw && state.swap_count >= 6000) {
+            const auto key = std::pair{state.vertex_shader_address,
+                                       state.pixel_shader_address};
+            if (async_capture_reported_.size() < 32 &&
+                async_capture_reported_.insert(key).second) {
+                std::fprintf(stderr,
+                    "ASYNC-CAPTURE swap=%llu draw=%llu vs=%08X ps=%08X "
+                    "bytes=%zu count=%u indexed=%u",
+                    static_cast<unsigned long long>(state.swap_count),
+                    static_cast<unsigned long long>(state.draw_count),
+                    key.first, key.second, command->snapshot.size_bytes(),
+                    state.last_draw.count, state.last_draw.indexed);
+                for (size_t i = 0; i < state.vertex_uniform_blocks.size(); ++i) {
+                    const auto& v = state.vertex_uniform_blocks[i];
+                    const auto& p = state.pixel_uniform_blocks[i];
+                    if (v.valid) std::fprintf(stderr, " vu%zu=%u", i, v.size);
+                    if (p.valid) std::fprintf(stderr, " pu%zu=%u", i, p.size);
+                }
+                for (size_t i = 0; i < state.attribute_buffers.size(); ++i) {
+                    const auto& a = state.attribute_buffers[i];
+                    if (a.valid) std::fprintf(stderr, " ab%zu=%u/%u", i, a.size, a.stride);
+                }
+                std::fputc('\n', stderr);
+            }
+        }
         const bool swap = event == Gx2Event::swap_scan_buffers;
         if (swap) {
             command->invalidates = gx2_.take_texture_invalidates();
@@ -6410,6 +6436,7 @@ private:
     std::atomic<uint64_t> async_commands_{};
     std::exception_ptr async_error_;
     std::set<TextureKey> async_known_textures_;    // guest thread only
+    std::set<std::pair<uint32_t, uint32_t>> async_capture_reported_;
     std::atomic<uint64_t> async_texture_copies_{}; // written by guest thread
     std::atomic<uint64_t> async_snapshot_bytes_{};
     std::atomic<uint64_t> async_guest_wait_us_{};

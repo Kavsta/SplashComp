@@ -3,7 +3,228 @@
 Updated 2026-11-28. This note records the current Color Splash rendering and
 movie-transition investigations, and where the next work should resume.
 
-## Current focus: first controllable gameplay (2026-11-28)
+## Current focus: stable gameplay FPS and timing (2026-11-28)
+
+### Latest checkpoint — Plaza timing and CPU profile
+
+Work is on `/private/tmp/Paper-Mario-Color-Splash-cleanbuild`, branch
+`codex/pm-callback-queue-fix`, based on `5589bb8`. The user keeps the priority
+on a stable 30 FPS in gameplay; movie playback and silhouettes remain deferred.
+The latest automated run completed normally at swap 8,400 with no guest fault
+or missing HLE imports. No game or build process remains running.
+
+#### Guest clock behavior
+
+Before the fix, `PACE-STATS` showed guest time advancing at about 1.4–1.6x wall
+time during several Plaza windows around 12–15 FPS. `Machine::current_time_ticks`
+was using a shared instruction counter that each host worker advanced, then
+the pacer only moved the value forward when it was behind wall time. When
+multiple guest cores were busy, that let timed gameplay run ahead.
+
+With a started wall-clock tie, `Machine::current_time_ticks` now reads the
+guest clock from the tie's wall target. Timed sleeper checks and idle-sleep
+handling use the same paced clock; uncapped execution keeps its previous
+instruction-based behavior. The native target rebuilt successfully in about
+15 seconds. The new run reported `guest_time_ratio=1.000` through 8–23 FPS, and
+the user reports that gameplay speed no longer increases unexpectedly as FPS
+changes. This fixes the timing behavior, but does not by itself raise Plaza FPS.
+
+#### Plaza FPS and rendering evidence
+
+The clean run with the clock fix, HLE-gate release during pacer sleeps, 256-byte
+snapshot blocks, and surface-copy table reached the Plaza segment. Across 23
+FPS samples from swaps 6,500–8,400, median was **16.4 FPS**, mean **16.5 FPS**,
+and range **9.5–20.4 FPS**. Stable 30 FPS remains unachieved. A same-window
+clock-fix run without the two capture/copy options measured median **14.85 FPS**
+(9.9–18.1); this suggests a gain but is not definitive because the optimized
+run also enabled low-volume draw statistics.
+
+Small blocks reduced measured Plaza snapshot traffic to about **0.31–0.47 GB/s**;
+the same scene without small blocks reached about **1.2–1.8 GB/s**. Snapshot
+traffic is improved but still substantial. Draw statistics during the heavy
+scene counted roughly **39k–63k draws and 18k–30k display-list calls per 100
+swaps**, or about 390–630 draws and 180–300 list calls per swap.
+
+A clean Plaza CPU sample from the run without small blocks placed 973 of 1,985
+samples on one guest worker inside `Gx2Runtime::replay_display_list`. Within
+that work, 174 samples were in `RenderSnapshot::finalize` / `memmove`. Main
+thread scan conversion and texture upload were smaller. This points to CPU
+display-list replay and snapshot copying as the next optimization targets;
+the sample does not isolate one HLE command as the sole cause.
+
+An earlier instrumented comparison with small blocks measured a median of
+14.2 FPS without `NWIIU_PACER_UNLOCK_HLE=1` and 18.7 FPS with it over swaps
+7,200–9,900. That setting releases the shared HLE gate during a pacer sleep,
+but neither run held 30 FPS and the diagnostic conditions differed. Keep it
+opt-in; do not change global priority or cap the game at 15 FPS.
+
+Logs and samples are under `/private/tmp`, including
+`colorsplash-fps-clockstats-20261128.log`,
+`colorsplash-fps-clockfix-20261128.log`,
+`colorsplash-fps-clockfix-smallblocks-20261128.log`, and
+`colorsplash-fps-clockfix-host-sample-20261128.txt`. Do not add raw logs,
+game files, keys, builds or generated binaries to Git.
+
+#### Previous optimization work retained
+
+The current diff also contains the repeated-pattern guest fill optimization,
+the indexed display-list free-block allocator, opt-in surface-copy geometry,
+small snapshot blocks and borrowed snapshot spans. The fragmented allocator
+microbenchmark remains **24.513 ms before / 4.275 ms after** for 6,000 small
+allocations following 6,000 lists. The warm 720p depth-copy benchmark remains
+**3.121 ms without / 0.560 ms with** the surface-copy table. These are isolated
+operation measurements, not whole-game FPS claims. Focused tests and builds
+for the earlier changes are documented in the historical sections below; no
+unit tests were rerun after the paced-clock patch.
+
+#### Next
+
+Keep the game target at the title's `interval=2` (about 30 swaps per second).
+Profile and reduce per-frame display-list replay and snapshot finalization in
+the Plaza. Use scene-confirmed FPS windows; avoid fixed swap ranges when they
+cross transitions. Keep movie and silhouette work deferred unless the user
+changes priority.
+
+## Earlier gameplay FPS checkpoints (2026-11-28)
+
+The following sections record prior measurements and implementation history.
+Where an older checkpoint says work was paused or a Plaza validation was
+pending, the latest results above supersede that status.
+
+#### Snapshot and depth-copy follow-up
+
+The latest user instruction keeps this pass focused on gameplay FPS/rendering.
+`NWIIU_ASYNC_CAPTURE_TRACE=1` logs the first 32 shader-pair capture layouts after
+swap 6,000. In `/private/tmp/colorsplash-fps-capture-measure-20261128.log`, many
+small draws captured 94–280 KB despite much smaller bound uniform/vertex data:
+small objects spread across guest pages each incurred 4 KiB rounding. A local
+control, `NWIIU_SNAPSHOT_SMALL_BLOCKS=1`, reduces capture blocks to 256 bytes;
+the default remains 4 KiB. It captures the same requested ranges and retains
+the existing live fallback for missing ranges. Missing-read logging now reports
+up to 32 distinct missing blocks, rather than exhausting the log on one address.
+
+`RenderMemory` can also lend immutable contiguous captured bytes to signature
+hashing, avoiding another copy. Tests cover byte identity after later guest
+writes, cross-block 16/32-bit reads, missing-block rejection, wrapping ranges,
+move lifetime, live fallback, and equality with the former copied-buffer hash.
+Both 4 KiB and 256-byte modes are exercised by `async_render_test`.
+
+The small-block control (`colorsplash-fps-small-blocks-20261128.log`) reduced
+matching small captures from roughly 94–106 KB to 12–14 KB. Heavy-scene snapshot
+traffic fell from about 0.9–1.3 GB/s to about 0.3–0.4 GB/s. Missing-read totals
+remained comparable (about 922k, with the same initial `3FF8F000` address).
+The frame at swap 7,200 is a Princess Peach introduction overlay; the frame at
+9,000 confirms controllable Plaza with the HP/coin HUD. The automated route's
+scene/dialogue timing varies, so fixed swap windows do not establish a precise
+FPS gain. This control still reported roughly 12–20 FPS in later windows and
+does not establish stable 30 FPS. It was deliberately stopped with SIGTERM
+after swap 9,418 and its profile/captures, not because of a guest fault.
+The capture-measure baseline was also deliberately stopped after swap 8,005.
+
+Profiles: `/private/tmp/colorsplash-plaza-capture-before-profile-20261128.txt`
+and `/private/tmp/colorsplash-plaza-small-blocks-profile-20261128.txt`.
+The latter also exposes the separate CPU depth-to-texture copy loop. Disassembly
+of sampled handler `$_57` confirms the depth-copy surface operation, followed
+by tiled address calculations and per-pixel copies. The opt-in surface-copy
+table now has separate scaled-color and top-left-depth geometry plans. Both
+still read fresh image bytes and preserve raw pixel bits/padding; depth copies
+retain the existing crop semantics. Each mode caches two plans per caller
+thread, each capped at two million pixels. New depth tests cover crop/padding,
+fresh writes, layout changes, and 16/32-bit elements, with caching off and on.
+The focused tests and native rebuild pass. Current control:
+`/private/tmp/colorsplash-fps-small-blocks-depth-20261128.py` and matching log.
+
+At this earlier snapshot the user had resumed local gameplay work, with
+silhouettes and visual faults deferred, and no repository sync had been made.
+The latest worktree and publication status are recorded at the top of this file.
+
+The previous Plaza sample contains 99/1,128 samples on one guest worker in
+`GuestMemory::fill` beneath `clear_color_surface`, while other workers wait on
+the HLE gate. The old non-byte fill loop divides by the pattern length once per
+destination byte. The local change seeds one period and doubles completed
+periods with non-overlapping bulk copies. Range validation, write tracking,
+external callbacks and aliasing behavior are retained. Sparse-page fills retain
+the correct pattern phase. This changes CPU fill cost, not GX2 clear semantics.
+
+An isolated 120-clear benchmark of a 1280x720 four-byte pixel measured 1.993 ms
+per clear before and 0.201 ms after. This is a microbenchmark, not a gameplay
+FPS result. New byte-for-byte tests cover periods 1, 2, 3, 4, 7 and 4,099,
+unaligned starts, page crossings, short tails and surrounding-byte preservation.
+The three memory modes and GX2 runtime tests pass; the native target builds.
+
+Matched game runs use the same sanitized settings and automatic confirmations
+through swap 8,000, with heavy import/thread logging removed. Local driver:
+`/private/tmp/colorsplash-fps-compare-20261128.py`; results:
+`/private/tmp/colorsplash-fps-compare-20261128.json`; logs:
+`/private/tmp/colorsplash-fps-{baseline,fill}-20261128.log`. The baseline ended
+normally at swap 8,000 without missing imports and reproduced the Plaza
+slowdown. Its one capture at swap 7,600 shows several character silhouettes,
+including Peach and Toad, against a textured Plaza background. The optimized
+run ended normally at swap 8,000 but its corresponding capture was black and
+its resource/snapshot counts show it had not reached the same scene. Its
+roughly 30 FPS readings are therefore **not a gameplay improvement result**.
+The comparison is invalid for FPS attribution. A diagnostic repeat extends
+the run to swap 12,000 with callback counts and safe thread snapshots, using
+`/private/tmp/colorsplash-fps-transition-20261128.py` and
+`/private/tmp/colorsplash-fps-fill-transition-20261128.log`.
+
+That repeat reached Plaza (capture at swap 7,200) but remained roughly
+11–12 FPS in the early Plaza windows. It was deliberately stopped with SIGTERM
+at swap 7,425 after the profile was obtained; its structured instruction-budget
+stop is the runner's response to that signal, not a newly discovered fault.
+A build started near the end, so do not use its final low FPS window as a
+clean timing measurement. Callback queues were low; the prior failed transition
+is not established as an effect of the fill optimization.
+
+The post-fill profile is
+`/private/tmp/colorsplash-plaza-fill-profile-20261128.txt`. The clear fill is
+now a small sampled cost. Snapshot capture/copy remains substantial. An initial
+attribution of another hot handler to display-list allocation was incorrect:
+disassembly of handler `$_56` at its sampled offsets identified the per-pixel
+CPU surface-copy loop. A size-indexed free-block allocator experiment passed
+tests but did not establish a clear FPS gain and was reverted. Its local probe
+(`colorsplash-fps-fill-index-20261128.log`) reached swap 9,000 normally, with
+roughly 8–19 FPS across changing Plaza dialogue/camera states. Do not attribute
+that range to the allocator. Neither run demonstrates stable 30 FPS.
+
+The next opt-in control is `NWIIU_SURFACE_COPY_TABLE=1`, default off. It caches
+only source/destination pixel offsets for repeated `GX2CopySurface` layouts;
+each call still stages fresh source and destination pixels, validates ranges,
+preserves padding and writes the destination through guest memory. The cache
+key includes both dimensions, pitches, tile modes, swizzles, image sizes and
+element width. It is limited to two plans per calling host thread, with at
+most two million pixels per plan; larger layouts retain the original loop.
+The existing surface-copy tests and a repeated-copy pixel mutation check pass
+with the control off and on. The native target builds. Current local probe:
+`/private/tmp/colorsplash-fps-copy-table-20261128.py`, log
+`/private/tmp/colorsplash-fps-fill-copy-table-20261128.log`.
+An isolated 30-copy 1280x720 linear-to-macro-tiled benchmark measured 3.685 ms
+per copy without the table and 0.753 ms with a warm table. Both include fresh
+guest-memory reads/writes. This does not establish a game FPS gain. The local
+benchmark source is `/private/tmp/colorsplash-copy-benchmark.cpp`.
+
+The copy-table game control ended normally at swap 9,000. Its captures at
+7,200/7,800/8,400 were still black; the swap-9,000 capture confirms Plaza
+dialogue. The final FPS windows are about 4–13 FPS, including the transition
+and scene entry. Earlier roughly 30 FPS windows are black-screen readings.
+This run does not demonstrate a matched-scene FPS gain or stable 30 FPS.
+The auto-generated JSON field `fps_plaza` originally meant swaps >=7,100,
+which is not a reliable scene detector; use the corrected metadata and the
+captures instead. Delayed transitions occurred with the fill-only build and
+with the copy-table control, but the relationship to either change is unproven.
+
+During the delayed transition, snapshots repeatedly show the priority-30
+loader (entry `02119EC8`) ready on affinity mask 2 while the priority-16 main
+thread renders the black screen. `GX2WaitForVsync` currently waits on the host
+before rescheduling the caller. A host wait occupies its guest core, whereas a
+guest sleep would allow a lower-priority thread on that core to run. Whether
+this explains loader delay needs a controlled scheduler test and a trace of
+loader execution time; no scheduler/pacing change has been made in this pass.
+Do not change global priority to mask it. The other measured lead is expensive
+asynchronous snapshot copying (roughly 1 GB/s in Plaza). Next isolate those
+costs with scene-based measurement instead of comparing a fixed swap window.
+That control ended normally and no publication was made at the time. The
+later gameplay runs and current publication status are recorded at the top.
 
 ### First Plaza playtest: replay arena fault
 
@@ -59,8 +280,9 @@ worker spends substantial sampled time in nested GX2 display-list replay and
 memory operations; other guest workers wait to enter the shared HLE gate. The
 render stats show roughly 0.7–1.0 GB/s of snapshot copies in sampled windows.
 These are leads for CPU-side command/snapshot cost and HLE contention, not a
-precise CPU/GPU time breakdown. The user has paused FPS work until their
-five-hour limit is available again. Resume profiling only when requested.
+precise CPU/GPU time breakdown. At the time this older playtest note was written, the user had paused FPS work
+pending their five-hour limit. They later resumed gameplay profiling; the latest
+status is recorded at the top of this file.
 The black Toad remains visually confirmed and unresolved.
 
 **End of keyboard playtest:** the user additionally reported graphical glitches
@@ -259,8 +481,9 @@ Raw traces and generated guest source remain local and must not be committed.
 
 ### Paused checkpoint after publishing c3cfc13
 
-The user requested a handoff to another account. No game process remains.
-Commit `c3cfc13` is published in friend draft PR #1. Four subsequent diagnostic
+This records the earlier movie handoff. Commit `c3cfc13` was published in the
+friend's draft PR at that time; the user later requested gameplay updates only
+on their own repository. Four subsequent diagnostic
 files remain uncommitted: `machine.h`, `machine.cpp`, `machine_host_threads.cpp`
 and `h264_runtime.cpp`. They add movie-thread sleep/block/wake tracing and
 per-worker elapsed-slice reports; they do not implement a new playback fix.

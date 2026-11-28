@@ -2691,6 +2691,75 @@ void test_call_display_list_validates_guest_commands() {
 }
 
 
+void test_depth_copy_preserves_top_left_pixels_and_fresh_data() {
+    auto image = make_image();
+    constexpr uint32_t destination_surface = kSurface + 0x100;
+    image.memory.map(kSurface, 0x200, {true, true, false});
+    image.memory.map(kCopySource, 0x200, {true, true, false});
+    image.memory.map(kCopyDestination, 0x200, {true, true, false});
+    image.imports.emplace(kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2ConvertDepthBufferToTextureSurface"});
+    for (const auto& d : std::array{
+             std::array<uint32_t, 6>{kSurface, kCopySource, 8, 16, 16, 0x11},
+             std::array<uint32_t, 6>{destination_surface, kCopyDestination, 4, 8, 2, 0x1A}}) {
+        image.memory.write32(d[0] + 4, d[2], 0);
+        image.memory.write32(d[0] + 8, 8, 0);
+        image.memory.write32(d[0] + 0x14, d[5], 0);
+        image.memory.write32(d[0] + 0x20, 0x200, 0);
+        image.memory.write32(d[0] + 0x24, d[1], 0);
+        image.memory.write32(d[0] + 0x30, d[4], 0);
+        image.memory.write32(d[0] + 0x3C, d[3], 0);
+    }
+    image.memory.write32(kSurface + 0x7C, 1, 0);
+    image.memory.fill(kCopyDestination, 0x200, std::array<uint8_t, 1>{0xA5}, 0);
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            image.memory.write32(kCopySource + (y * 16 + x) * 4,
+                                 0x80000000u | (y << 16) | x, 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto copy = [&] {
+        CPUContext cpu;
+        cpu.pc = kCopySurfaceImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = kSurface;
+        cpu.gpr[4] = destination_surface;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "depth-to-texture copy returns to the caller");
+    };
+    copy();
+    for (uint32_t y = 0; y < 8; ++y) {
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t offset = ((x & 1) | (x & 2) | ((y & 1) << 2) |
+                ((x & 4) << 1) | ((y & 2) << 3) | ((y & 4) << 3)) * 4;
+            test::require(image.memory.read32(kCopyDestination + offset, 0) ==
+                              (x < 4 ? (0x80000000u | (y << 16) | x) : 0xA5A5A5A5u),
+                          "depth copy preserves raw bits, top-left crop and padding");
+        }
+    }
+    image.memory.write32(kCopySource, 0x76543210, 0);
+    copy();
+    test::require(image.memory.read32(kCopyDestination, 0) == 0x76543210,
+                  "cached depth copy uses fresh source pixels");
+    image.memory.write32(destination_surface + 4, 8, 0);
+    copy();
+    test::require(image.memory.read32(kCopyDestination + 4, 0) == 0x80000001u,
+                  "depth copy layout changes invalidate the geometry plan");
+    image.memory.write32(kSurface + 0x14, 0x05, 0); // 16-bit source
+    image.memory.write32(destination_surface + 0x14, 0x07, 0);
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            image.memory.write16(kCopySource + (y * 16 + x) * 2,
+                                 static_cast<uint16_t>(0xA000 | (y << 8) | x), 0);
+    copy();
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            test::require(image.memory.read16(kCopyDestination + (y * 8 + x) * 2, 0) ==
+                              (0xA000 | (y << 8) | x),
+                          "depth copy rebuilds its mapping for 16-bit elements");
+}
+
 void test_copy_surface_linear_special_to_micro_tiled() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -2751,6 +2820,24 @@ void test_copy_surface_linear_special_to_micro_tiled() {
                 "GX2CopySurface preserves pixels through 1D micro-tiling");
         }
     }
+    image.memory.write32(kCopySource, 0x12345678, 0);
+    cpu = CPUContext{};
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kCopyDestination, 0) == 0x12345678,
+                  "repeated surface copies read freshly written pixels");
+    image.memory.write32(destination_surface + 0x04, 8, 0);
+    cpu = CPUContext{};
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kCopyDestination + 4, 0) == 2,
+                  "surface copy layout changes rebuild the scaled pixel mapping");
 }
 void test_copy_surface_reached_rg8_linear_special_to_micro_tiled() {
     auto image = make_image();
@@ -4051,6 +4138,7 @@ int main() {
     test_init_depth_buffer_hiz_enable_replaces_only_enable_bit();
     test_shader_resource_queries_read_packed_resource_word();
     test_begin_display_list_tracks_user_buffer();
+    test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();

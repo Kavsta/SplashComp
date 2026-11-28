@@ -426,6 +426,7 @@ private:
     uint64_t stat_last_draws_{0};
     uint64_t stat_display_list_calls_{0};
     // Replay blocks released by re-recorded display lists: (address, size).
-    std::vector<std::pair<uint32_t, uint32_t>> replay_free_blocks_;
+    // capacity -> address, allowing a best-fit lookup without a full scan.
+    std::multimap<uint32_t, uint32_t> replay_free_blocks_;
 };
 } // namespace nwii::runtime

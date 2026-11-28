@@ -47,10 +47,16 @@
 namespace nwii::runtime {
 
 namespace {
+bool hle_wait_parking_enabled() {
+    static const bool enabled =
+        NWII_CACHED_GETENV("NWIIU_HLE_PARK") != nullptr;
+    return enabled;
+}
+
 // Short critical sections (scheduler pick, one HLE call) handed between three
-// busy host threads: spin briefly before sleeping. A plain pthread mutex
-// parks in the kernel on every contended handoff, which dominated the
-// profile. Satisfies Lockable for condition_variable_any.
+// busy host threads: spin briefly, then either yield (default) or park on the
+// atomic while an HLE owner is active. Satisfies Lockable for
+// condition_variable_any.
 class SpinThenBlockMutex {
 public:
     void lock() {
@@ -64,14 +70,21 @@ public:
 #endif
         }
         while (locked_.exchange(true, std::memory_order_acquire)) {
-            std::this_thread::yield();
+            if (hle_wait_parking_enabled()) {
+                locked_.wait(true, std::memory_order_relaxed);
+            } else {
+                std::this_thread::yield();
+            }
         }
     }
     bool try_lock() {
         return !locked_.load(std::memory_order_relaxed) &&
                !locked_.exchange(true, std::memory_order_acquire);
     }
-    void unlock() { locked_.store(false, std::memory_order_release); }
+    void unlock() {
+        locked_.store(false, std::memory_order_release);
+        if (hle_wait_parking_enabled()) locked_.notify_one();
+    }
 
 private:
     std::atomic<bool> locked_{};

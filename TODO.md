@@ -1,30 +1,42 @@
 # Project backlog
 
+- [ ] **Current priority: stable 30 FPS in Plaza/gameplay.** The latest paced
+  Plaza run measured 16.4 FPS median (9.5–20.4 across the sampled window).
+  Small snapshot blocks and the surface-copy table reduced capture traffic,
+  but stable 30 FPS is not achieved. Profile guest display-list replay and
+  snapshot finalization next. See the latest handoff section.
+- [x] Correct paced guest-time drift under multicore load. While `NWIIU_SWAP_PACE`
+  is active, guest clock reads and timed wakeups now follow wall time.
+  `PACE-STATS` held `guest_time_ratio=1.000` at Plaza rates of about 12–20 FPS;
+  the user reports gameplay speed no longer rises unexpectedly with FPS.
+- [x] Validate the indexed display-list allocator through a Plaza gameplay run.
+  It reached swap 8,400 without an arena fault; its effect on FPS remains
+  unproven.
 - [x] Reach Plaza and verify live keyboard movement. The user confirmed WASD
-  works; input logs show cardinal/diagonal axes and centering on release.
+  works; input logs show cardinal/diagonal axes and centering on release. Movie
+  playback quality remains deferred at the user's request.
 - [ ] Diagnose graphical glitches in Plaza: opaque black Toad, coin-collection
   effects, and a polygon stretching into the background on scene entry. Capture
   the relevant draws/vertex data and bindings, with bounded diagnostics.
   The latest reported exit after three broken boxes was the 550-second harness
   cutoff (last swap 10,162, no logged guest fault), so box-breaking is not yet
   a proven crash trigger. Use an explicit manual end to the next user playtest.
-- [ ] Diagnose Plaza performance (user reports 11–15 FPS; logs include 6–15 FPS
-  windows). The host sample `colorsplash-plaza-fps-sample-20261128.txt` points
-  toward GX2 display-list/snapshot work and shared-HLE-gate contention while
-  the renderer often waits for commands. The user also reports choppy Plaza
-  audio alongside the low FPS and suspects the two are related; this has not
-  been independently measured. The user has paused FPS work until their
-  five-hour limit is available again. Resume profiling when requested, and
-  measure CPU-side costs before changing pacing or priorities.
+- [ ] **Profile and optimize Plaza rendering CPU cost.** A clean host sample
+  placed 973/1,985 samples on one guest worker in `replay_display_list`, with
+  174 nested samples in `RenderSnapshot::finalize` / `memmove`; main-thread scan
+  conversion and texture upload were smaller. The heavy scene issues roughly
+  390–630 draws and 180–300 display-list calls per swap. Snapshot traffic with
+  256-byte blocks was about 0.31–0.47 GB/s, down from about 1.2–1.8 GB/s with
+  4 KiB blocks, while FPS stayed below target. Keep the 30 FPS request and
+  `interval=2`; a 15 FPS cap would reduce the target. The user earlier reported
+  choppy Plaza audio and suspects low FPS is related; that has not been
+  independently measured. Logs and CPU samples remain in `/private/tmp`.
 - [x] Fix the observed replay-arena exhaustion in Plaza. Two regressions first
   failed against the old allocator and pass with best-fit splitting plus tail
   release when lists shrink or become empty. Focused tests and a native build
   pass. The latest manual run reached swap 10,162 without another logged guest
   fault. This does not establish long-run or all-scene stability; keep that
   validation open during later playtests.
-- [x] Reach controllable gameplay in Port Prisma Plaza and verify keyboard
-  movement. The user advanced dialogue and confirmed WASD movement. Movie
-  playback quality remains deferred at the user's request.
 - [ ] Resolve movie audio production stalls upstream of video dispatch. New
   queue traces identify **Mp4 Core Thread** as the video sender; receives follow
   sends within 1–31 ms in the focused runs. Long gaps occur while the core thread
