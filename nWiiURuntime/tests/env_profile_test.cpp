@@ -127,6 +127,28 @@ void test_alpha_fold() {
                   "profile value of NWIIU_ALPHA_FOLD turns the latte gate on");
 }
 
+// pm-mfx: MetalFX 2x is the color-splash default present; wwhd unchanged.
+void test_metalfx_default() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_UPSCALE", "metalfx") &&
+                          has(profile_vars(name), "NWIIU_UPSCALE_SCALE", "2"),
+                      "color-splash profiles default to MetalFX 2x");
+        for (const auto& [k, val] : profile_vars(name)) {
+            test::require(k != "NWIIU_RES_SCALE", "native RES_SCALE stays opt-in");
+        }
+        Env e;
+        e.set("NWIIU_UPSCALE", "off");
+        apply(name, [&](const char* k) { return e.get(k); },
+              [&](const char* k, const char* v) { e.set(k, v); });
+        test::require(std::string(e.get("NWIIU_UPSCALE")) == "off", "user can switch MetalFX off");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        for (const auto& [k, val] : profile_vars(name)) {
+            test::require(k != "NWIIU_UPSCALE", "wwhd profiles: no upscale default yet");
+        }
+    }
+}
+
 void test_wwhd() {
     const auto v = profile_vars("wwhd");
     test::require(has(v, "NWIIU_POS_INVARIANT", "1"), "wwhd: POS_INVARIANT=1 (required)");
@@ -173,6 +195,7 @@ int main() {
     test_pace_vsync_sleep();
     test_discard_fragdepth();
     test_alpha_fold();
+    test_metalfx_default();
     test_user_values_win();
     return 0;
 }

@@ -74,6 +74,11 @@ inline Vars profile_vars(std::string_view name) {
     // pm-silhouette part 3: alpha-test discard folded out of pipelines whose draw
     // has the test off (GPU 61-62 % -> 50 % at 30 fps; frames at noise level).
     v.emplace_back("NWIIU_ALPHA_FOLD", "1");
+    // pm-mfx (USER 2026-11-28): MetalFX spatial 2x present by default (30.0 fps,
+    // GPU 50 % vs native RES_SCALE=2 23.9 fps at 100 %, b2). RES_SCALE=2 stays opt-in
+    // and wins over this; NWIIU_UPSCALE=off restores the 1x present.
+    v.emplace_back("NWIIU_UPSCALE", "metalfx");
+    v.emplace_back("NWIIU_UPSCALE_SCALE", "2");
     if (fast) {
         for (const char* k :
              {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
