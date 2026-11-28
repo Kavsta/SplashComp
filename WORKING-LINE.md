@@ -1,6 +1,7 @@
 # Color Splash working line
 
-Updated 2026-11-26.
+Updated 2026-11-26. Current state of the Color Splash Metal/MetalFX work and the open
+Wind Waker HD regression: [`docs/STATUS-2026-11-28.md`](docs/STATUS-2026-11-28.md).
 
 ## Repositories
 
