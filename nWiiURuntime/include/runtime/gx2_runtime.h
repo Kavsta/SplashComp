@@ -381,6 +381,7 @@ private:
     uint64_t pace_stat_vsyncs_{};
     uint64_t pace_stat_reads_{};
     int64_t pace_sleep_ns_{};
+    uint64_t pace_swap_blocks_{};  // swaps that blocked the guest thread
     int64_t pace_stat_sleep_{};
     int64_t pace_stat_idle_{};
     std::unique_ptr<GuestClockTie> clock_tie_;

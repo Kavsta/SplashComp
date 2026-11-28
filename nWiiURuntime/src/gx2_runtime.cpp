@@ -1736,6 +1736,15 @@ bool state_regs_on() {
         state_regs_enabled(NWII_CACHED_GETENV("NWIIU_STATE_REGS"));
     return on;
 }
+// NWIIU_PACE_VSYNC_SLEEP=1: paced vsync waits and flip waits block the guest
+// thread instead of the host thread (see GX2WaitForVsync / SwapScanBuffers).
+bool pace_vsync_sleep() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_PACE_VSYNC_SLEEP");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 }  // namespace
 
 uint32_t Gx2Runtime::register_display_list_handler(std::string name,
@@ -2319,11 +2328,7 @@ runtime.register_handler(
             // at boot (Color Splash on b2: 2 draws/swap forever). The host
             // wait now happens in the idle path (GuestClockTie::idle_to) when
             // nothing else is runnable; GX2SwapScanBuffers still paces flips.
-            static const bool vsync_sleep = [] {
-                const char* v = NWII_CACHED_GETENV("NWIIU_PACE_VSYNC_SLEEP");
-                return v != nullptr && v[0] == '1';
-            }();
-            if (pacer != nullptr && clock_tie_ != nullptr && vsync_sleep &&
+            if (pacer != nullptr && clock_tie_ != nullptr && pace_vsync_sleep() &&
                 machine_ != nullptr) {
                 machine_->clamp_clock_to_wall();
                 ++state_.vsync_wait_count;
@@ -2365,6 +2370,26 @@ runtime.register_handler(
         "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory&) {
             // Pace first: the flip happens on the vblank, so the present
             // (notify below) is evenly spaced.
+            // NWIIU_PACE_VSYNC_SLEEP=1 (paced + clock tie): a swap that must
+            // wait for the previous flip blocks only this guest thread and
+            // re-executes once the wait is over. Sleeping the host here froze
+            // every guest core for most of each frame with one host thread,
+            // so Color Splash's loader threads never got to run (stall after
+            // data_btl_map, 2-3 draws/swap). Residual waits < 1 ms still
+            // sleep the host (bounded, keeps the present on the grid).
+            if (SwapPacer* pacer = resolve_pacer();
+                pacer != nullptr && clock_tie_ != nullptr &&
+                machine_ != nullptr && pace_vsync_sleep()) {
+                constexpr int64_t kGuestBlockMinNs = 1000000;
+                const int64_t wait = pacer->swap_wait_ns(state_.swap_interval);
+                if (wait > kGuestBlockMinNs) {
+                    machine_->clamp_clock_to_wall();
+                    ++pace_swap_blocks_;
+                    machine_->sleep_current(
+                        std::max<uint64_t>(1, clock_tie_->ticks_for_ns(wait)));
+                    return HleAction::reschedule;  // pc stays: swap re-executes
+                }
+            }
             if (SwapPacer* pacer = resolve_pacer()) {
                 const auto t_sleep = std::chrono::steady_clock::now();
                 pacer->swap(state_.swap_interval);
@@ -4596,7 +4621,7 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     std::fprintf(stderr,
                  "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
                  "guest_time_ratio=%.3f os_time_reads/s=%.0f pace_sleep_ms/flip=%.2f "
-                 "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu\n",
+                 "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu swap_blocks=%llu\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,
                  static_cast<double>(state_.vsync_wait_count -
                                      pace_stat_vsyncs_) / wall,
@@ -4614,7 +4639,8 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
                  static_cast<unsigned long long>(pace_hist_[1]),
                  static_cast<unsigned long long>(pace_hist_[2]),
                  static_cast<unsigned long long>(pace_hist_[3]),
-                 static_cast<unsigned long long>(pace_hist_[4]));
+                 static_cast<unsigned long long>(pace_hist_[4]),
+                 static_cast<unsigned long long>(pace_swap_blocks_));
     pace_hist_.fill(0);
     pace_stat_sleep_ = pace_sleep_ns_;
     pace_stat_idle_ = clock_tie_ ? clock_tie_->idle_sleep_ns() : 0;

@@ -331,6 +331,35 @@ void test_ns_to_next_vblank_and_tie_ticks() {
     test::require(one_vblank > 1036000 && one_vblank < 1037800, "one vblank in guest ticks at the Espresso timebase");
     test::require(tie.ticks_for_ns(0) == 0 && tie.ticks_for_ns(-5) == 0, "no ticks for non-positive durations");
 }
+void test_swap_wait_ns_matches_host_sleep_path() {
+    // NWIIU_PACE_VSYNC_SLEEP: the swapping guest thread blocks for
+    // swap_wait_ns() and re-executes the swap. That must flip on exactly the
+    // vblanks the host-sleep path picks, and swap_wait_ns must never sleep.
+    Fake host, guest;
+    auto ph = host.make();
+    auto pg = guest.make();
+    test::require(pg->swap_wait_ns(2) == 0, "first swap never waits");
+    test::require(pg->swap_wait_ns(0) == 0, "interval 0 never waits");
+    // Mixed frame costs: fast (8 ms), on-time (30 ms), late (45 ms).
+    constexpr std::array<int64_t, 9> work{8000000, 8000000, 30000000, 45000000,
+                                          8000000, 12000000, 33000000, 8000000, 20000000};
+    for (const int64_t w : work) {
+        host.now += w;
+        guest.now += w;
+        const uint64_t fh = ph->swap(2);
+        const size_t sleeps = guest.slept_to.size();
+        const int64_t wait = pg->swap_wait_ns(2);
+        test::require(wait >= 0 && guest.slept_to.size() == sleeps,
+                      "swap_wait_ns reports the wait without sleeping");
+        guest.now += wait;  // the guest thread was blocked this long
+        test::require(pg->swap_wait_ns(2) == 0, "after the wait the swap is due");
+        const uint64_t fg = pg->swap(2);
+        test::require(guest.slept_to.size() == sleeps,
+                      "a swap retried after the guest wait does not sleep the host");
+        test::require(fg == fh && guest.now == host.now,
+                      "guest-blocked swaps flip on the host-sleep path's vblanks");
+    }
+}
 } // namespace
 
 int main() {
@@ -349,5 +378,6 @@ int main() {
     test_gx2_handlers_use_pacer();
     test_pace_deferred_for_skip();
     test_ns_to_next_vblank_and_tie_ticks();
+    test_swap_wait_ns_matches_host_sleep_path();
     return 0;
 }

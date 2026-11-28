@@ -69,20 +69,7 @@ public:
         }
         const uint64_t gap = interval;
         if (flips_ != 0) {
-            int64_t when = vblank_time(last_flip_vblank_);
-            // Presents are never closer than `interval` vblanks minus half a vblank: after a
-            // hitch the next frame is not shown in a burst right behind the
-            // late one.
-            const int64_t spaced =
-                last_present_ns_ + static_cast<int64_t>(gap) * period_ns_ -
-                period_ns_ / 2; // half-vblank slack: wake jitter must not
-                                // accumulate into the grid
-            if (when < spaced) {
-                when = spaced;
-            }
-            if (cap_period_ns_ > 0 && when < last_flip_ns_ + cap_period_ns_) {
-                when = last_flip_ns_ + cap_period_ns_;
-            }
+            const int64_t when = flip_due(interval);
             if (when > now) {
                 sleep_until_(when);
                 now = now_();
@@ -97,6 +84,18 @@ public:
         last_flip_ns_ = vblank_time(target);
         ++flips_;
         return target;
+    }
+
+    // Nanoseconds swap(interval) would sleep right now (0 = it would not).
+    // NWIIU_PACE_VSYNC_SLEEP blocks the swapping guest thread for this long
+    // and retries the swap, instead of sleeping the host thread, which with
+    // one host thread also froze every other guest core (loader threads).
+    int64_t swap_wait_ns(uint32_t interval) {
+        const int64_t now = now_();
+        start(now);
+        if (interval == 0 || flips_ == 0) return 0;
+        const int64_t when = flip_due(interval);
+        return when > now ? when - now : 0;
     }
 
     // GX2WaitForVsync: sleep to the next vblank, return its index.
@@ -120,6 +119,20 @@ public:
     int64_t period_ns() const { return period_ns_; }
 
 private:
+    // Earliest time the next flip may be presented (queue depth one): the
+    // previous flip's vblank, spaced >= interval vblanks minus half a vblank
+    // from the last present (wake jitter must not accumulate into the grid),
+    // and the optional fps cap.
+    int64_t flip_due(uint32_t interval) const {
+        int64_t when = vblank_time(last_flip_vblank_);
+        const int64_t spaced = last_present_ns_ +
+                               static_cast<int64_t>(interval) * period_ns_ -
+                               period_ns_ / 2;
+        if (when < spaced) when = spaced;
+        if (cap_period_ns_ > 0 && when < last_flip_ns_ + cap_period_ns_)
+            when = last_flip_ns_ + cap_period_ns_;
+        return when;
+    }
     void start(int64_t now) {
         if (!started_) {
             started_ = true;
