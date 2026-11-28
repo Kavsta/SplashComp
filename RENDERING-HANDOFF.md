@@ -5,6 +5,384 @@ movie-transition investigations, and where the next work should resume.
 
 ## Current focus: stable gameplay FPS and timing (2026-11-28)
 
+### Stopped for final report and Luna commit review
+
+The user explicitly requested stopping after the cache validation. No game
+remains running. Preserve the reviewed snapshot/depth diagnostics and
+optimizations with their validation limits recorded below.
+
+The cache-enabled run completed normally at swap 9,800 (exit 0), with no
+missing HLE imports or logged fault. Captures at 9,000 and 9,600 confirm the
+same idle dock camera and gameplay HUD as the isolated baseline. There are
+no late input events. All 29 measured pace windows have guest time 1.000x.
+
+| Measurement, swaps 9,000–9,500 | Yield baseline | Lookup cache |
+| --- | --- | --- |
+| All pace windows | 29 | 29 |
+| All-window median FPS | 17.10 | 16.68 |
+| All-window FPS range | 7.88–19.67 | 16.21–16.92 |
+| Steady focused windows recorded | 10 | 29 |
+| Steady focused median FPS | 16.63 | 16.68 |
+
+The focus filter requires the preceding/current/following frontmost-app
+samples to identify the game. Baseline focus logging began late, so its
+focused subset only covers swaps 9,336–9,489; the cache run covers the full
+window. The focused medians are effectively unchanged. Do not attribute the
+tighter range to the cache from this pair: focus coverage and host conditions
+differ. This result also does not negate earlier measured capture improvements.
+Stable 30 FPS remains unmet in the confirmed idle scene.
+
+The final CPU sample has 680 observations per principal thread, versus 600
+in the baseline sample. Lookup self samples are 50/680 versus 51/600; the main
+async-render branch is 303/680 versus 290/600, and the main condition-variable
+wait branch is 303/680 versus 249/600. The busy guest replay branch is 247/680
+versus 219/600. These short, inclusive stack samples do not establish a large
+whole-game improvement. They still show replay/capture work and shared-HLE
+waiting as worthwhile targets; avoid adding overlapping branch counts.
+
+**Commit review:** script-only VPAD isolation is validated and useful for
+reproducible testing. The new 16-entry lookup cache is still present in source
+but default off; it has correctness/microbenchmark evidence and no measured
+gameplay FPS benefit. Review or remove that experiment separately before
+committing; no removal was performed after the user's stop request. Its flag,
+CMake test, lifetime/collision tests, env documentation and benchmark evidence
+are described below. Do not present it as an FPS fix. HLE parking stays off
+because its comparison never reached gameplay.
+
+Evidence: `/private/tmp/colorsplash-idle-cache-20261128.log`,
+`/private/tmp/colorsplash-idle-cache-summary.json`,
+`/private/tmp/colorsplash-focused-idle-comparison.json`, and the
+`/private/tmp/colorsplash-idle-{yield,cache}-host-sample.txt` files. The active
+build contains the opt-in cache; the preserved
+`/private/tmp/colorsplash-idle-validation-native` executable predates that
+experiment but includes script-only VPAD isolation. At the time of the stop,
+only the checkpoint and TODO had changed since the last native build.
+
+### Isolated Plaza idle benchmark and HLE wait control
+
+The continuation now automates the opening dialogue, ends A presses before
+swap 8,400, and measures the idle dock scene with the HP/coin HUD visible.
+The first exploratory launch showed unscripted A transitions (for example at
+swap 7,046, outside the script's press intervals), so it was deliberately
+terminated, not crashed. Its log is preserved as
+`/private/tmp/colorsplash-idle-yield-20261128.log.exploratory`.
+
+`NWIIU_PAD_SCRIPT_ONLY=1` is a new default-off VPAD diagnostic control. It
+ignores live host buttons and both sticks, preserving scripted input and
+neutral input outside script intervals. This prevents window-focus/key events
+from changing benchmark scenes. Normal keyboard play is unchanged when unset.
+The existing Cafe runtime tests plus new active/idle script-isolation tests
+pass, including a parallel run with separate temporary script files. The native
+build passes. This is an automation control, not an FPS optimization.
+
+Both new comparisons use the frozen executable
+`/private/tmp/colorsplash-idle-validation-native`, launcher
+`/private/tmp/colorsplash-idle-validation-run.py` (argument `0` for yield,
+`1` for parking), and `/private/tmp/colorsplash-idle-validation.pad`.
+Environment comparison confirms only `NWIIU_HLE_PARK` and capture-output
+directories differ. Stage/replay timers are disabled; pacing, small snapshots,
+surface-copy table, depth source view, and silent SDL output remain enabled.
+CPU sampling is deferred to swap 9,700, after the 9,000–9,500 pace window.
+
+The isolated yield baseline completed normally at swap 9,800, with no missing
+imports or logged guest fault. Captures at 8,400, 9,000 and 9,600 show the same
+idle gameplay camera/HUD; there are no input events from swap 8,400 onward.
+Across 29 one-second pace samples at swaps 9,000–9,500, median was 17.10 FPS
+(7.88–19.67), with guest time 1.000x. A late-started frontmost-app monitor covers
+only part of that window: its 11 focused samples have a 16.59-FPS median, and
+three unfocused samples are insufficient to quantify a focus penalty. These
+are different subsets, not a controlled focus experiment.
+
+The user reports about 90% of previous testing was focused and many lows
+occurred during tabbing away. Preserve that context: prior capture-cost gains
+remain measured improvements; do not describe focus-loss dips as regressions
+or use the incomplete focus record to dismiss earlier FPS progress. New runs
+record frontmost PID at roughly half-second intervals via Launch Services,
+joined to pace reports in `/private/tmp/colorsplash-idle-*-focus.jsonl`.
+This is sampled app foreground status, not an exact SDL focus-event trace.
+No macOS background policy or global priority has been changed.
+
+The baseline two-second CPU sample has 600 observations per principal thread.
+The main thread has a 290-observation async-render branch and 249 observations
+in its principal condition-variable wait branch. The busy guest worker has a
+219-observation replay branch; other workers have large HLE-lock yield branches.
+These are inclusive stack branches, not additive frame-time budgets. Repeated
+`RenderMemory::lookup` during shader descriptor/fingerprint reads is another
+measured renderer cost (51 self samples across threads), for later follow-up.
+Raw evidence stays outside Git in `/private/tmp/colorsplash-idle-yield-*`.
+
+The parking comparison completed normally at swap 9,800, but the swap-8,400
+capture is black and draw traffic remains only 40 draws/swap, versus about
+610 in the confirmed idle scene. Its 29.97-FPS median is not gameplay evidence.
+This reproduces the invalid scene condition in the older parking logs. Keep
+parking off; startup/movie progression is deferred rather than changing global
+lock or scheduler policy to force this benchmark through.
+
+The next experiment, `NWIIU_SNAPSHOT_LOOKUP_CACHE=1` (default off), adds a
+16-entry captured-block cache in `RenderMemory`, retaining the existing last
+block shortcut. It targets the repeated binary searches seen during shader
+descriptor/fingerprint reads. Tags reset at every command bind, and uncaptured
+blocks keep the same live fallback and miss reporting. Tests cover interleaved
+blocks, collisions, uncaptured live holes and rebinding different snapshots at
+the same guest addresses, in both capture sizes. Default/cache tests and the
+cache test with fast guest memory pass; the native target builds.
+
+Seven alternating isolated trials (3,000 command binds, 64 rounds of descriptor
+reads per command) have identical checksums. Median milliseconds are:
+
+| Interleaved captured blocks | Previous header | New cache disabled | Cache enabled |
+| --- | --- | --- | --- |
+| 1 | 0.476 | 0.491 | 0.519 |
+| 8 | 28.801 | 23.168 | 4.503 |
+| 16 | 54.419 | 45.164 | 8.379 |
+| 32 (cache collisions) | 99.912 | 79.914 | 81.237 |
+
+This synthetic access pattern shows the intended benefit and collision cost;
+it is not a gameplay FPS claim. The compiler also changes the disabled-path
+benchmark, so distinguish that from the cache benefit. Helpers/results are
+`/private/tmp/colorsplash-lookup-benchmark*` and the before-header copy is in
+`/private/tmp/colorsplash-lookup-before`. The cache-enabled gameplay validation
+was run through `/private/tmp/colorsplash-idle-cache-run.py 0`, with frozen
+executable `/private/tmp/colorsplash-lookup-validation-native`, log/captures
+under `/private/tmp/colorsplash-idle-cache-*`, and parking disabled. Its final
+scene/focus comparison and stopped state are recorded in the subsection above.
+No commits, GitHub access, or game assets were added to Git.
+
+### Resumed Plaza comparison after the model switch
+
+The optimized comparison completed normally at swap 7,200 (exit 0), with zero
+missing HLE imports. No game remains running. The launcher is
+`/private/tmp/colorsplash-fps-stationary-after-run.py`, log is
+`/private/tmp/colorsplash-fps-stationary-after-20261128.log`, and scene captures
+are in `/private/tmp/colorsplash-fps-stationary-after-frames`. It uses the same
+frozen input, diagnostic settings, silent SDL output, depth-copy view, surface
+table and 256-byte captures as the preserved baseline; the executable includes
+interval-union snapshots and direct async command construction. No rebuild,
+source-code change, commit or remote access was needed for this comparison.
+
+Scene verification exposed a limitation in the intended stationary test.
+Both runs show the same Plaza dock camera at swaps 6,600 and 7,200, but the
+baseline holds the "dry land again" dialogue while the optimized run shows
+later lines and an additional character by 7,200. The input script contains
+no presses after swap 5,707, and its parser returns a zero mask outside each
+finite press interval; no automatic A/Start variable is set by this launcher.
+The later dialogue could reflect timed progression, differing earlier entry
+timing, or live keyboard input; this run did not log input events, so the cause
+is unproven. Do not describe this as an identical stationary-scene comparison.
+
+For reports whose last known swap is 6,650–7,150 (after the confirmed dock
+camera and before the final capture), the measurements are:
+
+| Measurement | Preserved baseline | Optimized |
+| --- | --- | --- |
+| Median flips/s | 15.41 | 16.69 |
+| One-second flips/s range | 9.78–16.61 | 8.60–19.12 |
+| Guest-time ratio | 1.000 | 1.000 |
+| Command preparation, microseconds/draw | 1.296 | 1.007 |
+| Snapshot finalization, microseconds/draw | 8.498 | 7.519 |
+| Collection, microseconds/draw | 9.641 | 9.896 |
+| Captured bytes/draw | 48,264 | 48,472 |
+
+There are 33/31 pace samples and 17/16 capture windows respectively. Capture
+windows cover 309,696/295,029 draws. The extracted evidence is
+`/private/tmp/colorsplash-stationary-comparison-summary.json`. These wall-time
+measurements support lower preparation/finalization cost, together with the
+existing byte-equivalence tests and alternating microbenchmarks. The 8.3%
+median FPS difference is encouraging but cannot all be attributed to the
+optimizations from one pair with different dialogue states. Stable 30 FPS
+remains unmet, and this dock dialogue is not a free-movement gameplay test.
+
+Next establish a repeatable idle scene after the opening Plaza dialogue, with
+input-event logging for scene validation, before making further FPS claims.
+Use the existing measurements to investigate HLE-gate contention and main
+renderer cost; keep guest priorities, signature coverage and interval 2.
+`NWIIU_HLE_PARK` already exists as an opt-in contention control, so evaluating
+it does not require a code change. All pre-existing edits remain uncommitted.
+
+### Draw-capture breakdown and interval-union experiment
+
+`NWIIU_CAPTURE_TIME_PROFILE=1` adds a bounded guest-side capture breakdown
+for draws from swap 6,000, with at most 64 two-second reports. `prepare_ms`
+covers the error check and command construction/state copy; `collect_ms`
+includes requested ranges and textures; `texture_ms` is nested within collect,
+and `signature_ms` is nested within texture. Finalize and enqueue timings are
+separate. These are wall durations, including preemption, not pure CPU cycles.
+
+The first capture-time run completed normally at swap 8,400 with no missing
+HLE imports. A swap-7,200 image confirms Plaza dialogue. Across 26 subsequent
+report windows (410,448 draw captures), preparation was 11.51 ms/s, collection
+88.05 ms/s (texture handling 79.12; signatures 65.00, at 2,848 checks/s),
+snapshot finalization 74.15 ms/s and enqueue/notification 10.10 ms/s. Do not add
+nested texture/signature durations to collection. Log and extracted reports:
+`/private/tmp/colorsplash-fps-capture-time-20261128.log` and
+`/private/tmp/colorsplash-capture-time-stage-summary.json`.
+
+Loading four signature samples ahead of the dependent hash chain passed a
+serial-hash compatibility check, but showed no repeatable speed gain. That
+experiment and its test changes were removed; sampling coverage is unchanged.
+
+The retained experiment merges requested block intervals before expansion
+for 256-byte snapshots. It sorts a list of ranges instead of all expanded
+block numbers, then builds exactly the same sorted union used by the existing
+copy/fallback path. The 4 KiB path retains its former block expansion/sort.
+Tests compare bytes and block indices against serial expansion, including
+reverse-order/nested requests, reuse, mapping holes and the end of 32-bit guest
+memory. Default and fast-memory tests pass, and the native target builds.
+
+Nine alternating fast-memory microbenchmark runs measured these medians for
+2,000 snapshots, with the same captured byte totals before and after:
+
+| Workload | Block size | Before | Interval union |
+| --- | --- | --- | --- |
+| Three broad ranges | 256 B | 10.582 ms | 8.139 ms |
+| Overlapping requests | 256 B | 25.540 ms | 9.484 ms |
+| Three broad ranges | 4 KiB | 8.174 ms | 8.083 ms |
+| Overlapping requests | 4 KiB | 8.920 ms | 8.965 ms |
+
+Async commands also construct their 12,504-byte `Gx2State` directly from the
+source instead of default-initializing it and then assigning it. A separate
+100,000-command benchmark roughly halved construction time, but preparation is
+a smaller whole-game cost. Command ownership and captured contents are unchanged.
+
+For the gameplay comparison, automated button presses now stop before the
+Plaza dialogue so the scene can stay stationary. A baseline executable is
+preserved outside Git at `/private/tmp/colorsplash-capture-time-baseline-native`.
+The user requested stopping for a model switch before running the optimized
+comparison. The baseline reached its planned swap-7,200 cutoff; check the log
+tail for its exit status. No optimized stationary comparison has run, and these
+operation benchmarks do not establish an FPS gain. The frozen input script is
+`/private/tmp/colorsplash-fps-stationary.pad` (no presses from swap 5,800 onward).
+Baseline launcher/log are `/private/tmp/colorsplash-fps-stationary-before-run.py`
+and `/private/tmp/colorsplash-fps-stationary-before-20261128.log`; captures are
+in `/private/tmp/colorsplash-fps-stationary-before-frames`. The swap-6,000 frame
+still shows the Plaza entry camera, so confirm the later frames are the same
+stationary dialogue before comparing FPS. Preserve every uncommitted change;
+do not access GitHub. Raw evidence and benchmark helpers remain outside Git.
+
+For continuation: the newly built native executable includes interval-union
+capture and direct command construction. The preserved baseline executable
+has capture-stage timing but neither optimization. After confirming the baseline
+scene, run the new executable with the same frozen input and environment;
+compare confirmed scene/stage timings, not bare swap ranges. The optimized
+launcher's executable should be the active worktree build, never the older
+friend checkout. Both the final native build and snapshot tests passed, in
+default and fast guest memory modes. No commits or remote operations were made.
+
+### Replay timing and depth-copy follow-up
+
+`NWIIU_DL_TIME_PROFILE=1` enables bounded per-command wall-time attribution
+inside display-list replay, beginning at swap 6,000. It reports the eight
+largest self-time commands every two seconds, for at most 64 windows per host
+thread. Nested replay contributes to inclusive time but is subtracted from
+self time; totals must not add parent inclusive and child timings. Measurements
+include host preemption and any waiting inside handlers, not just CPU cycles.
+The diagnostic is off by default and does not change scheduling.
+
+The first instrumented run ended normally at swap 8,400, with zero missing HLE
+imports. Its original 32-window limit covered swaps 6,034–7,036; later the
+limit was extended to cover more of confirmed gameplay. Across those original
+windows, indexed draws accounted for 217.6 ms/s of self time, depth conversion
+72.8 ms/s (2.279 ms/call), nested list dispatch itself 12.4 ms/s, texture binds
+10.2 ms/s and color clears 7.8 ms/s. A swap-7,200 capture confirms Plaza dialogue.
+These timings precede that capture and must not be called a stationary gameplay
+comparison. Log: `/private/tmp/colorsplash-fps-replay-time-20261128.log`.
+
+Two candidate changes were measured and rejected: a direct contiguous texture
+hash did not consistently beat the existing chunk path; merging adjacent depth
+pixels into variable-sized memcpy runs made the warm 720p copy slower (median
+0.698 vs 0.486 ms). The copy-run code and gate were removed.
+
+The retained, default-off `NWIIU_DEPTH_COPY_VIEW=1` control borrows a complete
+contiguous depth source via `GuestMemory::visit_bytes`, avoiding the temporary
+source allocation, zero-fill and copy. Fragmented/callback memory falls back
+to the previous staging path. Destination staging and the final guest write
+remain, preserving padding, write tracking and overlapping image semantics.
+Nine alternating 30-copy warm 720p benchmark trials measured medians of
+0.458 ms staged and 0.387 ms borrowed. This is not a gameplay FPS result.
+
+The native build and GX2 regressions pass with table caching off, on, and with
+the borrowed path in fast guest memory. The depth regression now also covers
+overlapping source/destination images. Benchmark sources/results stay in
+`/private/tmp`. The bounded gameplay validation log is
+`/private/tmp/colorsplash-fps-depth-view-20261128.log`.
+
+The source-view run ended normally at swap 8,400 (exit 0), with zero missing
+HLE imports. The swap-7,200 capture confirms Plaza dialogue. Over early
+profiling windows ending at or before swap 7,036, depth command self time
+averaged 2.021 ms/call with the view versus 2.279 ms/call in the staged run.
+The scenes were moving, so this is supporting evidence rather than a controlled
+stationary comparison. After the confirmed Plaza frame, 83 one-second samples
+had a 14.56-FPS median, range 5.53–18.49, with every guest-time ratio 1.000.
+The staged diagnostic run's corresponding broad window had a 15.87-FPS median
+(12.04–20.03), and the earlier non-timing run had 17.2 FPS. These are not
+attributable FPS comparisons: dialogue timing differs, and the original timing
+run stopped profiling before the window whereas the view run continued timing.
+No whole-game FPS gain has been established. Keep the source-view option off
+by default; stable 30 FPS is still unmet.
+
+In the confirmed-Plaza portion of the view run, indexed draw self time was
+218.6 ms/s and depth conversion 57.3 ms/s. The fresh CPU sample
+`/private/tmp/colorsplash-fps-depth-view-host-sample-20261128.txt` still places
+replay/capture and texture signatures on the busy guest worker, with other
+workers waiting on the HLE gate. Next split indexed-draw capture cost into
+state copying, range collection, texture validation, snapshot finalization
+and queue handling. Do not change sampling coverage or guest priorities merely
+to reduce those measured costs. No game remains running after this validation.
+
+### Snapshot capture follow-up (after `b63dd38`)
+
+Gameplay FPS work resumed with the worktree clean at `b63dd38`. Movie quality,
+silhouettes and GitHub operations remain deferred. The general-tool checkout
+has separate local edits; this experiment is in the Color Splash worktree.
+
+The earlier CPU sample identifies snapshot finalization beneath display-list
+replay. `RenderSnapshot::finalize` previously made one guest-memory read for
+every capture block, including consecutive 256-byte blocks. The new path
+copies consecutive blocks in runs of at most 1 MiB, preserving the page index
+and byte layout. A run crossing an invalid mapping falls back to the old
+per-block/64-byte-piece handling, so missing blocks and partly mapped blocks
+retain their prior behavior. Captured ranges and capture granularity are unchanged.
+
+Seven alternating before/after microbenchmark runs, each finalizing 2,000
+snapshots of roughly 169 KB, measured these median totals:
+
+| Memory mode | Capture block | Before | After |
+| --- | --- | --- | --- |
+| Sparse pages | 256 B | 18.768 ms | 11.193 ms |
+| Fast guest arena | 256 B | 15.714 ms | 10.962 ms |
+| Sparse pages | 4 KiB | 13.234 ms | 10.822 ms |
+| Fast guest arena | 4 KiB | 13.413 ms | 8.655 ms |
+
+These are snapshot-operation measurements, not whole-game FPS gains. The
+native build succeeded. `async_render_test` passes in both default and
+`NWIIU_GMEM_FAST=1` modes, including new coverage of partly mapped blocks,
+holes within a bulk run, and byte identity across the 1 MiB run boundary.
+
+The bounded automated gameplay run uses the same 30-FPS target, small capture
+blocks, surface-copy table and HLE pacer-unlock settings as the previous
+checkpoint. SDL's dummy audio driver silences this process without changing
+guest audio production. Its log is
+`/private/tmp/colorsplash-fps-coalesce-20261128.log`; launcher and microbenchmark
+sources/results stay in `/private/tmp`.
+
+The run subsequently ended normally at swap 9,000 (exit 0), without a logged
+guest fault. The swap-7,200 capture confirms Plaza dialogue and swap 8,100
+confirms gameplay with the HP/coin HUD. Across 101 one-second `PACE-STATS`
+records after the first confirmed Plaza frame, median was **17.2 FPS**, range
+**11.11–21.05 FPS**, and every guest-time ratio was **1.000**. This includes
+changing Plaza dialogue/gameplay scenes, so it is not a matched-scene speedup
+comparison against the previous 16.4-FPS result. Stable 30 FPS is still unmet.
+
+A fresh 3-second sample near the swap-7,200 capture is saved as
+`/private/tmp/colorsplash-fps-coalesce-host-sample-20261128.txt`. One worker's
+replay branch has 505 samples; nested texture-content signature checking has
+79 samples and snapshot finalization 46 samples on the largest corresponding
+branches. These nested counts must not be added as independent totals.
+Other guest workers have large shared-HLE-lock wait branches. This supports
+profiling per-command replay/capture cost and lock hold time next; it does not
+prove that changing scheduler priority or reducing texture checks is safe.
+No further render or pacing behavior was changed during this run.
+
 ### Latest checkpoint — Plaza timing and CPU profile
 
 Work is on `/private/tmp/Paper-Mario-Color-Splash-cleanbuild`, branch

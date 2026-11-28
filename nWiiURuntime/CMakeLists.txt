@@ -63,6 +63,9 @@ add_executable(async_render_test tests/async_render_test.cpp)
 target_link_libraries(async_render_test PRIVATE nwiiu_runtime)
 target_include_directories(async_render_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME async_render_test COMMAND async_render_test)
+add_test(NAME async_render_lookup_cache_test COMMAND async_render_test)
+set_tests_properties(async_render_lookup_cache_test PROPERTIES
+    ENVIRONMENT "NWIIU_SNAPSHOT_LOOKUP_CACHE=1")
 
 add_executable(memory_fast_test tests/memory_fast_test.cpp)
 target_link_libraries(memory_fast_test PRIVATE nwiiu_runtime)
@@ -102,6 +105,8 @@ add_executable(cafe_runtime_test tests/cafe_runtime_test.cpp)
 target_link_libraries(cafe_runtime_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_runtime_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_runtime_test COMMAND cafe_runtime_test)
+add_test(NAME cafe_script_only_active_test COMMAND cafe_runtime_test --script-only-active)
+add_test(NAME cafe_script_only_idle_test COMMAND cafe_runtime_test --script-only-idle)
 
 add_executable(cafe_proc_ui_test tests/cafe_proc_ui_test.cpp)
 target_link_libraries(cafe_proc_ui_test PRIVATE nwiiu_runtime)
@@ -125,6 +130,9 @@ add_test(NAME gx2_runtime_test COMMAND gx2_runtime_test)
 add_test(NAME gx2_surface_copy_table_test COMMAND gx2_runtime_test)
 set_tests_properties(gx2_surface_copy_table_test PROPERTIES
     ENVIRONMENT "NWIIU_SURFACE_COPY_TABLE=1")
+add_test(NAME gx2_depth_copy_view_test COMMAND gx2_runtime_test)
+set_tests_properties(gx2_depth_copy_view_test PROPERTIES
+    ENVIRONMENT "NWIIU_SURFACE_COPY_TABLE=1;NWIIU_DEPTH_COPY_VIEW=1;NWIIU_GMEM_FAST=1")
 
 add_executable(latte_surface_test tests/latte_surface_test.cpp)
 target_link_libraries(latte_surface_test PRIVATE nwiiu_runtime)

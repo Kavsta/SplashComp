@@ -1,7 +1,53 @@
 # Project backlog
 
+- [x] Finish the interrupted interval-union/direct-command Plaza comparison.
+  The optimized run exited normally at swap 7,200 with guest time at 1.000x.
+  Preparation/finalization wall time per draw fell from 1.296/8.498 to
+  1.007/7.519 microseconds. Dock-camera medians were 15.41/16.69 FPS, but
+  dialogue states differ, so this does not prove an attributable FPS gain.
+  See the newest handoff subsection for evidence and limitations.
+- [x] Establish an isolated idle scene after Plaza dialogue. The new opt-in
+  `NWIIU_PAD_SCRIPT_ONLY=1` prevents live keys from advancing the benchmark;
+  active/idle input regressions and the normal Cafe suite pass. Captures show
+  the HP/coin HUD and idle dock scene with no late input events. Record focus
+  status alongside FPS: the user reports most tests were focused, and many lows
+  occurred while tabbing away. Baseline median is 17.10 FPS across the full
+  measurement window, with guest time at 1.000x; focus-filtered data is partial.
+- [x] Evaluate `NWIIU_HLE_PARK=1` with the current setup. It ends normally but
+  stays on a black scene with low draw traffic, so its 30 FPS is not gameplay.
+  Keep it off and defer the startup/movie path.
+- [x] Finish `NWIIU_SNAPSHOT_LOOKUP_CACHE=1` gameplay validation. The run ended
+  normally at swap 9,800 with matching idle gameplay captures and guest time
+  1.000x. Focused medians were effectively unchanged (16.63 baseline subset,
+  16.68 candidate); isolated lookup benchmarks improve but no gameplay FPS
+  benefit is established. Keep the candidate default off.
+- [x] Review and publish the gameplay follow-up to the user's private Color
+  Splash repository. The default-off lookup cache remains an opt-in experiment:
+  correctness and synthetic lookup tests pass, while matched gameplay FPS is
+  unchanged. The script-only VPAD option is validated for repeatable tests.
+  See the newest handoff subsection for the results and remaining FPS work.
+- [x] Finish bounded gameplay validation of `NWIIU_DEPTH_COPY_VIEW=1`. The source-view
+  path reduces the isolated warm depth-copy median from 0.458 to 0.387 ms;
+  focused regressions and native build pass. Per-command replay timers identify
+  indexed draw/capture work as the larger remaining cost. It ended normally at
+  swap 8,400 with guest time at 1.000x, but the diagnostic gameplay window was
+  still 14.56 FPS median. Whole-game improvement is not established; keep the
+  option off by default. See the latest handoff subsection.
+- [x] Split indexed-draw capture wall time into state copy, range collection,
+  texture signature validation, snapshot finalization and enqueue costs. In
+  confirmed Plaza, draw replay accounted for 218.6 ms/s versus 57.3 ms/s for
+  depth conversion. Preserve captured data and guest scheduling semantics.
+- [x] Finish bounded Plaza validation of coalesced snapshot reads. Adjacent capture
+  blocks now copy together in bounded runs; mapping-hole and partial-block
+  tests pass in sparse/fast memory modes, and the native target builds.
+  The isolated capture benchmark improves; the game ended normally at swap
+  9,000. Confirmed Plaza windows measured 17.2 FPS median (11.11–21.05),
+  with guest time at 1.000x. Whole-game FPS benefit remains unproven because
+  the scenes vary; stable 30 FPS remains the priority.
+  See the latest handoff subsection and `colorsplash-fps-coalesce-20261128.log`.
 - [ ] **Current priority: stable 30 FPS in Plaza/gameplay.** The latest paced
-  Plaza run measured 16.4 FPS median (9.5–20.4 across the sampled window).
+  Plaza run without replay timing measured 17.2 FPS median (11.11–21.05 across
+  changing Plaza scenes).
   Small snapshot blocks and the surface-copy table reduced capture traffic,
   but stable 30 FPS is not achieved. Profile guest display-list replay and
   snapshot finalization next. See the latest handoff section.

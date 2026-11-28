@@ -80,7 +80,121 @@ void check_snapshot(uint32_t shift) {
                   "unbinding resumes live memory reads");
 }
 
+void check_partial_capture(uint32_t shift) {
+    GuestMemory memory;
+    const uint32_t block = 1u << shift;
+    const uint32_t base = 0x30000;
+    // One full block, one partly mapped block, one unmapped block, then
+    // another full block in the same requested run.
+    memory.map(base, block + 128, {true, true, false});
+    memory.map(base + 3 * block, block, {true, true, false});
+    memory.fill(base, block + 128, std::array<uint8_t, 1>{0x57}, 0);
+    memory.fill(base + 3 * block, block, std::array<uint8_t, 1>{0x93}, 0);
+    RenderSnapshot snapshot(shift);
+    snapshot.add(base, 4 * block);
+    snapshot.finalize(memory);
+    test::require(snapshot.pages.size() == 3 &&
+                      snapshot.size_bytes() == 3 * block,
+                  "failed bulk capture retains readable blocks on both sides of a hole");
+    const auto* partial = snapshot.flat_span(base + block, block);
+    test::require(partial != nullptr,
+                  "partially mapped capture block remains available");
+    for (uint32_t i = 0; i < block; ++i)
+        test::require(partial[i] == (i < 128 ? 0x57 : 0),
+                      "partial capture preserves readable pieces and zero padding");
+    test::require(snapshot.flat_span(base + 2 * block, 1) == nullptr &&
+                      snapshot.flat_span(base + 3 * block, block)[0] == 0x93,
+                  "unmapped capture blocks are omitted without losing later data");
+}
+
+void check_range_union(uint32_t shift) {
+    GuestMemory memory;
+    constexpr uint32_t base = 0x80000;
+    memory.map(base, 0x24000, {true, true, false});
+    std::vector<uint8_t> original(0x24000);
+    for (size_t i = 0; i < original.size(); ++i) original[i] = uint8_t(i * 13 + (i >> 8));
+    memory.write_bytes(base, original, 0);
+    RenderSnapshot snapshot(shift);
+    std::vector<uint32_t> expected;
+    const auto add = [&](uint32_t address, uint32_t size) {
+        snapshot.add(address, size);
+        if (size == 0) return;
+        for (uint32_t block = address >> shift;
+             block <= (address + size - 1) >> shift; ++block)
+            expected.push_back(block);
+    };
+    for (uint32_t i = 64; i != 0; --i) {
+        const uint32_t address = base + (i * 8191) % 0x20000;
+        add(address, (i % 7 + 1) * 73);
+        add(address, 9); // nested duplicate
+    }
+    add(base, 0);
+    add(base + 0x2000, 0x9000);
+    add(base + 0x3000, 0x1000);
+    std::sort(expected.begin(), expected.end());
+    expected.erase(std::unique(expected.begin(), expected.end()), expected.end());
+    snapshot.finalize(memory);
+    test::require(snapshot.pages == expected,
+                  "range union captures exactly the serial block expansion");
+    for (size_t index = 0; index < expected.size(); ++index) {
+        const uint32_t offset = (expected[index] << shift) - base;
+        for (uint32_t i = 0; i < (1u << shift); ++i)
+            test::require(snapshot.bytes[index * (1u << shift) + i] == original[offset + i],
+                          "merged capture requests retain every original guest byte");
+    }
+    snapshot.add(base + 23, 2);
+    snapshot.finalize(memory);
+    test::require(snapshot.pages == std::vector<uint32_t>{base >> shift},
+                  "reused snapshots do not retain previous request ranges");
+
+    memory.map(0xFFFFF000u, 0x1000, {true, true, false});
+    memory.fill(0xFFFFF000u, 0x1000, std::array<uint8_t, 1>{0xD3}, 0);
+    snapshot.add(0xFFFFFFF0u, 64); // clips at the end of guest address space
+    snapshot.finalize(memory);
+    test::require(snapshot.pages == std::vector<uint32_t>{0xFFFFFFFFu >> shift} &&
+                      snapshot.flat_span(0xFFFFFFFFu, 1)[0] == 0xD3,
+                  "merged capture ranges stop at the guest address-space boundary");
+}
+
+void check_lookup_lifetime(uint32_t shift) {
+    GuestMemory memory;
+    const uint32_t block = 1u << shift;
+    constexpr uint32_t base = 0x100000;
+    memory.map(base, 64 * block, {true, true, false});
+    RenderSnapshot first(shift), second(shift);
+    for (uint32_t i = 0; i < 64; ++i) {
+        memory.write32(base + i * block, 0x12340000u + i, 0);
+        if (i != 7) first.add(base + i * block, 4);
+        second.add(base + i * block, 4);
+    }
+    first.finalize(memory);
+    memory.fill(base, 64 * block, std::array<uint8_t, 1>{0xA5}, 0);
+    second.finalize(memory);
+    RenderMemory view(memory);
+    view.bind(&first);
+    for (uint32_t step = 0; step < 256; ++step) {
+        const uint32_t i = (step * 17) % 64;
+        test::require(view.read32(base + i * block, 0) ==
+                          (i == 7 ? 0xA5A5A5A5u : 0x12340000u + i),
+                      "interleaved and colliding block reads preserve captured bytes and live holes");
+    }
+    view.bind(&second);
+    for (uint32_t i = 0; i < 64; ++i)
+        test::require(view.read32(base + i * block, 0) == 0xA5A5A5A5u,
+                      "binding a new command discards every cached snapshot pointer");
+    memory.write32(base, 0xDEADBEEF, 0);
+    view.bind(nullptr);
+    test::require(view.read32(base, 0) == 0xDEADBEEF,
+                  "unbinding cached captures restores current live bytes");
+}
+
 int main() {
+    check_lookup_lifetime(8);
+    check_lookup_lifetime(12);
+    check_range_union(8);
+    check_range_union(12);
+    check_partial_capture(12);
+    check_partial_capture(8);
     check_snapshot(12);
     check_snapshot(8);
     GuestMemory memory;
@@ -97,4 +211,18 @@ int main() {
     }
     test::require(small.size_bytes() < large.size_bytes(),
                   "small descriptor captures reduce copied bytes");
+    GuestMemory large_memory;
+    constexpr uint32_t large_size = 0x110000;
+    large_memory.map(0x100000, large_size, {true, true, false});
+    large_memory.fill(0x100000, large_size,
+                      std::array<uint8_t, 3>{0x12, 0x34, 0x56}, 0);
+    RenderSnapshot large_run(8);
+    large_run.add(0x100000, large_size);
+    large_run.finalize(large_memory);
+    const auto* large_bytes = large_run.flat_span(0x100000, large_size);
+    test::require(large_bytes != nullptr,
+                  "capture remains contiguous across bulk-copy run limits");
+    for (uint32_t i = 0; i < large_size; ++i)
+        test::require(large_bytes[i] == std::array<uint8_t, 3>{0x12, 0x34, 0x56}[i % 3],
+                      "large captures retain every byte across run boundaries");
 }

@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace nwii::runtime {
@@ -45,6 +46,7 @@ struct RenderSnapshot {
     std::vector<uint32_t> pages; // sorted capture-block numbers (copied)
     std::vector<uint8_t> bytes;  // pages.size() * page_size()
     std::vector<uint32_t> pending;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges; // inclusive block intervals
 
     void add(uint32_t address, uint64_t size) {
         if (size == 0) {
@@ -54,50 +56,107 @@ struct RenderSnapshot {
         size = std::min<uint64_t>(size, 64ull << 20);
         const uint64_t end =
             std::min<uint64_t>(uint64_t{address} + size, 0x100000000ull);
-        for (uint64_t page = address >> page_shift;
-             page <= (end - 1) >> page_shift; ++page) {
-            pending.push_back(static_cast<uint32_t>(page));
+        if (page_shift == 8) {
+            ranges.emplace_back(address >> page_shift,
+                                static_cast<uint32_t>((end - 1) >> page_shift));
+        } else {
+            for (uint64_t block = address >> page_shift;
+                 block <= (end - 1) >> page_shift; ++block)
+                pending.push_back(static_cast<uint32_t>(block));
         }
     }
 
     void finalize(const GuestMemory& memory) {
         const uint32_t kPage = page_size();
-        std::sort(pending.begin(), pending.end());
-        pending.erase(std::unique(pending.begin(), pending.end()),
-                      pending.end());
+        // Sort requested intervals, rather than every block in every request.
+        // Shader programs, descriptors and uniforms often overlap; expanding
+        // only the merged union keeps the captured blocks exactly the same.
+        if (page_shift == 8) {
+            std::sort(ranges.begin(), ranges.end());
+            size_t merged = 0;
+            for (const auto range : ranges) {
+                if (merged != 0 && range.first <= ranges[merged - 1].second + 1) {
+                    ranges[merged - 1].second =
+                        std::max(ranges[merged - 1].second, range.second);
+                } else {
+                    ranges[merged++] = range;
+                }
+            }
+            size_t blocks = 0;
+            for (size_t i = 0; i < merged; ++i)
+                blocks += size_t{ranges[i].second} - ranges[i].first + 1;
+            pending.clear();
+            pending.reserve(blocks);
+            for (size_t i = 0; i < merged; ++i)
+                for (uint32_t block = ranges[i].first; block <= ranges[i].second; ++block)
+                    pending.push_back(block);
+            ranges.clear();
+            ranges.shrink_to_fit();
+        } else {
+            std::sort(pending.begin(), pending.end());
+            pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+        }
         pages.clear();
         pages.reserve(pending.size());
         bytes.resize(pending.size() * kPage);
         size_t used = 0;
-        for (const uint32_t page : pending) {
-            try {
-                memory.read_bytes(page << page_shift,
-                                  std::span<uint8_t>(bytes.data() +
-                                                         used * kPage,
-                                                     kPage),
-                                  0);
-            } catch (...) {
-                // Partly mapped page (e.g. the end of a data segment): copy
-                // the mapped 64-byte pieces; a page with none is left out and
-                // the replay reads it live (same fault as the sync path).
-                bool any = false;
-                uint8_t* base = bytes.data() + used * kPage;
-                std::fill_n(base, kPage, uint8_t{0});
-                for (uint32_t off = 0; off < kPage; off += 64) {
-                    try {
-                        memory.read_bytes((page << page_shift) + off,
-                                          std::span<uint8_t>(base + off, 64),
-                                          0);
-                        any = true;
-                    } catch (...) {
-                    }
-                }
-                if (!any) {
+        for (size_t begin = 0; begin < pending.size();) {
+            size_t end = begin + 1;
+            while (end < pending.size() &&
+                   pending[end] == pending[end - 1] + 1 &&
+                   end - begin < (1u << 20) / kPage) {
+                ++end;
+            }
+            // Adjacent capture blocks occupy adjacent bytes in both guest
+            // memory and the snapshot. Validate/copy the run once instead of
+            // repeating the guest-memory lookup for every 256-byte block.
+            if (end - begin > 1) {
+                try {
+                    memory.read_bytes(pending[begin] << page_shift,
+                        std::span<uint8_t>(bytes.data() + used * kPage,
+                                           (end - begin) * kPage), 0);
+                    pages.insert(pages.end(), pending.begin() + begin,
+                                 pending.begin() + end);
+                    used += end - begin;
+                    begin = end;
                     continue;
+                } catch (const GuestFault&) {
+                    // A run can cross a mapping boundary. Preserve the old
+                    // per-block fallback, including partially mapped blocks.
                 }
             }
-            pages.push_back(page);
-            ++used;
+            for (size_t index = begin; index < end; ++index) {
+                const uint32_t page = pending[index];
+                try {
+                    memory.read_bytes(page << page_shift,
+                                      std::span<uint8_t>(bytes.data() +
+                                                             used * kPage,
+                                                         kPage),
+                                      0);
+                } catch (...) {
+                    // Partly mapped page (e.g. the end of a data segment): copy
+                    // the mapped 64-byte pieces; a page with none is left out and
+                    // the replay reads it live (same fault as the sync path).
+                    bool any = false;
+                    uint8_t* base = bytes.data() + used * kPage;
+                    std::fill_n(base, kPage, uint8_t{0});
+                    for (uint32_t off = 0; off < kPage; off += 64) {
+                        try {
+                            memory.read_bytes((page << page_shift) + off,
+                                              std::span<uint8_t>(base + off, 64),
+                                              0);
+                            any = true;
+                        } catch (...) {
+                        }
+                    }
+                    if (!any) {
+                        continue;
+                    }
+                }
+                pages.push_back(page);
+                ++used;
+            }
+            begin = end;
         }
         bytes.resize(used * kPage);
         pending.clear();
@@ -134,6 +193,7 @@ public:
         snapshot_ = snapshot;
         last_page_ = 0xFFFFFFFFu;
         last_data_ = nullptr;
+        if (lookup_cache_enabled_) lookup_pages_.fill(0xFFFFFFFFu);
     }
     uint64_t misses() const { return misses_; }
 
@@ -229,6 +289,14 @@ private:
         if (page == last_page_) {
             return last_data_;
         }
+        // Descriptor/fingerprint reads alternate between a few captured
+        // blocks. Keep those immutable blocks until the next command bind.
+        const size_t slot = (page ^ (page >> 4)) & (lookup_pages_.size() - 1);
+        if (lookup_cache_enabled_ && lookup_pages_[slot] == page) {
+            last_page_ = page;
+            last_data_ = lookup_data_[slot];
+            return last_data_;
+        }
         const auto& pages = snapshot_->pages;
         const auto it = std::lower_bound(pages.begin(), pages.end(), page);
         if (it == pages.end() || *it != page) {
@@ -246,6 +314,10 @@ private:
         last_data_ = snapshot_->bytes.data() +
                      static_cast<size_t>(it - pages.begin()) *
                          snapshot_->page_size();
+        if (lookup_cache_enabled_) {
+            lookup_pages_[slot] = page;
+            lookup_data_[slot] = last_data_;
+        }
         return last_data_;
     }
 
@@ -253,6 +325,10 @@ private:
     const RenderSnapshot* snapshot_{};
     mutable uint32_t last_page_{0xFFFFFFFFu};
     mutable const uint8_t* last_data_{};
+    const bool lookup_cache_enabled_{
+        NWII_CACHED_GETENV("NWIIU_SNAPSHOT_LOOKUP_CACHE") != nullptr};
+    mutable std::array<uint32_t, 16> lookup_pages_{};
+    mutable std::array<const uint8_t*, 16> lookup_data_{};
     mutable uint64_t misses_{};
     mutable uint32_t logged_misses_{};
     mutable std::array<uint32_t, 32> missed_blocks_{};

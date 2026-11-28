@@ -1084,8 +1084,21 @@ void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
                           MemoryAccess::read);
     memory.validate_range(destination_image, destination_image_size, pc,
                           MemoryAccess::write);
-    std::vector<uint8_t> source_bytes(source_image_size);
-    memory.read_bytes(source_image, source_bytes, pc);
+    std::vector<uint8_t> staged_source;
+    std::span<const uint8_t> source_bytes;
+    if (NWII_CACHED_GETENV("NWIIU_DEPTH_COPY_VIEW") != nullptr) {
+        // Borrow only a complete contiguous source. Destination writes happen
+        // after all pixel reads, so overlapping guest images remain safe.
+        memory.visit_bytes(source_image, source_image_size, pc,
+            [&](const uint8_t* data, size_t count) {
+                if (count == source_image_size) source_bytes = {data, count};
+            });
+    }
+    if (source_bytes.empty()) {
+        staged_source.resize(source_image_size);
+        memory.read_bytes(source_image, staged_source, pc);
+        source_bytes = staged_source;
+    }
     const uint32_t bytes_per_element = *source_bits / 8;
     std::vector<uint8_t> dst_bytes(destination_image_size);
     memory.read_bytes(destination_image, dst_bytes, pc);
@@ -1847,6 +1860,30 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     }
     found->second.last_used = state_.swap_count;
     const auto& display_list = found->second;
+    // Opt-in, bounded wall-time attribution. Nested list calls contribute to
+    // their parent's inclusive time but are subtracted from its self time.
+    struct CommandTiming {
+        uint64_t calls{}, inclusive_ns{}, self_ns{}, max_ns{};
+    };
+    struct ReplayProfile {
+        std::vector<CommandTiming> commands;
+        uint64_t completed_self_ns{};
+        uint32_t depth{}, reports{};
+        std::chrono::steady_clock::time_point last_report{};
+    };
+    static thread_local ReplayProfile timings;
+    static const bool timing_enabled =
+        NWII_CACHED_GETENV("NWIIU_DL_TIME_PROFILE") != nullptr;
+    const bool profile = timing_enabled && state_.swap_count >= 6000 &&
+                         timings.reports < 64;
+    struct ProfileDepth {
+        ReplayProfile* value;
+        explicit ProfileDepth(ReplayProfile* p) : value(p) {
+            if (value != nullptr) ++value->depth;
+        }
+        ~ProfileDepth() { if (value != nullptr) --value->depth; }
+    } profile_depth(profile ? &timings : nullptr);
+    if (profile) timings.commands.resize(display_list_handlers_.size());
     flightrec::rec_verbose(flightrec::EvDlReplayBegin, address, size);
     struct ReplayEnd {
         uint32_t address;
@@ -1858,6 +1895,9 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     uint32_t replay_data_offset = 0;
 
     for (const auto& recorded : display_list.commands) {
+        const auto command_start = profile ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+        const uint64_t child_start = profile ? timings.completed_self_ns : 0;
         const uint32_t command = recorded.command;
         const uint32_t command_size = kDisplayListCommandTokenSize;
         if (size < display_list.size) {
@@ -1919,8 +1959,48 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     fault.what(),
                 fault.address, fault.width, pc, fault.access);
         }
+        if (profile) {
+            const uint64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - command_start).count();
+            const uint64_t children = timings.completed_self_ns - child_start;
+            const uint64_t self = elapsed > children ? elapsed - children : 0;
+            auto& timing = timings.commands[command - 1];
+            ++timing.calls;
+            timing.inclusive_ns += elapsed;
+            timing.self_ns += self;
+            timing.max_ns = std::max(timing.max_ns, elapsed);
+            timings.completed_self_ns += self;
+        }
         if (size == 0) {
             break;
+        }
+    }
+    if (profile && timings.depth == 1) {
+        const auto now = std::chrono::steady_clock::now();
+        if (timings.last_report == std::chrono::steady_clock::time_point{}) {
+            timings.last_report = now;
+        } else if (now - timings.last_report >= std::chrono::seconds(2)) {
+            std::vector<std::pair<uint64_t, size_t>> hot;
+            for (size_t i = 0; i < timings.commands.size(); ++i)
+                if (timings.commands[i].calls != 0)
+                    hot.emplace_back(timings.commands[i].self_ns, i);
+            std::sort(hot.begin(), hot.end(), std::greater<>{});
+            const double window_ms = std::chrono::duration<double, std::milli>(
+                now - timings.last_report).count();
+            for (size_t rank = 0; rank < std::min<size_t>(8, hot.size()); ++rank) {
+                const auto index = hot[rank].second;
+                const auto& t = timings.commands[index];
+                std::fprintf(stderr,
+                    "DL-TIME swap=%llu window_ms=%.1f name=%s calls=%llu "
+                    "self_ms=%.3f inclusive_ms=%.3f max_ms=%.3f\n",
+                    static_cast<unsigned long long>(state_.swap_count), window_ms,
+                    display_list_handler_names_[index].c_str(),
+                    static_cast<unsigned long long>(t.calls),
+                    t.self_ns / 1e6, t.inclusive_ns / 1e6, t.max_ns / 1e6);
+            }
+            std::fill(timings.commands.begin(), timings.commands.end(), CommandTiming{});
+            timings.last_report = now;
+            ++timings.reports;
         }
     }
 }

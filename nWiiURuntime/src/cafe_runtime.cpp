@@ -808,14 +808,20 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                     if (cpu.gpr[3] == 0) {
                         // pad 0 is always connected (Cemu VPADRead);
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
+                        // Keep benchmark inputs independent of window focus
+                        // and keys pressed in other applications.
+                        const bool script_only =
+                            NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
                         const uint32_t held =
-                            vpad_buttons_ | scripted_pad_buttons(
+                            (script_only ? 0u : vpad_buttons_) | scripted_pad_buttons(
                                 gx2_.state().swap_count);
                         memory.write32(cpu.gpr[4], held, cpu.pc);
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
-                            float lx = vpad_sticks_[0], ly = vpad_sticks_[1];
-                            float rx = vpad_sticks_[2], ry = vpad_sticks_[3];
+                            float lx = script_only ? 0.f : vpad_sticks_[0];
+                            float ly = script_only ? 0.f : vpad_sticks_[1];
+                            float rx = script_only ? 0.f : vpad_sticks_[2];
+                            float ry = script_only ? 0.f : vpad_sticks_[3];
                             const uint32_t mask = scripted_pad().mask(gx2_.state().swap_count);
                             float slx, sly, srx, sry;
                             PadScript::sticks(mask, slx, sly, srx, sry);

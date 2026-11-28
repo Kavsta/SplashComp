@@ -2758,6 +2758,21 @@ void test_depth_copy_preserves_top_left_pixels_and_fresh_data() {
             test::require(image.memory.read16(kCopyDestination + (y * 8 + x) * 2, 0) ==
                               (0xA000 | (y << 8) | x),
                           "depth copy rebuilds its mapping for 16-bit elements");
+    // The destination overlaps unread rows of the source. A borrowed source
+    // must remain untouched until the complete destination has been prepared.
+    std::array<uint8_t, 0x200> original{};
+    image.memory.read_bytes(kCopySource, original, 0);
+    image.memory.write32(destination_surface + 0x24, kCopySource + 0x40, 0);
+    image.memory.write32(destination_surface + 0x20, 0x100, 0);
+    copy();
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t offset = (y * 16 + x) * 2;
+            const uint16_t expected = (uint16_t{original[offset]} << 8) |
+                                      original[offset + 1];
+            test::require(image.memory.read16(kCopySource + 0x40 + (y * 8 + x) * 2, 0) == expected,
+                          "borrowed depth source preserves overlapping image copies");
+        }
 }
 
 void test_copy_surface_linear_special_to_micro_tiled() {

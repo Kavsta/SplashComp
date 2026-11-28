@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 namespace {
 using nwii::runtime::CPUContext;
@@ -547,12 +548,48 @@ void test_vpad_scripted_left_stick() {
                   "stick line does not press buttons; later button line not yet active");
 }
 
-int main() {
+void test_vpad_script_only(bool active) {
+    auto image = make_image();
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    cafe.set_vpad_buttons(0x4000);
+    cafe.set_vpad_sticks(1.f, 1.f, -1.f, 1.f);
+    CPUContext cpu;
+    cpu.lr = kReturn;
+    cpu.pc = kVpadRead;
+    cpu.gpr[3] = 0;
+    cpu.gpr[4] = kData;
+    cpu.gpr[5] = 1;
+    cpu.gpr[6] = kData + 0x100;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kData, 0) == (active ? 0x8000u : 0u),
+                  "script-only input excludes live buttons and preserves scripted buttons");
+    test::require(image.memory.read32(kData + 0x0C, 0) == (active ? 0x3F000000u : 0u) &&
+                      image.memory.read32(kData + 0x10, 0) == (active ? 0xBF800000u : 0u) &&
+                      image.memory.read32(kData + 0x14, 0) == 0 &&
+                      image.memory.read32(kData + 0x18, 0) == 0,
+                  "script-only input excludes live sticks, including outside script intervals");
+}
+
+int main(int argc, char** argv) {
+    const bool script_only = argc == 2;
+    const bool active = script_only && std::string_view(argv[1]) == "--script-only-active";
+    const char* script_path = script_only ?
+        (active ? "cafe_runtime_script_active.tmp" : "cafe_runtime_script_idle.tmp") :
+        "cafe_runtime_pad_script.tmp";
     {
-        std::FILE* f = std::fopen("cafe_runtime_pad_script.tmp", "w");
-        std::fputs("0 LS:0.5:-1.0 1\n7 A 4\n", f);
+        std::FILE* f = std::fopen(script_path, "w");
+        std::fputs(script_only ? (active ? "0 LS:0.5:-1.0 1\n0 A 1\n" :
+                                         "7 LS:0.5:-1.0 1\n7 A 1\n") :
+                               "0 LS:0.5:-1.0 1\n7 A 4\n", f);
         std::fclose(f);
-        setenv("NWIIU_PAD_SCRIPT", "cafe_runtime_pad_script.tmp", 1);
+        setenv("NWIIU_PAD_SCRIPT", script_path, 1);
+    }
+    if (script_only) {
+        setenv("NWIIU_PAD_SCRIPT_ONLY", "1", 1);
+        test_vpad_script_only(active);
+        return 0;
     }
     test_exact_routing_and_captured_state();
     test_exact_mismatches_and_missing_import();

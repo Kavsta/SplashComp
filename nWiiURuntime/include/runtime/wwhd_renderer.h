@@ -6101,7 +6101,16 @@ private:
     }
 
     // ---- asynchronous render ring --------------------------------
+    struct CaptureProfile {
+        uint64_t draws{}, bytes{}, prepare_ns{}, collect_ns{}, texture_ns{};
+        uint64_t signature_ns{}, signature_checks{}, finalize_ns{}, enqueue_ns{};
+        uint32_t reports{};
+        std::chrono::steady_clock::time_point last_report{};
+    } capture_profile_;
+
     struct AsyncCommand {
+        AsyncCommand(Gx2Event value, const Gx2State& source)
+            : event(value), state(source) {}
         Gx2Event event{};
         Gx2State state;
         RenderSnapshot snapshot;
@@ -6130,7 +6139,8 @@ private:
     // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
     // the vertex stream builder, draw_indices() and decoded_pixels()).
     void async_capture(Gx2Event event, const Gx2State& state,
-                       RenderSnapshot& snap, std::set<TextureKey>& refresh) {
+                       RenderSnapshot& snap, std::set<TextureKey>& refresh,
+                       CaptureProfile* profile = nullptr) {
         auto& memory = image_.memory;
         const auto descriptor = [&](uint32_t address) {
             if (address != 0) {
@@ -6216,7 +6226,18 @@ private:
                 if (texture_revalidate_ &&
                     validate_texture_signature(
                         async_guest_sigs_[key], state.swap_count,
-                        [&] { return content_signature(memory, value); }) ==
+                        [&] {
+                            const auto start = profile ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+                            const auto signature = content_signature(memory, value);
+                            if (profile) {
+                                profile->signature_ns += std::chrono::duration_cast<
+                                    std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start).count();
+                                ++profile->signature_checks;
+                            }
+                            return signature;
+                        }) ==
                         TextureValidation::changed) {
                     // Rewritten in place: re-capture it for the render thread
                     // and have it re-upload the cached GPU texture.
@@ -6236,8 +6257,12 @@ private:
                 }
             }
         };
+        const auto texture_start = profile ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         capture_textures(state.vertex_texture_addresses);
         capture_textures(state.pixel_texture_addresses);
+        if (profile) profile->texture_ns += std::chrono::duration_cast<
+            std::chrono::nanoseconds>(std::chrono::steady_clock::now() - texture_start).count();
         for (const uint32_t sampler : state.pixel_sampler_addresses) {
             if (sampler != 0) {
                 snap.add(sampler, 0x0C);  // GX2 sampler words (pmfmt)
@@ -6247,6 +6272,12 @@ private:
     }
 
     void async_record(Gx2Event event, const Gx2State& state) {
+        static const bool profile_enabled =
+            NWII_CACHED_GETENV("NWIIU_CAPTURE_TIME_PROFILE") != nullptr;
+        const bool profile = profile_enabled && event == Gx2Event::draw &&
+            state.swap_count >= 6000 && capture_profile_.reports < 64;
+        const auto start = profile ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         {
             std::lock_guard lock(async_mutex_);
             if (async_error_) {
@@ -6255,11 +6286,17 @@ private:
                 std::rethrow_exception(async_error_);
             }
         }
-        auto command = std::make_unique<AsyncCommand>();
-        command->event = event;
-        command->state = state;
-        async_capture(event, state, command->snapshot, command->refresh);
+        auto command = std::make_unique<AsyncCommand>(event, state);
+        const auto prepared = profile ? std::chrono::steady_clock::now() : start;
+        async_capture(event, state, command->snapshot, command->refresh,
+                      profile ? &capture_profile_ : nullptr);
+        const auto collected = profile ? std::chrono::steady_clock::now() : start;
         command->snapshot.finalize(image_.memory);
+        const auto finalized = profile ? std::chrono::steady_clock::now() : start;
+        if (profile) {
+            ++capture_profile_.draws;
+            capture_profile_.bytes += command->snapshot.size_bytes();
+        }
         if (NWII_CACHED_GETENV("NWIIU_ASYNC_CAPTURE_TRACE") != nullptr &&
             event == Gx2Event::draw && state.swap_count >= 6000) {
             const auto key = std::pair{state.vertex_shader_address,
@@ -6335,6 +6372,36 @@ private:
             ++async_commands_;
         }
         async_cv_.notify_all();
+        if (profile) {
+            auto& p = capture_profile_;
+            const auto now = std::chrono::steady_clock::now();
+            const auto ns = [](auto duration) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+            };
+            p.prepare_ns += ns(prepared - start);
+            p.collect_ns += ns(collected - prepared);
+            p.finalize_ns += ns(finalized - collected);
+            p.enqueue_ns += ns(now - finalized);
+            if (p.last_report == std::chrono::steady_clock::time_point{})
+                p.last_report = start;
+            if (now - p.last_report >= std::chrono::seconds(2)) {
+                std::fprintf(stderr,
+                    "CAPTURE-TIME swap=%u window_ms=%.1f draws=%llu bytes=%llu "
+                    "prepare_ms=%.3f collect_ms=%.3f texture_ms=%.3f "
+                    "signature_ms=%.3f checks=%llu finalize_ms=%.3f enqueue_ms=%.3f\n",
+                    state.swap_count,
+                    std::chrono::duration<double, std::milli>(now - p.last_report).count(),
+                    static_cast<unsigned long long>(p.draws),
+                    static_cast<unsigned long long>(p.bytes), p.prepare_ns / 1e6,
+                    p.collect_ns / 1e6, p.texture_ns / 1e6, p.signature_ns / 1e6,
+                    static_cast<unsigned long long>(p.signature_checks),
+                    p.finalize_ns / 1e6, p.enqueue_ns / 1e6);
+                const auto reports = p.reports + 1;
+                p = {};
+                p.reports = reports;
+                p.last_report = now;
+            }
+        }
         if (swap) {
             // Flip queue depth: at most async_frames_ frames ahead of the
             // render thread (like a console swap chain / GX2WaitForVsync).
