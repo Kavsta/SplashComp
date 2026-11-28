@@ -338,8 +338,12 @@ void test_swap_wait_ns_matches_host_sleep_path() {
     Fake host, guest;
     auto ph = host.make();
     auto pg = guest.make();
-    test::require(pg->swap_wait_ns(2) == 0, "first swap never waits");
-    test::require(pg->swap_wait_ns(0) == 0, "interval 0 never waits");
+    {
+        Fake fresh;  // separate pacer: a query starts the vblank grid
+        auto p = fresh.make();
+        test::require(p->swap_wait_ns(2) == 0, "first swap never waits");
+        test::require(p->swap_wait_ns(0) == 0, "interval 0 never waits");
+    }
     // Mixed frame costs: fast (8 ms), on-time (30 ms), late (45 ms).
     constexpr std::array<int64_t, 9> work{8000000, 8000000, 30000000, 45000000,
                                           8000000, 12000000, 33000000, 8000000, 20000000};
