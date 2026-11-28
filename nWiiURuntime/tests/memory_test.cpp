@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <exception>
 #include <utility>
+#include <vector>
 
 namespace {
 using nwii::runtime::GuestFault;
@@ -150,6 +151,29 @@ int main() {
         "pattern fill preserves byte order");
 
     const std::array<uint8_t, 4> initial{0xDE, 0xAD, 0xBE, 0xEF};
+    // Odd periods and unaligned starts exercise phase continuation across
+    // sparse pages as well as the contiguous arena path (separate CTest envs).
+    GuestMemory fills;
+    fills.map(0x10000, 0x4000, {true, true, false});
+    for (const size_t period : {size_t{1}, size_t{2}, size_t{3}, size_t{4},
+                                size_t{7}, size_t{4099}}) {
+        std::vector<uint8_t> pattern(period);
+        for (size_t i = 0; i < period; ++i) {
+            pattern[i] = static_cast<uint8_t>(i * 37 + 19);
+        }
+        for (const uint32_t count : {1u, 3u, 17u, 8199u}) {
+            fills.fill(0x10000, 0x4000, std::array<uint8_t, 1>{0xA5}, 0);
+            fills.fill(0x10FFD, count, pattern, 0);
+            std::vector<uint8_t> actual(count + 2);
+            fills.read_bytes(0x10FFC, actual, 0);
+            test::require(actual.front() == 0xA5 && actual.back() == 0xA5,
+                          "pattern fill preserves surrounding bytes");
+            for (size_t i = 0; i < count; ++i) {
+                test::require(actual[i + 1] == pattern[i % period],
+                              "pattern fill preserves phase across page boundaries");
+            }
+        }
+    }
     memory.map(0x2000, 4, {true, false, false}, initial);
     test::require(memory.read32(0x2000, 0) == 0xDEADBEEF,
                   "initial bytes are copied");

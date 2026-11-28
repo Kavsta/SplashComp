@@ -5,9 +5,13 @@
 #include "test_support.h"
 
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
+#include <thread>
 #include <type_traits>
 
 namespace {
@@ -41,6 +45,7 @@ constexpr uint32_t kCallbackExit = 0xC0002024;
 constexpr uint32_t kCallback = 0x02000400;
 constexpr uint32_t kCallbackMarker = 0x10001000;
 constexpr uint32_t kWaitForVsync = 0xC0002028;
+constexpr uint32_t kHleContention = 0xC0002030;
 
 void map_words(ExecutionImage& image, uint32_t address,
                std::array<uint32_t, 8> words) {
@@ -94,6 +99,108 @@ void test_quantum_global_budget_ticks_and_fifo() {
                   "scheduler stop reports the last active thread");
     test::require(machine.coreinit().ticks() == 4,
                   "Cafe ticks advance by executed instruction deltas");
+}
+
+void test_host_sleep_allows_another_core_to_enter_hle() {
+    setenv("NWIIU_HOST_THREADS", "3", 1);
+    auto image = make_image();
+    image.imports.emplace(kSleep, nwii::runtime::ImportTarget{"test", "HostSleep"});
+    image.imports.emplace(kTryLock, nwii::runtime::ImportTarget{"test", "OtherCore"});
+    Machine machine(image);
+    machine.main_context().pc = kSleep;
+    machine.set_thread_affinity(machine.main_thread_address(), 1);
+    CPUContext second;
+    second.pc = kTryLock;
+    const uint32_t worker = machine.add_thread(second, 16);
+    machine.set_thread_affinity(worker, 4);
+    machine.block_thread(worker, kMutex);
+    std::atomic<bool> sleeping{}, progressed{};
+    machine.executor().register_hle(kSleep, [&](CPUContext&, GuestMemory&) {
+        sleeping = true;
+        machine.wake_thread(worker);
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::milliseconds(100);
+        machine.sleep_host_until(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            deadline.time_since_epoch()).count());
+        sleeping = false;
+        return HleAction::exit;
+    });
+    machine.executor().register_hle(kTryLock, [&](CPUContext&, GuestMemory&) {
+        progressed = sleeping.load();
+        machine.block_current(kMutex);
+        return HleAction::reschedule;
+    });
+    const auto stop = machine.run(100, 10);
+    test::require(stop.category == StopCategory::guest_exit && progressed,
+                  "a pacing sleep releases the HLE gate for another Cafe core");
+}
+
+void test_host_hle_contention_preserves_progress(bool park) {
+    setenv("NWIIU_HOST_THREADS", "3", 1);
+    if (park) {
+        setenv("NWIIU_HLE_PARK", "1", 1);
+    } else {
+        unsetenv("NWIIU_HLE_PARK");
+    }
+    auto image = make_image();
+    image.imports.emplace(
+        kHleContention,
+        nwii::runtime::ImportTarget{"test", "HLEContention"});
+    Machine machine(image);
+    machine.main_context().pc = kHleContention;
+    machine.main_context().gpr[3] = 1;
+    machine.set_thread_affinity(machine.main_thread_address(), 2);
+
+    constexpr uint32_t kCoreCount = 3;
+    constexpr uint32_t kCallsPerCore = 32;
+    std::array<std::atomic<uint32_t>, kCoreCount> calls{};
+    std::atomic<uint32_t> in_flight{};
+    std::atomic<bool> overlap{};
+    std::atomic<bool> invalid_context{};
+    constexpr std::array<uint32_t, 2> cores{0, 2};
+    constexpr std::array<uint32_t, 2> threads{
+        abi::kDefaultThreadCore0, abi::kDefaultThreadCore2};
+    for (size_t index = 0; index < cores.size(); ++index) {
+        const uint32_t core = cores[index];
+        const uint32_t thread = threads[index];
+        auto& context = machine.context(thread);
+        context.pc = kHleContention;
+        context.gpr[3] = core;
+        machine.resume_thread(thread);
+    }
+    machine.executor().register_hle(
+        kHleContention,
+        [&](CPUContext& context, GuestMemory&) {
+            const uint32_t core = context.gpr[3];
+            if (core >= kCoreCount) {
+                invalid_context = true;
+                return nwii::runtime::HleAction::exit;
+            }
+            if (in_flight.fetch_add(1, std::memory_order_acq_rel) != 0) {
+                overlap = true;
+            }
+            // Hold the HLE gate long enough to make all three host cores
+            // contend on the same lock, then block each guest thread after
+            // its fixed share of work so the scheduler can finish cleanly.
+            std::this_thread::sleep_for(std::chrono::microseconds(250));
+            const uint32_t completed = ++calls[core];
+            in_flight.fetch_sub(1, std::memory_order_release);
+            if (completed == kCallsPerCore) {
+                machine.block_current(kMutex + core * 4);
+            }
+            return nwii::runtime::HleAction::reschedule;
+        });
+
+    const auto stop = machine.run(100000, 64);
+    test::require(stop.category == StopCategory::deadlock &&
+                      !invalid_context.load(),
+                  "three contending Cafe cores finish by blocking cleanly");
+    test::require(!overlap.load() && in_flight.load() == 0,
+                  "HLE lock keeps shared runtime state exclusive");
+    for (const auto& count : calls) {
+        test::require(count.load() == kCallsPerCore,
+                  "contended HLE wait lets every Cafe core make progress");
+    }
 }
 
 void test_priority_selection() {
@@ -582,6 +689,107 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
         "AX callback repeats on a serviced audio frame");
 }
 
+void test_synchronous_callbacks_preserve_caller_and_complete_batch() {
+    auto image = make_image();
+    constexpr uint32_t invoke = 0xC0002040;
+    constexpr std::array<uint32_t, 8> code{
+        0x4E800020, 0, 0, 0, 0, 0, 0, 0};
+    map_words(image, kCallback, code);
+    image.memory.map(image.stack_base, image.stack_top - image.stack_base,
+                     {true, true, false});
+    image.imports.emplace(invoke, nwii::runtime::ImportTarget{"test", "Invoke"});
+    image.imports.emplace(kCallback, nwii::runtime::ImportTarget{"test", "Callback"});
+    image.imports.emplace(kCallbackExit,
+        nwii::runtime::ImportTarget{"coreinit", "OSExitThread"});
+    Machine machine(image);
+    std::vector<uint32_t> arguments;
+    machine.executor().register_hle(invoke, [&](CPUContext& cpu, GuestMemory&) {
+        cpu.gpr[3] = 0xE4;
+        test::require(machine.call_guest_callbacks(cpu,
+                         {{kCallback, 17}, {kCallback, 29}}),
+                      "synchronous callback batch starts on a scheduled caller");
+        return HleAction::reschedule;
+    });
+    machine.executor().register_hle(kCallback, [&](CPUContext& cpu, GuestMemory&) {
+        test::require(machine.current_thread_address() == machine.main_thread_address(),
+                      "synchronous callback executes on the decode caller thread");
+        test::require(cpu.gpr[1] == image.stack_top - 0x420,
+                      "synchronous callback receives a fresh stack frame");
+        arguments.push_back(cpu.gpr[3]);
+        cpu.gpr[5] = 0xFFFFFFFF;
+        cpu.fpr[1][0] = 0;
+        return HleAction::return_to_lr;
+    });
+    auto& cpu = machine.main_context();
+    cpu.pc = invoke;
+    cpu.lr = kReturnA;
+    cpu.gpr[5] = 0x12345678;
+    cpu.fpr[1][0] = 0x4000000000000000ULL;
+    const auto stop = machine.run(4, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      arguments == std::vector<uint32_t>{17, 29},
+                  "all synchronous callbacks finish before the HLE returns");
+    test::require(cpu.pc == kReturnA + 16 && cpu.lr == kReturnA &&
+                      cpu.gpr[3] == 0xE4 && cpu.gpr[5] == 0x12345678 &&
+                      cpu.fpr[1][0] == 0x4000000000000000ULL &&
+                      cpu.gpr[1] == image.stack_top - 0x20 &&
+                      cpu.instruction_count == 4,
+                  "callback batch restores caller registers and preserves instruction accounting");
+}
+
+void test_multiple_app_audio_callbacks_survive_movie_registration() {
+    auto image = make_image();
+    constexpr uint32_t second_callback = kCallback + 0x40;
+    constexpr uint32_t deregister = 0xC0002030;
+    constexpr uint32_t frame_register = 0xC0002034;
+    constexpr std::array<uint32_t, 8> code{
+        0x4E800020, 0, 0, 0, 0, 0, 0, 0};
+    map_words(image, kCallback, code);
+    map_words(image, second_callback, code);
+    image.imports.emplace(kAudioRegister, nwii::runtime::ImportTarget{
+        "sndcore2", "AXRegisterAppFrameCallback"});
+    image.imports.emplace(deregister, nwii::runtime::ImportTarget{
+        "sndcore2", "AXDeregisterAppFrameCallback"});
+    image.imports.emplace(frame_register, nwii::runtime::ImportTarget{
+        "sndcore2", "AXRegisterFrameCallback"});
+    image.imports.emplace(kCallbackExit, nwii::runtime::ImportTarget{
+        "coreinit", "OSExitThread"});
+    Machine machine(image);
+    const auto call = [&](uint32_t address, uint32_t callback) {
+        CPUContext cpu;
+        cpu.pc = address;
+        cpu.lr = kReturnA;
+        cpu.gpr[3] = callback;
+        machine.executor().run(cpu, 1);
+        return cpu.gpr[3];
+    };
+    test::require(call(kAudioRegister, kCallback) == 0 &&
+                      call(kAudioRegister, second_callback) == 0,
+                  "sound engine and movie register independent AX callbacks");
+    machine.cafe_runtime().service_audio_frame();
+    const auto engine_count = machine.cancel_pending_callbacks(kCallback);
+    const auto movie_count = machine.cancel_pending_callbacks(second_callback);
+    test::require(engine_count == 5 && movie_count == 5,
+                  "each AX tick queues both app callbacks");
+    test::require(call(deregister, second_callback) == 0 &&
+                      call(deregister, second_callback) == uint32_t(-16) &&
+                      call(kAudioRegister, 0) == uint32_t(-17),
+                  "AX deregistration and null callback report expected errors");
+    test::require(call(frame_register, second_callback) == 0 &&
+                      call(frame_register, 0) == second_callback,
+                  "AX frame callback returns previous registration separately");
+    machine.cafe_runtime().service_audio_frame();
+    test::require(machine.cancel_pending_callbacks(kCallback) != 0 &&
+                      machine.cancel_pending_callbacks(second_callback) == 0,
+                  "removing movie callback preserves sound engine registration");
+    for (unsigned i = 1; i < 64; ++i) {
+        test::require(call(kAudioRegister, kCallback) == 0,
+                      "AX accepts 64 app registrations");
+    }
+    test::require(call(kAudioRegister, kCallback) == uint32_t(-15),
+                  "AX reports a full callback registration table");
+}
+
 void test_vsync_wait_advances_one_sixtieth_second() {
     auto image = make_image();
     image.imports.emplace(
@@ -729,7 +937,19 @@ void test_an_unknown_hook_name_is_rejected_at_construction() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--host-sleep") {
+        test_host_sleep_allows_another_core_to_enter_hle();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--host-contention-park") {
+        test_host_hle_contention_preserves_progress(true);
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--host-contention-yield") {
+        test_host_hle_contention_preserves_progress(false);
+        return 0;
+    }
     test_quantum_global_budget_ticks_and_fifo();
     test_priority_selection();
     test_cross_core_affinity_scheduling();
@@ -742,6 +962,8 @@ int main() {
     test_message_wake_runs_lower_priority_thread_on_other_core();
     test_time_observes_current_slice_progress();
     test_audio_callback_runs_without_consuming_guest_thread();
+    test_multiple_app_audio_callbacks_survive_movie_registration();
+    test_synchronous_callbacks_preserve_caller_and_complete_batch();
     test_vsync_wait_advances_one_sixtieth_second();
     test_machine_binds_owned_filesystem_handlers();
     test_machine_binds_owned_proc_ui_handlers();

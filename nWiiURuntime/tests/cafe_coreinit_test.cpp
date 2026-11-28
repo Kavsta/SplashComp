@@ -2276,6 +2276,7 @@ void test_os_fast_mutex_lifecycle() {
             image.memory.read32(kData + abi::kFastMutexQueueTailOffset, 0) == 0,
         "OSFastMutex_Unlock releases an uncontended fast mutex");
 
+    // Cemu ignores non-owner fast-mutex unlocks (see unlock_fast_mutex).
     test::require(
         invoke(machine, unlock, {kData}).category ==
                 StopCategory::instruction_budget,

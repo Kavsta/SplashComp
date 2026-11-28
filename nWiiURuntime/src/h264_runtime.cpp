@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <chrono>
 #include <cstdio>
 #include <deque>
 #include <map>
@@ -31,6 +32,8 @@ struct Decoder {
     double timestamp{};
     uint32_t callback_slot{};
     bool per_frame{};
+    std::vector<std::pair<uint32_t, uint32_t>> guest_calls;
+    uint64_t last_submit_ms{};
 #if defined(__APPLE__)
     CMVideoFormatDescriptionRef format{};
     VTDecompressionSessionRef session{};
@@ -161,6 +164,15 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
                 cpu.gpr[3] = operation(cpu, memory, *decoders, machine);
                 if (NWII_CACHED_GETENV("NWIIU_H264_TRACE"))
                     std::fprintf(stderr, "H264-CALL %s context=%08X result=%08X\n", name, context, cpu.gpr[3]);
+                const auto decoder = decoders->find(context);
+                if (machine != nullptr && decoder != decoders->end() &&
+                    !decoder->second->guest_calls.empty()) {
+                    auto calls = std::move(decoder->second->guest_calls);
+                    decoder->second->guest_calls.clear();
+                    if (machine->call_guest_callbacks(cpu, std::move(calls))) {
+                        return HleAction::reschedule;
+                    }
+                }
                 return HleAction::return_to_lr;
             });
     };
@@ -212,9 +224,25 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
         return 0;
     });
     const auto deliver = [](Decoder& d, GuestMemory& memory, Machine* host,
-                            uint32_t pc) {
+                            uint32_t pc, bool flush = false) {
 #if defined(__APPLE__)
-        for (auto& frame : d.ready) {
+        // Cemu H264DECExecute retains five frames in buffered mode. Cafe
+        // supplies B-frames in decode order; VideoToolbox's immediate output
+        // must be reordered before the guest sees the presentation queue.
+        // OUTPUT_PER_FRAME deliberately keeps its immediate callback behavior.
+        if (!d.per_frame) {
+            std::stable_sort(d.ready.begin(), d.ready.end(),
+                             [](const DecodedFrame& a, const DecodedFrame& b) {
+                                 return a.timestamp < b.timestamp;
+                             });
+        }
+        constexpr size_t kBufferedFrames = 5;
+        const size_t count = flush || d.per_frame
+            ? d.ready.size()
+            : (d.ready.size() > kBufferedFrames
+                   ? d.ready.size() - kBufferedFrames : 0);
+        for (size_t index = 0; index < count; ++index) {
+            auto& frame = d.ready[index];
             if (native_movie::enabled() && !native_movie::store().fallback()) {
                 // Keep the frame on the host; the guest buffer gets a tag per
                 // plane, which the game copies into its textures.
@@ -266,25 +294,45 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
                 memory.write32(result + 20, frame.height, pc);
                 memory.write32(result + 24, frame.pitch, pc);
                 memory.write32(result + 0x44, frame.output, pc);
-                host->queue_callback(d.callback, arg, true);
+                const char* sync = NWII_CACHED_GETENV("NWIIU_H264_SYNC_CALLBACKS");
+                if (sync != nullptr && sync[0] == '1') {
+                    d.guest_calls.emplace_back(d.callback, arg);
+                } else {
+                    host->queue_callback(d.callback, arg, true);
+                }
                 if (NWII_CACHED_GETENV("NWIIU_H264_TRACE"))
                     std::fprintf(stderr,
                                  "H264-FRAME %ux%u pitch=%u output=%08X "
                                  "callback=%08X callback_arg=%08X slot=%u "
-                                 "timestamp=%g\n",
+                                 "timestamp=%g wall_ms=%llu\n",
                                  frame.width, frame.height, frame.pitch,
                                  frame.output, d.callback, arg, slot,
-                                 frame.timestamp);
+                                 frame.timestamp,
+                                 static_cast<unsigned long long>(
+                                     std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch()).count()));
             }
         }
-        d.ready.clear();
+        d.ready.erase(d.ready.begin(), d.ready.begin() + count);
 #else
-        (void)d; (void)memory; (void)host; (void)pc;
+        (void)d; (void)memory; (void)host; (void)pc; (void)flush;
 #endif
     };
     bind("H264DECExecute", [find, deliver](auto& cpu, auto& memory, auto& decoders, auto* host) -> uint32_t {
         auto* d = find(cpu, decoders); if (!d || !host || !d->length || d->length > 32*1024*1024) return kInvalid;
 #if defined(__APPLE__)
+        host->watch_movie_thread();
+        if (NWII_CACHED_GETENV("NWIIU_MOVIE_THREAD_TRACE") != nullptr) {
+            const uint64_t now = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::milliseconds>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count());
+            std::fprintf(stderr,
+                         "MOVIE-SUBMIT wall_ms=%llu thread=%08X pts_ms=%.3f gap_ms=%llu\n",
+                         static_cast<unsigned long long>(now), host->current_thread_address(),
+                         d->timestamp, static_cast<unsigned long long>(
+                             d->last_submit_ms == 0 ? 0 : now - d->last_submit_ms));
+            d->last_submit_ms = now;
+        }
         std::vector<uint8_t> bytes(d->length);
         memory.read_bytes(d->stream, bytes, cpu.pc);
         const auto status = d->decode(bytes, cpu.gpr[4]);
@@ -300,7 +348,7 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
 #if defined(__APPLE__)
         if (d->session) { VTDecompressionSessionFinishDelayedFrames(d->session); VTDecompressionSessionWaitForAsynchronousFrames(d->session); }
 #endif
-        deliver(*d, memory, host, cpu.pc); return 0;
+        deliver(*d, memory, host, cpu.pc, true); return 0;
     });
 }
 }

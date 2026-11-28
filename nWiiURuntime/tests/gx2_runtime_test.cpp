@@ -2302,14 +2302,18 @@ void test_end_display_list_returns_size_and_clears_active_buffer() {
 }
 
 void test_display_list_counts_hle_commands() {
-    constexpr uint32_t control_import = kFlushImport;
+    constexpr uint32_t control_import = kFlushImport + 4;
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
     image.imports.emplace(
         kBeginDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
     image.imports.emplace(
-        control_import, nwii::runtime::ImportTarget{"gx2", "GX2SetCullOnlyControl"});
+        control_import,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetCullOnlyControl"});
+    image.imports.emplace(
+        kFlushImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetSpecialState"});
     image.imports.emplace(
         kEndDisplayListImport,
         nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
@@ -2335,21 +2339,48 @@ void test_display_list_counts_hle_commands() {
     control.gpr[3] = 2;
     control.instruction_count = 0;
     executor.run(control, 1);
+    CPUContext first;
+    first.pc = kFlushImport;
+    first.lr = kReturn;
+    first.gpr[3] = 3;
+    first.gpr[4] = 4;
+    executor.run(first, 1);
+    CPUContext second;
+    second.pc = kFlushImport;
+    second.lr = kReturn;
+    second.gpr[3] = 5;
+    second.gpr[4] = 6;
+    executor.run(second, 1);
+    test::require(!runtime.gx2().state().cull_only_control.valid &&
+                      !runtime.gx2().state().special_state.valid,
+                  "recorded commands are deferred while a list is active");
     CPUContext end;
     end.pc = kEndDisplayListImport;
     end.lr = kReturn;
     executor.run(end, 1);
+    test::require(end.gpr[3] == 16,
+                  "GX2EndDisplayList counts all four HLE commands");
+
     CPUContext call;
     call.pc = kCallDisplayListImport;
     call.lr = kReturn;
     call.gpr[3] = kDisplayList;
     call.gpr[4] = 4;
     executor.run(call, 1);
+    test::require(runtime.gx2().state().cull_only_control.valid &&
+                      runtime.gx2().state().cull_only_control.args[0] == 1 &&
+                      !runtime.gx2().state().special_state.valid,
+                  "GX2 display lists replay a command-aligned prefix");
 
-    test::require(
-        end.gpr[3] == 8 && runtime.gx2().state().cull_only_control.valid &&
-            runtime.gx2().state().cull_only_control.args[0] == 1,
-        "GX2 display lists replay a command-aligned prefix");
+    call.gpr[4] = 16;
+    call.pc = kCallDisplayListImport;
+    call.instruction_count = 0;
+    executor.run(call, 1);
+    test::require(runtime.gx2().state().cull_only_control.args[0] == 2 &&
+                      runtime.gx2().state().special_state.valid &&
+                      runtime.gx2().state().special_state.args[0] == 5 &&
+                      runtime.gx2().state().special_state.args[1] == 6,
+                  "GX2 display lists replay both registered HLE command types");
 }
 
 void test_display_list_rerecord_reuses_transient_storage() {
@@ -2405,6 +2436,72 @@ void test_display_list_rerecord_reuses_transient_storage() {
     executor.run(call, 1);
     test::require(runtime.gx2().state().draw_count == 1,
                   "re-recording a display list retires its old payload");
+}
+
+void test_small_display_list_preserves_remainder_of_recycled_block() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 0x500, {true, true, false});
+    image.memory.map(kIndexData, 0x20000, {true, true, false});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invoke = [&](CPUContext& cpu) {
+        cpu.lr = kReturn;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "recycled display-list fixture imports succeed");
+    };
+    const auto record_and_call = [&](uint32_t list, uint32_t bytes) {
+        CPUContext begin;
+        begin.pc = kBeginDisplayListImport;
+        begin.gpr[3] = list;
+        begin.gpr[4] = 0x100;
+        invoke(begin);
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport;
+        draw.gpr[3] = 0x13;
+        draw.gpr[4] = bytes / 2;
+        draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        invoke(draw);
+        CPUContext end;
+        end.pc = kEndDisplayListImport;
+        invoke(end);
+        CPUContext call;
+        call.pc = kCallDisplayListImport;
+        call.gpr[3] = list;
+        call.gpr[4] = end.gpr[3];
+        invoke(call);
+        return runtime.gx2().state().last_draw.indices;
+    };
+    const uint32_t released = record_and_call(kDisplayList, 0x10000);
+    const uint32_t grown = record_and_call(kDisplayList, 0x20000);
+    image.memory.write16(kIndexData, 0x1111, 0);
+    const uint32_t small = record_and_call(kDisplayList + 0x100, 16);
+    image.memory.write16(kIndexData, 0x2222, 0);
+    const uint32_t medium = record_and_call(kDisplayList + 0x200, 0x8000);
+    test::require(small >= released && small + 16 <= released + 0x10000 &&
+                      medium >= small + 16 && medium + 0x8000 <= released + 0x10000,
+                  "small replay allocations leave the recycled block remainder usable");
+    test::require(image.memory.read16(small, 0) == 0x1111 &&
+                      image.memory.read16(medium, 0) == 0x2222,
+                  "recycled replay payloads remain independent");
+    record_and_call(kDisplayList, 16);
+    const uint32_t reused_tail = record_and_call(kDisplayList + 0x300, 0x18000);
+    test::require(reused_tail >= grown + 16 &&
+                      reused_tail + 0x18000 <= grown + 0x20000,
+                  "shrinking a replay payload retires its unused tail");
+    record_and_call(kDisplayList + 0x300, 0);
+    const uint32_t reused_empty = record_and_call(kDisplayList + 0x400, 0x18000);
+    test::require(reused_empty == reused_tail,
+                  "an empty re-recording releases its entire replay block");
 }
 
 void test_display_list_captures_transient_index_data() {
@@ -2618,6 +2715,90 @@ void test_call_display_list_validates_guest_commands() {
 }
 
 
+void test_depth_copy_preserves_top_left_pixels_and_fresh_data() {
+    auto image = make_image();
+    constexpr uint32_t destination_surface = kSurface + 0x100;
+    image.memory.map(kSurface, 0x200, {true, true, false});
+    image.memory.map(kCopySource, 0x200, {true, true, false});
+    image.memory.map(kCopyDestination, 0x200, {true, true, false});
+    image.imports.emplace(kCopySurfaceImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2ConvertDepthBufferToTextureSurface"});
+    for (const auto& d : std::array{
+             std::array<uint32_t, 6>{kSurface, kCopySource, 8, 16, 16, 0x11},
+             std::array<uint32_t, 6>{destination_surface, kCopyDestination, 4, 8, 2, 0x1A}}) {
+        image.memory.write32(d[0] + 4, d[2], 0);
+        image.memory.write32(d[0] + 8, 8, 0);
+        image.memory.write32(d[0] + 0x14, d[5], 0);
+        image.memory.write32(d[0] + 0x20, 0x200, 0);
+        image.memory.write32(d[0] + 0x24, d[1], 0);
+        image.memory.write32(d[0] + 0x30, d[4], 0);
+        image.memory.write32(d[0] + 0x3C, d[3], 0);
+    }
+    image.memory.write32(kSurface + 0x7C, 1, 0);
+    image.memory.fill(kCopyDestination, 0x200, std::array<uint8_t, 1>{0xA5}, 0);
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            image.memory.write32(kCopySource + (y * 16 + x) * 4,
+                                 0x80000000u | (y << 16) | x, 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto copy = [&] {
+        CPUContext cpu;
+        cpu.pc = kCopySurfaceImport;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = kSurface;
+        cpu.gpr[4] = destination_surface;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "depth-to-texture copy returns to the caller");
+    };
+    copy();
+    for (uint32_t y = 0; y < 8; ++y) {
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t offset = ((x & 1) | (x & 2) | ((y & 1) << 2) |
+                ((x & 4) << 1) | ((y & 2) << 3) | ((y & 4) << 3)) * 4;
+            test::require(image.memory.read32(kCopyDestination + offset, 0) ==
+                              (x < 4 ? (0x80000000u | (y << 16) | x) : 0xA5A5A5A5u),
+                          "depth copy preserves raw bits, top-left crop and padding");
+        }
+    }
+    image.memory.write32(kCopySource, 0x76543210, 0);
+    copy();
+    test::require(image.memory.read32(kCopyDestination, 0) == 0x76543210,
+                  "cached depth copy uses fresh source pixels");
+    image.memory.write32(destination_surface + 4, 8, 0);
+    copy();
+    test::require(image.memory.read32(kCopyDestination + 4, 0) == 0x80000001u,
+                  "depth copy layout changes invalidate the geometry plan");
+    image.memory.write32(kSurface + 0x14, 0x05, 0); // 16-bit source
+    image.memory.write32(destination_surface + 0x14, 0x07, 0);
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            image.memory.write16(kCopySource + (y * 16 + x) * 2,
+                                 static_cast<uint16_t>(0xA000 | (y << 8) | x), 0);
+    copy();
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x)
+            test::require(image.memory.read16(kCopyDestination + (y * 8 + x) * 2, 0) ==
+                              (0xA000 | (y << 8) | x),
+                          "depth copy rebuilds its mapping for 16-bit elements");
+    // The destination overlaps unread rows of the source. A borrowed source
+    // must remain untouched until the complete destination has been prepared.
+    std::array<uint8_t, 0x200> original{};
+    image.memory.read_bytes(kCopySource, original, 0);
+    image.memory.write32(destination_surface + 0x24, kCopySource + 0x40, 0);
+    image.memory.write32(destination_surface + 0x20, 0x100, 0);
+    copy();
+    for (uint32_t y = 0; y < 8; ++y)
+        for (uint32_t x = 0; x < 8; ++x) {
+            const uint32_t offset = (y * 16 + x) * 2;
+            const uint16_t expected = (uint16_t{original[offset]} << 8) |
+                                      original[offset + 1];
+            test::require(image.memory.read16(kCopySource + 0x40 + (y * 8 + x) * 2, 0) == expected,
+                          "borrowed depth source preserves overlapping image copies");
+        }
+}
+
 void test_copy_surface_linear_special_to_micro_tiled() {
     auto image = make_image();
     constexpr uint32_t destination_surface = kSurface + 0x100;
@@ -2678,6 +2859,24 @@ void test_copy_surface_linear_special_to_micro_tiled() {
                 "GX2CopySurface preserves pixels through 1D micro-tiling");
         }
     }
+    image.memory.write32(kCopySource, 0x12345678, 0);
+    cpu = CPUContext{};
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kCopyDestination, 0) == 0x12345678,
+                  "repeated surface copies read freshly written pixels");
+    image.memory.write32(destination_surface + 0x04, 8, 0);
+    cpu = CPUContext{};
+    cpu.pc = kCopySurfaceImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = kSurface;
+    cpu.gpr[6] = destination_surface;
+    executor.run(cpu, 1);
+    test::require(image.memory.read32(kCopyDestination + 4, 0) == 2,
+                  "surface copy layout changes rebuild the scaled pixel mapping");
 }
 void test_copy_surface_reached_rg8_linear_special_to_micro_tiled() {
     auto image = make_image();
@@ -3978,6 +4177,7 @@ int main() {
     test_init_depth_buffer_hiz_enable_replaces_only_enable_bit();
     test_shader_resource_queries_read_packed_resource_word();
     test_begin_display_list_tracks_user_buffer();
+    test_depth_copy_preserves_top_left_pixels_and_fresh_data();
     test_copy_surface_linear_special_to_micro_tiled();
     test_copy_surface_reached_rg8_linear_special_to_micro_tiled();
     test_set_vertex_shader_tracks_packed_shader();
@@ -3992,6 +4192,7 @@ int main() {
     test_end_display_list_returns_size_and_clears_active_buffer();
     test_display_list_counts_hle_commands();
     test_display_list_rerecord_reuses_transient_storage();
+    test_small_display_list_preserves_remainder_of_recycled_block();
     test_display_list_captures_transient_index_data();
     test_display_list_payloads_survive_later_replays();
     test_display_list_captures_transient_uniform_data();

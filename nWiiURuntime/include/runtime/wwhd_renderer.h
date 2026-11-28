@@ -174,6 +174,15 @@ public:
     WwhdRenderer& operator=(const WwhdRenderer&) = delete;
 
     bool pump_events() {
+        if (NWII_CACHED_GETENV("NWIIU_EVENT_PUMP_TRACE") != nullptr) {
+            const uint64_t now = SDL_GetTicks();
+            if (event_pump_ms_ != 0 && now - event_pump_ms_ > 100) {
+                std::fprintf(stderr, "EVENT-PUMP gap_ms=%llu swap=%llu\n",
+                             static_cast<unsigned long long>(now - event_pump_ms_),
+                             static_cast<unsigned long long>(swap_count_));
+            }
+            event_pump_ms_ = now;
+        }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_EVENT_QUIT) {
@@ -219,6 +228,11 @@ public:
             buttons |= 1u << 3;
         }
         cafe_.set_vpad_buttons(buttons);
+        cafe_.set_vpad_sticks(
+            float(key[SDL_SCANCODE_D]) - float(key[SDL_SCANCODE_A]),
+            float(key[SDL_SCANCODE_W]) - float(key[SDL_SCANCODE_S]),
+            float(key[SDL_SCANCODE_L]) - float(key[SDL_SCANCODE_J]),
+            float(key[SDL_SCANCODE_I]) - float(key[SDL_SCANCODE_K]));
         return true;
     }
 
@@ -1408,6 +1422,22 @@ private:
     // Substitute tier: texture bytes from the host frame named by the tag.
     // Returns true when `pixels` was produced (or the frame is gone: then
     // `pixels` is left empty and the caller keeps its previous upload).
+    void trace_movie_upload(const Surface& value, const native_movie::Tag& tag) {
+        if (tag.plane != 0 ||
+            NWII_CACHED_GETENV("NWIIU_MOVIE_UPLOAD_TRACE") == nullptr) {
+            return;
+        }
+        const auto frame = native_movie::store().find(tag.serial);
+        const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count();
+        std::fprintf(stderr,
+                     "MOVIE-UPLOAD wall_ms=%llu swap=%llu image=%08X "
+                     "serial=%u pts_ms=%.3f available=%u\n",
+                     static_cast<unsigned long long>(now),
+                     static_cast<unsigned long long>(swap_count_), value.image,
+                     tag.serial, frame ? frame->timestamp : -1.0, frame ? 1u : 0u);
+    }
+
     bool movie_pixels(const Surface& value, std::vector<uint8_t>& pixels) {
         const auto tag = movie_tag(value);
         if (!tag.has_value()) {
@@ -1759,6 +1789,7 @@ private:
         }
         if (const auto tag = movie_tag(value)) {
             movie_tex_serials_[key] = tag->serial;
+            trace_movie_upload(value, *tag);
         }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
             value.image == 0x1EB65000) {
@@ -1878,6 +1909,7 @@ private:
                 return;  // frame gone: keep the previous picture
             }
             last = tag->serial;
+            trace_movie_upload(value, *tag);
             flightrec::rec(flightrec::EvTexture, value.image,
                            uint64_t{value.width} << 32 | value.height,
                            value.format, 2);
@@ -6069,7 +6101,16 @@ private:
     }
 
     // ---- asynchronous render ring --------------------------------
+    struct CaptureProfile {
+        uint64_t draws{}, bytes{}, prepare_ns{}, collect_ns{}, texture_ns{};
+        uint64_t signature_ns{}, signature_checks{}, finalize_ns{}, enqueue_ns{};
+        uint32_t reports{};
+        std::chrono::steady_clock::time_point last_report{};
+    } capture_profile_;
+
     struct AsyncCommand {
+        AsyncCommand(Gx2Event value, const Gx2State& source)
+            : event(value), state(source) {}
         Gx2Event event{};
         Gx2State state;
         RenderSnapshot snapshot;
@@ -6098,7 +6139,8 @@ private:
     // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
     // the vertex stream builder, draw_indices() and decoded_pixels()).
     void async_capture(Gx2Event event, const Gx2State& state,
-                       RenderSnapshot& snap, std::set<TextureKey>& refresh) {
+                       RenderSnapshot& snap, std::set<TextureKey>& refresh,
+                       CaptureProfile* profile = nullptr) {
         auto& memory = image_.memory;
         const auto descriptor = [&](uint32_t address) {
             if (address != 0) {
@@ -6184,7 +6226,18 @@ private:
                 if (texture_revalidate_ &&
                     validate_texture_signature(
                         async_guest_sigs_[key], state.swap_count,
-                        [&] { return content_signature(memory, value); }) ==
+                        [&] {
+                            const auto start = profile ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+                            const auto signature = content_signature(memory, value);
+                            if (profile) {
+                                profile->signature_ns += std::chrono::duration_cast<
+                                    std::chrono::nanoseconds>(
+                                    std::chrono::steady_clock::now() - start).count();
+                                ++profile->signature_checks;
+                            }
+                            return signature;
+                        }) ==
                         TextureValidation::changed) {
                     // Rewritten in place: re-capture it for the render thread
                     // and have it re-upload the cached GPU texture.
@@ -6204,8 +6257,12 @@ private:
                 }
             }
         };
+        const auto texture_start = profile ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         capture_textures(state.vertex_texture_addresses);
         capture_textures(state.pixel_texture_addresses);
+        if (profile) profile->texture_ns += std::chrono::duration_cast<
+            std::chrono::nanoseconds>(std::chrono::steady_clock::now() - texture_start).count();
         for (const uint32_t sampler : state.pixel_sampler_addresses) {
             if (sampler != 0) {
                 snap.add(sampler, 0x0C);  // GX2 sampler words (pmfmt)
@@ -6215,6 +6272,12 @@ private:
     }
 
     void async_record(Gx2Event event, const Gx2State& state) {
+        static const bool profile_enabled =
+            NWII_CACHED_GETENV("NWIIU_CAPTURE_TIME_PROFILE") != nullptr;
+        const bool profile = profile_enabled && event == Gx2Event::draw &&
+            state.swap_count >= 6000 && capture_profile_.reports < 64;
+        const auto start = profile ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
         {
             std::lock_guard lock(async_mutex_);
             if (async_error_) {
@@ -6223,11 +6286,43 @@ private:
                 std::rethrow_exception(async_error_);
             }
         }
-        auto command = std::make_unique<AsyncCommand>();
-        command->event = event;
-        command->state = state;
-        async_capture(event, state, command->snapshot, command->refresh);
+        auto command = std::make_unique<AsyncCommand>(event, state);
+        const auto prepared = profile ? std::chrono::steady_clock::now() : start;
+        async_capture(event, state, command->snapshot, command->refresh,
+                      profile ? &capture_profile_ : nullptr);
+        const auto collected = profile ? std::chrono::steady_clock::now() : start;
         command->snapshot.finalize(image_.memory);
+        const auto finalized = profile ? std::chrono::steady_clock::now() : start;
+        if (profile) {
+            ++capture_profile_.draws;
+            capture_profile_.bytes += command->snapshot.size_bytes();
+        }
+        if (NWII_CACHED_GETENV("NWIIU_ASYNC_CAPTURE_TRACE") != nullptr &&
+            event == Gx2Event::draw && state.swap_count >= 6000) {
+            const auto key = std::pair{state.vertex_shader_address,
+                                       state.pixel_shader_address};
+            if (async_capture_reported_.size() < 32 &&
+                async_capture_reported_.insert(key).second) {
+                std::fprintf(stderr,
+                    "ASYNC-CAPTURE swap=%llu draw=%llu vs=%08X ps=%08X "
+                    "bytes=%zu count=%u indexed=%u",
+                    static_cast<unsigned long long>(state.swap_count),
+                    static_cast<unsigned long long>(state.draw_count),
+                    key.first, key.second, command->snapshot.size_bytes(),
+                    state.last_draw.count, state.last_draw.indexed);
+                for (size_t i = 0; i < state.vertex_uniform_blocks.size(); ++i) {
+                    const auto& v = state.vertex_uniform_blocks[i];
+                    const auto& p = state.pixel_uniform_blocks[i];
+                    if (v.valid) std::fprintf(stderr, " vu%zu=%u", i, v.size);
+                    if (p.valid) std::fprintf(stderr, " pu%zu=%u", i, p.size);
+                }
+                for (size_t i = 0; i < state.attribute_buffers.size(); ++i) {
+                    const auto& a = state.attribute_buffers[i];
+                    if (a.valid) std::fprintf(stderr, " ab%zu=%u/%u", i, a.size, a.stride);
+                }
+                std::fputc('\n', stderr);
+            }
+        }
         const bool swap = event == Gx2Event::swap_scan_buffers;
         if (swap) {
             command->invalidates = gx2_.take_texture_invalidates();
@@ -6277,6 +6372,36 @@ private:
             ++async_commands_;
         }
         async_cv_.notify_all();
+        if (profile) {
+            auto& p = capture_profile_;
+            const auto now = std::chrono::steady_clock::now();
+            const auto ns = [](auto duration) {
+                return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+            };
+            p.prepare_ns += ns(prepared - start);
+            p.collect_ns += ns(collected - prepared);
+            p.finalize_ns += ns(finalized - collected);
+            p.enqueue_ns += ns(now - finalized);
+            if (p.last_report == std::chrono::steady_clock::time_point{})
+                p.last_report = start;
+            if (now - p.last_report >= std::chrono::seconds(2)) {
+                std::fprintf(stderr,
+                    "CAPTURE-TIME swap=%u window_ms=%.1f draws=%llu bytes=%llu "
+                    "prepare_ms=%.3f collect_ms=%.3f texture_ms=%.3f "
+                    "signature_ms=%.3f checks=%llu finalize_ms=%.3f enqueue_ms=%.3f\n",
+                    state.swap_count,
+                    std::chrono::duration<double, std::milli>(now - p.last_report).count(),
+                    static_cast<unsigned long long>(p.draws),
+                    static_cast<unsigned long long>(p.bytes), p.prepare_ns / 1e6,
+                    p.collect_ns / 1e6, p.texture_ns / 1e6, p.signature_ns / 1e6,
+                    static_cast<unsigned long long>(p.signature_checks),
+                    p.finalize_ns / 1e6, p.enqueue_ns / 1e6);
+                const auto reports = p.reports + 1;
+                p = {};
+                p.reports = reports;
+                p.last_report = now;
+            }
+        }
         if (swap) {
             // Flip queue depth: at most async_frames_ frames ahead of the
             // render thread (like a console swap chain / GX2WaitForVsync).
@@ -6366,6 +6491,7 @@ private:
     // the command's snapshot in async mode).
     RenderMemory mem_{image_.memory};
     bool async_{};
+    uint64_t event_pump_ms_{};
     uint32_t async_frames_{2};
     std::mutex async_mutex_;
     std::condition_variable async_cv_;
@@ -6377,6 +6503,7 @@ private:
     std::atomic<uint64_t> async_commands_{};
     std::exception_ptr async_error_;
     std::set<TextureKey> async_known_textures_;    // guest thread only
+    std::set<std::pair<uint32_t, uint32_t>> async_capture_reported_;
     std::atomic<uint64_t> async_texture_copies_{}; // written by guest thread
     std::atomic<uint64_t> async_snapshot_bytes_{};
     std::atomic<uint64_t> async_guest_wait_us_{};

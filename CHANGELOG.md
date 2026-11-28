@@ -20,6 +20,32 @@ Changes on the fork's working line (`wiiu/main`). Everything below is dated
 landed here ships with synthetic-data unit tests. Numbers are from Apple M5-class
 test machines (+-20 % noise on the shared base M5).
 
+## 2026-11-28 (Color Splash gameplay follow-up)
+
+- Snapshot capture now merges requested 256-byte block ranges before expanding
+  the union and copies adjacent captured blocks in bounded runs. Tests compare
+  the exact captured indices and bytes, including partial mappings and the 32-bit
+  address limit. Microbenchmarks improve; the current matched Plaza idle run
+  remains near 16.6 FPS, so a 30 FPS gameplay improvement is not established.
+- Async render commands initialize their copied GX2 state directly. Bounded,
+  default-off capture and display-list timing reports record the costs of state
+  preparation, texture signatures, snapshot finalization, and replay commands.
+- `NWIIU_DEPTH_COPY_VIEW=1` can borrow a complete contiguous depth source while
+  keeping destination staging and falling back for fragmented memory. It stays
+  off by default.
+- `NWIIU_PAD_SCRIPT_ONLY=1` isolates automated VPAD runs from live keyboard
+  events. Active and idle script tests pass; normal keyboard input is unchanged
+  when the option is unset.
+- `NWIIU_SNAPSHOT_LOOKUP_CACHE=1` adds an experimental, 16-entry cache for
+  interleaved captured-block reads. Its lifetime, collision and fallback tests
+  pass. Synthetic repeated-read cases improve, but the matched Plaza run shows
+  no FPS gain; it stays off by default.
+- The latest confirmed idle Plaza capture stays at about 16.6 FPS with guest
+  time at 1.000x. The user reports that many previous low samples came while
+  switching away from the game; the new sample logs frontmost-app status, though
+  the baseline focus record covers only part of its window. Stable 30 FPS remains
+  the goal. Movie work and visual correctness remain deferred.
+
 ## 2026-11-25 (documentation)
 
 - README, `docs/env.md` (every `NWIIU_*` gate the profiles set, plus optional and

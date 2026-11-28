@@ -95,10 +95,15 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | Gate | What it does |
 | --- | --- |
 | `NWIIU_PAD_SCRIPT=<file>` | Scripted input, lines `<swap> <buttons> <frames>` (`A`, `PLUS`, ...; left stick `LSU/LSD/LSL/LSR`, right stick `RS*`, or `LS:<x>:<y>`). Samples: `tools/wwhd-pad-*.txt`. |
+| `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: ignore live host buttons/sticks and use only the pad script, with neutral input outside its intervals. Unset for normal keyboard play. |
+| `NWIIU_SNAPSHOT_LOOKUP_CACHE=1` | Opt-in 16-entry captured-block lookup cache for interleaved renderer reads. Cleared at each command bind; captured contents and live fallback remain unchanged. |
 | `NWIIU_FRAME_DUMP=<dir>` | Dump the game scan target. `NWIIU_FRAME_DUMP_FROM` / `_TO` = swap window, `NWIIU_FRAME_DUMP_CROP=x,y,w,h` = sub-rectangle (guest pixels). Always use a window and crop; unwindowed dumps fill the disk. |
 | `NWIIU_PRESENT_DUMP=<dir>` | Dump the composited window frame (shows the loading card). |
 | `NWIIU_TARGET_DUMP`, `NWIIU_DRAW_INPUT_DUMP`, `NWIIU_EXIT_SWAP`, `NWIIU_SWAP_LOG` | Render-target dumps, draw input dumps, exit after a swap count, per-swap log. |
 | `NWIIU_VTX_CACHE_VERIFY` | Verify every vertex-cache use (diagnostic). |
+| `NWIIU_DL_TIME_PROFILE=1` | Bounded display-list replay wall-time report: top eight commands by self time every two seconds, from swap 6,000, up to 64 reports per worker. Inclusive time also contains nested list calls. |
+| `NWIIU_CAPTURE_TIME_PROFILE=1` | Bounded draw-capture stage timings from swap 6,000: preparation, range/texture collection, nested signature checks, snapshot finalization and enqueue. Up to 64 two-second reports. |
+| `NWIIU_DEPTH_COPY_VIEW=1` | Experimental contiguous source view for CPU depth-to-texture copies; avoids source staging, retains destination staging and falls back for fragmented/callback memory. Default off. |
 
 Malformed numeric values are rejected (treated as off or the default) rather than
 wrapped; `NWIIU_TRANSLATION_CAP` and `NWIIU_BATCH_FLUSH` parse strictly.

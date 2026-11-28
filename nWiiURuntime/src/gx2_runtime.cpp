@@ -788,6 +788,75 @@ void calc_surface_size_and_alignment(GuestMemory& memory, CPUContext& cpu) {
                    layout.mip_level_offsets[index], pc);
     }
 }
+// The color copy scales; the depth copy preserves top-left coordinates.
+// Each instantiation keeps two bounded geometry plans per caller thread.
+template <bool Scaled>
+bool copy_surface_from_table(const std::array<uint32_t, 13>& key,
+                             std::span<const uint8_t> src_bytes,
+                             std::span<uint8_t> dst_bytes,
+                             uint32_t source_image, uint32_t pc,
+                             const char* fault_reason) {
+    const auto& [source_width, source_height, source_pitch, source_mode,
+                 source_swizzle, source_image_size, destination_width,
+                 destination_height, destination_pitch, destination_mode,
+                 destination_swizzle, destination_image_size,
+                 bytes_per_element] = key;
+    if (NWII_CACHED_GETENV("NWIIU_SURFACE_COPY_TABLE") == nullptr ||
+        uint64_t{destination_width} * destination_height > 2u * 1024u * 1024u)
+        return false;
+    // Cache geometry only: source/destination pixels remain freshly staged
+    // on every call, including when the guest rewrites the same image.
+    using Key = std::array<uint32_t, 13>;
+    struct Plan {
+        Key key{};
+        std::vector<std::pair<uint32_t, uint32_t>> offsets;
+    };
+    // Two bounded plans per caller thread; no cross-runtime shared state.
+    static thread_local std::array<Plan, 2> plans;
+    static thread_local unsigned next_plan = 0;
+    Plan* plan = nullptr;
+    for (auto& entry : plans) {
+        if (entry.key == key && !entry.offsets.empty()) plan = &entry;
+    }
+    if (plan == nullptr) {
+        Plan built;
+        built.key = key;
+        built.offsets.reserve(size_t{destination_width} * destination_height);
+        for (uint32_t y = 0; y < destination_height; ++y) {
+            const uint32_t sy = Scaled ? uint64_t{source_height} * y / destination_height : y;
+            for (uint32_t x = 0; x < destination_width; ++x) {
+                const uint32_t sx = Scaled ? uint64_t{source_width} * x / destination_width : x;
+                const uint32_t src = surface_pixel_offset(
+                    sx, sy, source_pitch, source_mode, source_swizzle,
+                    bytes_per_element);
+                const uint32_t dst = surface_pixel_offset(
+                    x, y, destination_pitch, destination_mode,
+                    destination_swizzle, bytes_per_element);
+                if (uint64_t{src} + bytes_per_element > source_image_size ||
+                    uint64_t{dst} + bytes_per_element > destination_image_size) {
+                    throw GuestFault(fault_reason,
+                                     source_image + src, bytes_per_element,
+                                     pc, MemoryAccess::read);
+                }
+                built.offsets.emplace_back(src, dst);
+            }
+        }
+        plan = &plans[next_plan];
+        *plan = std::move(built);
+        next_plan ^= 1;
+    }
+    if (bytes_per_element == 4) {
+        for (const auto& [src, dst] : plan->offsets) {
+            std::memcpy(dst_bytes.data() + dst, src_bytes.data() + src, 4);
+        }
+    } else {
+        for (const auto& [src, dst] : plan->offsets) {
+            std::memcpy(dst_bytes.data() + dst, src_bytes.data() + src, 2);
+        }
+    }
+    return true;
+}
+
 void copy_surface(GuestMemory& memory, CPUContext& cpu) {
     constexpr uint32_t surface_size = 0x74;
     constexpr uint32_t tiled_1d_thin1 = 2;
@@ -903,6 +972,16 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
     std::vector<uint8_t> dst_bytes(destination_image_size);
     memory.read_bytes(source_image, src_bytes, pc);
     memory.read_bytes(destination_image, dst_bytes, pc);
+    if (copy_surface_from_table<true>(
+            {source_width, source_height, source_pitch, source_mode,
+             source_swizzle, source_image_size, destination_width,
+             destination_height, destination_pitch, destination_mode,
+             destination_swizzle, destination_image_size, bytes_per_element},
+            src_bytes, dst_bytes, source_image, pc,
+            "GX2CopySurface pixel exceeds surface")) {
+        memory.write_bytes(destination_image, dst_bytes, pc);
+        return;
+    }
     for (uint32_t y = 0; y < destination_height; ++y) {
         const uint32_t source_y = static_cast<uint32_t>(
             static_cast<uint64_t>(source_height) * y / destination_height);
@@ -1005,11 +1084,34 @@ void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
                           MemoryAccess::read);
     memory.validate_range(destination_image, destination_image_size, pc,
                           MemoryAccess::write);
-    std::vector<uint8_t> source_bytes(source_image_size);
-    memory.read_bytes(source_image, source_bytes, pc);
+    std::vector<uint8_t> staged_source;
+    std::span<const uint8_t> source_bytes;
+    if (NWII_CACHED_GETENV("NWIIU_DEPTH_COPY_VIEW") != nullptr) {
+        // Borrow only a complete contiguous source. Destination writes happen
+        // after all pixel reads, so overlapping guest images remain safe.
+        memory.visit_bytes(source_image, source_image_size, pc,
+            [&](const uint8_t* data, size_t count) {
+                if (count == source_image_size) source_bytes = {data, count};
+            });
+    }
+    if (source_bytes.empty()) {
+        staged_source.resize(source_image_size);
+        memory.read_bytes(source_image, staged_source, pc);
+        source_bytes = staged_source;
+    }
     const uint32_t bytes_per_element = *source_bits / 8;
     std::vector<uint8_t> dst_bytes(destination_image_size);
     memory.read_bytes(destination_image, dst_bytes, pc);
+    if (copy_surface_from_table<false>(
+            {source_width, source_height, source_pitch, source_mode,
+             source_swizzle, source_image_size, destination_width,
+             destination_height, destination_pitch, destination_mode,
+             destination_swizzle, destination_image_size, bytes_per_element},
+            source_bytes, dst_bytes, source_image, pc,
+            "GX2 depth-to-texture pixel exceeds surface")) {
+        memory.write_bytes(destination_image, dst_bytes, pc);
+        return;
+    }
     for (uint32_t y = 0; y < destination_height; ++y) {
         for (uint32_t x = 0; x < destination_width; ++x) {
             const uint32_t source_offset = surface_pixel_offset(
@@ -1758,6 +1860,30 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     }
     found->second.last_used = state_.swap_count;
     const auto& display_list = found->second;
+    // Opt-in, bounded wall-time attribution. Nested list calls contribute to
+    // their parent's inclusive time but are subtracted from its self time.
+    struct CommandTiming {
+        uint64_t calls{}, inclusive_ns{}, self_ns{}, max_ns{};
+    };
+    struct ReplayProfile {
+        std::vector<CommandTiming> commands;
+        uint64_t completed_self_ns{};
+        uint32_t depth{}, reports{};
+        std::chrono::steady_clock::time_point last_report{};
+    };
+    static thread_local ReplayProfile timings;
+    static const bool timing_enabled =
+        NWII_CACHED_GETENV("NWIIU_DL_TIME_PROFILE") != nullptr;
+    const bool profile = timing_enabled && state_.swap_count >= 6000 &&
+                         timings.reports < 64;
+    struct ProfileDepth {
+        ReplayProfile* value;
+        explicit ProfileDepth(ReplayProfile* p) : value(p) {
+            if (value != nullptr) ++value->depth;
+        }
+        ~ProfileDepth() { if (value != nullptr) --value->depth; }
+    } profile_depth(profile ? &timings : nullptr);
+    if (profile) timings.commands.resize(display_list_handlers_.size());
     flightrec::rec_verbose(flightrec::EvDlReplayBegin, address, size);
     struct ReplayEnd {
         uint32_t address;
@@ -1769,6 +1895,9 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     uint32_t replay_data_offset = 0;
 
     for (const auto& recorded : display_list.commands) {
+        const auto command_start = profile ? std::chrono::steady_clock::now()
+            : std::chrono::steady_clock::time_point{};
+        const uint64_t child_start = profile ? timings.completed_self_ns : 0;
         const uint32_t command = recorded.command;
         const uint32_t command_size = kDisplayListCommandTokenSize;
         if (size < display_list.size) {
@@ -1830,8 +1959,48 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     fault.what(),
                 fault.address, fault.width, pc, fault.access);
         }
+        if (profile) {
+            const uint64_t elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - command_start).count();
+            const uint64_t children = timings.completed_self_ns - child_start;
+            const uint64_t self = elapsed > children ? elapsed - children : 0;
+            auto& timing = timings.commands[command - 1];
+            ++timing.calls;
+            timing.inclusive_ns += elapsed;
+            timing.self_ns += self;
+            timing.max_ns = std::max(timing.max_ns, elapsed);
+            timings.completed_self_ns += self;
+        }
         if (size == 0) {
             break;
+        }
+    }
+    if (profile && timings.depth == 1) {
+        const auto now = std::chrono::steady_clock::now();
+        if (timings.last_report == std::chrono::steady_clock::time_point{}) {
+            timings.last_report = now;
+        } else if (now - timings.last_report >= std::chrono::seconds(2)) {
+            std::vector<std::pair<uint64_t, size_t>> hot;
+            for (size_t i = 0; i < timings.commands.size(); ++i)
+                if (timings.commands[i].calls != 0)
+                    hot.emplace_back(timings.commands[i].self_ns, i);
+            std::sort(hot.begin(), hot.end(), std::greater<>{});
+            const double window_ms = std::chrono::duration<double, std::milli>(
+                now - timings.last_report).count();
+            for (size_t rank = 0; rank < std::min<size_t>(8, hot.size()); ++rank) {
+                const auto index = hot[rank].second;
+                const auto& t = timings.commands[index];
+                std::fprintf(stderr,
+                    "DL-TIME swap=%llu window_ms=%.1f name=%s calls=%llu "
+                    "self_ms=%.3f inclusive_ms=%.3f max_ms=%.3f\n",
+                    static_cast<unsigned long long>(state_.swap_count), window_ms,
+                    display_list_handler_names_[index].c_str(),
+                    static_cast<unsigned long long>(t.calls),
+                    t.self_ns / 1e6, t.inclusive_ns / 1e6, t.max_ns / 1e6);
+            }
+            std::fill(timings.commands.begin(), timings.commands.end(), CommandTiming{});
+            timings.last_report = now;
+            ++timings.reports;
         }
     }
 }
@@ -2819,27 +2988,43 @@ runtime.register_handler(
                 replay_address = previous->second.replay_address;
                 replay_capacity = previous->second.replay_capacity;
             }
-            const uint32_t required = static_cast<uint32_t>(payload_size);
+            // Keep capacities aligned so released neighbors can coalesce.
+            const uint32_t required =
+                (static_cast<uint32_t>(payload_size) + 15) & ~uint32_t{15};
+            const auto reuse_free_block = [&] {
+                const auto best = replay_free_blocks_.lower_bound(required);
+                if (best == replay_free_blocks_.end()) return false;
+                replay_address = best->second;
+                replay_capacity = required;
+                // A merged free block may span many old lists. Reserving all
+                // of it for one small list strands the remainder until that
+                // list is retired and can exhaust the arena during gameplay.
+                const uint32_t remainder = best->first - required;
+                replay_free_blocks_.erase(best);
+                if (remainder != 0) {
+                    replay_free_blocks_.emplace(remainder,
+                                                replay_address + required);
+                }
+                return true;
+            };
+            if (required < replay_capacity) {
+                // Guest list addresses are recycled across frames and scenes.
+                // A smaller re-recording must not keep its old peak payload
+                // reservation alive; no command in the new list uses this tail.
+                replay_free_blocks_.emplace(replay_capacity - required,
+                                            replay_address + required);
+                replay_capacity = required;
+                if (required == 0) replay_address = 0;
+            }
             if (required > replay_capacity) {
                 // A list that outgrew its replay block gives the old block
                 // back so re-recorded lists do not leak the bump arena.
                 if (replay_capacity != 0) {
-                    replay_free_blocks_.emplace_back(replay_address,
-                                                     replay_capacity);
+                    replay_free_blocks_.emplace(replay_capacity, replay_address);
                     replay_address = 0;
                     replay_capacity = 0;
                 }
-                bool reused = false;
-                for (auto block = replay_free_blocks_.begin();
-                     block != replay_free_blocks_.end(); ++block) {
-                    if (block->second >= required) {
-                        replay_address = block->first;
-                        replay_capacity = block->second;
-                        replay_free_blocks_.erase(block);
-                        reused = true;
-                        break;
-                    }
-                }
+                bool reused = reuse_free_block();
                 if (!reused) {
                     replay_data_cursor_ =
                         (replay_data_cursor_ + 15) & ~uint32_t{15};
@@ -2854,18 +3039,22 @@ runtime.register_handler(
                                 it->second.replay_capacity != 0 &&
                                 it->second.last_used + 120 <
                                     state_.swap_count) {
-                                replay_free_blocks_.emplace_back(
-                                    it->second.replay_address,
-                                    it->second.replay_capacity);
+                                replay_free_blocks_.emplace(
+                                    it->second.replay_capacity,
+                                    it->second.replay_address);
                                 it = recorded_display_lists_.erase(it);
                             } else {
                                 ++it;
                             }
                         }
-                        std::sort(replay_free_blocks_.begin(),
-                                  replay_free_blocks_.end());
+                        std::vector<std::pair<uint32_t, uint32_t>> by_address;
+                        by_address.reserve(replay_free_blocks_.size());
+                        for (const auto& [capacity, address] : replay_free_blocks_) {
+                            by_address.emplace_back(address, capacity);
+                        }
+                        std::sort(by_address.begin(), by_address.end());
                         std::vector<std::pair<uint32_t, uint32_t>> merged;
-                        for (const auto& block : replay_free_blocks_) {
+                        for (const auto& block : by_address) {
                             if (!merged.empty() &&
                                 merged.back().first + merged.back().second ==
                                     block.first) {
@@ -2884,17 +3073,11 @@ runtime.register_handler(
                                 kDisplayListReplayScratch;
                             merged.pop_back();
                         }
-                        replay_free_blocks_ = std::move(merged);
-                        for (auto block = replay_free_blocks_.begin();
-                             block != replay_free_blocks_.end(); ++block) {
-                            if (block->second >= required) {
-                                replay_address = block->first;
-                                replay_capacity = block->second;
-                                replay_free_blocks_.erase(block);
-                                reused = true;
-                                break;
-                            }
+                        replay_free_blocks_.clear();
+                        for (const auto& [address, capacity] : merged) {
+                            replay_free_blocks_.emplace(capacity, address);
                         }
+                        reused = reuse_free_block();
                     }
                     if (!reused &&
                         required >
@@ -2923,6 +3106,37 @@ runtime.register_handler(
                 std::move(commands)};
             recorded_display_lists_[display_list.address].last_used =
                 state_.swap_count;
+            if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
+                static uint64_t last_report = std::numeric_limits<uint64_t>::max();
+                if (last_report == std::numeric_limits<uint64_t>::max() ||
+                    state_.swap_count - last_report >= 300) {
+                    last_report = state_.swap_count;
+                    uint64_t live = 0, payload = 0, free = 0;
+                    uint32_t largest = 0;
+                    for (const auto& [address, list] : recorded_display_lists_) {
+                        (void)address;
+                        live += list.replay_capacity;
+                        for (const auto& command : list.commands) {
+                            if (!command.data.empty()) {
+                                payload = (payload + 15) & ~uint64_t{15};
+                                payload += command.data.size();
+                            }
+                        }
+                    }
+                    for (const auto& block : replay_free_blocks_) {
+                        free += block.first;
+                        largest = std::max(largest, block.first);
+                    }
+                    std::fprintf(stderr,
+                        "DL-ARENA swap=%llu cursor=%u lists=%zu live=%llu "
+                        "payload=%llu free=%llu largest=%u\n",
+                        static_cast<unsigned long long>(state_.swap_count),
+                        replay_data_cursor_, recorded_display_lists_.size(),
+                        static_cast<unsigned long long>(live),
+                        static_cast<unsigned long long>(payload),
+                        static_cast<unsigned long long>(free), largest);
+                }
+            }
             if (NWII_CACHED_GETENV("NWIIU_DL_TRACE") != nullptr) {
                 std::fprintf(stderr, "DLEND size=%u\n", size);
             }
@@ -4283,9 +4497,17 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                             clock::now().time_since_epoch())
                             .count());
                 },
-                [](int64_t when) {
-                    std::this_thread::sleep_until(
-                        clock::time_point(std::chrono::nanoseconds(when)));
+                [this](int64_t when) {
+                    // Diagnostic control: pacing while holding the HLE gate
+                    // prevents movie/audio workers on other cores using HLE.
+                    // Keep the vblank deadline and swap policy unchanged.
+                    if (NWII_CACHED_GETENV("NWIIU_PACER_UNLOCK_HLE") != nullptr &&
+                        machine_ != nullptr) {
+                        machine_->sleep_host_until(when);
+                    } else {
+                        std::this_thread::sleep_until(
+                            clock::time_point(std::chrono::nanoseconds(when)));
+                    }
                 },
                 SwapPacer::kNtscVblankNs, cap);
             // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.

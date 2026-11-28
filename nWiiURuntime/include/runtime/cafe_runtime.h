@@ -34,6 +34,7 @@ public:
         vpad_connected_ = true;
         vpad_buttons_ = buttons;
     }
+    void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
     Gx2Runtime& gx2() { return gx2_; }
     const Gx2Runtime& gx2() const { return gx2_; }
     CafeProcUi& proc_ui() { return proc_ui_; }
@@ -77,7 +78,8 @@ private:
     std::map<uint32_t, uint32_t> device_upsample_stages_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
              std::pair<uint32_t, uint32_t>> aux_callbacks_;
-    uint32_t app_frame_callback_{};
+    std::array<uint32_t, 64> app_frame_callbacks_{};
+    uint32_t frame_callback_{};
     uint32_t drcvs_mode_{};
     int32_t audio_protect_depth_{};
     uint32_t audio_sample_phase_{};
@@ -89,6 +91,7 @@ private:
     bool vpad_connected_{};
     uint32_t vpad_buttons_{};
     uint32_t vpad_last_buttons_{};
+    std::array<float, 4> vpad_sticks_{};
     CafeProcUi proc_ui_;
     CafePadscore padscore_;
     CafeAct act_;

@@ -9,6 +9,7 @@
 #include <csignal>
 #include <atomic>
 #include <cstring>
+#include <chrono>
 #include <iostream>
 #include <limits>
 #include <stdexcept>
@@ -171,17 +172,37 @@ extern std::atomic<bool> nwii_ring_dump_req;
 static std::atomic<bool> g_dump_threads_req{false};
 void Machine::dump_threads(std::ostream& output) const {
     for (const auto& item : threads_) {
+        // Other host cores may be updating a running CPU context. Scheduler
+        // fields are gated; report registers only for stopped/current contexts.
+        const bool registers_safe = item.state != ThreadState::running ||
+                                    &item == current_;
+        const auto reg = [&](uint32_t index) {
+            return registers_safe ? item.cpu.gpr[index] : 0;
+        };
         output << "THREAD address=0x" << std::hex << item.address
-               << " pc=0x" << item.cpu.pc << " lr=0x" << item.cpu.lr
+               << " pc=0x" << (registers_safe ? item.cpu.pc : 0)
+               << " lr=0x" << (registers_safe ? item.cpu.lr : 0)
+               << " registers_safe=" << registers_safe
                << " entry=0x"
                << image_.memory.read32(item.address + abi::kOsThreadEntryOffset,
-                                       item.cpu.pc)
+                                       0)
                << " priority=" << std::dec << item.priority
                << " affinity=" << unsigned(item.affinity)
                << " state=" << static_cast<int>(item.state)
                << " wait=0x" << std::hex << item.wait_object
-               << " sleeping=" << item.sleeping << '\n';
+               << " sleeping=" << item.sleeping
+               << " r3=0x" << reg(3) << " r29=0x" << reg(29)
+               << " r30=0x" << reg(30) << " r31=0x" << reg(31) << '\n';
     }
+    std::map<uint32_t, size_t> callbacks;
+    for (const auto& callback : pending_callbacks_) ++callbacks[callback.function];
+    output << "THREAD-CALLBACKS pending=" << std::dec << pending_callbacks_.size()
+           << " active=0x" << std::hex
+           << (active_callback_ ? active_callback_->function : 0)
+           << " borrowed_thread=0x" << callback_thread_address_;
+    for (const auto& [function, count] : callbacks)
+        output << " function=0x" << std::hex << function << " count=" << std::dec << count;
+    output << std::dec << '\n';
 }
 
 Machine::Thread& Machine::thread(uint32_t address) {
@@ -305,6 +326,9 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
 }
 
 void Machine::enqueue(Thread& candidate) {
+    if (candidate.state == ThreadState::waiting) {
+        trace_movie_thread(candidate, "wake");
+    }
     candidate.state = ThreadState::ready;
     candidate.wait_object = 0;
     candidate.sleeping = false;
@@ -314,11 +338,95 @@ void Machine::enqueue(Thread& candidate) {
         notify_host_threads();
     }
 }
-void Machine::queue_callback(uint32_t function, uint32_t argument,
-                             bool external) {
-    if (function == 0) {
+
+void Machine::watch_movie_thread() {
+    if (NWII_CACHED_GETENV("NWIIU_MOVIE_THREAD_TRACE") == nullptr ||
+        current_ == nullptr || !watched_movie_threads_.insert(current_->address).second) {
         return;
     }
+    std::string name;
+    try {
+        const uint32_t pointer = image_.memory.read32(
+            current_->address + abi::kOsThreadNameOffset, current_->cpu.pc);
+        if (pointer != 0) {
+            for (uint32_t i = 0; i < 64; ++i) {
+                const char c = static_cast<char>(image_.memory.read8(pointer + i, 0));
+                if (c == 0) break;
+                name.push_back(c);
+            }
+        }
+    } catch (const GuestFault&) {
+        name = "unreadable";
+    }
+    std::fprintf(stderr, "MOVIE-THREAD watch thread=%08X name=%s priority=%d affinity=%u\n",
+                 current_->address, name.c_str(), current_->priority,
+                 static_cast<unsigned>(current_->affinity));
+    trace_movie_thread(*current_, "submit");
+}
+
+void Machine::trace_movie_thread(const Thread& candidate, const char* event) {
+    if (!watched_movie_threads_.contains(candidate.address)) {
+        return;
+    }
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+    // Color Splash-specific probes, derived from the guest audio wait loops.
+    // Keep snapshots independent of the high-frequency sleep/wake trace limit.
+    if (NWII_CACHED_GETENV("NWIIU_MOVIE_AUDIO_WAIT_TRACE") != nullptr &&
+        &candidate == current_ && std::string_view(event) == "sleep" &&
+        (candidate.cpu.lr == 0x02434984 || candidate.cpu.lr == 0x0243493C ||
+         candidate.cpu.lr == 0x02434C78 || candidate.cpu.lr == 0x02434CC8)) {
+        static std::map<uint32_t, int64_t> last_snapshot;
+        static uint32_t snapshots{};
+        auto& last = last_snapshot[candidate.address];
+        if (now - last >= 100 && snapshots < 1000) {
+            last = now;
+            ++snapshots;
+            try {
+                const uint32_t object = candidate.cpu.gpr[31];
+                const uint32_t pcm = image_.memory.read32(object + 0xB0, 0);
+                const uint32_t write = image_.memory.read16(pcm + 0x54, 0);
+                const uint32_t read = image_.memory.read16(pcm + 0x56, 0);
+                uint32_t full = 0;
+                for (uint32_t i = 0; i < 64; ++i)
+                    full += image_.memory.read8(pcm + 0x5C + i * 8, 0) != 0;
+                const uint32_t voice = image_.memory.read32(pcm + 0x2C, 0);
+                std::fprintf(stderr,
+                    "MOVIE-AUDIO-WAIT wall_ms=%llu thread=%08X lr=%08X "
+                    "object=%08X flags=%02X,%02X,%02X,%02X,%02X,%02X "
+                    "pcm=%08X write=%u read=%u full=%u sample=%u voice=%08X "
+                    "offset=%u playing=%u\n",
+                    static_cast<unsigned long long>(now), candidate.address,
+                    candidate.cpu.lr, object,
+                    image_.memory.read8(object + 0xB4, 0),
+                    image_.memory.read8(object + 0xB5, 0),
+                    image_.memory.read8(object + 0xB6, 0),
+                    image_.memory.read8(object + 0xB7, 0),
+                    image_.memory.read8(object + 0xB8, 0),
+                    image_.memory.read8(object + 0xB9, 0), pcm, write, read, full,
+                    image_.memory.read32(pcm + 0x50, 0), voice,
+                    voice == 0 ? 0 : image_.memory.read32(voice + 0x40, 0),
+                    voice == 0 ? 0 : image_.memory.read32(voice + 4, 0));
+            } catch (const GuestFault&) {
+                std::fprintf(stderr, "MOVIE-AUDIO-WAIT unreadable thread=%08X\n",
+                             candidate.address);
+            }
+        }
+    }
+    if (movie_thread_trace_count_++ >= 10000) return;
+    const uint32_t pc = &candidate == current_ || candidate.state != ThreadState::running
+        ? candidate.cpu.pc : 0;
+    std::fprintf(stderr,
+                 "MOVIE-THREAD event=%s wall_ms=%llu thread=%08X pc=%08X lr=%08X "
+                 "state=%u wait=%08X sleeping=%u wake_tick=%llu ticks=%llu\n",
+                 event, static_cast<unsigned long long>(now), candidate.address,
+                 pc, pc == 0 ? 0 : candidate.cpu.lr,
+                 static_cast<unsigned>(candidate.state), candidate.wait_object,
+                 candidate.sleeping ? 1u : 0u,
+                 static_cast<unsigned long long>(candidate.wake_tick),
+                 static_cast<unsigned long long>(coreinit_.ticks()));
+}
+void Machine::ensure_callback_return_address() {
     if (callback_return_address_ == 0) {
         const auto found = std::find_if(
             image_.imports.begin(), image_.imports.end(),
@@ -331,9 +439,21 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
         }
         callback_return_address_ = found->first;
     }
+}
+
+void Machine::queue_callback(uint32_t function, uint32_t argument,
+                             bool external) {
+    if (function == 0) {
+        return;
+    }
+    ensure_callback_return_address();
+    const bool stats = NWII_CACHED_GETENV("NWIIU_CALLBACK_STATS") != nullptr;
+    const uint64_t now = stats ? static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count()) : 0;
     pending_callbacks_.push_back(
         {function, argument,
-         external || current_ == nullptr ? 0 : current_->address});
+         external || current_ == nullptr ? 0 : current_->address, now});
     if (callback_trace_enabled(function)) {
         std::fprintf(stderr,
                      "CALLBACK-TRACE queued function=%08X argument=%08X "
@@ -359,6 +479,92 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
             }
         }
     }
+    if (stats) {
+        static uint64_t last_report{};
+        if (now - last_report >= 2'000'000'000ULL) {
+            last_report = now;
+            std::map<uint32_t, std::pair<size_t, uint64_t>> groups;
+            for (const auto& pending : pending_callbacks_) {
+                auto& group = groups[pending.function];
+                ++group.first;
+                group.second = std::max(group.second, now - pending.queued_ns);
+            }
+            std::fprintf(stderr,
+                         "CALLBACK_STATS swap=%llu pending=%zu active=%08X",
+                         static_cast<unsigned long long>(
+                             cafe_runtime_.gx2().state().swap_count),
+                         pending_callbacks_.size(),
+                         active_callback_ ? active_callback_->function : 0);
+            if (active_callback_ && has_thread(callback_thread_address_)) {
+                const auto& borrowed = thread(callback_thread_address_);
+                std::fprintf(stderr,
+                             " thread=%08X state=%u priority=%d wait=%08X",
+                             borrowed.address, static_cast<unsigned>(borrowed.state),
+                             borrowed.priority, borrowed.wait_object);
+            }
+            for (const auto& [target, group] : groups) {
+                std::fprintf(stderr,
+                             " function=%08X count=%zu oldest_ms=%llu",
+                             target, group.first,
+                             static_cast<unsigned long long>(group.second / 1'000'000));
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+}
+
+void Machine::begin_synchronous_callback(CPUContext& cpu,
+                                        const SynchronousCallbacks& batch) {
+    const uint64_t instructions = cpu.instruction_count;
+    cpu = batch.saved;
+    cpu.instruction_count = instructions;
+    cpu.gpr[1] = (cpu.gpr[1] - 0x400u) & ~0xFu;
+    image_.memory.write32(cpu.gpr[1], 0, cpu.pc);
+    cpu.pc = batch.calls.front().first;
+    cpu.lr = callback_return_address_;
+    cpu.gpr[3] = batch.calls.front().second;
+}
+
+bool Machine::call_guest_callbacks(
+    CPUContext& cpu, std::vector<std::pair<uint32_t, uint32_t>> calls) {
+    if (calls.empty()) {
+        return false;
+    }
+    if (current_ == nullptr || &current_->cpu != &cpu) {
+        throw std::logic_error(
+            "synchronous callback requires the calling guest thread");
+    }
+    ensure_callback_return_address();
+    for (const auto& [function, argument] : calls) {
+        (void)argument;
+        image_.memory.validate(function, 4, cpu.pc, MemoryAccess::execute);
+    }
+    SynchronousCallbacks batch{cpu, {calls.begin(), calls.end()}};
+    batch.saved.pc = cpu.lr;
+    synchronous_callbacks_[current_->address].push_back(std::move(batch));
+    begin_synchronous_callback(
+        cpu, synchronous_callbacks_.at(current_->address).back());
+    return true;
+}
+
+uint64_t Machine::cancel_pending_callbacks(uint32_t function) {
+    if (function == 0) {
+        return 0;
+    }
+    const size_t removed = std::erase_if(
+        pending_callbacks_, [function](const PendingCallback& callback) {
+            return callback.function == function;
+        });
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_CANCEL_TRACE") != nullptr) {
+        const bool active = active_callback_.has_value() &&
+                            active_callback_->function == function;
+        std::fprintf(stderr,
+                     "CALLBACK cancel function=%08X removed=%zu remaining=%zu "
+                     "active=%u\n",
+                     function, removed, pending_callbacks_.size(),
+                     active ? 1u : 0u);
+    }
+    return static_cast<uint64_t>(removed);
 }
 
 void Machine::begin_callback(Thread& candidate) {
@@ -374,6 +580,9 @@ void Machine::begin_callback(Thread& candidate) {
                      callback.argument, pending_callbacks_.size());
     }
     callback_saved_context_ = candidate.cpu;
+    const auto synchronous = synchronous_callbacks_.find(candidate.address);
+    borrowed_sync_depth_ = synchronous == synchronous_callbacks_.end()
+        ? 0 : synchronous->second.size();
     active_callback_ = callback;
     callback_thread_address_ = candidate.address;
     // a callback borrows a guest thread at an arbitrary instruction,
@@ -394,6 +603,30 @@ void Machine::begin_callback(Thread& candidate) {
 }
 
 bool Machine::return_from_callback() {
+    if (current_ == nullptr) {
+        return false;
+    }
+    const auto synchronous = synchronous_callbacks_.find(current_->address);
+    const bool borrowed = callback_saved_context_ &&
+                          current_->address == callback_thread_address_;
+    if (synchronous != synchronous_callbacks_.end() &&
+        (!borrowed || synchronous->second.size() > borrowed_sync_depth_)) {
+        auto& batch = synchronous->second.back();
+        batch.calls.pop_front();
+        if (!batch.calls.empty()) {
+            begin_synchronous_callback(current_->cpu, batch);
+        } else {
+            const uint64_t instructions = current_->cpu.instruction_count;
+            current_->cpu = std::move(batch.saved);
+            current_->cpu.instruction_count = instructions;
+            synchronous->second.pop_back();
+            if (synchronous->second.empty()) {
+                synchronous_callbacks_.erase(synchronous);
+            }
+        }
+        enqueue(*current_);
+        return true;
+    }
     if (current_ == nullptr || !callback_saved_context_ ||
         current_->address != callback_thread_address_) {
         return false;
@@ -796,8 +1029,11 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                                 earliest = &t;
                             }
                         }
-                        if (earliest != nullptr &&
-                            earliest->wake_tick > coreinit_.ticks()) {
+                        const uint64_t now =
+                            clock_tie_ != nullptr && clock_tie_->started()
+                                ? clock_tie_->target_ticks()
+                                : coreinit_.ticks();
+                        if (earliest != nullptr && earliest->wake_tick > now) {
                             advance_idle_to(earliest->wake_tick);
                         }
                     }
@@ -858,6 +1094,13 @@ int32_t Machine::current_thread_priority() const {
 }
 
 uint64_t Machine::current_time_ticks() const {
+    // With wall-clock pacing, guest time is the shared Wii U timebase. The
+    // host workers' instruction deltas measure aggregate CPU work across
+    // cores, so using them as clock ticks would make OS time run faster when
+    // several guest cores are busy at once.
+    if (clock_tie_ != nullptr && clock_tie_->started()) {
+        return clock_tie_->target_ticks();
+    }
     if (current_ == nullptr) {
         return coreinit_.ticks();
     }
@@ -878,12 +1121,20 @@ void Machine::clamp_clock_to_wall() {
 }
 
 void Machine::advance_idle_to(uint64_t target) {
-    const uint64_t now = coreinit_.ticks();
+    const bool wall_clock = clock_tie_ != nullptr && clock_tie_->started();
+    const uint64_t now =
+        wall_clock ? clock_tie_->target_ticks() : coreinit_.ticks();
     if (target <= now) {
         return;
     }
     if (clock_tie_ != nullptr) {
         target = clock_tie_->idle_to(now, target);
+        // Wall time is the guest clock while pacing is active. Sleeping until
+        // the deadline advances it; adding the delta to instruction-count
+        // ticks would reintroduce multicore time drift.
+        if (wall_clock) {
+            return;
+        }
     }
     coreinit_.advance_ticks(target - now);
 }
@@ -908,6 +1159,7 @@ void Machine::sleep_current_on(uint32_t wait_object, uint64_t delta_ticks) {
             ? std::numeric_limits<uint64_t>::max()
             : now + delta_ticks;
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
+    trace_movie_thread(*current_, "sleep-on");
 }
 
 bool Machine::is_waiting_on(uint32_t thread_address,
@@ -947,6 +1199,7 @@ void Machine::block_thread(uint32_t thread_address, uint32_t wait_object) {
     blocked.state = ThreadState::waiting;
     blocked.wait_object = wait_object;
     coreinit_.set_thread_state(blocked.address, abi::kThreadWaiting);
+    trace_movie_thread(blocked, "block");
 }
 
 void Machine::wake_thread(uint32_t thread_address) {
@@ -982,10 +1235,14 @@ void Machine::sleep_current(uint64_t delta_ticks) {
     current_->sleeping = true;
     current_->wake_tick = current_time_ticks() + delta_ticks;
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
+    trace_movie_thread(*current_, "sleep");
 }
 
 void Machine::wake_elapsed_sleepers() {
-    const uint64_t now = coreinit_.ticks();
+    const uint64_t now =
+        clock_tie_ != nullptr && clock_tie_->started()
+            ? clock_tie_->target_ticks()
+            : coreinit_.ticks();
     for (auto& candidate : threads_) {
         if (candidate.state == ThreadState::waiting && candidate.sleeping &&
             candidate.wake_tick <= now) {

@@ -13,6 +13,35 @@
 
 namespace nwii::runtime {
 namespace {
+void fill_pattern(uint8_t* destination, size_t size,
+                  std::span<const uint8_t> pattern, size_t phase = 0) {
+    if (pattern.size() == 1) {
+        std::memset(destination, pattern.front(), size);
+        return;
+    }
+    const auto dst = reinterpret_cast<uintptr_t>(destination);
+    const auto src = reinterpret_cast<uintptr_t>(pattern.data());
+    if (dst < src + pattern.size() && src < dst + size) {
+        // Preserve sequential reads if the caller's pattern aliases the fill.
+        for (size_t i = 0; i < size; ++i) {
+            destination[i] = pattern[(phase + i) % pattern.size()];
+        }
+        return;
+    }
+    // Color clears repeat a small pixel across megabytes. Seed one period,
+    // then copy completed periods instead of dividing once for every byte.
+    const size_t seed = std::min(size, pattern.size());
+    const size_t first = std::min(seed, pattern.size() - phase);
+    std::memcpy(destination, pattern.data() + phase, first);
+    if (seed > first) {
+        std::memcpy(destination + first, pattern.data(), seed - first);
+    }
+    for (size_t written = seed; written < size;) {
+        const size_t count = std::min(written, size - written);
+        std::memcpy(destination + written, destination, count);
+        written += count;
+    }
+}
 bool permits(MemoryPermissions permissions, MemoryAccess access) {
     switch (access) {
     case MemoryAccess::read:
@@ -843,13 +872,7 @@ void GuestMemory::fill(uint32_t address, uint32_t size,
     if (arena_ != nullptr) {
         mark_written(address, size);
         uint8_t* destination = arena_ + kAttrBytes + address;
-        if (pattern.size() == 1) {
-            std::memset(destination, pattern.front(), size);
-        } else {
-            for (uint32_t index = 0; index < size; ++index) {
-                destination[index] = pattern[index % pattern.size()];
-            }
-        }
+        fill_pattern(destination, size, pattern);
         return;
     }
     for (uint32_t written = 0; written < size;) {
@@ -857,14 +880,7 @@ void GuestMemory::fill(uint32_t address, uint32_t size,
         const uint32_t page_count =
             std::min(size - written, kPageSize - (current & (kPageSize - 1)));
         auto* destination = page(current);
-        if (pattern.size() == 1) {
-            std::memset(destination, pattern.front(), page_count);
-        } else {
-            for (uint32_t index = 0; index < page_count; ++index) {
-                destination[index] =
-                    pattern[(written + index) % pattern.size()];
-            }
-        }
+        fill_pattern(destination, page_count, pattern, written % pattern.size());
         written += page_count;
     }
 }

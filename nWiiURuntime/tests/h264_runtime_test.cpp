@@ -68,6 +68,8 @@ ExecutionImage make_image() {
     ExecutionImage image;
     image.stack_base = 0x4FF00000;
     image.stack_top = 0x50000000;
+    image.memory.map(image.stack_base, image.stack_top - image.stack_base,
+                     {true, true, false});
     std::vector<uint32_t> sled(64, 0x60000000);
     sled.back() = 0x48000000;  // b . (spin; used as the helper thread body)
     map_words(image, kSled, sled);
@@ -109,7 +111,10 @@ uint32_t call(Machine& machine, uint32_t import, std::array<uint32_t, 4> args,
     cpu.lr = kSled;
     for (size_t i = 0; i < args.size(); ++i) cpu.gpr[3 + i] = args[i];
     cpu.fpr[1][0] = std::bit_cast<uint64_t>(fpr1);
-    machine.run(1, 1);
+    // Execute this import directly: the scheduler may otherwise borrow the
+    // main context for a queued callback before the requested import runs.
+    machine.executor().run_slice(cpu, cpu.instruction_count + 1,
+                                 machine.main_thread_address());
     return cpu.gpr[3];
 }
 
@@ -374,6 +379,77 @@ void test_native_movie_tags_and_fallback() {
 }
 #endif
 
+#if defined(__APPLE__)
+void test_buffered_frames_keep_presentation_order_and_flush_tail() {
+    const Clip clip = encode_clip();
+    auto image = make_image();
+    Machine machine(image);
+    auto& mem = image.memory;
+    call(machine, kInitParam, {kWorkSize, kWork});
+    call(machine, kSetFptr, {kWork, kCallback});
+    call(machine, kOpen, {kWork});
+    call(machine, kBegin, {kWork});
+    mem.write_bytes(kStream, clip.annexb, 0);
+    // Each keyframe has distinct output storage and an intentionally reordered
+    // PTS, so this checks callback metadata as well as buffering and End flush.
+    constexpr std::array<double, 9> pts{0, 100, 33, 67, 200, 133, 167, 267, 233};
+    for (size_t i = 0; i < pts.size(); ++i) {
+        call(machine, kSetBitstream,
+             {kWork, kStream, static_cast<uint32_t>(clip.annexb.size())}, pts[i]);
+        test::require(call(machine, kExecute,
+                           {kWork, kOutput + static_cast<uint32_t>(i) * 0x10000}) == 0xE4,
+                      "buffered Execute succeeds");
+        if (i < 5) {
+            test::require(mem.read32(kWork + 256, 0) == 0,
+                          "buffered mode withholds its first five callbacks");
+        }
+    }
+    test::require(mem.read32(kWork + 256 + 4 * 192, 0) == 0,
+                  "buffered Execute leaves five frames for End");
+    test::require(call(machine, kEnd, {kWork}) == 0, "End flushes buffered tail");
+    constexpr std::array<size_t, 9> order{0, 2, 3, 1, 5, 6, 4, 8, 7};
+    for (size_t i = 0; i < order.size(); ++i) {
+        const uint32_t result = kWork + 256 + static_cast<uint32_t>(i) * 192 + 32;
+        test::require(std::bit_cast<double>(mem.read64(result + 8, 0)) == pts[order[i]],
+                      "buffered callbacks carry ascending presentation timestamps");
+        test::require(mem.read32(result + 0x44, 0) == kOutput + order[i] * 0x10000,
+                      "reordering preserves the corresponding output buffer");
+    }
+    call(machine, kClose, {kWork});
+}
+
+void test_synchronous_h264_output_completes_before_execute_returns() {
+    const Clip clip = encode_clip();
+    auto image = make_image();
+    Machine machine(image);
+    auto& mem = image.memory;
+    call(machine, kInitParam, {kWorkSize, kWork});
+    call(machine, kSetFptr, {kWork, kCallback});
+    call(machine, kSetPerFrame, {kWork, 1});
+    call(machine, kOpen, {kWork});
+    call(machine, kBegin, {kWork});
+    mem.write_bytes(kStream, clip.annexb, 0);
+    call(machine, kSetBitstream,
+         {kWork, kStream, static_cast<uint32_t>(clip.annexb.size())}, 33.0);
+    auto& cpu = machine.main_context();
+    cpu.pc = kExecute;
+    cpu.lr = kSled;
+    cpu.gpr[3] = kWork;
+    cpu.gpr[4] = kOutput;
+    const auto stop = machine.run(32, 1);
+    test::require(stop.category == nwii::runtime::StopCategory::instruction_budget &&
+                      cpu.pc >= kSled && cpu.pc < kSled + 256 && cpu.gpr[3] == 0xE4,
+                  "synchronous H264 Execute returns its status to the caller");
+    const uint32_t arg = mem.read32(kMarker, 0);
+    test::require(arg == kWork + 256 && mem.read32(arg + 32 + 0x44, 0) == kOutput,
+                  "H264 output callback finished before decode caller resumed");
+    test::require(machine.cancel_pending_callbacks(kCallback) == 0,
+                  "synchronous H264 output is absent from the external callback queue");
+    call(machine, kEnd, {kWork});
+    call(machine, kClose, {kWork});
+}
+#endif
+
 void test_parameter_and_stream_errors() {
     auto image = make_image();
     Machine machine(image);
@@ -407,11 +483,22 @@ void test_parameter_and_stream_errors() {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+#if defined(__APPLE__)
+    if (argc == 2 && std::strcmp(argv[1], "--synchronous") == 0) {
+        setenv("NWIIU_H264_SYNC_CALLBACKS", "1", 1);
+        test_synchronous_h264_output_completes_before_execute_returns();
+        return 0;
+    }
+#else
+    (void)argc;
+    (void)argv;
+#endif
     test_parameter_and_stream_errors();
 #if defined(__APPLE__)
     test_decode_delivers_frame_through_callback();
     test_native_movie_tags_and_fallback();
+    test_buffered_frames_keep_presentation_order_and_flush_tail();
 #endif
     return 0;
 }

@@ -37,6 +37,7 @@
 #include <deque>
 #include <exception>
 #include <functional>
+#include <iostream>
 #include <limits>
 #include <mutex>
 #include <optional>
@@ -46,10 +47,16 @@
 namespace nwii::runtime {
 
 namespace {
+bool hle_wait_parking_enabled() {
+    static const bool enabled =
+        NWII_CACHED_GETENV("NWIIU_HLE_PARK") != nullptr;
+    return enabled;
+}
+
 // Short critical sections (scheduler pick, one HLE call) handed between three
-// busy host threads: spin briefly before sleeping. A plain pthread mutex
-// parks in the kernel on every contended handoff, which dominated the
-// profile. Satisfies Lockable for condition_variable_any.
+// busy host threads: spin briefly, then either yield (default) or park on the
+// atomic while an HLE owner is active. Satisfies Lockable for
+// condition_variable_any.
 class SpinThenBlockMutex {
 public:
     void lock() {
@@ -63,14 +70,21 @@ public:
 #endif
         }
         while (locked_.exchange(true, std::memory_order_acquire)) {
-            std::this_thread::yield();
+            if (hle_wait_parking_enabled()) {
+                locked_.wait(true, std::memory_order_relaxed);
+            } else {
+                std::this_thread::yield();
+            }
         }
     }
     bool try_lock() {
         return !locked_.load(std::memory_order_relaxed) &&
                !locked_.exchange(true, std::memory_order_acquire);
     }
-    void unlock() { locked_.store(false, std::memory_order_release); }
+    void unlock() {
+        locked_.store(false, std::memory_order_release);
+        if (hle_wait_parking_enabled()) locked_.notify_one();
+    }
 
 private:
     std::atomic<bool> locked_{};
@@ -183,6 +197,23 @@ struct Machine::HostThreads final : HleGate {
 
 void Machine::HostThreadsDeleter::operator()(HostThreads* host) const {
     delete host;
+}
+
+void Machine::sleep_host_until(int64_t deadline_ns) {
+    const auto deadline = std::chrono::steady_clock::time_point(
+        std::chrono::nanoseconds(deadline_ns));
+    if (host_ == nullptr || current_ == nullptr) {
+        std::this_thread::sleep_until(deadline);
+        return;
+    }
+    // Keep this guest context running on its core; release only the global HLE
+    // gate. Reacquire it before the handler touches any shared runtime state.
+    struct Relock {
+        SpinThenBlockMutex& mutex;
+        ~Relock() { mutex.lock(); }
+    } relock{host_->big};
+    host_->big.unlock();
+    std::this_thread::sleep_until(deadline);
 }
 
 // ---- cooperative scheduler off the main thread ------------------
@@ -348,6 +379,20 @@ Machine::Thread* Machine::select_for_core(uint32_t core) {
         }
         return selected;
     };
+    // Diagnostic control: a borrowed audio/decoder callback otherwise inherits
+    // an arbitrary app thread's priority. Test callback starvation without
+    // changing the priorities or fairness of ordinary guest threads.
+    if (NWII_CACHED_GETENV("NWIIU_CALLBACK_RUN_TO_RETURN") != nullptr &&
+        callback_saved_context_) {
+        auto& callback_thread = thread(callback_thread_address_);
+        if (callback_thread.state == ThreadState::ready &&
+            (callback_thread.affinity & (1u << core)) != 0 &&
+            (callback_thread.pinned_core >= 3 ||
+             callback_thread.pinned_core == core) &&
+            core_available(callback_thread, core)) {
+            return &callback_thread;
+        }
+    }
     // Same callback rule as the cooperative loop: a queued guest callback
     // borrows a ready thread once its owner cannot run.
     if (!pending_callbacks_.empty() && !callback_saved_context_) {
@@ -378,6 +423,10 @@ void Machine::host_worker(uint32_t worker) {
     }
     size_t next_core = 0;
     const bool trace = NWII_CACHED_GETENV("NWIIU_HOST_THREADS_TRACE") != nullptr;
+    const bool profile = NWII_CACHED_GETENV("NWIIU_THREAD_SLICE_PROFILE") != nullptr;
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_profile;
+    std::map<std::pair<uint32_t, uint32_t>, uint64_t> slice_elapsed;
+    auto profile_time = std::chrono::steady_clock::now();
 
     std::unique_lock lock(host.big);
     while (true) {
@@ -470,15 +519,77 @@ void Machine::host_worker(uint32_t worker) {
             }
         }
         ++host.busy;
+        const uint32_t entry_pc = selected->cpu.pc;
+        const auto slice_start = profile ? std::chrono::steady_clock::now()
+                                         : std::chrono::steady_clock::time_point{};
         lock.unlock();
         auto slice = executor_.run_slice(selected->cpu, endpoint,
                                          selected->address);
+        const auto slice_end = profile ? std::chrono::steady_clock::now()
+                                       : std::chrono::steady_clock::time_point{};
         lock.lock();
         --host.busy;
 
         const uint64_t delta = selected->cpu.instruction_count - before;
+        if (profile) {
+            slice_profile[{selected->address, entry_pc}] += delta;
+            slice_elapsed[{selected->address, entry_pc}] +=
+                std::chrono::duration_cast<std::chrono::microseconds>(
+                    slice_end - slice_start).count();
+            const auto now = std::chrono::steady_clock::now();
+            if (now - profile_time >= std::chrono::seconds(2)) {
+                std::vector<std::pair<uint64_t, std::pair<uint32_t, uint32_t>>> hot;
+                for (const auto& [entry, instructions] : slice_profile) {
+                    hot.push_back({instructions, entry});
+                }
+                std::sort(hot.begin(), hot.end(), std::greater<>{});
+                const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                    now.time_since_epoch()).count();
+                std::fprintf(stderr, "THREAD-SLICE worker=%u wall_ms=%llu",
+                             worker, static_cast<unsigned long long>(ms));
+                for (size_t i = 0; i < std::min<size_t>(6, hot.size()); ++i) {
+                    std::fprintf(stderr, " thread=%08X pc=%08X insns=%llu",
+                                 hot[i].second.first, hot[i].second.second,
+                                 static_cast<unsigned long long>(hot[i].first));
+                }
+                std::fprintf(stderr, "\n");
+                hot.clear();
+                for (const auto& [entry, elapsed] : slice_elapsed) {
+                    hot.push_back({elapsed, entry});
+                }
+                std::sort(hot.begin(), hot.end(), std::greater<>{});
+                std::fprintf(stderr, "THREAD-SLICE-TIME worker=%u wall_ms=%llu",
+                             worker, static_cast<unsigned long long>(ms));
+                for (size_t i = 0; i < std::min<size_t>(6, hot.size()); ++i) {
+                    std::fprintf(stderr, " thread=%08X pc=%08X elapsed_us=%llu",
+                                 hot[i].second.first, hot[i].second.second,
+                                 static_cast<unsigned long long>(hot[i].first));
+                }
+                std::fprintf(stderr, "\n");
+                slice_profile.clear();
+                slice_elapsed.clear();
+                profile_time = now;
+            }
+        }
         coreinit_.advance_ticks(delta);
         const uint64_t total = host.executed.fetch_add(delta) + delta;
+
+        if (NWII_CACHED_GETENV("NWIIU_GAMEPLAY_THREAD_TRACE") != nullptr) {
+            static auto last_snapshot = std::chrono::steady_clock::now();
+            static uint32_t snapshots{};
+            const auto now = std::chrono::steady_clock::now();
+            if (now - last_snapshot >= std::chrono::seconds(2) && snapshots < 240) {
+                last_snapshot = now;
+                ++snapshots;
+                std::cerr << "GAMEPLAY-THREADS swap="
+                          << cafe_runtime_.gx2().state().swap_count
+                          << " current=0x" << std::hex << selected->address
+                          << std::dec << " wall_ms="
+                          << std::chrono::duration_cast<std::chrono::milliseconds>(
+                                 now.time_since_epoch()).count() << '\n';
+                dump_threads(std::cerr);
+            }
+        }
 
         if (slice.category == SliceCategory::terminal) {
             if (slice.terminal->category == StopCategory::guest_exit) {
