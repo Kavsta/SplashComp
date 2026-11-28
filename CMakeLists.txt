@@ -13,6 +13,13 @@ add_subdirectory(nWiiUAnalyzer)
 add_subdirectory(nWiiURuntime)
 add_subdirectory(nWiiURecomp)
 
+# Run-log analysers in tools/ (run_pace.py, run_summary.py), checked on a synthetic log.
+find_package(Python3 COMPONENTS Interpreter QUIET)
+if(Python3_Interpreter_FOUND)
+    add_test(NAME run_log_tools_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_log_tools_test.py")
+endif()
+
 # Studio clones raylib, ImGui and four more projects at configure time, so a
 # build of the CLIs would otherwise need the network — and recompile_cli_test,
 # which configures this tree from scratch, would pay for it on every run.
