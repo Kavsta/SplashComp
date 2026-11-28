@@ -142,6 +142,13 @@ void latte_set_kcache_rel_for_test(int value);  // -1 = follow the env gate
 // those shaders only.
 // NWIIU_DISCARD_FRAGDEPTH mode: 0 off, 1 plain write, 2 conservative write
 // (layout(depth_less): Metal [[depth(less)]], keeps early-Z for LESS/LEQUAL).
+// NWIIU_ALPHA_FOLD=1: the alpha-test block is guarded by a SPIR-V spec
+// constant (SpecId kLatteAlphaFoldSpecId, default true) that the pipeline folds
+// to false (msl::fold_alpha_test_off) for draws whose alpha test is off, so
+// those pipelines carry no discard. Salts the shader cache.
+inline constexpr uint32_t kLatteAlphaFoldSpecId = 7;
+bool latte_alpha_fold_enabled();
+void latte_set_alpha_fold_for_test(int value);  // -1 = follow the env gate
 int latte_discard_fragdepth_mode();
 // Mode 2: redeclares gl_FragDepth with layout(depth_less) before main() when
 // the injected write is present; returns the text unchanged otherwise.

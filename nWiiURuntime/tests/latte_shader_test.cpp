@@ -1,5 +1,6 @@
 #include <array>
 #include <cstdio>
+#include "runtime/gx2_raster_state.h"
 #include "runtime/latte_shader.h"
 #include "test_support.h"
 
@@ -1303,6 +1304,25 @@ void test_discard_fragdepth_gate() {
     latte_set_discard_fragdepth_for_test(-1);
 }
 
+void test_alpha_fold_gate_guards_the_discard() {
+    using nwii::runtime::latte_set_alpha_fold_for_test;
+    latte_set_alpha_fold_for_test(1);
+    const auto on = nwii::runtime::latte_alpha_test_glsl();
+    test::require(on.find("kLatteAlphaTest && at.x > 0.5") != std::string::npos,
+                  "alpha fold: block guarded by the spec constant");
+    latte_set_alpha_fold_for_test(0);
+    const auto off = nwii::runtime::latte_alpha_test_glsl();
+    test::require(off.find("kLatteAlphaTest") == std::string::npos &&
+                      off.find("if (at.x > 0.5)") != std::string::npos,
+                  "alpha fold off: legacy text");
+    latte_set_alpha_fold_for_test(-1);
+    test::require(nwii::runtime::alpha_test_folds(false, 1, 6) &&
+                      nwii::runtime::alpha_test_folds(true, 0, 6) &&
+                      nwii::runtime::alpha_test_folds(true, 1, 7) &&
+                      !nwii::runtime::alpha_test_folds(true, 1, 6),
+                  "alpha_test_folds: off / disabled / ALWAYS fold, GEQUAL does not");
+}
+
 void test_alpha_test_gate_adds_uniform_and_discard() {
     // NWIIU_ALPHA_TEST=1 is set before the first translation (main), so every
     // pixel shader here carries the alpha-test uniform + discard.
@@ -1424,6 +1444,7 @@ int main() {
     test_pixel_output_mask_scans_exports();
     test_depth_view_translation_compiles();
     test_discard_fragdepth_gate();
+    test_alpha_fold_gate_guards_the_discard();
     test_kcache_rel_gate_indexes_the_window();
     {
         const auto t = nwii::runtime::latte_depth_bits_view_translation();

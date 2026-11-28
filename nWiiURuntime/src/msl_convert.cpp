@@ -176,6 +176,45 @@ std::vector<uint32_t> strip_injected_fragdepth(const std::vector<uint32_t>& spir
     return out;
 }
 
+std::vector<uint32_t> fold_alpha_test_off(const std::vector<uint32_t>& spirv,
+                                          uint32_t spec_id) {
+    return fold_alpha_test(spirv, false, spec_id);
+}
+
+std::vector<uint32_t> fold_alpha_test(const std::vector<uint32_t>& spirv, bool on,
+                                      uint32_t spec_id) {
+    constexpr uint32_t kOpDecorate = 71, kOpSpecConstantTrue = 48,
+                       kOpConstantTrue = 41, kOpConstantFalse = 42, kDecSpecId = 1;
+    if (spirv.size() < 5) return spirv;
+    uint32_t target = 0;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t n = spirv[i] >> 16;
+        if (n == 0 || i + n > spirv.size()) return spirv;
+        if ((spirv[i] & 0xFFFFu) == kOpDecorate && n == 4 && spirv[i + 2] == kDecSpecId &&
+            spirv[i + 3] == spec_id)
+            target = spirv[i + 1];
+        i += n;
+    }
+    if (target == 0) return spirv;
+    std::vector<uint32_t> out(spirv.begin(), spirv.begin() + 5);
+    bool folded = false;
+    for (size_t i = 5; i < spirv.size();) {
+        const uint32_t n = spirv[i] >> 16, op = spirv[i] & 0xFFFFu;
+        const uint32_t* w = &spirv[i];
+        i += n;
+        if (op == kOpDecorate && n == 4 && w[1] == target && w[2] == kDecSpecId) continue;
+        if (op == kOpSpecConstantTrue && n == 3 && w[2] == target) {
+            out.push_back((3u << 16) | (on ? kOpConstantTrue : kOpConstantFalse));
+            out.push_back(w[1]);
+            out.push_back(w[2]);
+            folded = true;
+            continue;
+        }
+        out.insert(out.end(), w, w + n);
+    }
+    return folded ? out : spirv;
+}
+
 bool keep_frag_depth(bool has_depth_target, bool injected_only, bool depth_test,
                      uint32_t latte_depth_func, bool depth_write, bool need_write,
                      bool color_write, int color_mode) {

@@ -58,6 +58,15 @@ void polyofs_log(const char* what, const std::vector<double>& values) {
     std::lock_guard lock(m);
     if (seen.size() < 64 && seen.insert(line).second) std::fprintf(stderr, "%s\n", line.c_str());
 }
+// NWIIU_ALPHA_LOG_FROM=<draw_count> (diagnostic): trace alpha-test setters and
+// PS binds for 1500 draws from there (pm-silhouette: pre-pass alpha state).
+bool alpha_log_window(uint64_t draws) {
+    static const uint64_t from = [] {
+        const char* v = std::getenv("NWIIU_ALPHA_LOG_FROM");
+        return v != nullptr ? std::strtoull(v, nullptr, 10) : ~0ull;
+    }();
+    return draws >= from && draws < from + 1500;
+}
 }  // namespace
 
 namespace nwii::runtime {
@@ -3257,6 +3266,10 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], 0xE8, cpu.pc,
                                    MemoryAccess::read);
             state_.pixel_shader_address = cpu.gpr[3];
+            if (alpha_log_window(state_.draw_count))
+                std::fprintf(stderr, "ALPHA-PS PS=%08X at_valid=%d en=%u func=%u draws=%llu\n", cpu.gpr[3],
+                             state_.alpha_test.valid ? 1 : 0, state_.alpha_test.args[0],
+                             state_.alpha_test.args[1], static_cast<unsigned long long>(state_.draw_count));
             if (NWII_CACHED_GETENV("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET PS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
@@ -4395,6 +4408,9 @@ runtime.register_handler(
             const auto reference = float_arguments<1>(cpu);
             state_.alpha_test =
                 {true, {cpu.gpr[3], cpu.gpr[4], reference[0]}};
+            if (alpha_log_window(state_.draw_count))
+                std::fprintf(stderr, "ALPHA-SET GX2SetAlphaTest en=%u func=%u draws=%llu lr=%08X\n",
+                             cpu.gpr[3], cpu.gpr[4], static_cast<unsigned long long>(state_.draw_count), cpu.lr);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -4511,6 +4527,10 @@ runtime.register_handler(
             }
             if (cpu.gpr[5] & 2u) args[2] = cpu.gpr[4];
             state_.alpha_test = {true, args};
+            if (alpha_log_window(state_.draw_count))
+                std::fprintf(stderr, "ALPHA-SET DLreg ctl=%08X valid=%u en=%u func=%u draws=%llu\n",
+                             cpu.gpr[3], cpu.gpr[5], args[0], args[1],
+                             static_cast<unsigned long long>(state_.draw_count));
             return HleAction::return_to_lr;
         });
     // pmfix F4 (NWIIU_STATE_REGS=1): Latte register words behind a pointer
@@ -4551,6 +4571,10 @@ runtime.register_handler(
                     {decoded.enable, decoded.func,
                      memory_.read32(cpu.gpr[3] + 4, cpu.pc)}};
             }
+            if (alpha_log_window(state_.draw_count))
+                std::fprintf(stderr, "ALPHA-SET GX2SetAlphaTestReg ptr=%08X word=%08X regs_on=%d draws=%llu\n",
+                             cpu.gpr[3], cpu.gpr[3] ? memory_.read32(cpu.gpr[3], cpu.pc) : 0u,
+                             state_regs_on() ? 1 : 0, static_cast<unsigned long long>(state_.draw_count));
             return HleAction::return_to_lr;
         });
     for (const char* symbol :

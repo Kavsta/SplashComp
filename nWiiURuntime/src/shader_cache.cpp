@@ -288,6 +288,9 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_alpha_test_enabled()) {
         field("alpha-test", 11);
     }
+    if (latte_alpha_fold_enabled()) {
+        field("alpha-fold", 11);
+    }
     if (latte_discard_fragdepth_enabled()) {
         field("discard-fragdepth", 18);
         if (latte_discard_fragdepth_mode() == 2) field("fragdepth-less", 15);
@@ -378,6 +381,9 @@ public:
         }
         if (latte_alpha_test_enabled()) {
             field("alpha-test", 11);
+        }
+        if (latte_alpha_fold_enabled()) {
+            field("alpha-fold", 11);
         }
         if (latte_discard_fragdepth_enabled()) {
             field("discard-fragdepth", 18);

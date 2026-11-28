@@ -1477,6 +1477,17 @@ bool latte_alpha_test_enabled() {
     return v != nullptr && v[0] != '\0' && v[0] != '0';
 }
 
+namespace {
+std::atomic<int> g_alpha_fold_override{-1};
+}
+void latte_set_alpha_fold_for_test(int value) { g_alpha_fold_override = value; }
+bool latte_alpha_fold_enabled() {
+    const int o = g_alpha_fold_override.load();
+    if (o >= 0) return o != 0;
+    const char* v = NWII_CACHED_GETENV("NWIIU_ALPHA_FOLD");
+    return v != nullptr && v[0] == '1';
+}
+
 bool latte_sample_c_enabled() {
     const char* v = std::getenv("NWIIU_TEX_SAMPLE_C");  // read each call (tests)
     return v != nullptr && v[0] != '\0' && v[0] != '0';
@@ -1676,7 +1687,8 @@ bool latte_export_burst_enabled() {
 std::string latte_alpha_test_glsl() {
     // GX2 / SX_ALPHA_TEST_CONTROL compare funcs: 0 never 1 less 2 equal
     // 3 lequal 4 greater 5 notequal 6 gequal 7 always.
-    return "  if (at.x > 0.5) {\n"
+    return std::string(latte_alpha_fold_enabled() ? "  if (kLatteAlphaTest && at.x > 0.5) {\n"
+                                                   : "  if (at.x > 0.5) {\n") +
            "    int f = int(at.x + 0.5) - 1; float aa = outColor0.a; float rf = at.y;\n"
            "    bool pass = (f == 7) || (f == 1 && aa < rf) || (f == 2 && aa == rf) ||\n"
            "                (f == 3 && aa <= rf) || (f == 4 && aa > rf) ||\n"
@@ -1763,6 +1775,13 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
         fragment << "vec4 at; ";
     }
     fragment << "};\n";
+    if (alpha_test && latte_alpha_fold_enabled()) {
+        // NWIIU_ALPHA_FOLD: the pipeline folds this to false for draws whose
+        // alpha test is off, so those shaders carry no discard (Cemu compiles
+        // the test only when it is enabled).
+        fragment << "layout(constant_id = " << kLatteAlphaFoldSpecId
+                 << ") const bool kLatteAlphaTest = true;\n";
+    }
     for (size_t i = 0; i < result.sampler_slots.size(); ++i) {
         const bool cube = latte_cube_enabled() &&
                           ((cube_mask >> result.sampler_slots[i]) & 1u) != 0;

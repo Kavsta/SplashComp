@@ -2061,6 +2061,12 @@ private:
                 fs_spirv = &stripped_fs;
             }
         }
+        std::vector<uint32_t> folded_fs;
+        if (latte_alpha_fold_enabled()) {  // every pipeline: no unspecialised constant
+            const bool off = (raster_key >> 63) != 0 && (raster_key & kRasterKeyAlphaOff) != 0;
+            folded_fs = msl::fold_alpha_test(*fs_spirv, !off, kLatteAlphaFoldSpecId);
+            fs_spirv = &folded_fs;
+        }
         std::string vertex_msl, fragment_msl;
         if (metal) {
             std::filesystem::path dir;

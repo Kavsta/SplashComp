@@ -242,5 +242,32 @@ int main() {
                                     shaderc_glsl_fragment_shader);
         test::require(strip_injected_fragdepth(native) == native, "native export unchanged");
     }
+    // NWIIU_ALPHA_FOLD: the alpha-test spec constant folds to OpConstantFalse.
+    {
+        const auto at = compile("#version 450\nlayout(location=0) in vec4 v0;\n"
+                                "layout(location=0) out vec4 o;\n"
+                                "layout(constant_id = 7) const bool kLatteAlphaTest = true;\n"
+                                "void main() { o = v0; if (kLatteAlphaTest && v0.w < 0.5) discard; }",
+                                shaderc_glsl_fragment_shader);
+        const auto count = [](const std::vector<uint32_t>& w, uint32_t opcode) {
+            int c = 0;
+            for (size_t i = 5; i < w.size() && (w[i] >> 16) != 0; i += w[i] >> 16)
+                c += (w[i] & 0xFFFFu) == opcode;
+            return c;
+        };
+        test::require(count(at, 48) == 1, "spec constant true present");
+        const auto off = fold_alpha_test_off(at, 7);
+        test::require(count(off, 48) == 0 && count(off, 42) >= 1, "folded to OpConstantFalse");
+        test::require(off.size() == at.size() - 4, "SpecId decoration removed");
+        test::require(fold_alpha_test_off(at, 3) == at, "other spec id: unchanged");
+        const auto on = fold_alpha_test(at, true, 7);
+        test::require(count(on, 48) == 0 && count(on, 41) >= 1, "folded to OpConstantTrue");
+        test::require(!has(spirv_to_msl(on, Stage::fragment, 0), "function_constant"),
+                      "on-folded shader has no function constant (Metal needs none)");
+        test::require(fold_alpha_test_off(ps, 7) == ps, "no spec constant: unchanged");
+        const auto text = spirv_to_msl(off, Stage::fragment, 0);
+        test::require(has(text, "fragment main0") && !has(text, "function_constant"),
+                      "folded shader converts without a function constant");
+    }
     return 0;
 }

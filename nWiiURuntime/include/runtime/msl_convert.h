@@ -62,6 +62,15 @@ bool fragdepth_is_fragcoord_z_only(const std::vector<uint32_t>& spirv);
 // interface slot and the DepthReplacing execution mode. Only meaningful when
 // fragdepth_is_fragcoord_z_only(); returns the input unchanged otherwise.
 std::vector<uint32_t> strip_injected_fragdepth(const std::vector<uint32_t>& spirv);
+// NWIIU_ALPHA_FOLD: turns the OpSpecConstantTrue decorated SpecId `spec_id`
+// into OpConstantFalse (and drops the SpecId), so the driver removes the
+// alpha-test discard. Unchanged when the shader has no such constant.
+// fold_alpha_test(on=true) bakes the constant as true: Metal refuses a
+// pipeline with an unspecialised function constant, so every pipeline folds.
+std::vector<uint32_t> fold_alpha_test(const std::vector<uint32_t>& spirv, bool on,
+                                      uint32_t spec_id = 7);
+std::vector<uint32_t> fold_alpha_test_off(const std::vector<uint32_t>& spirv,
+                                          uint32_t spec_id = 7);
 // need_write (NWIIU_FRAGDEPTH_NEED_WRITE=1): also require depth write on.
 // color_mode (NWIIU_FRAGDEPTH_NEED_COLOR): 0 any, 1 only draws with a colour
 // write on (drop it for colour-masked depth pre-passes), 2 only colour-masked

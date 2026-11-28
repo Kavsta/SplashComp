@@ -3621,7 +3621,27 @@ private:
             // pmvisual: trailing `at` vector the alpha-test shaders read.
             const bool on = state.alpha_test.valid &&
                             state.alpha_test.args[0] != 0 &&
-                            state.alpha_test.args[1] <= 7;
+                            state.alpha_test.args[1] <= 7 && !alpha_off_masked(state);
+            if (const char* f = NWII_CACHED_GETENV("NWIIU_ALPHA_LOG_FROM"); f != nullptr) {
+                const uint64_t from = std::strtoull(f, nullptr, 10);
+                if (state.draw_count >= from && state.draw_count < from + 1500)
+                    std::fprintf(stderr, "ALPHA-DRAW draw=%llu ps=%X mask0=%X on=%d func=%u\n",
+                                 static_cast<unsigned long long>(state.draw_count),
+                                 state.pixel_shader_address, state.cb_target_mask & 0xFu, on ? 1 : 0,
+                                 state.alpha_test.args[1]);
+            }
+            if (const char* v = NWII_CACHED_GETENV("NWIIU_FRAGDEPTH_LOG"); v != nullptr && v[0] == '1') {
+                // pm-silhouette: draw-time alpha-test state per PS (Cemu: pre-pass off)
+                static std::mutex m;
+                static std::set<std::tuple<uint32_t, int, uint32_t, uint32_t>> seen;
+                std::lock_guard lock(m);
+                const auto key = std::make_tuple(state.pixel_shader_address, on ? 1 : 0,
+                                                 state.alpha_test.args[1], state.cb_target_mask & 0xFu);
+                if (seen.size() < 256 && seen.insert(key).second)
+                    std::fprintf(stderr, "ALPHA-STATE ps=%X on=%d func=%u mask0=%X\n",
+                                 state.pixel_shader_address, on ? 1 : 0, state.alpha_test.args[1],
+                                 state.cb_target_mask & 0xFu);
+            }
             // `at` sits after c[256], b[max(1,blocks)] and the fb arrays:
             // pad to exactly that declared offset first.
             pixel_uniforms.resize(
@@ -4527,6 +4547,17 @@ private:
         return found->second;
     }
 
+    // NWIIU_ALPHA_OFF_MASKED=1 (diagnostic): treat colour-masked draws (depth
+    // pre-passes) as alpha-test off. pm-silhouette: Cemu's C1 pre-pass draws
+    // have SX_ALPHA_TEST_CONTROL enable off; ours alpha-test.
+    static bool alpha_off_masked(const Gx2State& state) {
+        static const bool on = [] {
+            const char* v = std::getenv("NWIIU_ALPHA_OFF_MASKED");
+            return v != nullptr && v[0] == '1';
+        }();
+        return on && (state.cb_target_mask & 0xFu) == 0;
+    }
+
     // Fills `out`; false = the draw rasterises nothing.
     bool build_raster(const Gx2State& state, const WwhdGpu::Texture& output,
                       WwhdGpu::Raster& out) {
@@ -4545,6 +4576,12 @@ private:
             return false;
         }
         out.key = pack_raster_key(decoded);
+        if (latte_alpha_test_enabled() && latte_alpha_fold_enabled() &&
+            (alpha_test_folds(state.alpha_test.valid, state.alpha_test.args[0],
+                              state.alpha_test.args[1]) ||
+             alpha_off_masked(state))) {
+            out.key |= kRasterKeyAlphaOff;
+        }
         if (NWII_CACHED_GETENV("NWIIU_RASTER_TRACE") != nullptr) {
             ++rt_.draws;
             rt_.depth += decoded.has_depth;

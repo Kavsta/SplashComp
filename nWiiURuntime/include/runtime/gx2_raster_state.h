@@ -125,6 +125,13 @@ inline uint64_t pack_raster_key(const RasterState& s) {
     return k;
 }
 
+// NWIIU_ALPHA_FOLD: bit 56 of the raster key = "this draw's alpha test is
+// off (or ALWAYS)"; the pipeline then folds the alpha-test discard away.
+inline constexpr uint64_t kRasterKeyAlphaOff = uint64_t{1} << 56;
+constexpr bool alpha_test_folds(bool valid, uint32_t enable, uint32_t func) {
+    return !(valid && enable != 0 && func <= 7) || func == 7;
+}
+
 inline std::optional<RasterState> unpack_raster_key(uint64_t k) {
     if ((k >> 63) == 0) {
         return std::nullopt;
