@@ -133,6 +133,17 @@ void test_metalfx_default() {
         test::require(has(profile_vars(name), "NWIIU_UPSCALE", "metalfx") &&
                           has(profile_vars(name), "NWIIU_UPSCALE_SCALE", "2"),
                       "color-splash profiles default to MetalFX 2x");
+        test::require(has(profile_vars(name), "NWIIU_UPSCALE_ZEROCOPY", "1") &&
+                          has(profile_vars(name), "NWIIU_UPSCALE_SHARPEN", "0.3"),
+                      "color-splash profiles: zero-copy present + sharpen 0.3");
+        Env z;
+        z.set("NWIIU_UPSCALE_ZEROCOPY", "0");
+        z.set("NWIIU_UPSCALE_SHARPEN", "0");
+        apply(name, [&](const char* k) { return z.get(k); },
+              [&](const char* k, const char* v) { z.set(k, v); });
+        test::require(std::string(z.get("NWIIU_UPSCALE_ZEROCOPY")) == "0" &&
+                          std::string(z.get("NWIIU_UPSCALE_SHARPEN")) == "0",
+                      "user can turn zero-copy / sharpen off");
         for (const auto& [k, val] : profile_vars(name)) {
             test::require(k != "NWIIU_RES_SCALE", "native RES_SCALE stays opt-in");
         }
@@ -144,7 +155,7 @@ void test_metalfx_default() {
     }
     for (const char* name : {"wwhd", "wwhd-fast"}) {
         for (const auto& [k, val] : profile_vars(name)) {
-            test::require(k != "NWIIU_UPSCALE", "wwhd profiles: no upscale default yet");
+            test::require(k.rfind("NWIIU_UPSCALE", 0) != 0, "wwhd profiles: no upscale default yet");
         }
     }
 }

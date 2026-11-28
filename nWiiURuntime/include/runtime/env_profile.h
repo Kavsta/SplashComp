@@ -79,6 +79,11 @@ inline Vars profile_vars(std::string_view name) {
     // and wins over this; NWIIU_UPSCALE=off restores the 1x present.
     v.emplace_back("NWIIU_UPSCALE", "metalfx");
     v.emplace_back("NWIIU_UPSCALE_SCALE", "2");
+    // pm-mfx: zero-copy present (IOSurface ring, falls back to the copy path)
+    // + our sharpen 0.3. b2 harbour: idle 14.3 -> 16.9 ms/flip at 30.0 fps,
+    // MetalFX 2.69 -> 1.40 ms with sharpen; frames = copy path (noise level).
+    v.emplace_back("NWIIU_UPSCALE_ZEROCOPY", "1");
+    v.emplace_back("NWIIU_UPSCALE_SHARPEN", "0.3");
     if (fast) {
         for (const char* k :
              {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",

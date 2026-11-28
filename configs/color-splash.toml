@@ -120,6 +120,11 @@ title_id = "000500001F600B00"
 #                          pm-mfx 2026-11-28 (USER): b2 harbour with ALPHA_FOLD, 150 s: MetalFX 2x 30.0 fps,
 #                          GPU 50 %, idle 14.3 ms/flip; native RES_SCALE=2 23.9 fps, GPU 100 %, idle 6.7;
 #                          1x 30.0 fps, GPU 50 %, idle 18.3. NWIIU_UPSCALE=off = 1x present.
+#   NWIIU_UPSCALE_ZEROCOPY=1 NWIIU_UPSCALE_SHARPEN=0.3   IN THE PROFILE (pm-mfx 2026-11-28): MetalFX
+#                          writes an IOSurface ring the SDL renderer samples (no 2x readback/upload;
+#                          copy path if unavailable) + our clamped 4-neighbour sharpen. b2 harbour:
+#                          30.0 fps, idle 16.9 ms/flip (copy path 14.3), MetalFX 1.40 ms (copy 2.69).
+#                          NWIIU_UPSCALE_ZEROCOPY=0 / NWIIU_UPSCALE_SHARPEN=0 turn them off.
 
 # Static shader scanner (nwiiu_shader_scan). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
