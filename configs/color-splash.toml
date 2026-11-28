@@ -91,6 +91,10 @@ title_id = "000500001F600B00"
 #                          PS-HASH addr= hash=). All discarding PS: 19.6 fps; character PS only:
 #                          30.0 fps, GPU 62 % (gate off 60 %), harbour + Plaza coloured.
 #   NWIIU_GPU_BACKEND=metal  direct SDL_GPU Metal (default in the profile); =vulkan = MoltenVK.
+#   NWIIU_ALPHA_FOLD=1     (in the profile, USER 2026-11-28) the alpha-test discard becomes a SPIR-V
+#                          spec constant folded to false for draws whose alpha test is off/ALWAYS:
+#                          GPU 61-62 % -> 50 % at 30 fps (b2 harbour), characters stay coloured with
+#                          the PS list, frames differ from list-only at run-to-run noise level.
 # pmgmem (guest memory speedups; frame-identical, 114/114 frames, footprint +0.1 GB;
 # box 3 M5, harbour, NWIIU_POS_INVARIANT=2 in every arm: 34.0 ref / 35.0 gates off):
 #   NWIIU_GMEM_FAST=1      RECOMMENDED. 4 GiB arena + per-page attribute table, inline guest

@@ -1,5 +1,8 @@
 #include "runtime/env_profile.h"
+#include "runtime/latte_shader.h"
 #include "test_support.h"
+
+#include <cstdlib>
 
 #include <map>
 #include <string>
@@ -103,6 +106,27 @@ void test_discard_fragdepth() {
     }
 }
 
+// NWIIU_ALPHA_FOLD=1 in the color-splash profiles (USER 2026-11-28); the value
+// the profile exports must switch the latte gate on, and wwhd stays off.
+void test_alpha_fold() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_ALPHA_FOLD", "1"),
+                      "color-splash profiles enable NWIIU_ALPHA_FOLD");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        for (const auto& [k, val] : profile_vars(name)) {
+            test::require(k != "NWIIU_ALPHA_FOLD", "wwhd profiles leave NWIIU_ALPHA_FOLD unset");
+        }
+    }
+    // Real process env: apply the profile, then the gate reads it (first read
+    // of the cached getenv happens here, after the setenv).
+    ::unsetenv("NWIIU_ALPHA_FOLD");
+    apply("color-splash-fast", [](const char* k) { return std::getenv(k); },
+          [](const char* k, const char* v) { ::setenv(k, v, 1); });
+    test::require(nwii::runtime::latte_alpha_fold_enabled(),
+                  "profile value of NWIIU_ALPHA_FOLD turns the latte gate on");
+}
+
 void test_wwhd() {
     const auto v = profile_vars("wwhd");
     test::require(has(v, "NWIIU_POS_INVARIANT", "1"), "wwhd: POS_INVARIANT=1 (required)");
@@ -148,6 +172,7 @@ int main() {
     test_swap_pace();
     test_pace_vsync_sleep();
     test_discard_fragdepth();
+    test_alpha_fold();
     test_user_values_win();
     return 0;
 }

@@ -71,6 +71,9 @@ inline Vars profile_vars(std::string_view name) {
     // direct SDL_GPU Metal device (MSL via SPIRV-Cross); NWIIU_GPU_BACKEND=vulkan
     // opts back into MoltenVK (pm-silhouette 2026-11-28)
     v.emplace_back("NWIIU_GPU_BACKEND", "metal");
+    // pm-silhouette part 3: alpha-test discard folded out of pipelines whose draw
+    // has the test off (GPU 61-62 % -> 50 % at 30 fps; frames at noise level).
+    v.emplace_back("NWIIU_ALPHA_FOLD", "1");
     if (fast) {
         for (const char* k :
              {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
