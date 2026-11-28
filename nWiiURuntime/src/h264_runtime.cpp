@@ -3,10 +3,12 @@
 #include "runtime/machine.h"
 #include "runtime/flightrec.h"
 #include "runtime/h264_callback_slots.h"
+#include "runtime/h264_stats.h"
 #include "runtime/native_movie.h"
 #include "runtime/memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <chrono>
@@ -20,6 +22,10 @@
 #endif
 
 namespace nwii::runtime {
+namespace h264_stats {
+std::atomic<uint32_t> sessions{0};
+std::atomic<uint32_t> hardware_sessions{0};
+}  // namespace h264_stats
 namespace {
 constexpr uint32_t kInvalid = 0x1010000;
 constexpr uint32_t kBadStream = 0x1000000;
@@ -116,12 +122,27 @@ struct Decoder {
             const void* values[]{number};
             CFDictionaryRef attributes = CFDictionaryCreate(nullptr, keys, values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
             VTDecompressionOutputCallbackRecord cb{output, this};
-            const auto status = VTDecompressionSessionCreate(nullptr, format, nullptr, attributes, &cb, &session);
-            CFRelease(attributes); CFRelease(number);
+            // Ask for the hardware decoder explicitly (allowed, not required:
+            // VideoToolbox falls back to software where no HW block exists).
+            const void* spec_keys[]{kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder};
+            const void* spec_values[]{kCFBooleanTrue};
+            CFDictionaryRef spec = CFDictionaryCreate(nullptr, spec_keys, spec_values, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            const auto status = VTDecompressionSessionCreate(nullptr, format, spec, attributes, &cb, &session);
+            CFRelease(spec); CFRelease(attributes); CFRelease(number);
             if (status) {
                 std::fprintf(stderr, "H264-ERROR create-session status=%d\n", static_cast<int>(status));
                 return kBadStream;
             }
+            CFBooleanRef hw = nullptr;
+            const bool hardware =
+                VTSessionCopyProperty(session, kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                                      nullptr, &hw) == 0 && hw != nullptr && CFBooleanGetValue(hw);
+            if (hw != nullptr) CFRelease(hw);
+            ++h264_stats::sessions;
+            if (hardware) ++h264_stats::hardware_sessions;
+            const auto dims = CMVideoFormatDescriptionGetDimensions(format);
+            std::fprintf(stderr, "H264-SESSION decoder=videotoolbox hardware=%d %dx%d native_movie=%d\n",
+                         hardware ? 1 : 0, dims.width, dims.height, native_movie::enabled() ? 1 : 0);
         }
         if (packet.empty()) return 0;
         CMBlockBufferRef block{};

@@ -14,6 +14,8 @@
 #include <cstring>
 #include <vector>
 
+#include "runtime/h264_stats.h"
+
 #if defined(__APPLE__)
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreMedia/CoreMedia.h>
@@ -539,7 +541,16 @@ int main(int argc, char** argv) {
 #endif
     test_parameter_and_stream_errors();
 #if defined(__APPLE__)
+    const uint32_t sessions_before = nwii::runtime::h264_stats::sessions.load();
     test_decode_delivers_frame_through_callback();
+    // The decode path creates a VideoToolbox session and reports whether
+    // it is hardware backed (Apple silicon has the HW block: must be 1 there).
+    test::require(nwii::runtime::h264_stats::sessions.load() > sessions_before,
+                  "decoding creates a counted VideoToolbox session");
+#if defined(__aarch64__) || defined(__arm64__)
+    test::require(nwii::runtime::h264_stats::hardware_sessions.load() > 0,
+                  "Apple silicon decodes on the hardware H.264 decoder");
+#endif
     test_native_movie_tags_and_fallback();
     test_buffered_frames_keep_presentation_order_and_flush_tail();
     test_callback_pool_wraps_for_long_movies();
