@@ -5,6 +5,7 @@
 // compile_progress.h; this file only draws. Call from the thread that owns the
 // SDL_Renderer, after the frame was drawn and before SDL_RenderPresent.
 
+#include "runtime/card_text.h"
 #include "runtime/compile_progress.h"
 
 #include <SDL3/SDL.h>
@@ -12,13 +13,82 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <vector>
 
 namespace nwii::runtime::progress {
 
 namespace detail {
 
+// pm-mfx2: crisp text (runtime/card_text.h): the string is rasterised at the
+// render OUTPUT pixel size (CoreText), cached as an SDL texture and tinted;
+// NWIIU_CARD_TEXT=debug or no rasteriser = SDL's 8x8 debug font scaled up.
+// Layout stays the debug-font grid: a line is 8*scale tall, the crisp glyphs
+// use a 10*scale line box centred on it.
+inline bool crisp_on() {
+    static const bool on = cardtext::use_crisp_text(std::getenv("NWIIU_CARD_TEXT"));
+    return on;
+}
+
+struct TextCache {
+    struct Entry {
+        SDL_Renderer* renderer{};
+        std::string text;
+        int px{};
+        SDL_Texture* texture{};
+        int w{}, h{};
+    };
+    std::vector<Entry> entries;
+    void clear() {
+        for (auto& e : entries) {
+            SDL_DestroyTexture(e.texture);
+        }
+        entries.clear();
+    }
+    const Entry* get(SDL_Renderer* r, const char* s, int px) {
+        for (const auto& e : entries) {
+            if (e.renderer == r && e.px == px && e.text == s) {
+                return &e;
+            }
+        }
+        std::vector<uint8_t> rgba;
+        int w = 0, h = 0;
+        if (!cardtext::rasterize(s, static_cast<float>(px), rgba, w, h)) {
+            return nullptr;
+        }
+        SDL_Texture* t = SDL_CreateTexture(r, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_STATIC, w, h);
+        if (t == nullptr || !SDL_UpdateTexture(t, nullptr, rgba.data(), w * 4) ||
+            !SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND)) {
+            SDL_DestroyTexture(t);
+            return nullptr;
+        }
+        if (entries.size() >= 48) {  // counters change every frame: keep it small
+            clear();
+        }
+        entries.push_back(Entry{r, s, px, t, w, h});
+        return &entries.back();
+    }
+};
+inline TextCache& text_cache() {
+    static TextCache cache;
+    return cache;
+}
+
+inline int crisp_px(float scale) { return std::max(8, static_cast<int>(std::lround(10.0f * scale))); }
+
 inline void text(SDL_Renderer* r, float x, float y, float scale, const char* s,
                  uint8_t cr, uint8_t cg, uint8_t cb, uint8_t ca = 255) {
+    if (crisp_on()) {
+        if (const auto* e = text_cache().get(r, s, crisp_px(scale))) {
+            SDL_SetTextureColorMod(e->texture, cr, cg, cb);
+            SDL_SetTextureAlphaMod(e->texture, ca);
+            const SDL_FRect dst{std::round(x), std::round(y + 4.0f * scale - e->h / 2.0f),
+                                static_cast<float>(e->w), static_cast<float>(e->h)};
+            SDL_RenderTexture(r, e->texture, nullptr, &dst);
+            return;
+        }
+    }
     SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
     SDL_SetRenderScale(r, scale, scale);
     SDL_RenderDebugText(r, x / scale, y / scale, s);
@@ -26,6 +96,12 @@ inline void text(SDL_Renderer* r, float x, float y, float scale, const char* s,
 }
 
 inline float text_width(float scale, const char* s) {
+    if (crisp_on()) {
+        const float w = cardtext::measure(s, static_cast<float>(crisp_px(scale)));
+        if (w > 0.0f) {
+            return w;
+        }
+    }
     return static_cast<float>(SDL_strlen(s)) * 8.0f * scale;
 }
 
@@ -37,6 +113,25 @@ inline void fill(SDL_Renderer* r, float x, float y, float w, float h,
 }
 
 // 12 dots on a circle, brightest one chasing around, one turn per kSpinnerMs.
+// filled circle as a triangle fan (SDL_RenderGeometry), 24 segments
+inline void disc(SDL_Renderer* r, float cx, float cy, float rad, uint8_t cr, uint8_t cg,
+                 uint8_t cb, uint8_t ca) {
+    constexpr int kSeg = 24;
+    SDL_Vertex v[kSeg + 1];
+    int idx[kSeg * 3];
+    const SDL_FColor c{cr / 255.0f, cg / 255.0f, cb / 255.0f, ca / 255.0f};
+    v[0] = SDL_Vertex{{cx, cy}, c, {0, 0}};
+    for (int i = 0; i < kSeg; ++i) {
+        const float a = static_cast<float>(i) * 6.2831853f / kSeg;
+        v[i + 1] = SDL_Vertex{{cx + std::cos(a) * rad, cy + std::sin(a) * rad}, c, {0, 0}};
+        idx[i * 3] = 0;
+        idx[i * 3 + 1] = i + 1;
+        idx[i * 3 + 2] = (i + 1) % kSeg + 1;
+    }
+    SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+    SDL_RenderGeometry(r, nullptr, v, kSeg + 1, idx, kSeg * 3);
+}
+
 inline void spinner(SDL_Renderer* r, float cx, float cy, float radius,
                     float dot, uint64_t now) {
     const float head =
@@ -47,8 +142,12 @@ inline void spinner(SDL_Renderer* r, float cx, float cy, float radius,
         behind -= std::floor(behind);  // 0 at the head, ->1 far behind
         const uint8_t alpha = static_cast<uint8_t>(40.0f + 215.0f * (1.0f - behind));
         const float ang = a * 6.2831853f - 1.5707963f;
-        fill(r, cx + std::cos(ang) * radius - dot / 2,
-             cy + std::sin(ang) * radius - dot / 2, dot, dot, 255, 176, 32, alpha);
+        const float px = cx + std::cos(ang) * radius, py = cy + std::sin(ang) * radius;
+        if (crisp_on()) {  // pm-mfx2: round antialiased-looking dots at output res
+            disc(r, px, py, dot * 0.55f, 255, 176, 32, alpha);
+        } else {
+            fill(r, px - dot / 2, py - dot / 2, dot, dot, 255, 176, 32, alpha);
+        }
     }
 }
 

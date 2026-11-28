@@ -24,7 +24,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp
-                                  src/metalfx_upscale.cpp)
+                                  src/metalfx_upscale.cpp src/card_text.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Shader cache translator stamp: a hash of the translator sources, so a changed
 # translator invalidates every cached translation (re-configure is triggered
@@ -43,7 +43,8 @@ target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR})
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC
                                            ${SPIRV_CROSS_LIBS})
 if(APPLE)
-    target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation")
+    target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"
+                                               "-framework CoreText" "-framework CoreGraphics")
     # pmload: MetalFX spatial scaler (Objective-C++ in a .cpp, see metalfx_upscale.h)
     set_source_files_properties(src/metalfx_upscale.cpp PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
@@ -349,6 +350,11 @@ if(TARGET SDL3::SDL3)
     target_link_libraries(sdl_metal_handles_test PRIVATE SDL3::SDL3)
     target_include_directories(sdl_metal_handles_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_metal_handles_test COMMAND sdl_metal_handles_test)
+    # pm-mfx2: crisp compile/loading card (software renderer, no window)
+    add_executable(compile_card_render_test tests/compile_card_render_test.cpp)
+    target_link_libraries(compile_card_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(compile_card_render_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME compile_card_render_test COMMAND compile_card_render_test)
 endif()
 
 # Offline static shader scanner (no GPU needed).
@@ -384,6 +390,10 @@ add_executable(metalfx_upscale_test tests/metalfx_upscale_test.cpp)
 target_link_libraries(metalfx_upscale_test PRIVATE nwiiu_runtime)
 target_include_directories(metalfx_upscale_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME metalfx_upscale_test COMMAND metalfx_upscale_test)
+add_executable(card_text_test tests/card_text_test.cpp)
+target_link_libraries(card_text_test PRIVATE nwiiu_runtime)
+target_include_directories(card_text_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME card_text_test COMMAND card_text_test)
 
 add_executable(env_profile_test tests/env_profile_test.cpp)
 target_link_libraries(env_profile_test PRIVATE nwiiu_runtime)

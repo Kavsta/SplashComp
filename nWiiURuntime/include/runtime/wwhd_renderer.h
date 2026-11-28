@@ -74,7 +74,12 @@ public:
             fail("SDL_Init");
         }
         window_ = SDL_CreateWindow(NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") != nullptr ? NWII_CACHED_GETENV("NWIIU_WINDOW_TITLE") : "nWiiURecomp", 1280, 720,
-                                   SDL_WINDOW_RESIZABLE);
+                                   SDL_WINDOW_RESIZABLE |
+                                       // pm-mfx2 NWIIU_WINDOW_HIDPI (default on): real
+                                       // pixels on Retina for the card and the present
+                                       (cardtext::hidpi_window(NWII_CACHED_GETENV("NWIIU_WINDOW_HIDPI"))
+                                            ? SDL_WINDOW_HIGH_PIXEL_DENSITY
+                                            : 0));
         if (window_ == nullptr) {
             SDL_Quit();
             fail("SDL_CreateWindow");
