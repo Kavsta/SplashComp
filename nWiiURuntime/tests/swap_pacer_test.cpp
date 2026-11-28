@@ -302,6 +302,17 @@ void test_gx2_handlers_use_pacer() {
                       runtime.gx2().state().vsync_wait_count == 1,
                   "GX2WaitForVsync waits on the host vblank clock");
 }
+void test_pace_deferred_for_skip() {
+    using nwii::runtime::pace_deferred_for_skip;
+    test::require(!pace_deferred_for_skip(0, "4150", nullptr), "no gate: always paced");
+    test::require(!pace_deferred_for_skip(0, "4150", "0"), "gate 0: always paced");
+    test::require(!pace_deferred_for_skip(0, nullptr, "1"), "gate without skip: paced");
+    test::require(!pace_deferred_for_skip(0, "x", "1"), "unparsable skip: paced");
+    test::require(pace_deferred_for_skip(0, "4150", "1") && pace_deferred_for_skip(4149, "4150", "1"),
+                  "skip region: unpaced");
+    test::require(!pace_deferred_for_skip(4150, "4150", "1") && !pace_deferred_for_skip(9000, "4150", "1"),
+                  "from the skip swap on: paced");
+}
 } // namespace
 
 int main() {
@@ -318,5 +329,6 @@ int main() {
     test_clock_tie_idle_jump_capped_by_wall();
     test_clock_tie_idle_heavy_ratio_10s();
     test_gx2_handlers_use_pacer();
+    test_pace_deferred_for_skip();
     return 0;
 }

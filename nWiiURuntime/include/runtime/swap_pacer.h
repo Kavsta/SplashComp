@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 
 namespace nwii::runtime {
@@ -130,6 +131,20 @@ private:
     int64_t last_flip_ns_{};
     int64_t last_present_ns_{};
 };
+
+// NWIIU_SKIP_UNPACED=1 with NWIIU_GPU_SKIP_TO_SWAP=<n> (test tooling): the
+// skipped region (no draws) runs unpaced so a run reaches swap n in seconds
+// instead of n / 30 s; pacing and the guest-clock tie start at swap n.
+// Returns true while pacing should stay off.
+inline bool pace_deferred_for_skip(uint64_t swap_count, const char* skip_to_swap,
+                                   const char* skip_unpaced) {
+    if (skip_unpaced == nullptr || skip_unpaced[0] != '1' || skip_to_swap == nullptr) {
+        return false;
+    }
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(skip_to_swap, &end, 10);
+    return end != skip_to_swap && swap_count < n;
+}
 
 // Diagnostic: number of guest reads of OSGetTime / OSGetSystemTime /
 // OSGetTick (NWIIU_SWAP_PACE_STATS prints reads/s to show whether a title

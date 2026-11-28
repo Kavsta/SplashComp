@@ -4481,6 +4481,11 @@ namespace nwii::runtime {
 // NWIIU_SWAP_PACE=0 (or unset) leaves swaps uncapped for benchmarking.
 // NWIIU_FPS_CAP=<n> additionally hard-caps the flip rate to n per second.
 SwapPacer* Gx2Runtime::resolve_pacer() {
+    if (!pacer_resolved_ &&
+        pace_deferred_for_skip(state_.swap_count, NWII_CACHED_GETENV("NWIIU_GPU_SKIP_TO_SWAP"),
+                               NWII_CACHED_GETENV("NWIIU_SKIP_UNPACED"))) {
+        return nullptr;  // resolved (pacer + clock tie) once the skip ends
+    }
     if (!pacer_resolved_) {
         pacer_resolved_ = true;
         const char* on = NWII_CACHED_GETENV("NWIIU_SWAP_PACE");

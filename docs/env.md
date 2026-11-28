@@ -83,6 +83,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_FPS_CAP=<n>` | Extra hard cap on wall-clock flip spacing, on top of pacing. |
 | `NWIIU_SWAP_PACE_STATS=1` | Once per second: flips/s, vsync waits/s, swap interval, guest-time ratio, flip-interval histogram. |
 | `NWIIU_SWAP_PACE_CLOCK=0` | Debug: pace without the guest-clock tie. |
+| `NWIIU_SKIP_UNPACED=1` | Test tooling with `NWIIU_GPU_SKIP_TO_SWAP=<n>`: swaps before n run unpaced (reach n in seconds, not n/30 s); pacing and the clock tie start at swap n. |
 | `NWIIU_ASYNC_RENDER=1` | Async GX2 renderer. |
 | `NWIIU_SHADER_ASYNC=1` | Asynchronous shader builds (draws are skipped while pending; pairs with the loading card). |
 | `NWIIU_NATIVE_MOVIE=1\|2` | Native movie path: 1 builds movie textures from the host decoded frame; 2 also presents the decoded frame directly. `NWIIU_NATIVE_MOVIE_MATRIX=bt601_full\|bt601\|bt709`, `NWIIU_NATIVE_MOVIE_GAMMA=<g>` (Color Splash measured: `bt601_full`, 2.2 unless `SCAN_SRGB` is on, in which case the movie skips its own power). |
