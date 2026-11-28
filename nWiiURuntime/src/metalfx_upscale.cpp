@@ -5,18 +5,74 @@
 #if defined(__APPLE__) && defined(__OBJC__)
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
+#import <CoreVideo/CoreVideo.h>
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 
 namespace nwii::runtime::metalfx {
 
+namespace {
+// pm-mfx sharpen kernel: the formula of sharpen_channel() (metalfx_upscale.h).
+// Reads the encoded values through a UNORM view, so it matches the CPU
+// reference in both colour modes.
+const char* const kSharpenMsl = R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+kernel void pm_sharpen(texture2d<float, access::read> src [[texture(0)]],
+                       texture2d<float, access::write> dst [[texture(1)]],
+                       constant float& strength [[buffer(0)]],
+                       uint2 gid [[thread_position_in_grid]]) {
+    const uint w = src.get_width(), h = src.get_height();
+    if (gid.x >= w || gid.y >= h) return;
+    const uint xl = gid.x > 0 ? gid.x - 1 : 0, xr = min(gid.x + 1, w - 1);
+    const uint yu = gid.y > 0 ? gid.y - 1 : 0, yd = min(gid.y + 1, h - 1);
+    const float4 c = src.read(gid);
+    const float3 n = src.read(uint2(gid.x, yu)).rgb, s = src.read(uint2(gid.x, yd)).rgb;
+    const float3 e = src.read(uint2(xr, gid.y)).rgb, ww = src.read(uint2(xl, gid.y)).rgb;
+    const float3 mn = min(c.rgb, min(min(n, s), min(e, ww)));
+    const float3 mx = max(c.rgb, max(max(n, s), max(e, ww)));
+    const float3 mean = (n + s + e + ww) * 0.25f;
+    const float3 gain = strength * 2.0f * (1.0f - (mx - mn));
+    const float3 v = clamp(c.rgb + gain * (c.rgb - mean), mn, mx);
+    dst.write(float4(v, c.a), gid);
+}
+)MSL";
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0)
+        .count();
+}
+}  // namespace
+
 struct Spatial::Impl {
+    ~Impl() { release_ring(); }
+    void release_ring() {
+        for (uint32_t i = 0; i < kSurfaceRing; ++i) {
+            ring_tex[i] = nil;
+            if (ring_pb[i] != nullptr) {
+                CVPixelBufferRelease(ring_pb[i]);
+                ring_pb[i] = nullptr;
+            }
+        }
+        ring_ok = false;
+    }
     id<MTLDevice> device = nil;
     id<MTLCommandQueue> queue = nil;
     id<MTLFXSpatialScaler> scaler = nil;
     id<MTLTexture> in_tex = nil;
     id<MTLTexture> out_tex = nil;
+    id<MTLTexture> out_view = nil;   // UNORM view of out_tex (sharpen input)
+    id<MTLTexture> sharp_tex = nil;  // sharpen output (read back instead of out_tex)
+    id<MTLComputePipelineState> sharpen = nil;
+    // zero-copy ring (BGRA8 IOSurfaces wrapped by SDL renderer textures)
+    CVPixelBufferRef ring_pb[kSurfaceRing] = {};
+    id<MTLTexture> ring_tex[kSurfaceRing] = {};
+    bool ring_ok = false;
+    uint32_t ring_slot = kSurfaceRing - 1;
+    Options options{};
+    Timing timing{};
     uint32_t in_w = 0, in_h = 0, out_w = 0, out_h = 0;
 };
 
@@ -37,13 +93,18 @@ Spatial::Spatial() : impl_(std::make_unique<Impl>()) {}
 Spatial::~Spatial() = default;
 
 bool Spatial::ready() const { return impl_ && impl_->scaler != nil; }
+const Timing& Spatial::last_timing() const { return impl_->timing; }
 
-bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h) {
+bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
+                        const Options& options) {
     @autoreleasepool {
         auto& m = *impl_;
         m.scaler = nil;
         m.in_tex = nil;
         m.out_tex = nil;
+        m.out_view = nil;
+        m.sharp_tex = nil;
+        m.release_ring();
         if (in_w == 0 || in_h == 0 || out_w < in_w || out_h < in_h) {
             return false;
         }
@@ -56,36 +117,118 @@ bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t o
                 }
                 m.queue = [m.device newCommandQueue];
             }
+            const bool srgb = options.color == ColorMode::srgb;
+            const MTLPixelFormat fmt = srgb ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
             MTLFXSpatialScalerDescriptor* d = [MTLFXSpatialScalerDescriptor new];
             d.inputWidth = in_w;
             d.inputHeight = in_h;
             d.outputWidth = out_w;
             d.outputHeight = out_h;
-            d.colorTextureFormat = MTLPixelFormatRGBA8Unorm;
-            d.outputTextureFormat = MTLPixelFormatRGBA8Unorm;
+            d.colorTextureFormat = fmt;
+            d.outputTextureFormat = fmt;
+            // The presented frame is sRGB-encoded, so perceptual is the right
+            // mode. MetalFX (macOS 27, b2 probe) accepts _sRGB textures only as
+            // in+out pair and only with Perceptual (Linear/HDR + sRGB = nil
+            // scaler, mixed sRGB/UNORM = nil). srgb = that pairing.
             d.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
             m.scaler = [d newSpatialScalerWithDevice:m.device];
             if (m.scaler == nil) {
                 return false;
             }
             MTLTextureDescriptor* ti = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                             width:in_w height:in_h mipmapped:NO];
+                texture2DDescriptorWithPixelFormat:fmt width:in_w height:in_h mipmapped:NO];
             ti.storageMode = MTLStorageModeShared;
             ti.usage = m.scaler.colorTextureUsage | MTLTextureUsageShaderRead;
             MTLTextureDescriptor* to = [MTLTextureDescriptor
-                texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
-                                             width:out_w height:out_h mipmapped:NO];
+                texture2DDescriptorWithPixelFormat:fmt width:out_w height:out_h mipmapped:NO];
             to.storageMode = MTLStorageModeShared;
-            to.usage = m.scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+            to.usage = m.scaler.outputTextureUsage | MTLTextureUsageShaderRead |
+                       MTLTextureUsagePixelFormatView;
             m.in_tex = [m.device newTextureWithDescriptor:ti];
             m.out_tex = [m.device newTextureWithDescriptor:to];
             if (m.in_tex == nil || m.out_tex == nil) {
                 m.scaler = nil;
                 return false;
             }
+            if (options.sharpen > 0.0f) {
+                if (m.sharpen == nil) {
+                    NSError* err = nil;
+                    id<MTLLibrary> lib =
+                        [m.device newLibraryWithSource:[NSString stringWithUTF8String:kSharpenMsl]
+                                               options:nil
+                                                 error:&err];
+                    id<MTLFunction> fn = [lib newFunctionWithName:@"pm_sharpen"];
+                    m.sharpen = fn != nil ? [m.device newComputePipelineStateWithFunction:fn
+                                                                                    error:&err]
+                                          : nil;
+                    if (m.sharpen == nil) {
+                        std::fprintf(stderr, "METALFX sharpen kernel failed: %s\n",
+                                     err != nil ? err.localizedDescription.UTF8String : "?");
+                    }
+                }
+                if (m.sharpen != nil) {
+                    m.out_view = srgb ? [m.out_tex newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm]
+                                      : m.out_tex;
+                    MTLTextureDescriptor* ts = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                     width:out_w height:out_h mipmapped:NO];
+                    ts.storageMode = MTLStorageModeShared;
+                    ts.usage = MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead;
+                    m.sharp_tex = [m.device newTextureWithDescriptor:ts];
+                }
+            }
+            if (options.surface_out) {
+                // MetalFX accepts RGBA8 in -> BGRA8 out; CoreVideo has no
+                // IOSurface-backed 32RGBA, so the ring is 32BGRA.
+                MTLFXSpatialScalerDescriptor* db = [MTLFXSpatialScalerDescriptor new];
+                db.inputWidth = in_w;
+                db.inputHeight = in_h;
+                db.outputWidth = out_w;
+                db.outputHeight = out_h;
+                db.colorTextureFormat = fmt;
+                db.outputTextureFormat = srgb ? MTLPixelFormatBGRA8Unorm_sRGB : MTLPixelFormatBGRA8Unorm;
+                db.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                const bool sharpen_pass = m.sharp_tex != nil;
+                id<MTLFXSpatialScaler> ring_scaler =
+                    sharpen_pass ? m.scaler : [db newSpatialScalerWithDevice:m.device];
+                NSDictionary* attrs = @{
+                    (id)kCVPixelBufferIOSurfacePropertiesKey : @{},
+                    (id)kCVPixelBufferMetalCompatibilityKey : @YES,
+                };
+                bool ok = ring_scaler != nil;
+                for (uint32_t i = 0; ok && i < kSurfaceRing; ++i) {
+                    ok = CVPixelBufferCreate(nullptr, out_w, out_h, kCVPixelFormatType_32BGRA,
+                                             (__bridge CFDictionaryRef)attrs,
+                                             &m.ring_pb[i]) == kCVReturnSuccess;
+                    IOSurfaceRef surf = ok ? CVPixelBufferGetIOSurface(m.ring_pb[i]) : nullptr;
+                    // the sharpen kernel writes raw encoded values: plain UNORM view
+                    MTLTextureDescriptor* tr = [MTLTextureDescriptor
+                        texture2DDescriptorWithPixelFormat:(sharpen_pass || !srgb)
+                                                               ? MTLPixelFormatBGRA8Unorm
+                                                               : MTLPixelFormatBGRA8Unorm_sRGB
+                                                     width:out_w height:out_h mipmapped:NO];
+                    tr.storageMode = MTLStorageModeShared;
+                    tr.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                               MTLTextureUsageRenderTarget;
+                    m.ring_tex[i] = surf != nullptr
+                                        ? [m.device newTextureWithDescriptor:tr iosurface:surf plane:0]
+                                        : nil;
+                    ok = m.ring_tex[i] != nil;
+                }
+                if (ok) {
+                    if (!sharpen_pass) {
+                        m.scaler = ring_scaler;  // writes the ring directly
+                    }
+                    m.ring_ok = true;
+                } else {
+                    m.release_ring();
+                    std::fprintf(stderr, "METALFX zero-copy ring unavailable: copy path\n");
+                }
+            }
             m.scaler.colorTexture = m.in_tex;
-            m.scaler.outputTexture = m.out_tex;
+            // ring without sharpen: the BGRA scaler gets its slot per frame
+            m.scaler.outputTexture = m.ring_ok && m.sharp_tex == nil ? m.ring_tex[0] : m.out_tex;
+            m.options = options;
             m.in_w = in_w;
             m.in_h = in_h;
             m.out_w = out_w;
@@ -102,26 +245,131 @@ bool Spatial::upscale(const uint8_t* rgba_in, std::vector<uint8_t>& rgba_out) {
         if (m.scaler == nil || rgba_in == nullptr) {
             return false;
         }
+        if (m.ring_ok) {  // zero-copy configured: same result via the ring
+            const int slot = upscale_to_surface(rgba_in);
+            return slot >= 0 && read_surface(static_cast<uint32_t>(slot), rgba_out);
+        }
+        auto t0 = std::chrono::steady_clock::now();
         [m.in_tex replaceRegion:MTLRegionMake2D(0, 0, m.in_w, m.in_h)
                     mipmapLevel:0
                       withBytes:rgba_in
                     bytesPerRow:static_cast<NSUInteger>(m.in_w) * 4];
+        m.timing.upload_ms = ms_since(t0);
+        t0 = std::chrono::steady_clock::now();
         id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+        // The whole input texture is content (fixed resolution, no dynamic
+        // resolution): content size = texture size, content scale range 1.
         m.scaler.inputContentWidth = m.in_w;
         m.scaler.inputContentHeight = m.in_h;
         [m.scaler encodeToCommandBuffer:cb];
+        id<MTLTexture> result = m.out_tex;
+        if (m.sharp_tex != nil && m.sharpen != nil) {
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:m.sharpen];
+            [ce setTexture:m.out_view atIndex:0];
+            [ce setTexture:m.sharp_tex atIndex:1];
+            const float strength = m.options.sharpen;
+            [ce setBytes:&strength length:sizeof(strength) atIndex:0];
+            const MTLSize group = MTLSizeMake(16, 16, 1);
+            const MTLSize grid = MTLSizeMake((m.out_w + 15) / 16, (m.out_h + 15) / 16, 1);
+            [ce dispatchThreadgroups:grid threadsPerThreadgroup:group];
+            [ce endEncoding];
+            result = m.sharp_tex;
+        }
         [cb commit];
         [cb waitUntilCompleted];
+        m.timing.gpu_ms = ms_since(t0);
         if (cb.status != MTLCommandBufferStatusCompleted) {
             return false;
         }
+        t0 = std::chrono::steady_clock::now();
         rgba_out.resize(static_cast<size_t>(m.out_w) * m.out_h * 4);
-        [m.out_tex getBytes:rgba_out.data()
-                bytesPerRow:static_cast<NSUInteger>(m.out_w) * 4
-                 fromRegion:MTLRegionMake2D(0, 0, m.out_w, m.out_h)
-                mipmapLevel:0];
+        [result getBytes:rgba_out.data()
+             bytesPerRow:static_cast<NSUInteger>(m.out_w) * 4
+              fromRegion:MTLRegionMake2D(0, 0, m.out_w, m.out_h)
+             mipmapLevel:0];
+        m.timing.readback_ms = ms_since(t0);
         return true;
     }
+}
+
+bool Spatial::surface_mode() const { return impl_ && impl_->ring_ok; }
+
+void* Spatial::surface(uint32_t i) const {
+    return impl_ && impl_->ring_ok && i < kSurfaceRing ? impl_->ring_pb[i] : nullptr;
+}
+
+int Spatial::upscale_to_surface(const uint8_t* rgba_in) {
+    @autoreleasepool {
+        auto& m = *impl_;
+        if (m.scaler == nil || !m.ring_ok || rgba_in == nullptr) {
+            return -1;
+        }
+        const uint32_t slot = next_surface(m.ring_slot);
+        auto t0 = std::chrono::steady_clock::now();
+        [m.in_tex replaceRegion:MTLRegionMake2D(0, 0, m.in_w, m.in_h)
+                    mipmapLevel:0
+                      withBytes:rgba_in
+                    bytesPerRow:static_cast<NSUInteger>(m.in_w) * 4];
+        m.timing.upload_ms = ms_since(t0);
+        t0 = std::chrono::steady_clock::now();
+        id<MTLCommandBuffer> cb = [m.queue commandBuffer];
+        m.scaler.inputContentWidth = m.in_w;
+        m.scaler.inputContentHeight = m.in_h;
+        const bool sharpen_pass = m.sharp_tex != nil && m.sharpen != nil;
+        if (!sharpen_pass) {
+            m.scaler.outputTexture = m.ring_tex[slot];
+        }
+        [m.scaler encodeToCommandBuffer:cb];
+        if (sharpen_pass) {
+            id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce setComputePipelineState:m.sharpen];
+            [ce setTexture:m.out_view atIndex:0];
+            [ce setTexture:m.ring_tex[slot] atIndex:1];
+            const float strength = m.options.sharpen;
+            [ce setBytes:&strength length:sizeof(strength) atIndex:0];
+            [ce dispatchThreadgroups:MTLSizeMake((m.out_w + 15) / 16, (m.out_h + 15) / 16, 1)
+               threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ce endEncoding];
+        }
+        [cb commit];
+        // The SDL renderer samples the IOSurface on its own queue next: the
+        // write must be complete (same wait as the copy path, minus readback).
+        [cb waitUntilCompleted];
+        m.timing.gpu_ms = ms_since(t0);
+        m.timing.readback_ms = 0.0;
+        if (cb.status != MTLCommandBufferStatusCompleted) {
+            return -1;
+        }
+        m.ring_slot = slot;
+        return static_cast<int>(slot);
+    }
+}
+
+bool Spatial::read_surface(uint32_t i, std::vector<uint8_t>& rgba_out) const {
+    const auto& m = *impl_;
+    if (!m.ring_ok || i >= kSurfaceRing || m.ring_pb[i] == nullptr) {
+        return false;
+    }
+    CVPixelBufferRef pb = m.ring_pb[i];
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+        return false;
+    }
+    const auto* base = static_cast<const uint8_t*>(CVPixelBufferGetBaseAddress(pb));
+    const size_t bpr = CVPixelBufferGetBytesPerRow(pb);
+    rgba_out.resize(static_cast<size_t>(m.out_w) * m.out_h * 4);
+    for (uint32_t y = 0; y < m.out_h; ++y) {
+        const uint8_t* src = base + y * bpr;
+        uint8_t* dst = &rgba_out[static_cast<size_t>(y) * m.out_w * 4];
+        for (uint32_t x = 0; x < m.out_w; ++x) {  // BGRA -> RGBA
+            dst[x * 4 + 0] = src[x * 4 + 2];
+            dst[x * 4 + 1] = src[x * 4 + 1];
+            dst[x * 4 + 2] = src[x * 4 + 0];
+            dst[x * 4 + 3] = src[x * 4 + 3];
+        }
+    }
+    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+    return true;
 }
 
 }  // namespace nwii::runtime::metalfx
@@ -134,7 +382,15 @@ bool available() { return false; }
 Spatial::Spatial() : impl_(std::make_unique<Impl>()) {}
 Spatial::~Spatial() = default;
 bool Spatial::ready() const { return false; }
-bool Spatial::configure(uint32_t, uint32_t, uint32_t, uint32_t) { return false; }
+bool Spatial::configure(uint32_t, uint32_t, uint32_t, uint32_t, const Options&) { return false; }
+const Timing& Spatial::last_timing() const {
+    static const Timing none{};
+    return none;
+}
+bool Spatial::surface_mode() const { return false; }
+int Spatial::upscale_to_surface(const uint8_t*) { return -1; }
+void* Spatial::surface(uint32_t) const { return nullptr; }
+bool Spatial::read_surface(uint32_t, std::vector<uint8_t>&) const { return false; }
 bool Spatial::upscale(const uint8_t*, std::vector<uint8_t>&) { return false; }
 }  // namespace nwii::runtime::metalfx
 

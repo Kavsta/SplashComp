@@ -158,6 +158,7 @@ public:
         for (auto& scan : scan_targets_) {
             SDL_DestroyTexture(scan.texture);
         }
+        release_mfx_ring();
         SDL_DestroyTexture(movie_texture_);
         SDL_DestroyTexture(feedback_target_.texture);
         for (const auto& [key, texture] : textures_) {
@@ -244,6 +245,10 @@ private:
         uint32_t height{};
         bool static_texture{};
         std::vector<uint8_t> pixels;
+        // pm-mfx NWIIU_UPSCALE_ZEROCOPY: when set, the frame to present is this
+        // (non-owning) IOSurface ring texture instead of `texture`; `pixels`
+        // then hold the 1x frame (dumps read the surface back).
+        SDL_Texture* present{};
     };
 
     struct Surface {
@@ -3820,6 +3825,9 @@ private:
                                                    mem_.read32(at + 4, 0),
                                                    mem_.read32(at + 8, 0));
                     clamp_lod_to_levels(desc, tex_levels);  // level 0 (+ GPU mips)
+                    // pm-mfx NWIIU_UPSCALE_LOD_BIAS: output-resolution texture detail
+                    desc.lod_bias = metalfx::biased_lod(desc.lod_bias, mfx_lod_bias_,
+                                                        desc.mip_filter);
                     sampler = gpu_->sampler_for(desc);
                 }
                 ps_samplers.push_back(sampler);
@@ -5086,10 +5094,10 @@ private:
                 destination.pixels = encode_raw_to_srgb_rgba8(
                     slot.format, slot.bytes_per_texel, raw,
                     static_cast<size_t>(slot.width) * slot.height);
-                present_upscale(slot.width, slot.height, slot.up,
-                                destination.pixels);
+                destination.present = present_upscale(slot.width, slot.height, slot.up,
+                                                       destination.pixels);
             });
-        if (keep &&
+        if (keep && destination.present == nullptr &&
             !SDL_UpdateTexture(destination.texture, nullptr,
                                destination.pixels.data(),
                                static_cast<int>(slot.width * slot.up * 4))) {
@@ -5221,9 +5229,9 @@ private:
                 pixels = gpu_->download(gpu_source->second, true);
                 scan_convert_rgba8(scan_xfer, pixels.data(), pixels.size() / 4);
             }
-            present_upscale(value.width * gpu_source->second.scale,
-                            value.height * gpu_source->second.scale, scan_up,
-                            pixels);
+            destination.present =
+                present_upscale(value.width * gpu_source->second.scale,
+                                value.height * gpu_source->second.scale, scan_up, pixels);
             destination.pixels = pixels;
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 scan_copies_ < 8) {
@@ -5240,7 +5248,8 @@ private:
                              "GPU-SCANCOPY image=%08X scan=%u rgb=%u visible=%zu\n",
                              value.image, scan_target, max_rgb, visible);
             }
-            if (!SDL_UpdateTexture(destination.texture, nullptr,
+            if (destination.present == nullptr &&
+                !SDL_UpdateTexture(destination.texture, nullptr,
                                    pixels.data(),
                                    static_cast<int>(scan_w * 4))) {
                 fail("SDL GPU scan download");
@@ -5284,6 +5293,7 @@ private:
             }
             const auto pixels = gpu_->download(candidate);
             destination.pixels = pixels;
+            destination.present = nullptr;
             if (!SDL_UpdateTexture(
                     destination.texture, nullptr, pixels.data(),
                     static_cast<int>(std::get<1>(candidate_key) * 4u))) {
@@ -5359,6 +5369,7 @@ private:
                 fail("SDL GX2 scan target");
             }
         }
+        destination.present = nullptr;
         if (!SDL_SetTextureBlendMode(source->second.texture,
                                      SDL_BLENDMODE_NONE) ||
             !SDL_SetRenderTarget(renderer_, destination.texture) ||
@@ -5663,6 +5674,9 @@ private:
             dir != nullptr && swap_count_ % dump_interval == 0 &&
             frame_dump_window_open(swap_count_)) {
             scan_async_drain();  // dumps always show the current swap's frame
+            if (source.present != nullptr && mfx_zc_slot_ >= 0) {
+                mfx_.read_surface(static_cast<uint32_t>(mfx_zc_slot_), source.pixels);
+            }
             std::filesystem::create_directories(dir);
             std::fprintf(stderr,
                          "FRAME swap=%llu scan1=%p %ux%u bytes=%zu draw_count=%llu "
@@ -5752,8 +5766,9 @@ private:
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
             (source.texture != nullptr && !(load_view.show && load_view.alpha >= 1.0f) &&
-             !SDL_RenderTexture(renderer_, source.texture, nullptr,
-                                &destination)) ||
+             !SDL_RenderTexture(renderer_,
+                                source.present != nullptr ? source.present : source.texture,
+                                nullptr, &destination)) ||
             !draw_drc_inset(output_width, output_height)) {
             fail("SDL GX2 present");
         }
@@ -6767,6 +6782,21 @@ private:
     bool mfx_on_{metalfx::parse_enabled(std::getenv("NWIIU_UPSCALE")) &&
                  resscale::parse_scale(std::getenv("NWIIU_RES_SCALE")) == 1};
     uint32_t mfx_scale_{metalfx::parse_scale(std::getenv("NWIIU_UPSCALE_SCALE"))};
+    // pm-mfx: sharpness switches (metalfx_upscale.h).
+    float mfx_lod_bias_{mfx_on_ ? metalfx::parse_lod_bias(
+                                      std::getenv("NWIIU_UPSCALE_LOD_BIAS"), mfx_scale_)
+                                : 0.0f};
+    metalfx::Options mfx_options_{
+        metalfx::parse_color_mode(std::getenv("NWIIU_UPSCALE_COLOR")),
+        metalfx::parse_sharpen(std::getenv("NWIIU_UPSCALE_SHARPEN")),
+        metalfx::parse_zerocopy(std::getenv("NWIIU_UPSCALE_ZEROCOPY"))};
+    bool mfx_stats_{std::getenv("NWIIU_UPSCALE_STATS") != nullptr &&
+                    std::getenv("NWIIU_UPSCALE_STATS")[0] == '1'};
+    metalfx::Timing mfx_sum_{};
+    uint32_t mfx_frames_{};
+    std::array<SDL_Texture*, metalfx::kSurfaceRing> mfx_ring_tex_{};
+    int mfx_zc_slot_{-1};
+    bool mfx_zc_on_{};
     metalfx::Spatial mfx_;
     uint32_t mfx_in_w_{}, mfx_in_h_{};
     bool mfx_failed_{};
@@ -6776,32 +6806,122 @@ private:
                    ? mfx_scale_
                    : 1u;
     }
+    void release_mfx_ring() {
+        for (auto*& t : mfx_ring_tex_) {
+            SDL_DestroyTexture(t);
+            t = nullptr;
+        }
+        mfx_zc_slot_ = -1;
+        for (auto& scan : scan_targets_) {
+            scan.present = nullptr;
+        }
+    }
+    // pm-mfx zero-copy: one SDL Metal renderer texture per IOSurface ring slot.
+    bool build_mfx_ring(uint32_t w, uint32_t h) {
+        release_mfx_ring();
+        const char* name = SDL_GetRendererName(renderer_);
+        if (!mfx_.surface_mode() || name == nullptr || std::string_view(name) != "metal") {
+            return false;
+        }
+        for (uint32_t i = 0; i < metalfx::kSurfaceRing; ++i) {
+            const SDL_PropertiesID props = SDL_CreateProperties();
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_FORMAT_NUMBER,
+                                  SDL_PIXELFORMAT_ARGB8888);  // BGRA bytes
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_ACCESS_NUMBER,
+                                  SDL_TEXTUREACCESS_STATIC);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_WIDTH_NUMBER, w);
+            SDL_SetNumberProperty(props, SDL_PROP_TEXTURE_CREATE_HEIGHT_NUMBER, h);
+            SDL_SetPointerProperty(props, SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER,
+                                   mfx_.surface(i));
+            mfx_ring_tex_[i] = SDL_CreateTextureWithProperties(renderer_, props);
+            SDL_DestroyProperties(props);
+            if (mfx_ring_tex_[i] == nullptr ||
+                !SDL_SetTextureScaleMode(mfx_ring_tex_[i], SDL_SCALEMODE_LINEAR) ||
+                !SDL_SetTextureBlendMode(mfx_ring_tex_[i], SDL_BLENDMODE_NONE)) {
+                std::fprintf(stderr, "METALFX zero-copy SDL texture failed: %s\n",
+                             SDL_GetError());
+                release_mfx_ring();
+                return false;
+            }
+        }
+        return true;
+    }
     // pixels (in_w x in_h RGBA8) -> up x larger; falls back to nearest when
-    // MetalFX is unavailable so the texture size always matches.
-    void present_upscale(uint32_t in_w, uint32_t in_h, uint32_t up,
-                         std::vector<uint8_t>& pixels) {
+    // MetalFX is unavailable so the texture size always matches. Zero-copy:
+    // returns the ring texture to present (pixels keep the 1x frame);
+    // otherwise nullptr and pixels hold the up x frame.
+    SDL_Texture* present_upscale(uint32_t in_w, uint32_t in_h, uint32_t up,
+                                 std::vector<uint8_t>& pixels) {
         if (up <= 1) {
-            return;
+            return nullptr;
         }
         if (!mfx_failed_ &&
             (!mfx_.ready() || mfx_in_w_ != in_w || mfx_in_h_ != in_h)) {
-            if (mfx_.configure(in_w, in_h, in_w * up, in_h * up)) {
+            bool ok = mfx_.configure(in_w, in_h, in_w * up, in_h * up, mfx_options_);
+            mfx_zc_on_ = false;
+            if (ok && mfx_options_.surface_out) {
+                mfx_zc_on_ = build_mfx_ring(in_w * up, in_h * up);
+                if (!mfx_zc_on_) {  // gated fallback: today's copy path
+                    auto copy = mfx_options_;
+                    copy.surface_out = false;
+                    ok = mfx_.configure(in_w, in_h, in_w * up, in_h * up, copy);
+                }
+                std::fprintf(stderr, "METALFX zero-copy %s\n",
+                             mfx_zc_on_ ? "on (IOSurface ring, no readback/upload)"
+                                        : "unavailable: copy path");
+            }
+            if (ok) {
                 mfx_in_w_ = in_w;
                 mfx_in_h_ = in_h;
-                std::fprintf(stderr, "METALFX spatial scaler %ux%u -> %ux%u\n", in_w,
-                             in_h, in_w * up, in_h * up);
+                std::fprintf(stderr,
+                             "METALFX spatial scaler %ux%u -> %ux%u color=%s sharpen=%.2f "
+                             "lod_bias=%.2f\n",
+                             in_w, in_h, in_w * up, in_h * up,
+                             mfx_options_.color == metalfx::ColorMode::srgb ? "srgb"
+                                                                            : "perceptual",
+                             mfx_options_.sharpen, mfx_lod_bias_);
             } else {
                 mfx_failed_ = true;
                 std::fprintf(stderr, "METALFX unavailable: nearest upscale\n");
             }
         }
         std::vector<uint8_t> out;
-        if (!mfx_failed_ && mfx_.upscale(pixels.data(), out)) {
-            pixels = std::move(out);
-            return;
+        SDL_Texture* zc = nullptr;
+        if (!mfx_failed_ && mfx_zc_on_) {
+            mfx_zc_slot_ = mfx_.upscale_to_surface(pixels.data());
+            zc = mfx_zc_slot_ >= 0 ? mfx_ring_tex_[static_cast<uint32_t>(mfx_zc_slot_)]
+                                   : nullptr;
+        }
+        if (!mfx_failed_ && (zc != nullptr || (!mfx_zc_on_ && mfx_.upscale(pixels.data(), out)))) {
+            if (zc == nullptr) {
+                pixels = std::move(out);
+            }
+            if (mfx_stats_) {
+                const auto& t = mfx_.last_timing();
+                mfx_sum_.upload_ms += t.upload_ms;
+                mfx_sum_.gpu_ms += t.gpu_ms;
+                mfx_sum_.readback_ms += t.readback_ms;
+                if (++mfx_frames_ == 300) {
+                    std::fprintf(stderr,
+                                 "METALFX-STATS frames=300 upload_ms=%.3f gpu_ms=%.3f "
+                                 "readback_ms=%.3f total_ms=%.3f\n",
+                                 mfx_sum_.upload_ms / 300, mfx_sum_.gpu_ms / 300,
+                                 mfx_sum_.readback_ms / 300,
+                                 (mfx_sum_.upload_ms + mfx_sum_.gpu_ms +
+                                  mfx_sum_.readback_ms) / 300);
+                    mfx_sum_ = {};
+                    mfx_frames_ = 0;
+                }
+            }
+            return zc;
         }
         mfx_failed_ = true;
+        if (mfx_zc_on_) {
+            release_mfx_ring();
+            mfx_zc_on_ = false;
+        }
         pixels = resscale::upsample_nearest(pixels.data(), in_w, in_h, 4, up);
+        return nullptr;
     }
     // pmload NWIIU_LOAD_OVERLAY
     loadscreen::Detector load_det_{loadscreen::config_from_env(
