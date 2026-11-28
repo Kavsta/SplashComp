@@ -2,6 +2,7 @@
 #include "runtime/env_cache.h"
 #include "runtime/machine.h"
 #include "runtime/flightrec.h"
+#include "runtime/h264_callback_slots.h"
 #include "runtime/native_movie.h"
 #include "runtime/memory.h"
 
@@ -263,23 +264,23 @@ void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
             if (host && d.callback) {
                 // Cafe callbacks can queue faster than guest threads drain
                 // them. Give every frame a distinct argument block instead
-                // of overwriting entries still waiting in the callback queue.
-                constexpr uint32_t kCallbackArgumentOffset = 256;
-                constexpr uint32_t kCallbackArgumentBytes = 192;
-                const uint32_t slots = d.work_size > kCallbackArgumentOffset
-                    ? (d.work_size - kCallbackArgumentOffset) /
-                          kCallbackArgumentBytes
-                    : 0;
-                if (d.callback_slot >= slots) {
+                // of overwriting entries still waiting in the callback queue;
+                // the pool is a ring so long movies keep their callbacks.
+                using h264::kCallbackArgumentBytes;
+                const uint32_t slots = h264::callback_slot_count(d.work_size);
+                if (slots == 0) {
                     std::fprintf(stderr,
-                                 "H264-CALLBACK-POOL-EXHAUSTED work=%08X "
-                                 "size=%08X frames=%u\n",
-                                 d.work, d.work_size, d.callback_slot);
+                                 "H264-CALLBACK-POOL-EMPTY work=%08X size=%08X\n",
+                                 d.work, d.work_size);
                     continue;
                 }
-                const uint32_t slot = d.callback_slot++;
-                const uint32_t arg = d.work + kCallbackArgumentOffset +
-                                     slot * kCallbackArgumentBytes;
+                if (d.callback_slot == slots &&
+                    NWII_CACHED_GETENV("NWIIU_H264_TRACE"))
+                    std::fprintf(stderr,
+                                 "H264-CALLBACK-POOL-WRAP work=%08X slots=%u\n",
+                                 d.work, slots);
+                const uint32_t slot = h264::callback_slot(d.callback_slot++, slots);
+                const uint32_t arg = h264::callback_argument(d.work, slot);
                 for (uint32_t off = 0; off < kCallbackArgumentBytes; off += 4)
                     memory.write32(arg + off, 0, pc);
                 const uint32_t result = arg + 32;

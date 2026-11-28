@@ -2,6 +2,7 @@
 // imports exactly as a guest would, using a tiny H.264 clip that the test
 // encodes itself with VideoToolbox. No game data is involved.
 #include "runtime/cafe_abi.h"
+#include "runtime/h264_callback_slots.h"
 #include "runtime/machine.h"
 #include "runtime/native_movie.h"
 #include "test_support.h"
@@ -418,6 +419,48 @@ void test_buffered_frames_keep_presentation_order_and_flush_tail() {
     call(machine, kClose, {kWork});
 }
 
+// Long movies outlive the callback-argument pool: the smallest legal work
+// buffer (4096 bytes) holds 20 slots, so frames 20..24 must reuse slots 0..4
+// instead of being dropped (H264-CALLBACK-POOL-EXHAUSTED stalled the movie).
+void test_callback_pool_wraps_for_long_movies() {
+    namespace h264 = nwii::runtime::h264;
+    static_assert(h264::callback_slot_count(4096) == 20);
+    static_assert(h264::callback_slot_count(256) == 0);
+    static_assert(h264::callback_slot(20, 20) == 0 && h264::callback_slot(24, 20) == 4);
+    static_assert(h264::callback_argument(0x1000, 2) == 0x1000 + 256 + 2 * 192);
+    const Clip clip = encode_clip();
+    auto image = make_image();
+    Machine machine(image);
+    auto& mem = image.memory;
+    constexpr uint32_t kSmallWork = 4096;
+    test::require(call(machine, kInitParam, {kSmallWork, kWork}) == 0,
+                  "InitParam accepts the minimum work buffer");
+    call(machine, kSetFptr, {kWork, kCallback});
+    call(machine, kSetPerFrame, {kWork, 1});
+    call(machine, kOpen, {kWork});
+    call(machine, kBegin, {kWork});
+    mem.write_bytes(kStream, clip.annexb, 0);
+    constexpr uint32_t kFrames = 25;
+    for (uint32_t i = 0; i < kFrames; ++i) {
+        call(machine, kSetBitstream,
+             {kWork, kStream, static_cast<uint32_t>(clip.annexb.size())},
+             static_cast<double>(i));
+        test::require(call(machine, kExecute, {kWork, kOutput}) == 0xE4,
+                      "per-frame Execute succeeds past the pool size");
+    }
+    for (uint32_t slot = 0; slot < 5; ++slot) {
+        const uint32_t result = h264::callback_argument(kWork, slot) + 32;
+        test::require(std::bit_cast<double>(mem.read64(result + 8, 0)) ==
+                          static_cast<double>(20 + slot),
+                      "frames past the pool reuse the oldest callback slots");
+    }
+    const uint32_t kept = h264::callback_argument(kWork, 5) + 32;
+    test::require(std::bit_cast<double>(mem.read64(kept + 8, 0)) == 5.0,
+                  "slots not yet reused keep their frame");
+    call(machine, kEnd, {kWork});
+    call(machine, kClose, {kWork});
+}
+
 void test_synchronous_h264_output_completes_before_execute_returns() {
     const Clip clip = encode_clip();
     auto image = make_image();
@@ -499,6 +542,7 @@ int main(int argc, char** argv) {
     test_decode_delivers_frame_through_callback();
     test_native_movie_tags_and_fallback();
     test_buffered_frames_keep_presentation_order_and_flush_tail();
+    test_callback_pool_wraps_for_long_movies();
 #endif
     return 0;
 }
