@@ -1691,3 +1691,66 @@ Priority now: (1) reproduce/resolve arena exhaustion at the next area transition
 (2) profile the character-card animation windows and correlate audio production;
 (3) continue scene-specific FPS work and first-A audio. Keep user-reported audio
 separate from verified timing evidence until instrumented. All processes stopped.
+
+
+### Deferred display-list replay reservations, 2026-11-29
+
+Implemented a candidate for the manual next-area arena fault. Previously
+GX2EndDisplayList reserved guest replay capacity for every recorded payload,
+although captured command bytes already exist in host vectors and the guest
+reservation is only populated when replayed. Recording many distinct lists in
+one swap can exhaust 256 MiB before any draw. Move the existing allocator to
+reserve_display_list_replay, called before replay. End computes/validates payload
+size once, preserves existing reservations for re-recorded lists, and defers
+new reservations until first use. Existing splitting and shrink-tail release
+remain. Stale recorded lists now expire periodically using the same 120-swap
+age rule, including never-replayed records that have no arena block; if the
+arena fills first, the same expiry runs before free-block coalescing. This
+prevents deferred records from accumulating indefinitely in host memory. Fault
+diagnostics and captured-byte ownership remain in place. No arena expansion or
+more aggressive age threshold was introduced.
+
+A new regression records 257 distinct 1-MiB payloads without a swap, rewrites
+the original guest input, and replays the first list from captured bytes.
+Against the previous allocator this fails at End with 255 MiB live, zero free
+blocks and a 1-MiB request. With deferred reservation it passes, including the
+captured-byte assertion. Existing replay reuse, shrink, independent payload,
+nested-list and uniform checks also pass in the three GX2 test variants.
+The native target rebuilt. Baseline reproduction helper/object/executable and
+build logs are outside Git under /private/tmp/colorsplash-arena-*.
+
+This fixes a reproduced premature-reservation exhaustion path. The actual
+manual swap-8520 transition has NOT been replayed yet; it is not proven fixed.
+If all lists at that transition are actually replayed, resident fragmentation
+or pressure may still exhaust the arena. Failure accounting remains enabled on
+that path. Next: repeat the same manual movement/interaction and cross the next
+area, inspect the resulting log, and only then mark the transition resolved.
+No further game boot or GitHub publication in this follow-up.
+
+
+### Deferred-arena manual retest: fragmentation confirmed, 2026-11-29
+
+Manual run /private/tmp/colorsplash-arena-manual-20261129-190801.log used the
+rebuilt deferred-reservation allocator, three host threads and prior manual
+settings plus NWIIU_DL_ARENA_STATS. User reports improved first dialogue
+24–25 FPS, subsequent 26–29 and 30 in light/cached areas (right pier); this is
+observational evidence, not a matched performance comparison. User reached
+roughly ten seconds into the next cutscene before exiting. Log also contains
+later cutscene windows at 15–20 FPS and eight shader stalls totaling 1220 ms.
+
+The transition remains broken: at guest swap 7147, required=375904 bytes,
+live=178102832, free=90150480, largest_free=300320, bump_remaining=178048,
+resident=33923, oldest_age=120, lists=34338, free_blocks=17036. Thus this failure
+is external fragmentation: about 86 MiB is free in aggregate, but neither the
+largest merged hole nor the arena tail can satisfy a ~367-KiB allocation.
+STOP guest_fault: GX2 display list GX2CallDisplayList: GX2 display list replay
+arena exhausted, PC C0004E98, LR 02384C9C. Zero missing HLE imports.
+Swap numbers differ with manual pacing/actions; do not infer earlier/later
+scene progress merely by comparing 7147 to the previous run's 8520.
+
+Deferred reservations fix the demonstrated never-replayed-list pressure path,
+but do NOT fix this actual transition. Next investigate a fragmentation-safe
+allocation strategy or relocation with explicit handling of bound descriptor
+addresses, nested active replay lists and pending async captures. Do not simply
+compact live bytes without updating all references, lower the retirement age,
+or present the previous candidate as a confirmed crash fix.

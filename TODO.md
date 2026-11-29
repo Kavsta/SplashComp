@@ -4,8 +4,11 @@
 
 - [ ] **Transition blocker from manual playtest:** replay arena exhaustion near
   swap 8520, requested 413744 bytes, 27921 lists / 8345 free blocks. Failure-only
-  live/free/largest-block accounting is now built. Determine fragmentation vs
-  live pressure and preserve bound/queued payload lifetimes when fixing it.
+  live/free/largest-block accounting is built. A deferred-reservation fix now
+  passes a pressure regression that exhausts the previous allocator; native
+  rebuilt. Manual retest still fails: fragmentation confirmed at swap 7147,
+  ~86 MiB free but largest hole 300320 bytes versus 375904 required. Resolve
+  fragmentation while preserving bound descriptors and pending replay lifetimes.
 - [ ] Diagnose Mario/Peach character-introduction slowdowns and severe audio
   glitches. Screenshots/logs confirm ~15–18 FPS in the Mario window without
   shader compilation at that point. Also investigate first-A audio separately.

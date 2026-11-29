@@ -2438,6 +2438,68 @@ void test_display_list_rerecord_reuses_transient_storage() {
                   "re-recording a display list retires its old payload");
 }
 
+void test_uncalled_display_lists_do_not_reserve_replay_arena() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 257 * 0x200, {true, true, false});
+    image.memory.map(kIndexData, 0x100000, {true, true, false});
+    image.imports.emplace(
+        kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(
+        kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(
+        kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(
+        kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+
+    uint32_t size = 0;
+    for (uint32_t iteration = 0; iteration < 257; ++iteration) {
+        CPUContext begin;
+        begin.pc = kBeginDisplayListImport;
+        begin.lr = kReturn;
+        begin.gpr[3] = kDisplayList + iteration * 0x200;
+        begin.gpr[4] = 0x200;
+        test::require(executor.run(begin, 1).category == StopCategory::instruction_budget,
+                      "deferred arena fixture import succeeds");
+
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport;
+        draw.lr = kReturn;
+        draw.gpr[3] = 0x13;
+        draw.gpr[4] = 0x80000;
+        draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        test::require(executor.run(draw, 1).category == StopCategory::instruction_budget,
+                      "deferred arena fixture import succeeds");
+
+        CPUContext end;
+        end.pc = kEndDisplayListImport;
+        end.lr = kReturn;
+        test::require(executor.run(end, 1).category == StopCategory::instruction_budget,
+                      "deferred arena fixture import succeeds");
+        size = end.gpr[3];
+    }
+
+    image.memory.write16(kIndexData, 0x7777, 0);
+    CPUContext call;
+    call.pc = kCallDisplayListImport;
+    call.lr = kReturn;
+    call.gpr[3] = kDisplayList;
+    call.gpr[4] = size;
+    test::require(executor.run(call, 1).category == StopCategory::instruction_budget,
+                  "deferred arena fixture import succeeds");
+    test::require(runtime.gx2().state().draw_count == 1,
+                  "uncalled lists exceeding arena capacity retain replayable host payloads");
+    test::require(image.memory.read16(runtime.gx2().state().last_draw.indices, 0) == 0,
+                  "deferred replay uses captured data rather than rewritten guest input");
+}
+
 void test_small_display_list_preserves_remainder_of_recycled_block() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x500, {true, true, false});
@@ -4227,6 +4289,7 @@ int main() {
     test_end_display_list_returns_size_and_clears_active_buffer();
     test_display_list_counts_hle_commands();
     test_display_list_rerecord_reuses_transient_storage();
+    test_uncalled_display_lists_do_not_reserve_replay_arena();
     test_small_display_list_preserves_remainder_of_recycled_block();
     test_display_list_captures_transient_index_data();
     test_display_list_payloads_survive_later_replays();

@@ -332,8 +332,10 @@ private:
         uint32_t replay_capacity{};
         std::vector<RecordedDisplayListCommand> commands;
         uint64_t last_used{};  // swap count of the last record/replay
+        uint32_t payload_size{};  // computed once at End, reserved at replay
     };
     Gx2DisplayListContext& current_display_list();
+    void retire_stale_display_lists();
     void copy_color_buffer_to_scan(uint32_t descriptor,
                                    const Gx2ScanBufferState& scan,
                                    uint32_t pc, int scan_target = -1);
@@ -342,6 +344,7 @@ private:
                          const std::vector<uint32_t>& table, uint32_t pc);
     void flush_lazy_scan_target(int index);
     static int scan_guest_lazy_level();
+    void reserve_display_list_replay(uint32_t address, uint32_t pc);
     void replay_display_list(uint32_t address, uint32_t size, uint32_t pc);
     void notify(Gx2Event event) const {
         if (event_callback_ != nullptr) {
@@ -421,6 +424,7 @@ private:
     std::array<std::array<std::vector<RecordedDisplayListCommand>, 4>, 3>
         recording_display_list_stack_;
     std::map<uint32_t, RecordedDisplayList> recorded_display_lists_;
+    uint64_t last_display_list_gc_swap_{};
     std::vector<std::pair<uint32_t, uint32_t>> pending_texture_invalidates_;
     bool pending_texture_recheck_{};
     uint32_t replay_data_cursor_{0x1000};

@@ -1939,12 +1939,170 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
     return true;
 }
 
+void Gx2Runtime::retire_stale_display_lists() {
+    if (state_.swap_count - last_display_list_gc_swap_ < 120) return;
+    last_display_list_gc_swap_ = state_.swap_count;
+    for (auto it = recorded_display_lists_.begin();
+         it != recorded_display_lists_.end();) {
+        if (it->second.last_used + 120 < state_.swap_count) {
+            if (it->second.replay_capacity != 0) {
+                replay_free_blocks_.emplace(it->second.replay_capacity,
+                                            it->second.replay_address);
+            }
+            it = recorded_display_lists_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc) {
+    auto& list = recorded_display_lists_.at(address);
+    list.last_used = state_.swap_count;
+    const uint32_t payload_size = list.payload_size;
+    uint32_t replay_address = 0;
+    uint32_t replay_capacity = 0;
+    replay_address = list.replay_address;
+    replay_capacity = list.replay_capacity;
+    // Keep capacities aligned so released neighbors can coalesce.
+    const uint32_t required =
+        (static_cast<uint32_t>(payload_size) + 15) & ~uint32_t{15};
+    const auto reuse_free_block = [&] {
+        const auto best = replay_free_blocks_.lower_bound(required);
+        if (best == replay_free_blocks_.end()) return false;
+        replay_address = best->second;
+        replay_capacity = required;
+        // A merged free block may span many old lists. Reserving all
+        // of it for one small list strands the remainder until that
+        // list is retired and can exhaust the arena during gameplay.
+        const uint32_t remainder = best->first - required;
+        replay_free_blocks_.erase(best);
+        if (remainder != 0) {
+            replay_free_blocks_.emplace(remainder,
+                                        replay_address + required);
+        }
+        return true;
+    };
+    if (required < replay_capacity) {
+        // Guest list addresses are recycled across frames and scenes.
+        // A smaller re-recording must not keep its old peak payload
+        // reservation alive; no command in the new list uses this tail.
+        replay_free_blocks_.emplace(replay_capacity - required,
+                                    replay_address + required);
+        replay_capacity = required;
+        if (required == 0) replay_address = 0;
+    }
+    if (required > replay_capacity) {
+        // A list that outgrew its replay block gives the old block
+        // back so re-recorded lists do not leak the bump arena.
+        if (replay_capacity != 0) {
+            replay_free_blocks_.emplace(replay_capacity, replay_address);
+            replay_address = 0;
+            replay_capacity = 0;
+        }
+        bool reused = reuse_free_block();
+        if (!reused) {
+            replay_data_cursor_ =
+                (replay_data_cursor_ + 15) & ~uint32_t{15};
+            if (required >
+                kDisplayListReplayScratchSize - replay_data_cursor_) {
+                // Retire old host payloads as well as their optional replay
+                // blocks. Deferred reservations may not fill the arena soon.
+                last_display_list_gc_swap_ = 0;
+                retire_stale_display_lists();
+                std::vector<std::pair<uint32_t, uint32_t>> by_address;
+                by_address.reserve(replay_free_blocks_.size());
+                for (const auto& [capacity, address] : replay_free_blocks_) {
+                    by_address.emplace_back(address, capacity);
+                }
+                std::sort(by_address.begin(), by_address.end());
+                std::vector<std::pair<uint32_t, uint32_t>> merged;
+                for (const auto& block : by_address) {
+                    if (!merged.empty() &&
+                        merged.back().first + merged.back().second ==
+                            block.first) {
+                        merged.back().second += block.second;
+                    } else {
+                        merged.push_back(block);
+                    }
+                }
+                // A free block ending at the bump cursor lowers it.
+                while (!merged.empty() &&
+                       merged.back().first + merged.back().second ==
+                           kDisplayListReplayScratch +
+                               replay_data_cursor_) {
+                    replay_data_cursor_ =
+                        merged.back().first -
+                        kDisplayListReplayScratch;
+                    merged.pop_back();
+                }
+                replay_free_blocks_.clear();
+                for (const auto& [address, capacity] : merged) {
+                    replay_free_blocks_.emplace(capacity, address);
+                }
+                reused = reuse_free_block();
+            }
+            if (!reused &&
+                required >
+                    kDisplayListReplayScratchSize -
+                        replay_data_cursor_) {
+                uint64_t live = 0, free = 0, payload = 0;
+                uint32_t largest = 0, oldest_age = 0;
+                size_t resident = 0;
+                for (const auto& [list_address, list] : recorded_display_lists_) {
+                    // The current list's old allocation was returned
+                    // above; its map entry is replaced only on success.
+                    if (list_address == address) continue;
+                    live += list.replay_capacity;
+                    if (list.replay_capacity != 0) {
+                        ++resident;
+                        oldest_age = std::max<uint32_t>(oldest_age,
+                            state_.swap_count - list.last_used);
+                    }
+                    for (const auto& cmd : list.commands) payload += cmd.data.size();
+                }
+                for (const auto& [bytes, address] : replay_free_blocks_) {
+                    (void)address;
+                    free += bytes; largest = std::max(largest, bytes);
+                }
+                std::fprintf(stderr,
+                    "DL-ARENA accounting: live=%llu payload=%llu free=%llu "
+                    "largest_free=%u bump_remaining=%u resident=%zu "
+                    "oldest_age=%u swap=%u\n",
+                    static_cast<unsigned long long>(live),
+                    static_cast<unsigned long long>(payload),
+                    static_cast<unsigned long long>(free), largest,
+                    kDisplayListReplayScratchSize-replay_data_cursor_, resident,
+                    oldest_age, state_.swap_count);
+                std::fprintf(stderr,
+                             "DL-ARENA exhausted: required=%u lists=%zu "
+                             "free_blocks=%zu\n",
+                             required, recorded_display_lists_.size(),
+                             replay_free_blocks_.size());
+                throw GuestFault(
+                    "GX2 display list replay arena exhausted",
+                    kDisplayListReplayScratch + replay_data_cursor_,
+                    required, pc, MemoryAccess::write);
+            }
+            if (!reused) {
+                replay_address =
+                    kDisplayListReplayScratch + replay_data_cursor_;
+                replay_capacity = required;
+                replay_data_cursor_ += required;
+            }
+        }
+    }
+    list.replay_address = replay_address;
+    list.replay_capacity = replay_capacity;
+}
+
 void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                                      uint32_t pc) {
     const auto found = recorded_display_lists_.find(address);
     if (found == recorded_display_lists_.end()) {
         return;
     }
+    reserve_display_list_replay(address, pc);
     found->second.last_used = state_.swap_count;
     const auto& display_list = found->second;
     // Opt-in, bounded wall-time attribution. Nested list calls contribute to
@@ -3112,160 +3270,23 @@ runtime.register_handler(
                                  kDisplayListReplayScratch + 0x1000,
                                  payload_size, cpu.pc, MemoryAccess::write);
             }
-            uint32_t replay_address = 0;
-            uint32_t replay_capacity = 0;
-            const auto previous =
-                recorded_display_lists_.find(display_list.address);
-            if (previous != recorded_display_lists_.end()) {
-                replay_address = previous->second.replay_address;
-                replay_capacity = previous->second.replay_capacity;
-            }
-            // Keep capacities aligned so released neighbors can coalesce.
-            const uint32_t required =
-                (static_cast<uint32_t>(payload_size) + 15) & ~uint32_t{15};
-            const auto reuse_free_block = [&] {
-                const auto best = replay_free_blocks_.lower_bound(required);
-                if (best == replay_free_blocks_.end()) return false;
-                replay_address = best->second;
-                replay_capacity = required;
-                // A merged free block may span many old lists. Reserving all
-                // of it for one small list strands the remainder until that
-                // list is retired and can exhaust the arena during gameplay.
-                const uint32_t remainder = best->first - required;
-                replay_free_blocks_.erase(best);
-                if (remainder != 0) {
-                    replay_free_blocks_.emplace(remainder,
-                                                replay_address + required);
-                }
-                return true;
-            };
-            if (required < replay_capacity) {
-                // Guest list addresses are recycled across frames and scenes.
-                // A smaller re-recording must not keep its old peak payload
-                // reservation alive; no command in the new list uses this tail.
-                replay_free_blocks_.emplace(replay_capacity - required,
-                                            replay_address + required);
-                replay_capacity = required;
-                if (required == 0) replay_address = 0;
-            }
-            if (required > replay_capacity) {
-                // A list that outgrew its replay block gives the old block
-                // back so re-recorded lists do not leak the bump arena.
-                if (replay_capacity != 0) {
-                    replay_free_blocks_.emplace(replay_capacity, replay_address);
-                    replay_address = 0;
-                    replay_capacity = 0;
-                }
-                bool reused = reuse_free_block();
-                if (!reused) {
-                    replay_data_cursor_ =
-                        (replay_data_cursor_ + 15) & ~uint32_t{15};
-                    if (required >
-                        kDisplayListReplayScratchSize - replay_data_cursor_) {
-                        // Arena full: evict lists that have not been called
-                        // for a while (games record per-frame lists at fresh
-                        // addresses), merge the free blocks and retry.
-                        for (auto it = recorded_display_lists_.begin();
-                             it != recorded_display_lists_.end();) {
-                            if (it->first != display_list.address &&
-                                it->second.replay_capacity != 0 &&
-                                it->second.last_used + 120 <
-                                    state_.swap_count) {
-                                replay_free_blocks_.emplace(
-                                    it->second.replay_capacity,
-                                    it->second.replay_address);
-                                it = recorded_display_lists_.erase(it);
-                            } else {
-                                ++it;
-                            }
-                        }
-                        std::vector<std::pair<uint32_t, uint32_t>> by_address;
-                        by_address.reserve(replay_free_blocks_.size());
-                        for (const auto& [capacity, address] : replay_free_blocks_) {
-                            by_address.emplace_back(address, capacity);
-                        }
-                        std::sort(by_address.begin(), by_address.end());
-                        std::vector<std::pair<uint32_t, uint32_t>> merged;
-                        for (const auto& block : by_address) {
-                            if (!merged.empty() &&
-                                merged.back().first + merged.back().second ==
-                                    block.first) {
-                                merged.back().second += block.second;
-                            } else {
-                                merged.push_back(block);
-                            }
-                        }
-                        // A free block ending at the bump cursor lowers it.
-                        while (!merged.empty() &&
-                               merged.back().first + merged.back().second ==
-                                   kDisplayListReplayScratch +
-                                       replay_data_cursor_) {
-                            replay_data_cursor_ =
-                                merged.back().first -
-                                kDisplayListReplayScratch;
-                            merged.pop_back();
-                        }
-                        replay_free_blocks_.clear();
-                        for (const auto& [address, capacity] : merged) {
-                            replay_free_blocks_.emplace(capacity, address);
-                        }
-                        reused = reuse_free_block();
-                    }
-                    if (!reused &&
-                        required >
-                            kDisplayListReplayScratchSize -
-                                replay_data_cursor_) {
-                        uint64_t live = 0, free = 0, payload = 0;
-                        uint32_t largest = 0, oldest_age = 0;
-                        size_t resident = 0;
-                        for (const auto& [address, list] : recorded_display_lists_) {
-                            // The current list's old allocation was returned
-                            // above; its map entry is replaced only on success.
-                            if (address == display_list.address) continue;
-                            live += list.replay_capacity;
-                            if (list.replay_capacity != 0) {
-                                ++resident;
-                                oldest_age = std::max<uint32_t>(oldest_age,
-                                    state_.swap_count - list.last_used);
-                            }
-                            for (const auto& cmd : list.commands) payload += cmd.data.size();
-                        }
-                        for (const auto& [bytes, address] : replay_free_blocks_) {
-                            (void)address;
-                            free += bytes; largest = std::max(largest, bytes);
-                        }
-                        std::fprintf(stderr,
-                            "DL-ARENA accounting: live=%llu payload=%llu free=%llu "
-                            "largest_free=%u bump_remaining=%u resident=%zu "
-                            "oldest_age=%u swap=%u\n",
-                            static_cast<unsigned long long>(live),
-                            static_cast<unsigned long long>(payload),
-                            static_cast<unsigned long long>(free), largest,
-                            kDisplayListReplayScratchSize-replay_data_cursor_, resident,
-                            oldest_age, state_.swap_count);
-                        std::fprintf(stderr,
-                                     "DL-ARENA exhausted: required=%u lists=%zu "
-                                     "free_blocks=%zu\n",
-                                     required, recorded_display_lists_.size(),
-                                     replay_free_blocks_.size());
-                        throw GuestFault(
-                            "GX2 display list replay arena exhausted",
-                            kDisplayListReplayScratch + replay_data_cursor_,
-                            required, cpu.pc, MemoryAccess::write);
-                    }
-                    if (!reused) {
-                        replay_address =
-                            kDisplayListReplayScratch + replay_data_cursor_;
-                        replay_capacity = required;
-                        replay_data_cursor_ += required;
-                    }
-                }
+            // Recorded bytes already live in commands. Reserve guest replay
+            // storage only when called: scene preparation records many lists
+            // which may never be submitted.
+            uint32_t replay_address = 0, replay_capacity = 0;
+            if (const auto old = recorded_display_lists_.find(display_list.address);
+                old != recorded_display_lists_.end()) {
+                replay_address = old->second.replay_address;
+                replay_capacity = old->second.replay_capacity;
             }
             recorded_display_lists_[display_list.address] = {
                 size, display_list.capacity, replay_address, replay_capacity,
                 std::move(commands)};
+            recorded_display_lists_[display_list.address].payload_size =
+                static_cast<uint32_t>(payload_size);
             recorded_display_lists_[display_list.address].last_used =
                 state_.swap_count;
+            retire_stale_display_lists();
             if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
                 static uint64_t last_report = std::numeric_limits<uint64_t>::max();
                 if (last_report == std::numeric_limits<uint64_t>::max() ||
