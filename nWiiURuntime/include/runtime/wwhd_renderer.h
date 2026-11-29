@@ -1654,44 +1654,51 @@ private:
                          gpu_->create_texture(value.width, value.height, pixels))
                 .first->second;
         }
-        for (const auto& [candidate_key, candidate] : gpu_targets_) {
-            if (surface_cache_on_
-                    ? !(cached_source && *cached_source == candidate_key &&
-                        rt_same_backing(candidate_key, target_key_value))
-                    : !rt_same_backing(candidate_key, target_key_value)) {
-                continue;
+        // Only targets with this view's image address can share its backing
+        // (rt_same_backing); walk that key range, not the whole map.
+        std::optional<WwhdGpu::Texture> aliased;
+        for_each_same_backing(
+            gpu_targets_, target_key_value,
+            [&](const TargetKey& candidate_key, const WwhdGpu::Texture& candidate) {
+            if (surface_cache_on_ &&
+                !(cached_source && *cached_source == candidate_key)) {
+                return false;
             }
-            // A GX2 texture view can describe the same backing image with
-            // reduced logical dimensions while preserving its full pitch and
-            // allocation size. Sample the live GPU target instead of stale
-            // guest memory, retaining the dimensions of the backing image.
-            if (const auto direct = gpu_direct_target_sample(
-                    target_key_value, candidate_key, candidate, output_key,
-                    value);
-                direct.handle != nullptr) {
-                return direct;
-            }
-            last_sample_src_ = TexSource::rt_cpucopy;
-            const auto pixels = gpu_->download(candidate);
-            if (auto snapshot = gpu_sample_copies_.find(target_key_value);
-                snapshot != gpu_sample_copies_.end()) {
-                gpu_->upload(snapshot->second, pixels);
-                return snapshot->second;
-            }
-            if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
-                std::fprintf(stderr,
-                             "GPU-SOURCE-ALIAS image=%08X view=%ux%u backing=%ux%u\n",
-                             value.image, value.width, value.height,
-                             std::get<1>(candidate_key),
-                             std::get<2>(candidate_key));
-            }
-            return gpu_sample_copies_
-                .emplace(target_key_value,
-                         gpu_->create_texture(std::get<1>(candidate_key),
-                                              std::get<2>(candidate_key),
-                                              pixels))
-                .first->second;
-        }
+            aliased = [&]() -> WwhdGpu::Texture {
+                // A GX2 texture view can describe the same backing image with
+                // reduced logical dimensions while preserving its full pitch and
+                // allocation size. Sample the live GPU target instead of stale
+                // guest memory, retaining the dimensions of the backing image.
+                if (const auto direct = gpu_direct_target_sample(
+                        target_key_value, candidate_key, candidate, output_key,
+                        value);
+                    direct.handle != nullptr) {
+                    return direct;
+                }
+                last_sample_src_ = TexSource::rt_cpucopy;
+                const auto pixels = gpu_->download(candidate);
+                if (auto snapshot = gpu_sample_copies_.find(target_key_value);
+                    snapshot != gpu_sample_copies_.end()) {
+                    gpu_->upload(snapshot->second, pixels);
+                    return snapshot->second;
+                }
+                if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
+                    std::fprintf(stderr,
+                                 "GPU-SOURCE-ALIAS image=%08X view=%ux%u backing=%ux%u\n",
+                                 value.image, value.width, value.height,
+                                 std::get<1>(candidate_key),
+                                 std::get<2>(candidate_key));
+                }
+                return gpu_sample_copies_
+                    .emplace(target_key_value,
+                             gpu_->create_texture(std::get<1>(candidate_key),
+                                                  std::get<2>(candidate_key),
+                                                  pixels))
+                    .first->second;
+            }();
+            return true;
+        });
+        if (aliased) return *aliased;
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
             static uint32_t miss_logs = 0;
             if (miss_logs++ < 12) {

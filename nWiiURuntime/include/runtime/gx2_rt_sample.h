@@ -44,6 +44,23 @@ constexpr bool rt_same_backing(const Gx2RtKey& target, const Gx2RtKey& view) {
            std::get<7>(target) == std::get<7>(view);
 }
 
+// Visit, in key order, the entries of a map keyed by Gx2RtKey that share the
+// backing image of `view` (rt_same_backing), stopping when `visit` returns
+// true. Keys sort by image address first and rt_same_backing requires an equal
+// image, so only that sub-range can match. Same entries and order as walking
+// the whole map; the full walk cost ~23 % of the main thread in a scene with
+// many render targets (Color Splash fountain plaza).
+template <typename Map, typename Visit>
+bool for_each_same_backing(Map& targets, const Gx2RtKey& view, Visit&& visit) {
+    const uint32_t image = std::get<0>(view);
+    for (auto it = targets.lower_bound(Gx2RtKey{image, 0, 0, 0, 0, 0, 0, 0});
+         it != targets.end() && std::get<0>(it->first) == image; ++it) {
+        if (rt_same_backing(it->first, view) && visit(it->first, it->second))
+            return true;
+    }
+    return false;
+}
+
 // `sampled_target` is the key of the live GPU target that backs the sampled
 // image; `output` is the key of the draw's colour buffer 0, when it has one.
 constexpr RtSamplePath rt_sample_path(bool direct_enabled,

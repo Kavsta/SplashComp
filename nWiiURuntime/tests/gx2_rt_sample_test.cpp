@@ -2,12 +2,15 @@
 #include "test_support.h"
 
 #include <array>
+#include <map>
+#include <vector>
 #include <span>
 
 namespace {
 using nwii::runtime::Gx2RtKey;
 using nwii::runtime::rt_direct_sample_enabled;
 using nwii::runtime::rt_same_backing;
+using nwii::runtime::for_each_same_backing;
 using nwii::runtime::rt_sample_path;
 using nwii::runtime::RtSamplePath;
 
@@ -90,6 +93,42 @@ void test_view_with_reduced_dimensions_shares_the_backing_image() {
     }
 }
 
+void test_same_backing_range_walk_matches_the_full_walk() {
+    std::map<Gx2RtKey, int> targets;
+    int id = 0;
+    for (const uint32_t image : {0x10000000u, 0xF4000800u, 0xF4000900u, 0xFFFFF000u}) {
+        for (const uint32_t width : {320u, 640u, 1280u}) {
+            for (const uint32_t format : {0x816u, 0x81Au}) {
+                targets.emplace(Gx2RtKey{image, width, width / 2, format,
+                                         0x3A0000, 4, 0, 1280}, id++);
+            }
+        }
+    }
+    targets.emplace(Gx2RtKey{0xF4000800, 1280, 720, 0x816, 0x3A0000, 4, 1, 1280}, id++);
+    for (const auto& [view, unused] : targets) {
+        (void)unused;
+        std::vector<int> full, range;
+        for (const auto& [key, value] : targets)
+            if (rt_same_backing(key, view)) full.push_back(value);
+        for_each_same_backing(targets, view, [&](const Gx2RtKey&, int value) {
+            range.push_back(value);
+            return false;
+        });
+        test::require(full == range && !full.empty(),
+                      "range walk visits the same targets in the same order");
+    }
+    const Gx2RtKey missing{0xF4000880, 640, 360, 0x816, 0x3A0000, 4, 0, 1280};
+    test::require(!for_each_same_backing(targets, missing,
+                                         [](const Gx2RtKey&, int) { return true; }),
+                  "an image with no target visits nothing");
+    int visits = 0;
+    const Gx2RtKey view{0xF4000800, 640, 320, 0x816, 0x3A0000, 4, 0, 1280};
+    test::require(for_each_same_backing(targets, view, [&](const Gx2RtKey&, int) {
+                      return ++visits == 1;
+                  }) && visits == 1,
+                  "the walk stops at the first accepted target");
+}
+
 void test_env_gate_defaults_to_off() {
     test::require(!rt_direct_sample_enabled(nullptr), "unset is off");
     test::require(!rt_direct_sample_enabled(""), "empty is off");
@@ -99,6 +138,7 @@ void test_env_gate_defaults_to_off() {
 }  // namespace
 
 int main() {
+    test_same_backing_range_walk_matches_the_full_walk();
     test_legacy_path_is_kept_when_the_gate_is_off();
     test_other_target_is_bound_directly();
     test_feedback_takes_a_gpu_copy();
