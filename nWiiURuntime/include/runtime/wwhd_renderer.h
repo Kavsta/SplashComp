@@ -196,6 +196,14 @@ public:
                 return false;
             }
         }
+        if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr) {
+            const int focused = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
+            if (focused != capture_focus_last_) {
+                capture_focus_last_ = focused;
+                std::fprintf(stderr, "CAPTURE-FOCUS swap=%llu focused=%d\n",
+                    static_cast<unsigned long long>(swap_count_), focused);
+            }
+        }
         const bool* key = SDL_GetKeyboardState(nullptr);
         uint32_t buttons = 0;
         if (key[SDL_SCANCODE_P]) {
@@ -1962,8 +1970,16 @@ private:
         std::span<const LatteUniformBlockRef> refs,
         std::span<const uint32_t> fetch_blocks = {},
         const char* stage = "shader") {
+        CostScope cost(render_timing_ ? &render_cost_.uniform_ns : nullptr);
         static_cast<void>(stage);
-        std::vector<uint32_t> values(registers.begin(), registers.end());
+        std::vector<uint32_t> values;
+        if (uniform_reserve_) {
+            // Growing for block/fetch data otherwise reallocates and recopies
+            // register words. Include room for the pixel alpha-test suffix.
+            values.reserve(registers.size() + std::max<size_t>(1, refs.size()) * 4 +
+                           fetch_blocks.size() * kLatteFetchBlockVectors * 4 + 4);
+        }
+        values.insert(values.end(), registers.begin(), registers.end());
         const auto append_fetch_blocks = [&] {
             for (const uint32_t block : fetch_blocks) {
                 const size_t first = values.size();
@@ -1983,7 +1999,7 @@ private:
             append_fetch_blocks();
             return values;
         }
-        values.reserve(values.size() + refs.size() * 4);
+        if (!uniform_reserve_) values.reserve(values.size() + refs.size() * 4);
         for (const auto ref : refs) {
             // unbound / out-of-range uniform blocks read as zero (hardware and
             // Cemu behaviour); never a reason to fall back off the GPU path.
@@ -3062,6 +3078,7 @@ private:
     }
 
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
+        CostScope cost(render_timing_ ? &render_cost_.draw_ns : nullptr);
         // pmvisual NWIIU_SKIP_MASKED=1: a draw whose CB_TARGET_MASK is 0 writes
         // no colour (the game's depth-only pre-pass). Without RASTER_STATE there
         // is no depth attachment and no colour write mask, so such a draw would
@@ -4289,10 +4306,12 @@ private:
                              static_cast<unsigned long long>(state.draw_count),
                              source_indices.size(), rects->size());
             }
+            CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
             gpu_->draw_rects(pipeline_key, translated, output, streams, *rects,
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
                              sampled, extras, raster);
         } else {
+            CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
             gpu_->draw(pipeline_key, translated, output, streams, indices,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
@@ -6129,6 +6148,13 @@ private:
     void execute(Gx2Event event, const Gx2State& state,
                  const AsyncCommand* async) {
         current_async_ = async;
+        render_timing_ = async != nullptr && async->timing;
+        uniform_reserve_ = async != nullptr && async->uniform_reserve;
+        if (gpu_) gpu_->stage_settings(async != nullptr && async->stage_reuse,
+                                      render_timing_,state.swap_count);
+        CostScope event_cost(render_timing_ && event != Gx2Event::swap_scan_buffers
+            ? &render_cost_.events[static_cast<size_t>(event)] : nullptr);
+        if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
         const bool dumping = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP") != nullptr;
         try {
             switch (event) {
@@ -6159,7 +6185,27 @@ private:
                 copy_to_scan(state);
                 break;
             case Gx2Event::swap_scan_buffers:
-                swap(state);
+                {
+                    CostScope swap_cost(render_timing_ ? &render_cost_.events[
+                        static_cast<size_t>(Gx2Event::swap_scan_buffers)] : nullptr);
+                    swap(state);
+                }
+                if (gpu_) gpu_->stage_frame_end();
+                if (render_timing_ && ++render_cost_.swaps == 30) {
+                    std::fprintf(stderr,
+                        "RENDER-COST swap=%u frames=%llu draws=%llu draw_ms=%.3f "
+                        "uniform_ms=%.3f submit_ms=%.3f clear_ms=%.3f depth_ms=%.3f "
+                        "scan_ms=%.3f swap_ms=%.3f\n",
+                        state.swap_count, static_cast<unsigned long long>(render_cost_.swaps),
+                        static_cast<unsigned long long>(render_cost_.draws),
+                        render_cost_.draw_ns / 1e6, render_cost_.uniform_ns / 1e6,
+                        render_cost_.submit_ns / 1e6,
+                        render_cost_.events[static_cast<size_t>(Gx2Event::clear_color)] / 1e6,
+                        render_cost_.events[static_cast<size_t>(Gx2Event::clear_depth_stencil)] / 1e6,
+                        render_cost_.events[static_cast<size_t>(Gx2Event::copy_scan_buffer)] / 1e6,
+                        render_cost_.events[static_cast<size_t>(Gx2Event::swap_scan_buffers)] / 1e6);
+                    render_cost_ = {};
+                }
                 fps_tick(state.swap_count);
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
@@ -6199,6 +6245,23 @@ private:
     }
 
     // ---- asynchronous render ring --------------------------------
+    struct CostScope {
+        uint64_t* destination;
+        std::chrono::steady_clock::time_point start;
+        explicit CostScope(uint64_t* target) : destination(target),
+            start(target ? std::chrono::steady_clock::now() :
+                           std::chrono::steady_clock::time_point{}) {}
+        ~CostScope() {
+            if (destination) *destination += std::chrono::duration_cast<
+                std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        }
+    };
+    struct RenderCost {
+        uint64_t swaps{}, draws{}, draw_ns{}, uniform_ns{}, submit_ns{};
+        std::array<uint64_t, 6> events{};
+    } render_cost_;
+    bool uniform_reserve_{}; // render thread only; opt-in live comparison
+    bool render_timing_{}; // render thread only; commands carry immutable timing selection
     struct CaptureProfile {
         uint64_t draws{}, bytes{}, prepare_ns{}, collect_ns{}, texture_ns{};
         uint64_t signature_ns{}, signature_checks{}, finalize_ns{}, enqueue_ns{};
@@ -6212,6 +6275,7 @@ private:
         Gx2Event event{};
         Gx2State state;
         RenderSnapshot snapshot;
+        bool timing{}, uniform_reserve{}, stage_reuse{};
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
         std::set<TextureKey> refresh;  // cached GPU textures to re-upload
         std::vector<int16_t> audio;
@@ -6242,7 +6306,8 @@ private:
     // at the same address cannot reuse an obsolete vertex layout.
     std::map<std::pair<uint32_t, uint32_t>, CaptureVertexLayout> capture_vertex_layouts_;
 
-    bool capture_vertex_ranges(const Gx2State& state, RenderSnapshot& snapshot) {
+    bool capture_vertex_ranges(const Gx2State& state, RenderSnapshot& snapshot,
+                               SnapshotTraffic* traffic = nullptr) {
         const char* enabled = NWII_CACHED_GETENV("NWIIU_CAPTURE_VTX_RANGE");
         if (enabled == nullptr || enabled[0] != '1' ||
             NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr ||
@@ -6294,7 +6359,11 @@ private:
             const auto& first = state.attribute_buffers[0];
             if (first.valid && (first.stride == 8 || first.stride == 32))
                 ranges.emplace_back(first.address, first.size);
-            for (const auto& [begin, bytes] : ranges) snapshot.add(begin, bytes);
+            for (const auto& [begin, bytes] : ranges) {
+                snapshot.add(begin, bytes);
+                if (traffic) traffic->add(SnapshotTraffic::vertices, begin, bytes,
+                                          snapshot.page_shift);
+            }
             return true;
         } catch (const std::exception&) {
             return false;
@@ -6303,16 +6372,82 @@ private:
 
     SharedShaderCaptures shared_shader_captures_; // guest thread only
 
+    SharedBufferCaptures shared_vertex_captures_{512, 64u << 20, 4u << 20};
+
+    enum class CaptureExperiment { baseline, measure, shader_reuse, vertex_reuse, profile, uniform_reserve, stage_reuse, stage_profile };
+    CaptureExperiment capture_experiment_{CaptureExperiment::baseline};
+    int capture_focus_last_{-1};
+    uint64_t capture_experiment_swap_{~uint64_t{0}}, traffic_draws_{}, capture_mode_start_{};
+    uint32_t traffic_samples_{};
+    SnapshotTraffic::Totals traffic_totals_;
+    CaptureExperiment capture_experiment_mode(uint64_t swap) {
+        static const char* path = NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE");
+        if (path == nullptr) return CaptureExperiment::baseline;
+        if (capture_experiment_swap_ == swap) return capture_experiment_;
+        capture_experiment_swap_ = swap;
+        std::string text;
+        std::ifstream(path) >> text;
+        const auto next = text == "stage-profile" ? CaptureExperiment::stage_profile
+            : text == "stage-reuse" ? CaptureExperiment::stage_reuse
+            : text == "uniform-reserve" ? CaptureExperiment::uniform_reserve
+            : text == "profile" ? CaptureExperiment::profile
+            : text == "measure" ? CaptureExperiment::measure
+            : text == "vertex-reuse" ? CaptureExperiment::vertex_reuse
+            : text == "shader-reuse" ? CaptureExperiment::shader_reuse
+                                     : CaptureExperiment::baseline;
+        if (next != capture_experiment_) {
+            const auto& stats = shared_shader_captures_.stats();
+            std::fprintf(stderr,
+                "CAPTURE-EXPERIMENT swap=%llu mode=%s hits=%llu misses=%llu "
+                "compared=%llu cache_copied=%llu\n",
+                static_cast<unsigned long long>(swap),
+                next == CaptureExperiment::measure ? "measure" :
+                next == CaptureExperiment::shader_reuse ? "shader-reuse" :
+                next == CaptureExperiment::vertex_reuse ? "vertex-reuse" :
+                next == CaptureExperiment::profile ? "profile" :
+                next == CaptureExperiment::uniform_reserve ? "uniform-reserve" :
+                next == CaptureExperiment::stage_reuse ? "stage-reuse" :
+                next == CaptureExperiment::stage_profile ? "stage-profile" : "baseline",
+                static_cast<unsigned long long>(stats.hits),
+                static_cast<unsigned long long>(stats.misses),
+                static_cast<unsigned long long>(stats.compared),
+                static_cast<unsigned long long>(stats.copied));
+            const auto& vertex = shared_vertex_captures_.stats();
+            std::fprintf(stderr,
+                "VERTEX-REUSE swap=%llu mode=%s hits=%llu misses=%llu compared=%llu "
+                "cache_copied=%llu fallback=%llu\n",
+                static_cast<unsigned long long>(swap),
+                next == CaptureExperiment::vertex_reuse ? "vertex-reuse" : "off",
+                static_cast<unsigned long long>(vertex.hits),
+                static_cast<unsigned long long>(vertex.misses),
+                static_cast<unsigned long long>(vertex.compared),
+                static_cast<unsigned long long>(vertex.copied),
+                static_cast<unsigned long long>(vertex.fallback));
+            capture_experiment_ = next;
+            capture_mode_start_ = swap;
+            capture_profile_ = {};
+            traffic_draws_ = traffic_samples_ = 0;
+            traffic_totals_ = {};
+        }
+        return next;
+    }
+
     // Every guest range the renderer reads for this event (see the reads in
     // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
     // the vertex stream builder, draw_indices() and decoded_pixels()).
     void async_capture(Gx2Event event, const Gx2State& state,
                        RenderSnapshot& snap, std::set<TextureKey>& refresh,
-                       CaptureProfile* profile = nullptr) {
+                       CaptureProfile* profile = nullptr,
+                       SnapshotTraffic* traffic = nullptr) {
         auto& memory = image_.memory;
+        const auto capture_range = [&](SnapshotTraffic::Kind kind,
+                                       uint32_t address, uint64_t bytes) {
+            snap.add(address, bytes);
+            if (traffic) traffic->add(kind, address, bytes, snap.page_shift);
+        };
         const auto descriptor = [&](uint32_t address) {
             if (address != 0) {
-                snap.add(address, 0x9C);
+                capture_range(SnapshotTraffic::descriptors, address, 0x9C);
             }
         };
         // The renderer uses these descriptors without testing `valid`.
@@ -6333,9 +6468,10 @@ private:
             }
             const auto capture = [&](uint32_t at, uint64_t bytes) {
                 const char* enabled = NWII_CACHED_GETENV("NWIIU_SHARED_SHADER_CAPTURE");
-                if (enabled != nullptr && enabled[0] == '1' &&
+                if (((enabled != nullptr && enabled[0] == '1') ||
+                     capture_experiment_ == CaptureExperiment::shader_reuse) &&
                     shared_shader_captures_.add(memory, snap, at, bytes)) return;
-                snap.add(at, bytes);
+                capture_range(SnapshotTraffic::shaders, at, bytes);
             };
             capture(address, object_size);
             try {
@@ -6352,20 +6488,26 @@ private:
              {&state.vertex_uniform_blocks, &state.pixel_uniform_blocks}) {
             for (const auto& block : *blocks) {
                 if (block.valid) {
-                    snap.add(block.address, block.size);
+                    capture_range(SnapshotTraffic::uniforms, block.address, block.size);
                 }
             }
         }
-        if (!capture_vertex_ranges(state, snap)) {
+        if (!capture_vertex_ranges(state, snap, traffic)) {
             for (const auto& buffer : state.attribute_buffers) {
-                if (buffer.valid) snap.add(buffer.address, buffer.size);
+                if (buffer.valid) {
+                    if (capture_experiment_ == CaptureExperiment::vertex_reuse &&
+                        shared_vertex_captures_.add(memory, snap, buffer.address, buffer.size))
+                        continue;
+                    capture_range(SnapshotTraffic::vertices, buffer.address, buffer.size);
+                }
             }
         }
         const auto& draw = state.last_draw;
         if (draw.indexed) {
             const uint32_t size =
                 draw.index_type == 0 || draw.index_type == 4 ? 2u : 4u;
-            snap.add(draw.indices, uint64_t{draw.count} * size);
+            capture_range(SnapshotTraffic::indices, draw.indices,
+                           uint64_t{draw.count} * size);
         }
         const auto capture_textures = [&](const auto& addresses) {
             for (const uint32_t address : addresses) {
@@ -6392,7 +6534,8 @@ private:
                     } catch (...) {
                     }
                     if (native_movie::decode_tag(bytes).has_value()) {
-                        snap.add(value.image, native_movie::kTagSize);
+                        capture_range(SnapshotTraffic::textures, value.image,
+                                       native_movie::kTagSize);
                         async_known_textures_.insert(key);
                         continue;
                     }
@@ -6438,7 +6581,7 @@ private:
                             ? value.image_size
                             : uint64_t{std::max(value.pitch, value.width)} *
                                   value.height * 16u;
-                    snap.add(value.image, size);
+                    capture_range(SnapshotTraffic::textures, value.image, size);
                     ++async_texture_copies_;
                     async_texture_bytes_ += size;
                 }
@@ -6452,7 +6595,7 @@ private:
             std::chrono::nanoseconds>(std::chrono::steady_clock::now() - texture_start).count();
         for (const uint32_t sampler : state.pixel_sampler_addresses) {
             if (sampler != 0) {
-                snap.add(sampler, 0x0C);  // GX2 sampler words (pmfmt)
+                capture_range(SnapshotTraffic::samplers, sampler, 0x0C);
             }
         }
 
@@ -6461,8 +6604,15 @@ private:
     void async_record(Gx2Event event, const Gx2State& state) {
         static const bool profile_enabled =
             NWII_CACHED_GETENV("NWIIU_CAPTURE_TIME_PROFILE") != nullptr;
-        const bool profile = profile_enabled && event == Gx2Event::draw &&
-            state.swap_count >= 6000 && capture_profile_.reports < 64;
+        static const size_t profile_start = envparse::count_at_least(
+            NWII_CACHED_GETENV("NWIIU_GRAPHICS_PROFILE_START_SWAP"), 0, 6000);
+        const auto experiment = capture_experiment_mode(state.swap_count);
+        const bool live_profile = (experiment == CaptureExperiment::profile ||
+            experiment == CaptureExperiment::stage_profile) &&
+            state.swap_count - capture_mode_start_ < 120;
+        const bool profile = (live_profile ||
+            (profile_enabled && state.swap_count >= profile_start)) &&
+            event == Gx2Event::draw && capture_profile_.reports < 64;
         const auto start = profile ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
         {
@@ -6474,11 +6624,51 @@ private:
             }
         }
         auto command = std::make_unique<AsyncCommand>(event, state);
+        command->timing = live_profile;
+        command->uniform_reserve = experiment == CaptureExperiment::uniform_reserve;
+        command->stage_reuse = experiment == CaptureExperiment::stage_reuse ||
+            experiment == CaptureExperiment::stage_profile;
         const auto prepared = profile ? std::chrono::steady_clock::now() : start;
+        const bool measure = event == Gx2Event::draw &&
+            experiment == CaptureExperiment::measure && traffic_samples_ < 256 &&
+            traffic_draws_++ % 61 == 0;
+        SnapshotTraffic traffic;
         async_capture(event, state, command->snapshot, command->refresh,
-                      profile ? &capture_profile_ : nullptr);
+                      profile ? &capture_profile_ : nullptr, measure ? &traffic : nullptr);
         const auto collected = profile ? std::chrono::steady_clock::now() : start;
         command->snapshot.finalize(image_.memory);
+        if (measure) {
+            traffic.account(command->snapshot, traffic_totals_);
+            if (++traffic_samples_ == 256) {
+                std::fprintf(stderr,
+                    "CAPTURE-BYTES swap=%llu samples=%u copied=%llu overlap=%llu unknown=%llu\n",
+                    static_cast<unsigned long long>(state.swap_count), traffic_samples_,
+                    static_cast<unsigned long long>(traffic_totals_.copied),
+                    static_cast<unsigned long long>(traffic_totals_.overlap),
+                    static_cast<unsigned long long>(traffic_totals_.unknown));
+                constexpr std::array<const char*, SnapshotTraffic::kinds> names{
+                    "descriptors", "shaders", "uniforms", "vertices", "indices", "textures", "samplers"};
+                for (size_t i = 0; i < names.size(); ++i)
+                    std::fprintf(stderr, "CAPTURE-CLASS name=%s exclusive=%llu requested=%llu\n",
+                        names[i], static_cast<unsigned long long>(traffic_totals_.exclusive[i]),
+                        static_cast<unsigned long long>(traffic_totals_.requested[i]));
+            }
+        }
+        // Scratch may be overwritten after this callback. Never permit a
+        // missing index capture to fall back to live scratch on the renderer.
+        static const bool index_scratch = [] {
+            const char* flag = NWII_CACHED_GETENV("NWIIU_DL_INDEX_SCRATCH");
+            return flag != nullptr && flag[0] == '1';
+        }();
+        if (index_scratch && event == Gx2Event::draw && state.last_draw.indexed) {
+            const auto& draw = state.last_draw;
+            const uint32_t width = draw.index_type == 0 || draw.index_type == 4
+                ? 2u : 4u;
+            if (draw.count != 0 && command->snapshot.flat_span(
+                    draw.indices, uint64_t{draw.count} * width) == nullptr) {
+                fail("incomplete async index capture with replay index scratch");
+            }
+        }
         const auto finalized = profile ? std::chrono::steady_clock::now() : start;
         if (profile) {
             ++capture_profile_.draws;

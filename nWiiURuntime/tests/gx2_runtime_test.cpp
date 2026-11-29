@@ -3,11 +3,13 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/async_render.h"
 #include "test_support.h"
 
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
 #include <string>
 #include <type_traits>
 
@@ -2498,6 +2500,31 @@ void test_uncalled_display_lists_do_not_reserve_replay_arena() {
                   "uncalled lists exceeding arena capacity retain replayable host payloads");
     test::require(image.memory.read16(runtime.gx2().state().last_draw.indices, 0) == 0,
                   "deferred replay uses captured data rather than rewritten guest input");
+
+    // Exercise terminal allocation reporting with the same host payloads.
+    // Deferred recording fits, but replaying all 257 MiB cannot fit the arena.
+    bool exhausted = false;
+    for (uint32_t iteration = 1; iteration < 257; ++iteration) {
+        CPUContext next;
+        next.pc = kCallDisplayListImport;
+        next.lr = kReturn;
+        next.gpr[3] = kDisplayList + iteration * 0x200;
+        next.gpr[4] = size;
+        const auto stop = executor.run(next, 1);
+        if (stop.category == StopCategory::guest_fault) {
+            test::require(stop.reason.find("replay arena exhausted") !=
+                              std::string::npos,
+                          "resident arena pressure reports its allocation fault");
+            exhausted = true;
+            break;
+        }
+        test::require(stop.category == StopCategory::instruction_budget,
+                      "resident arena pressure replays until allocation failure");
+    }
+    const char* scratch = std::getenv("NWIIU_DL_INDEX_SCRATCH");
+    const bool transient = scratch != nullptr && scratch[0] == '1';
+    test::require(exhausted != transient,
+                  "index scratch avoids the baseline resident-index arena exhaustion");
 }
 
 void test_small_display_list_preserves_remainder_of_recycled_block() {
@@ -2718,6 +2745,98 @@ void test_uniform_word_reads_cross_unaligned_page_boundary() {
                       std::equal(expected.begin(), expected.end(),
                           runtime.gx2().state().vertex_uniform_registers.begin() + 7),
                   "invalid uniform input faults before partially updating registers");
+}
+
+void test_index_scratch_nested_capture(uint32_t inner_count,
+                                      bool dispatched = false) {
+    const char* flag = std::getenv("NWIIU_DL_INDEX_SCRATCH");
+    if (flag == nullptr || flag[0] != '1') return;
+    auto image = make_image();
+    image.memory.map(kDisplayList, 0x400, {true, true, false});
+    image.memory.map(kIndexData, uint64_t{inner_count} * 2 + 0x1000,
+                     {true, true, false});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto invoke = [&](uint32_t pc, uint32_t a, uint32_t b) {
+        CPUContext cpu;
+        cpu.pc = pc; cpu.lr = kReturn;
+        cpu.gpr[3] = a; cpu.gpr[4] = b;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "nested scratch fixture import succeeds");
+        return cpu.gpr[3];
+    };
+    const auto record = [&](uint32_t address, uint32_t count, uint16_t value) {
+        image.memory.write16(kIndexData, value, 0);
+        invoke(kBeginDisplayListImport, address, 0x200);
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport; draw.lr = kReturn;
+        draw.gpr[3] = 4; draw.gpr[4] = count; draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        test::require(executor.run(draw, 1).category == StopCategory::instruction_budget,
+                      "nested scratch fixture records indices");
+        return invoke(kEndDisplayListImport, address, 0);
+    };
+    const uint32_t outer_size = record(kDisplayList, 4, 0x1234);
+    const uint32_t inner_size = record(kDisplayList + 0x200, inner_count, 0x5678);
+    struct Capture {
+        ExecutionImage* image;
+        Executor* executor;
+        uint32_t inner_size;
+        bool nested{};
+        std::vector<nwii::runtime::RenderSnapshot> snapshots;
+        std::vector<uint32_t> addresses;
+    } capture{&image, &executor, inner_size, false, {}, {}};
+    runtime.gx2().attach_event_callback(&capture,
+        [](void* pointer, nwii::runtime::Gx2Event event,
+           const nwii::runtime::Gx2State& state) {
+            if (event != nwii::runtime::Gx2Event::draw) return;
+            auto& c = *static_cast<Capture*>(pointer);
+            const auto draw = state.last_draw;
+            c.addresses.push_back(draw.indices);
+            c.snapshots.emplace_back(8);
+            c.snapshots.back().add(draw.indices, uint64_t{draw.count} * 2);
+            c.snapshots.back().finalize(c.image->memory);
+            if (c.nested) return;
+            c.nested = true;
+            CPUContext call;
+            call.pc = kCallDisplayListImport; call.lr = kReturn;
+            call.gpr[3] = kDisplayList + 0x200; call.gpr[4] = c.inner_size;
+            test::require(c.executor->run(call, 1).category == StopCategory::instruction_budget,
+                          "nested replay fits scratch or falls back to persistent storage");
+            test::require(c.image->memory.read16(draw.indices, 0) == 0x1234,
+                          "nested replay does not overwrite outer indices");
+        });
+    if (dispatched) {
+        runtime.gx2().set_event_dispatch(
+            [](const std::function<void()>& work) { work(); });
+    }
+    invoke(kCallDisplayListImport, kDisplayList, outer_size);
+    test::require(capture.addresses.size() == 2 &&
+                      capture.addresses[0] != capture.addresses[1],
+                  "nested index storage uses disjoint ranges");
+    const uint32_t first_address = capture.addresses[0];
+    if (dispatched) {
+        test::require(first_address >= 0x51001000,
+                      "synchronous dispatched rendering retains persistent indices");
+    }
+    const uint32_t new_size = record(kDisplayList, 4, 0x9876);
+    invoke(kCallDisplayListImport, kDisplayList, new_size);
+    test::require(capture.addresses.back() == first_address &&
+                      image.memory.read16(first_address, 0) == 0x9876,
+                  "completed replay scratch is reused for later draws");
+    nwii::runtime::RenderMemory captured(image.memory);
+    captured.bind(&capture.snapshots[0]);
+    test::require(captured.read16(first_address, 0) == 0x1234,
+                  "queued index snapshot survives scratch reuse");
 }
 
 void test_display_list_payloads_survive_later_replays() {
@@ -4217,6 +4336,10 @@ void test_swap_scan_buffers_advances_status() {
 } // namespace
 
 int main() {
+    test_index_scratch_nested_capture(4);
+    test_index_scratch_nested_capture(8u << 20);
+    test_index_scratch_nested_capture(9u << 20);
+    test_index_scratch_nested_capture(4, true);
     test_gx2_init_parses_attributes_and_initializes_subsystems();
     test_gx2_init_applies_modeled_default_state();
     test_gx2_init_attribute_fault_is_atomic();
@@ -4290,7 +4413,12 @@ int main() {
     test_display_list_counts_hle_commands();
     test_display_list_rerecord_reuses_transient_storage();
     test_uncalled_display_lists_do_not_reserve_replay_arena();
-    test_small_display_list_preserves_remainder_of_recycled_block();
+    // This fixture asserts persistent index addresses after later draws. The
+    // opt-in path deliberately reuses those addresses after capture/consumption;
+    // test its contract above, and retain the unchanged allocator test off-flag.
+    const char* scratch = std::getenv("NWIIU_DL_INDEX_SCRATCH");
+    if (scratch == nullptr || scratch[0] != '1')
+        test_small_display_list_preserves_remainder_of_recycled_block();
     test_display_list_captures_transient_index_data();
     test_display_list_payloads_survive_later_replays();
     test_display_list_captures_transient_uniform_data();

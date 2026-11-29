@@ -206,19 +206,61 @@ struct RenderSnapshot {
     }
 };
 
+// Diagnostic attribution of actual copied blocks, including cross-class overlap.
+// Requests use the same clamp/granularity as RenderSnapshot::add. Only local
+// finalized pages count as copied bytes; missing pages and shared storage do not.
+struct SnapshotTraffic {
+    enum Kind { descriptors, shaders, uniforms, vertices, indices, textures, samplers, kinds };
+    struct Range { uint32_t first, last; Kind kind; };
+    struct Totals {
+        std::array<uint64_t, kinds> exclusive{}, requested{};
+        uint64_t copied{}, overlap{}, unknown{};
+    };
+    std::vector<Range> ranges;
+    std::array<uint64_t, kinds> requested{};
+    void add(Kind kind, uint32_t address, uint64_t size, uint32_t shift) {
+        size = std::min<uint64_t>(size, 64ull << 20);
+        const uint64_t end = std::min<uint64_t>(uint64_t{address} + size, 1ull << 32);
+        if (end <= address) return;
+        requested[kind] += end - address;
+        ranges.push_back({address >> shift, static_cast<uint32_t>((end - 1) >> shift), kind});
+    }
+    void account(const RenderSnapshot& snapshot, Totals& total) const {
+        const uint64_t block = snapshot.page_size();
+        for (size_t i = 0; i < kinds; ++i) total.requested[i] += requested[i];
+        for (const uint32_t page : snapshot.pages) {
+            uint32_t mask = 0;
+            for (const auto& r : ranges)
+                if (r.first <= page && page <= r.last) mask |= 1u << r.kind;
+            total.copied += block;
+            if (mask == 0) total.unknown += block;
+            else if ((mask & (mask - 1)) != 0) total.overlap += block;
+            else for (size_t i = 0; i < kinds; ++i)
+                if (mask == (1u << i)) total.exclusive[i] += block;
+        }
+    }
+};
+
 // Guest-thread cache. Exact byte comparison detects changes at reused addresses.
 // Queued commands own immutable captures independently of cache eviction.
-class SharedShaderCaptures {
+class SharedBufferCaptures {
 public:
+    explicit SharedBufferCaptures(size_t entries = 128, size_t bytes = 16u << 20,
+                                  size_t range = 1u << 20)
+        : max_entries_(entries), max_bytes_(bytes), max_range_(range) {}
+    struct Stats { uint64_t hits{}, misses{}, compared{}, copied{}, fallback{}; };
+    const Stats& stats() const { return stats_; }
     bool add(const GuestMemory& memory, RenderSnapshot& output,
              uint32_t address, uint64_t size) {
         if (size == 0) return true;
-        if (size > 0x100000000ull - address) return false;
+        if (size > 0x100000000ull - address) { ++stats_.fallback; return false; }
         const uint64_t block = output.page_size();
         const uint64_t begin = uint64_t{address} & ~(block - 1);
         const uint64_t end = (uint64_t{address} + size + block - 1) & ~(block - 1);
-        if (end > (uint64_t{1} << 32) || end <= begin || end - begin > (1u << 20))
+        if (end > (uint64_t{1} << 32) || end <= begin || end - begin > max_range_ || end - begin > max_bytes_ || max_entries_ == 0) {
+            ++stats_.fallback;
             return false;
+        }
         try {
             memory.validate_range(static_cast<uint32_t>(begin), end - begin,
                                   0, MemoryAccess::read);
@@ -230,10 +272,12 @@ public:
                 const auto& bytes = found->second->bytes;
                 const bool visited = memory.visit_bytes(key.first, key.second, 0,
                     [&](const uint8_t* data, size_t count) {
+                        if (equal) stats_.compared += count;
                         equal = equal && std::memcmp(bytes.data() + offset, data, count) == 0;
                         offset += count;
                     });
                 if (visited && equal && offset == bytes.size()) {
+                    ++stats_.hits;
                     output.shared.push_back(found->second);
                     return true;
                 }
@@ -241,7 +285,12 @@ public:
             auto capture = std::make_shared<RenderSnapshot>(output.page_shift);
             capture->add(key.first, key.second);
             capture->finalize(memory);
-            if (entries_.size() >= 128 || retained_bytes_ + capture->size_bytes() > (16u << 20)) {
+            ++stats_.misses;
+            stats_.copied += capture->size_bytes();
+            const auto previous = entries_.find(key);
+            const size_t old_bytes = previous == entries_.end() ? 0 : previous->second->size_bytes();
+            if ((previous == entries_.end() && entries_.size() >= max_entries_) ||
+                retained_bytes_ - old_bytes + capture->size_bytes() > max_bytes_) {
                 entries_.clear();
                 retained_bytes_ = 0;
             }
@@ -252,13 +301,18 @@ public:
             output.shared.push_back(std::move(capture));
             return true;
         } catch (const GuestFault&) {
+            ++stats_.fallback;
             return false;
         }
     }
 private:
+    size_t max_entries_, max_bytes_, max_range_;
+    Stats stats_;
     std::map<std::pair<uint32_t, uint64_t>, std::shared_ptr<const RenderSnapshot>> entries_;
     size_t retained_bytes_{};
 };
+
+using SharedShaderCaptures = SharedBufferCaptures;
 
 // Read view used by the renderer for all guest memory access.
 class RenderMemory {

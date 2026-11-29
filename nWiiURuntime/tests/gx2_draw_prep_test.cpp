@@ -428,6 +428,59 @@ void test_stream_cache() {
                   "a single stream above a quarter of the budget is not cached");
 }
 
+void test_shader_span_equivalence() {
+    struct SpanMem : FakeMem {
+        bool allow_span{true};
+        mutable uint64_t reads{}, views{};
+        uint32_t read32(uint32_t address, uint32_t pc) const {
+            ++reads;
+            if (uint64_t{address} + 4 > b.size())
+                throw std::runtime_error("fake word fault");
+            return FakeMem::read32(address, pc);
+        }
+        const uint8_t* flat_span(uint32_t address, uint64_t size) const {
+            ++views;
+            if (!allow_span || size > b.size() || address > b.size() - size)
+                return nullptr;
+            return b.data() + address;
+        }
+    } mem;
+    struct ScalarMem {
+        const SpanMem& mem;
+        uint32_t read32(uint32_t address, uint32_t pc) const {
+            return mem.read32(address, pc);
+        }
+    } scalar{mem};
+    mem.randomise(93);
+    for (const auto layout : {vs_layout, ps_layout, fs_layout}) {
+        for (const uint32_t size : {0u, 1u, 3u, 4u, 31u, 256u, 65536u, 65539u}) {
+            constexpr uint32_t descriptor = 0x1003, data = 0x10001;
+            mem.write32(descriptor + layout.size_offset, size);
+            mem.write32(descriptor + layout.data_offset, data);
+            const auto reference_hash = shader_component_hash(scalar, descriptor, layout);
+            const auto reference_fp = shader_fingerprint(scalar, descriptor, layout);
+            for (bool spans : {false, true}) {
+                mem.allow_span = spans; mem.reads = 0; mem.views = 0;
+                test::require(shader_component_hash(mem, descriptor, layout) == reference_hash &&
+                                  shader_fingerprint(mem, descriptor, layout) == reference_fp,
+                              "shader spans preserve scalar identities across layouts, unaligned and capped sizes");
+                test::require(spans ? mem.reads == 0 : mem.reads > 0,
+                              "contiguous shader views avoid scalar reads; missing views fall back");
+            }
+        }
+        mem.write32(0x1003 + layout.size_offset, 64);
+        mem.write32(0x1003 + layout.data_offset,
+                    static_cast<uint32_t>(mem.b.size() - 8));
+        bool scalar_fault = false, span_fault = false;
+        try { (void)shader_component_hash(scalar, 0x1003, layout); }
+        catch (const std::runtime_error&) { scalar_fault = true; }
+        try { (void)shader_component_hash(mem, 0x1003, layout); }
+        catch (const std::runtime_error&) { span_fault = true; }
+        test::require(scalar_fault && span_fault,
+                      "shader spans preserve out-of-range program faults");
+    }
+}
+
 void test_shader_memo() {
     FakeMem mem;
     mem.randomise(2);
@@ -978,6 +1031,7 @@ int main() {
     test_range_rebase_equals_full_decode();
     test_read_ranges();
     test_stream_cache();
+    test_shader_span_equivalence();
     test_shader_memo();
     test_cache_invalidate_range_and_working_set();
     test_cache_byte_cap_evicts_least_recently_used_first();

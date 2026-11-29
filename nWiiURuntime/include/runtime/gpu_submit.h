@@ -6,6 +6,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <memory>
+#include <span>
+#include <vector>
 
 namespace nwii::runtime {
 
@@ -57,6 +61,31 @@ public:
 
 private:
     size_t used_{0};
+};
+
+// Only immutable decoded vectors may use this cache. Ownership prevents a
+// recycled vector address from aliasing a previous entry before the batch flush.
+class VertexStageCache {
+public:
+    struct Stats { uint64_t requested{}, repeated{}, saved{}, hits{}, misses{}; } stats;
+    template<class Stage>
+    uint32_t stage(const std::shared_ptr<const std::vector<uint8_t>>& owner,
+                   bool reuse, Stage&& copy) {
+        if (!owner || owner->empty()) return copy();
+        stats.requested += owner->size();
+        if (const auto found = entries_.find(owner.get()); found != entries_.end()) {
+            ++stats.hits; stats.repeated += owner->size();
+            if (reuse) { stats.saved += owner->size(); return found->second.offset; }
+        } else ++stats.misses;
+        const auto offset = copy();
+        if (entries_.size() < 256 && !entries_.contains(owner.get()))
+            entries_.emplace(owner.get(), Entry{owner, offset});
+        return offset;
+    }
+    void clear() { entries_.clear(); }
+private:
+    struct Entry { std::shared_ptr<const std::vector<uint8_t>> owner; uint32_t offset; };
+    std::map<const std::vector<uint8_t>*, Entry> entries_;
 };
 
 // Capacity for a persistent upload buffer that must hold `need` bytes:

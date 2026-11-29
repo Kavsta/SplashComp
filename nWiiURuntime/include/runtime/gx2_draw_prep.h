@@ -1021,6 +1021,25 @@ uint64_t shader_content_hash(const Mem& mem, const ShaderTriple& t) {
     return h;
 }
 
+// A snapshot may span many blocks. Resolve the range once rather than looking
+// up a block for every sampled/register word. Missing spans retain read32's
+// existing split-range, live-memory and fault behavior.
+template <class Mem>
+const uint8_t* shader_span(const Mem& mem, uint32_t address, uint64_t bytes) {
+    if (bytes == 0 || bytes > (uint64_t{1} << 32) - address) return nullptr;
+    if constexpr (requires { mem.flat_span(address, bytes); }) {
+        return mem.flat_span(address, bytes);
+    }
+    return nullptr;
+}
+
+template <class Mem>
+uint32_t shader_word(const Mem& mem, const uint8_t* span, uint32_t base,
+                     uint32_t offset) {
+    return span ? BulkView{span, base}.read32(base + offset, 0)
+                : mem.read32(base + offset, 0);
+}
+
 // FNV over one program (descriptor register words, size, program words): the
 // per-component piece of shader_content_hash.
 template <class Mem>
@@ -1031,14 +1050,17 @@ uint64_t shader_component_hash(const Mem& mem, uint32_t descriptor,
         h ^= v;
         h *= 1099511628211ull;
     };
-    for (uint32_t i = 0; i < l.regs_bytes / 4; ++i) {
-        mix(mem.read32(descriptor + i * 4, 0));
-    }
-    const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
-    const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+    const auto* object = shader_span(mem, descriptor,
+        std::max({uint64_t{l.regs_bytes}, uint64_t{l.size_offset} + 4,
+                  uint64_t{l.data_offset} + 4}));
+    for (uint32_t i = 0; i < l.regs_bytes / 4; ++i)
+        mix(shader_word(mem, object, descriptor, i * 4));
+    const uint32_t size = shader_word(mem, object, descriptor, l.size_offset);
+    const uint32_t data = shader_word(mem, object, descriptor, l.data_offset);
+    const auto* program = shader_span(mem, data, (std::min(size, 0x10000u) / 4) * 4);
     mix(size);
     for (uint32_t i = 0; i + 4 <= size && i < 0x10000; i += 4) {
-        mix(mem.read32(data + i, 0));
+        mix(shader_word(mem, program, data, i));
     }
     return h;
 }
@@ -1069,18 +1091,24 @@ template <class Mem>
 uint64_t shader_fingerprint(const Mem& mem, uint32_t descriptor,
                             const ShaderLayout& l) {
     uint64_t h = 0x84222325CBF29CE4ull;
-    const uint32_t size = mem.read32(descriptor + l.size_offset, 0);
-    const uint32_t data = mem.read32(descriptor + l.data_offset, 0);
+    const auto* object = shader_span(mem, descriptor,
+        std::max({uint64_t{l.regs_bytes}, uint64_t{l.size_offset} + 4,
+                  uint64_t{l.data_offset} + 4}));
+    const uint32_t size = shader_word(mem, object, descriptor, l.size_offset);
+    const uint32_t data = shader_word(mem, object, descriptor, l.data_offset);
     h = mix64(h, size);
     h = mix64(h, data);
     const uint32_t regs = l.regs_bytes / 4;
     for (uint32_t i = 0; i < 4 && regs != 0; ++i) {
-        h = mix64(h, mem.read32(descriptor + (i * (regs - 1) / 3) * 4, 0));
+        h = mix64(h, shader_word(mem, object, descriptor,
+                                (i * (regs - 1) / 3) * 4));
     }
     const uint32_t words = std::min<uint32_t>(size, 0x10000) / 4;
     if (words != 0) {
+        const auto* program = shader_span(mem, data, uint64_t{words} * 4);
         for (uint32_t i = 0; i < 8; ++i) {
-            h = mix64(h, mem.read32(data + (i * (words - 1) / 7) * 4, 0));
+            h = mix64(h, shader_word(mem, program, data,
+                                    (i * (words - 1) / 7) * 4));
         }
     }
     return h;

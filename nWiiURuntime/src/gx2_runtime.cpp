@@ -1,6 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "runtime/env_cache.h"
+#include "runtime/env_parse.h"
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
@@ -1570,6 +1571,10 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
 } // namespace
 
 Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
+    const char* scratch = NWII_CACHED_GETENV("NWIIU_DL_INDEX_SCRATCH");
+    transient_indices_ = scratch != nullptr && scratch[0] == '1';
+    // Reuse part of the existing mapping; retain the stack-argument page.
+    if (transient_indices_) replay_data_cursor_ += 16u << 20;
     try {
         memory_.validate_range(kDisplayListReplayScratch,
                                kDisplayListReplayScratchSize, 0,
@@ -1956,10 +1961,123 @@ void Gx2Runtime::retire_stale_display_lists() {
     }
 }
 
-void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc) {
+void Gx2Runtime::report_replay_arena(bool failure, uint32_t failed_list) {
+    static const bool enabled =
+        NWII_CACHED_GETENV("NWIIU_DL_ARENA_CLASSES") != nullptr;
+    if (!enabled) return;
+    // Scans run only every 300 swaps, for at most 32 periodic reports.
+    // Failure reporting is separate so the terminal allocation is never hidden.
+    if (!failure) {
+        if (arena_class_reports_ >= 32 ||
+            (arena_class_reports_ != 0 &&
+             state_.swap_count - last_arena_class_report_swap_ < 300)) return;
+        ++arena_class_reports_;
+        last_arena_class_report_swap_ = state_.swap_count;
+    }
+    constexpr std::array<const char*, 5> names{
+        "indices", "uniforms", "descriptors", "registers", "other"};
+    std::array<uint64_t, 5> host{}, resident_payload{};
+    // Capacity bins: <=256 B, <=4 KiB, <=64 KiB, <=1 MiB, larger.
+    std::array<uint64_t, 5> size_bins{}, age_bins{};
+    uint64_t reserved = 0, aligned_payload = 0, raw_payload = 0;
+    uint64_t free_bytes = 0, bound_reserved = 0;
+    uint32_t largest_free = 0, details = 0;
+    size_t resident = 0, bound_lists = 0;
+    for (const auto& [address, list] : recorded_display_lists_) {
+        // The failed list has already returned its old block, while its map
+        // entry still contains the old reservation. Do not count it as live.
+        const bool live = list.replay_capacity != 0 &&
+                          !(failure && address == failed_list);
+        uint64_t aligned = 0, raw = 0;
+        for (const auto& command : list.commands) {
+            if (command.data.empty()) continue;
+            const auto& name = display_list_handler_names_[command.command - 1];
+            const size_t kind = name == "GX2DrawIndexedEx" ? 0
+                : (name == "GX2SetVertexUniformReg" ||
+                   name == "GX2SetPixelUniformReg") ? 1
+                : (name == "GX2SetPixelTexture" ||
+                   name == "GX2SetColorBuffer" ||
+                   name == "GX2SetColorBufferRegs") ? 2
+                : name.ends_with("Reg") ? 3 : 4;
+            host[kind] += command.data.size();
+            if (live) resident_payload[kind] += command.data.size();
+            aligned = ((aligned + 15) & ~uint64_t{15}) + command.data.size();
+            raw += command.data.size();
+        }
+        aligned_payload += (aligned + 15) & ~uint64_t{15};
+        raw_payload += raw;
+        if (!live) continue;
+        ++resident;
+        reserved += list.replay_capacity;
+        const uint32_t capacity = list.replay_capacity;
+        ++size_bins[capacity <= 256 ? 0 : capacity <= 4096 ? 1
+                    : capacity <= 65536 ? 2 : capacity <= 1048576 ? 3 : 4];
+        const uint64_t age = state_.swap_count - list.last_used;
+        // Age bins: current swap, 1..30, 31..120, 121..240, older.
+        ++age_bins[age == 0 ? 0 : age <= 30 ? 1 : age <= 120 ? 2
+                   : age <= 240 ? 3 : 4];
+        const auto contains = [&](uint32_t pointer) {
+            return pointer >= list.replay_address &&
+                uint64_t{pointer} < uint64_t{list.replay_address} + capacity;
+        };
+        uint32_t textures = 0, colors = 0;
+        for (const auto pointer : state_.pixel_texture_addresses)
+            textures += contains(pointer);
+        for (const auto& buffer : state_.color_buffers)
+            colors += contains(buffer.args[0]);
+        if (textures != 0 || colors != 0) {
+            ++bound_lists;
+            bound_reserved += capacity;
+            if (failure && details++ < 16) {
+                std::fprintf(stderr,
+                    "DL-ARENA-BOUND swap=%llu list=%08X replay=%08X "
+                    "capacity=%u payload=%u age=%llu textures=%u colors=%u\n",
+                    static_cast<unsigned long long>(state_.swap_count), address,
+                    list.replay_address, capacity, list.payload_size,
+                    static_cast<unsigned long long>(age), textures, colors);
+            }
+        }
+    }
+    for (const auto& [bytes, address] : replay_free_blocks_) {
+        (void)address;
+        free_bytes += bytes;
+        largest_free = std::max(largest_free, bytes);
+    }
+    std::fprintf(stderr,
+        "DL-ARENA-CLASSES swap=%llu failure=%u failed_list=%08X lists=%zu "
+        "resident=%zu reserved=%llu host_payload=%llu host_aligned=%llu "
+        "host_padding=%llu free=%llu largest_free=%u tail=%u "
+        "bound_lists=%zu bound_reserved=%llu index_scratch_reserved=%u\n",
+        static_cast<unsigned long long>(state_.swap_count), failure ? 1u : 0u,
+        failed_list, recorded_display_lists_.size(), resident,
+        static_cast<unsigned long long>(reserved),
+        static_cast<unsigned long long>(raw_payload),
+        static_cast<unsigned long long>(aligned_payload),
+        static_cast<unsigned long long>(aligned_payload - raw_payload),
+        static_cast<unsigned long long>(free_bytes), largest_free,
+        kDisplayListReplayScratchSize - replay_data_cursor_, bound_lists,
+        static_cast<unsigned long long>(bound_reserved),
+        transient_indices_ ? 16u << 20 : 0u);
+    for (size_t i = 0; i < names.size(); ++i) {
+        std::fprintf(stderr,
+            "DL-ARENA-CLASS name=%s host_bytes=%llu resident_payload_bytes=%llu\n",
+            names[i], static_cast<unsigned long long>(host[i]),
+            static_cast<unsigned long long>(resident_payload[i]));
+    }
+    for (size_t i = 0; i < size_bins.size(); ++i) {
+        std::fprintf(stderr,
+            "DL-ARENA-BIN bin=%zu size_lists=%llu age_lists=%llu\n", i,
+            static_cast<unsigned long long>(size_bins[i]),
+            static_cast<unsigned long long>(age_bins[i]));
+    }
+}
+
+void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
+                                            bool transient_indices) {
     auto& list = recorded_display_lists_.at(address);
     list.last_used = state_.swap_count;
-    const uint32_t payload_size = list.payload_size;
+    const uint32_t payload_size = transient_indices
+        ? list.indexless_payload_size : list.payload_size;
     uint32_t replay_address = 0;
     uint32_t replay_capacity = 0;
     replay_address = list.replay_address;
@@ -2048,7 +2166,17 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc) {
                         replay_data_cursor_) {
                 uint64_t live = 0, free = 0, payload = 0;
                 uint32_t largest = 0, oldest_age = 0;
+                uint32_t largest_payload = 0, largest_payload_command = 0;
+                size_t payload_commands = 0;
                 size_t resident = 0;
+                for (const auto& cmd : list.commands) {
+                    if (cmd.data.empty()) continue;
+                    ++payload_commands;
+                    if (cmd.data.size() > largest_payload) {
+                        largest_payload = static_cast<uint32_t>(cmd.data.size());
+                        largest_payload_command = cmd.command;
+                    }
+                }
                 for (const auto& [list_address, list] : recorded_display_lists_) {
                     // The current list's old allocation was returned
                     // above; its map entry is replaced only on success.
@@ -2059,26 +2187,33 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc) {
                         oldest_age = std::max<uint32_t>(oldest_age,
                             state_.swap_count - list.last_used);
                     }
-                    for (const auto& cmd : list.commands) payload += cmd.data.size();
+                    for (const auto& cmd : list.commands)
+                        payload += cmd.data.size();
                 }
                 for (const auto& [bytes, address] : replay_free_blocks_) {
                     (void)address;
                     free += bytes; largest = std::max(largest, bytes);
                 }
                 std::fprintf(stderr,
-                    "DL-ARENA accounting: live=%llu payload=%llu free=%llu "
+                    "DL-ARENA accounting: list=%08X payload_commands=%zu "
+                    "largest_payload=%u largest_command=%s live=%llu "
+                    "payload=%llu free=%llu "
                     "largest_free=%u bump_remaining=%u resident=%zu "
                     "oldest_age=%u swap=%u\n",
+                    address, payload_commands, largest_payload,
+                    largest_payload_command == 0 ? "none" :
+                        display_list_handler_names_[largest_payload_command - 1].c_str(),
                     static_cast<unsigned long long>(live),
                     static_cast<unsigned long long>(payload),
                     static_cast<unsigned long long>(free), largest,
-                    kDisplayListReplayScratchSize-replay_data_cursor_, resident,
+                    kDisplayListReplayScratchSize - replay_data_cursor_, resident,
                     oldest_age, state_.swap_count);
                 std::fprintf(stderr,
                              "DL-ARENA exhausted: required=%u lists=%zu "
                              "free_blocks=%zu\n",
                              required, recorded_display_lists_.size(),
                              replay_free_blocks_.size());
+                report_replay_arena(true, address);
                 throw GuestFault(
                     "GX2 display list replay arena exhausted",
                     kDisplayListReplayScratch + replay_data_cursor_,
@@ -2094,6 +2229,7 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc) {
     }
     list.replay_address = replay_address;
     list.replay_capacity = replay_capacity;
+    report_replay_arena(false);
 }
 
 void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
@@ -2102,7 +2238,22 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     if (found == recorded_display_lists_.end()) {
         return;
     }
-    reserve_display_list_replay(address, pc);
+    // Each active replay owns a disjoint scratch range. A nested call cannot
+    // overwrite its caller's indices; capacity pressure uses the original path.
+    constexpr uint32_t kIndexScratchBytes = 16u << 20;
+    const uint32_t scratch_start = index_scratch_cursor_;
+    const uint32_t scratch_size =
+        (found->second.max_index_size + 15) & ~uint32_t{15};
+    const bool transient_indices = transient_indices_ &&
+        (async_render_ || !event_dispatch_) && scratch_size != 0 &&
+        scratch_size <= kIndexScratchBytes - index_scratch_cursor_;
+    struct RestoreScratch {
+        uint32_t& cursor;
+        uint32_t saved;
+        ~RestoreScratch() { cursor = saved; }
+    } restore_scratch{index_scratch_cursor_, scratch_start};
+    if (transient_indices) index_scratch_cursor_ += scratch_size;
+    reserve_display_list_replay(address, pc, transient_indices);
     found->second.last_used = state_.swap_count;
     const auto& display_list = found->second;
     // Opt-in, bounded wall-time attribution. Nested list calls contribute to
@@ -2119,7 +2270,9 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     static thread_local ReplayProfile timings;
     static const bool timing_enabled =
         NWII_CACHED_GETENV("NWIIU_DL_TIME_PROFILE") != nullptr;
-    const bool profile = timing_enabled && state_.swap_count >= 6000 &&
+    static const size_t profile_start = envparse::count_at_least(
+        NWII_CACHED_GETENV("NWIIU_GRAPHICS_PROFILE_START_SWAP"), 0, 6000);
+    const bool profile = timing_enabled && state_.swap_count >= profile_start &&
                          timings.reports < 64;
     struct ProfileDepth {
         ReplayProfile* value;
@@ -2168,19 +2321,23 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             replay.gpr[1] = kDisplayListReplayScratch - 40;
         }
         if (!recorded.data.empty()) {
+            const auto& name = display_list_handler_names_[command - 1];
+            const bool scratch_index =
+                transient_indices && name == "GX2DrawIndexedEx";
             replay_data_offset =
                 (replay_data_offset + 15) & ~uint32_t{15};
             const uint32_t data_address =
-                display_list.replay_address + replay_data_offset;
-            if (recorded.data.size() >
+                scratch_index ? kDisplayListReplayScratch + 0x1000 + scratch_start
+                              : display_list.replay_address + replay_data_offset;
+            if (!scratch_index && recorded.data.size() >
                 display_list.replay_capacity - replay_data_offset) {
                 throw GuestFault("GX2 display list payload is too large",
                                  data_address, recorded.data.size(), pc,
                                  MemoryAccess::write);
             }
             memory_.write_bytes(data_address, recorded.data, pc);
-            replay_data_offset += static_cast<uint32_t>(recorded.data.size());
-            const auto& name = display_list_handler_names_[command - 1];
+            if (!scratch_index)
+                replay_data_offset += static_cast<uint32_t>(recorded.data.size());
             if (name == "GX2DrawIndexedEx") {
                 replay.gpr[6] = data_address;
             } else if (name == "GX2SetVertexUniformReg" ||
@@ -3259,10 +3416,21 @@ runtime.register_handler(
                 machine_ == nullptr ? 0 : machine_->current_core_id();
             auto& commands = recording_display_lists_[core];
             uint64_t payload_size = 0;
+            uint64_t indexless_payload_size = 0;
+            uint32_t max_index_size = 0;
             for (const auto& command : commands) {
                 if (!command.data.empty()) {
                     payload_size = (payload_size + 15) & ~uint64_t{15};
                     payload_size += command.data.size();
+                    if (display_list_handler_names_[command.command - 1] ==
+                        "GX2DrawIndexedEx") {
+                        max_index_size = std::max(max_index_size,
+                            static_cast<uint32_t>(command.data.size()));
+                    } else {
+                        indexless_payload_size =
+                            (indexless_payload_size + 15) & ~uint64_t{15};
+                        indexless_payload_size += command.data.size();
+                    }
                 }
             }
             if (payload_size > kDisplayListReplayScratchSize - 0x1000) {
@@ -3284,6 +3452,9 @@ runtime.register_handler(
                 std::move(commands)};
             recorded_display_lists_[display_list.address].payload_size =
                 static_cast<uint32_t>(payload_size);
+            recorded_display_lists_[display_list.address].indexless_payload_size =
+                static_cast<uint32_t>(indexless_payload_size);
+            recorded_display_lists_[display_list.address].max_index_size = max_index_size;
             recorded_display_lists_[display_list.address].last_used =
                 state_.swap_count;
             retire_stale_display_lists();

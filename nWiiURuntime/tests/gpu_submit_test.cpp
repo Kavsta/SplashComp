@@ -16,6 +16,58 @@ void test_arena_alignment_and_reset() {
     test::require(a.alloc(1) == 0 && a.used() == 1, "reset restarts at 0");
 }
 
+void test_immutable_vertex_staging() {
+    StageArena arena;
+    VertexStageCache cache;
+    std::vector<uint8_t> uploaded;
+    const auto stage = [&](const auto& owner, bool reuse) {
+        return cache.stage(owner, reuse, [&] {
+            const auto offset = arena.alloc(owner ? owner->size() : 0);
+            uploaded.resize(arena.used());
+            if (owner) std::copy(owner->begin(), owner->end(), uploaded.begin()+offset);
+            return static_cast<uint32_t>(offset);
+        });
+    };
+    auto owner = std::make_shared<const std::vector<uint8_t>>(64, 17);
+    test::require(stage(owner, false)==0 && stage(owner, false)==64 &&
+                      cache.stats.repeated==64 && cache.stats.saved==0,
+                  "baseline stages duplicates and measures potential savings only");
+    cache.clear();cache.stats={};arena.reset();uploaded.clear();
+    const auto first=stage(owner, true);
+    test::require(first==0 && stage(owner, true)==first && arena.used()==64 &&
+                      cache.stats.requested==128 && cache.stats.saved==64,
+                  "same immutable vertex owner reuses one aligned staged copy");
+    auto same_bytes=std::make_shared<const std::vector<uint8_t>>(64, 17);
+    test::require(stage(same_bytes,true)==64,
+                  "different vertex owners do not alias by size or contents");
+    std::weak_ptr<const std::vector<uint8_t>> pending=owner;owner.reset();
+    test::require(!pending.expired(), "staging retains owner identity until batch flush");
+    auto changed=std::make_shared<const std::vector<uint8_t>>(4096, 99);
+    const auto next=stage(changed,true);
+    test::require(next==128 && uploaded[first]==17 && uploaded[first+63]==17 &&
+                      uploaded[next]==99 && uploaded[next+4095]==99,
+                  "new vertex data and staging growth preserve earlier queued bytes");
+    const auto previous_batch=uploaded;
+    cache.clear();arena.reset();uploaded.clear();
+    test::require(pending.expired() && stage(changed,true)==0 &&
+                      previous_batch[first]==17 && uploaded[0]==99,
+                  "flush releases identities and resets offsets without changing prior upload");
+    cache.clear();arena.reset();uploaded.clear();
+    std::vector<std::shared_ptr<const std::vector<uint8_t>>> many;
+    for(size_t i=0;i<256;++i) {
+        many.push_back(std::make_shared<const std::vector<uint8_t>>(16, static_cast<uint8_t>(i)));
+        stage(many.back(),true);
+    }
+    auto overflow=std::make_shared<const std::vector<uint8_t>>(16, 77);
+    const auto a=stage(overflow,true),b=stage(overflow,true);
+    test::require(a!=b && stage(many.front(),true)==0,
+                  "bounded cache falls back to copying overflow without invalidating earlier entries");
+    std::weak_ptr<const std::vector<uint8_t>> uncached=overflow;overflow.reset();
+    test::require(uncached.expired(), "overflow owner is not retained beyond staging");
+    std::shared_ptr<const std::vector<uint8_t>> empty;
+    stage(empty,true);stage(empty,true);
+}
+
 void test_ring_capacity() {
     test::require(ring_capacity(0, 4096) == 4096, "minimum");
     test::require(ring_capacity(4096, 4096) == 4096, "exact fit");
@@ -62,6 +114,7 @@ void test_batch_flush_points() {
 
 int main() {
     test_arena_alignment_and_reset();
+    test_immutable_vertex_staging();
     test_ring_capacity();
     test_batch_full();
     test_pass_and_bind_rules();

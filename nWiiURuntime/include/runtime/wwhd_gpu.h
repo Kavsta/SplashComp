@@ -36,6 +36,31 @@ namespace nwii::runtime {
 
 class WwhdGpu {
 public:
+    void stage_settings(bool reuse, bool trace, uint32_t swap) {
+        if (stage_reuse_ != reuse) vertex_stage_cache_.clear();
+        if (trace && !stage_trace_) stage_trace_batches_ = 0;
+        stage_reuse_ = reuse; stage_trace_ = trace; stage_swap_ = swap;
+    }
+    void stage_frame_end() {
+        if (stage_reuse_ || stage_trace_) {
+            if (++stage_report_frames_ == 30) {
+                const auto& v = vertex_stage_cache_.stats;
+                std::fprintf(stderr, "GPU-STAGE swap=%u reuse=%u frames=30 batches=%llu draws=%llu passes=%llu uploaded=%llu vertex_requested=%llu repeated=%llu saved=%llu hits=%llu misses=%llu\n",
+                    stage_swap_, stage_reuse_, (unsigned long long)stage_batches_,
+                    (unsigned long long)stage_draws_, (unsigned long long)stage_passes_,
+                    (unsigned long long)stage_uploaded_, (unsigned long long)v.requested,
+                    (unsigned long long)v.repeated, (unsigned long long)v.saved,
+                    (unsigned long long)v.hits, (unsigned long long)v.misses);
+                stage_report_frames_=0;stage_batches_=stage_draws_=stage_passes_=stage_uploaded_=0;
+                vertex_stage_cache_.stats={};
+            }
+        } else {
+            stage_report_frames_=0;stage_batches_=stage_draws_=stage_passes_=stage_uploaded_=0;
+            vertex_stage_cache_.stats={};
+        }
+        stage_batch_in_frame_=0;
+    }
+
     struct Texture {
         SDL_GPUTexture* handle{};
         uint32_t width{};
@@ -802,6 +827,7 @@ public:
         tex_pool_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        vertex_stage_cache_.clear();
         arena_.reset();
         timing_note(t0, true);
     }
@@ -843,7 +869,7 @@ public:
         rec.vb_first = static_cast<uint32_t>(vb_pool_.size());
         rec.vb_count = static_cast<uint32_t>(streams.size());
         for (const auto& s : streams) {
-            vb_pool_.push_back(stage(s.bytes()));
+            vb_pool_.push_back(stage_vertex(s));
         }
         rec.vs_first = static_cast<uint32_t>(stream_.tex_pool().size());
         rec.vs_count = static_cast<uint32_t>(vertex_sampled.size());
@@ -966,6 +992,17 @@ public:
             SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
             SDL_EndGPUCopyPass(copy_pass);
         }
+        const bool trace_batch = stage_trace_ && stage_trace_batches_ < 256;
+        char group[128]{};
+        if (trace_batch) {
+            std::snprintf(group,sizeof(group),"GX2 swap=%u batch=%u bytes=%zu draws=%zu",
+                          stage_swap_,stage_batch_in_frame_,bytes,stream_.draws().size());
+            SDL_PushGPUDebugGroup(command,group);
+            std::fprintf(stderr,"GPU-BATCH swap=%u batch=%u bytes=%zu draws=%zu steps=%zu\n",
+                stage_swap_,stage_batch_in_frame_,bytes,stream_.draws().size(),plan.size());
+            ++stage_trace_batches_;
+        }
+        const auto passes_before=stat_passes_;
         SDL_GPURenderPass* pass = nullptr;
         stream::BindState bound;
         std::vector<SDL_GPUBufferBinding> vb;
@@ -981,6 +1018,10 @@ public:
             switch (step.kind) {
             case stream::StepKind::begin_pass: {
                 const auto& rec = stream_.draws()[step.draw];
+                if(trace_batch) std::fprintf(stderr,
+                    "GPU-PASS swap=%u batch=%u draw=%u target=%p pipeline=%p size=%ux%u colors=%u depth=%u\n",
+                    stage_swap_,stage_batch_in_frame_,step.draw,rec.colors[0],rec.pipeline,
+                    rec.width,rec.height,rec.color_count,rec.depth!=nullptr);
                 std::array<SDL_GPUColorTargetInfo, 8> color{};
                 for (uint32_t i = 0; i < rec.color_count; ++i) {
                     color[i] = color_info(
@@ -1133,7 +1174,13 @@ public:
             }
             }
         }
+        if (trace_batch) SDL_PopGPUDebugGroup(command);
         submit(command);
+        if (stage_reuse_ || stage_trace_) {
+            ++stage_batches_;stage_uploaded_+=bytes;stage_draws_+=stats.draws;
+            stage_passes_+=stat_passes_-passes_before;
+        }
+        ++stage_batch_in_frame_;
         if ((gpu_sync_bits() & 1u) != 0) {
             SDL_WaitForGPUIdle(device_);  // NWIIU_GPU_SYNC=1 diagnostic
         }
@@ -1145,6 +1192,7 @@ public:
         vb_pool_.clear();
         uniforms_.clear();
         uniform_words_.clear();
+        vertex_stage_cache_.clear();
         arena_.reset();
         timing_note(t0, true);
     }
@@ -1661,7 +1709,7 @@ private:
         rec.vb_first = static_cast<uint32_t>(vb_pool_.size());
         rec.vb_count = static_cast<uint32_t>(streams.size());
         for (const auto& stream : streams) {
-            vb_pool_.push_back(stage(stream.bytes()));
+            vb_pool_.push_back(stage_vertex(stream));
         }
         rec.vs_first = static_cast<uint32_t>(tex_pool_.size());
         rec.vs_count = static_cast<uint32_t>(vertex_sampled.size());
@@ -1686,6 +1734,11 @@ private:
                           tex_pool_.begin() + bf);
     }
 
+    uint32_t stage_vertex(const VertexStream& stream) {
+        const auto copy = [&] { return stage(stream.bytes()); };
+        if (!(stage_reuse_ || stage_trace_) || !stream.view) return copy();
+        return vertex_stage_cache_.stage(stream.view, stage_reuse_, copy);
+    }
     uint32_t stage(std::span<const uint8_t> bytes) {
         const size_t offset = arena_.alloc(bytes.size());
         if (stage_.size() < arena_.used()) {
@@ -1771,6 +1824,10 @@ private:
     std::vector<uint32_t> uniform_words_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
+    VertexStageCache vertex_stage_cache_;
+    bool stage_reuse_{},stage_trace_{};
+    uint32_t stage_swap_{},stage_batch_in_frame_{},stage_report_frames_{},stage_trace_batches_{};
+    uint64_t stage_batches_{},stage_draws_{},stage_passes_{},stage_uploaded_{};
     SDL_GPUTransferBuffer* batch_transfer_{};
     SDL_GPUBuffer* batch_buffer_{};
     size_t batch_capacity_{};

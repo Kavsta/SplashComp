@@ -279,16 +279,106 @@ void check_shared_shader_captures() {
                   "bulk reads preserve precedence across local and shared blocks");
     test::require(!cache.add(memory, changed, base + 0x4000, 256),
                   "unmapped shaders retain the normal capture fallback");
+    test::require(cache.stats().hits == 1 && cache.stats().misses == 2 &&
+                      cache.stats().compared == 1024 && cache.stats().copied == 1024,
+                  "shader capture stats separate exact validation from new copies");
     cache = SharedShaderCaptures{};
     view.bind(&first);
     test::require(view.read32(base + 252, 0) == 0x11111111,
                   "cache eviction does not invalidate queued captures");
 }
 
+void check_shared_vertex_captures(uint32_t shift) {
+    GuestMemory memory;
+    constexpr uint32_t base = 0x100000;
+    const uint32_t block = 1u << shift;
+    memory.map(base, block * 8, {true, true, false});
+    memory.fill(base, block * 8, std::array<uint8_t, 1>{23}, 0);
+    // Two entries force eviction while an older draw still owns its bytes.
+    SharedBufferCaptures cache(2, block * 4, block * 2);
+    RenderSnapshot first(shift), same(shift), rewritten(shift), overlap(shift);
+    test::require(cache.add(memory, first, base + 3, block * 2 - 3) &&
+                      cache.add(memory, same, base + 3, block * 2 - 3) &&
+                      first.shared[0] == same.shared[0],
+                  "unchanged vertex ranges reuse exact immutable captures");
+    memory.write32(base + block - 2, 0x12345678, 0);
+    test::require(cache.add(memory, rewritten, base + 3, block * 2 - 3) &&
+                      first.shared[0] != rewritten.shared[0],
+                  "cross-block vertex rewrite creates independent capture");
+    test::require(cache.add(memory, overlap, base + block, block * 2),
+                  "overlapping vertex ranges may share separate captures");
+    rewritten.shared.push_back(overlap.shared[0]);
+    rewritten.add(base + block, block);
+    rewritten.finalize(memory);
+    memory.fill(base, block * 8, std::array<uint8_t, 1>{99}, 0);
+    RenderMemory view(memory);
+    view.bind(&first);
+    test::require(view.read32(base + block - 2, 0) == 0x17171717,
+                  "queued vertices survive same-address guest rewrites");
+    view.bind(&rewritten);
+    std::array<uint8_t, 4> mixed{};
+    view.read_bytes(base + block - 2, mixed, 0);
+    test::require(mixed == std::array<uint8_t, 4>{0x12, 0x34, 0x56, 0x78} &&
+                      view.misses() == 0,
+                  "mixed local and shared vertex blocks preserve captured bytes");
+    RenderSnapshot later(shift);
+    test::require(cache.add(memory, later, base + block * 4, block * 2) &&
+                      cache.add(memory, later, base + block * 6, block * 2),
+                  "vertex cache permits bounded eviction");
+    view.bind(&first);
+    test::require(view.read32(base, 0) == 0x17171717,
+                  "vertex cache eviction preserves pending draw ownership");
+    test::require(!cache.add(memory, later, base, block * 3) &&
+                      !cache.add(memory, later, base + block * 8, block) &&
+                      !cache.add(memory, later, 0xFFFFFFF0, 32),
+                  "oversized unmapped and wrapping vertices require ordinary capture fallback");
+    GuestMemory partial;
+    partial.map(base + 64, 64, {true, true, false});
+    test::require(!cache.add(partial, later, base + 64, 64),
+                  "partial vertex capture blocks retain ordinary capture fallback");
+}
+
+void check_capture_traffic(uint32_t shift) {
+    const uint32_t block = 1u << shift;
+    GuestMemory memory;
+    memory.map(0x10000, block * 4, {true, true, false});
+    RenderSnapshot snapshot(shift);
+    SnapshotTraffic traffic;
+    const auto add = [&](SnapshotTraffic::Kind kind, uint32_t at, uint64_t bytes) {
+        snapshot.add(at, bytes);
+        traffic.add(kind, at, bytes, shift);
+    };
+    add(SnapshotTraffic::shaders, 0x10000 + 3, block * 2 - 3);
+    add(SnapshotTraffic::shaders, 0x10000 + 4, 4); // same-class duplicate
+    add(SnapshotTraffic::uniforms, 0x10000 + block + 5, 7); // overlap
+    add(SnapshotTraffic::indices, 0x10000 + 2 * block, 16);
+    add(SnapshotTraffic::textures, 0x30000000, block); // unmapped request
+    snapshot.add(0x10000 + block * 3, 1); // intentionally unclassified
+    snapshot.finalize(memory);
+    SnapshotTraffic::Totals totals;
+    traffic.account(snapshot, totals);
+    test::require(totals.copied == snapshot.bytes.size() &&
+                      totals.exclusive[SnapshotTraffic::shaders] == block &&
+                      totals.exclusive[SnapshotTraffic::indices] == block &&
+                      totals.overlap == block && totals.unknown == block,
+                  "capture attribution counts actual blocks, duplicate classes and overlaps exactly");
+    test::require(totals.exclusive[SnapshotTraffic::textures] == 0 &&
+                      totals.requested[SnapshotTraffic::textures] == block,
+                  "unmapped requests are distinct from actual copied traffic");
+    uint64_t accounted = totals.overlap + totals.unknown;
+    for (const auto bytes : totals.exclusive) accounted += bytes;
+    test::require(accounted == totals.copied,
+                  "exclusive classes plus overlap and unknown equal total copied bytes");
+}
+
 int main() {
+    check_capture_traffic(8);
+    check_capture_traffic(12);
     check_compacted_capture_runs(8);
     check_compacted_capture_runs(12);
     check_shared_shader_captures();
+    check_shared_vertex_captures(8);
+    check_shared_vertex_captures(12);
     check_used_vertex_capture();
     check_lookup_lifetime(8);
     check_lookup_lifetime(12);

@@ -333,6 +333,8 @@ private:
         std::vector<RecordedDisplayListCommand> commands;
         uint64_t last_used{};  // swap count of the last record/replay
         uint32_t payload_size{};  // computed once at End, reserved at replay
+        uint32_t indexless_payload_size{};
+        uint32_t max_index_size{};
     };
     Gx2DisplayListContext& current_display_list();
     void retire_stale_display_lists();
@@ -344,7 +346,9 @@ private:
                          const std::vector<uint32_t>& table, uint32_t pc);
     void flush_lazy_scan_target(int index);
     static int scan_guest_lazy_level();
-    void reserve_display_list_replay(uint32_t address, uint32_t pc);
+    void reserve_display_list_replay(uint32_t address, uint32_t pc,
+                                     bool transient_indices = false);
+    void report_replay_arena(bool failure, uint32_t failed_list = 0);
     void replay_display_list(uint32_t address, uint32_t size, uint32_t pc);
     void notify(Gx2Event event) const {
         if (event_callback_ != nullptr) {
@@ -425,9 +429,13 @@ private:
         recording_display_list_stack_;
     std::map<uint32_t, RecordedDisplayList> recorded_display_lists_;
     uint64_t last_display_list_gc_swap_{};
+    uint64_t last_arena_class_report_swap_{};
+    uint32_t arena_class_reports_{};
     std::vector<std::pair<uint32_t, uint32_t>> pending_texture_invalidates_;
     bool pending_texture_recheck_{};
     uint32_t replay_data_cursor_{0x1000};
+    bool transient_indices_{};
+    uint32_t index_scratch_cursor_{};
     uint64_t stat_last_draws_{0};
     uint64_t stat_display_list_calls_{0};
     // Replay blocks released by re-recorded display lists: (address, size).

@@ -112,5 +112,104 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_CAPTURE_TIME_PROFILE=1` | Bounded draw-capture stage timings from swap 6,000: preparation, range/texture collection, nested signature checks, snapshot finalization and enqueue. Up to 64 two-second reports. |
 | `NWIIU_DEPTH_COPY_VIEW=1` | Experimental contiguous source view for CPU depth-to-texture copies; avoids source staging, retains destination staging and falls back for fragmented/callback memory. Default off. |
 
+`NWIIU_CAPTURE_EXPERIMENT_FILE=<absolute path>` enables a development-only live
+capture comparison. The guest side reads its first word once per swap: `baseline`
+uses ordinary capture, `measure` samples 256 draws (one in 61), and `shader-reuse`
+uses the existing exact-validated immutable shader capture cache. `vertex-reuse`
+compares full bound vertex buffers and shares unchanged immutable captures,
+with at most 512 entries / 64 MiB retained and 4 MiB per range. Unsupported,
+partially mapped or oversized ranges keep ordinary capture. It applies to the
+full-buffer path; independently enabled used-range capture keeps its own path.
+Shader reuse stays independent. This is an opt-in experiment, not a default.
+Missing/unknown
+contents select baseline. Replace the file atomically when switching modes.
+No controller file is read unless this variable is set. Existing
+`NWIIU_SHARED_SHADER_CAPTURE=1` remains independent and must be unset for an
+ordinary baseline comparison. Switching back does not discard queued captures.
+
+`CAPTURE-BYTES` and `CAPTURE-CLASS` attribute actual copied local blocks to
+shader, vertex, index, uniform, texture, descriptor and sampler requests. Blocks
+requested by multiple classes count once in `overlap`; `unknown` reports blocks
+not tagged by a request. Exclusive classes + overlap + unknown equal copied
+bytes. `requested` counts raw requested bytes, including duplicates and failed
+ranges. Measurement is bounded and should be excluded from FPS windows.
+Mode transitions report shared-cache hits, misses, newly copied bytes and byte
+ranges offered to exact comparisons (not hardware-measured read bandwidth).
+With the controller enabled, `CAPTURE-FOCUS` logs SDL input-focus changes.
+Use fixed-camera, focused, stationary windows after warmup, with timing profiles
+off, when comparing baseline and reuse. The controller is not enabled by default.
+
+`NWIIU_GRAPHICS_PROFILE_START_SWAP=<count>` delays both display-list and draw
+capture timing until that guest swap. Default is 6000; zero starts immediately.
+The existing strict count parser rejects signed, overflowing or trailing-junk
+values and retains the default. Report limits remain unchanged (64 per existing
+profiler scope). Use with `NWIIU_DL_TIME_PROFILE=1` and/or
+`NWIIU_CAPTURE_TIME_PROFILE=1` to avoid exhausting reports before a later scene.
+These are CPU wall-time diagnostics and do not directly measure GPU execution.
+
+`NWIIU_DL_INDEX_SCRATCH=1` enables an experimental replay-index scratch path
+(default off). It reserves 16 MiB within the existing replay mapping, preserving
+the stack-argument page, and uses the remaining arena for persistent payloads.
+Each active replay reserves its largest index payload, reusing it across that
+list's draws; nested replays get disjoint ranges. Scratch shortage or oversized
+indices use the original per-list path. Synchronous rendering dispatched to
+another host thread also uses the original path. Async draws must fully capture
+their index range before queueing; a missing capture fails instead of falling
+back to live scratch. Recorded host index vectors remain intact. Descriptors,
+uniform payloads and the 120-swap retirement heuristic retain their existing
+policies. `index_scratch_reserved` reports the extra fixed reservation separately
+from resident list bytes in class diagnostics. This is an opt-in experiment,
+not yet a validated fix for the manual transition or a gameplay FPS improvement.
+
+`NWIIU_DL_ARENA_CLASSES=1` enables allocation-class diagnostics. It reports on
+replay at most every 300 swaps (32 periodic reports per runtime), plus allocation
+failure. `DL-ARENA-CLASS` separates index, uniform, descriptor, register-struct
+and other host payload bytes, including the subset belonging to resident lists.
+`DL-ARENA-CLASSES` reports actual reserved capacity separately, host alignment
+padding, free space, largest hole, tail and current pixel-texture/color bindings
+into live reservations. `DL-ARENA-BIN` bins resident list capacities at 256 B,
+4 KiB, 64 KiB and 1 MiB, and ages at 0, 30, 120 and 240 swaps. Failure emits at
+most 16 `DL-ARENA-BOUND` details. The failed list's returned old allocation is
+excluded from resident totals. Bindings in saved contexts and missing async
+captures are not tracked; this diagnostic is not a lifetime proof. Re-recorded
+lists can retain an older reservation until replay, so resident payload bytes
+describe current host commands, not necessarily the bytes staged in that block.
+Presence enables the flag (including a value of `0`); unset to disable. Scanning
+adds diagnostic overhead; do not use this run as an FPS baseline.
+
 Malformed numeric values are rejected (treated as off or the default) rather than
 wrapped; `NWIIU_TRANSLATION_CAP` and `NWIIU_BATCH_FLUSH` parse strictly.
+
+`VERTEX-REUSE` mode transitions report cumulative hits, misses, comparison-range
+bytes, newly cached bytes and fallbacks. Cached bytes and retained limits exclude
+older captures still owned by queued commands. Comparison bytes are not measured
+hardware bandwidth. The baseline remains ordinary full vertex capture.
+
+The live controller also accepts `profile`, bounded to 120 guest swaps after
+entry. It enables the existing capture-stage timers and per-command render
+timing selection, preserved in the queued command. `RENDER-COST` reports
+30-swap aggregates for GPU draw preparation, nested uniform construction and
+nested host graphics recording/submission, plus clear/depth/scan/swap handling.
+These are host wall durations (including preemption), not GPU timestamps.
+Uniform and submission time are included in draw time and must not be added
+again. Capture texture/signature clocks likewise nest inside collection.
+Diagnostic FPS is not a baseline. Return the mode file to `baseline` after
+collection; timing automatically stops after the 120-swap bound regardless.
+
+Live `uniform-reserve` reserves the full known uniform table capacity, including
+block/fetch words and room for the pixel alpha-test vec4, before copying register
+words. It changes allocation/copy work only and is opt-in through the controller.
+Selection is captured per command; baseline retains the original allocation path.
+It is independent of shader/vertex reuse. Gameplay benefit requires comparison.
+
+The temporary `guest-profile` mode and executor hooks were removed after the
+bounded investigation because disabled-path overhead was measurable. Historical
+GUEST-COST logs are local evidence only; the current binary has no such mode.
+
+`stage-reuse` enables reuse of already-staged immutable decoded vertex vectors
+within one GPU batch, bounded to 256 owners. Guest content validation is unchanged.
+`stage-profile` combines reuse with the 120-swap profile; ordinary `profile` logs
+duplication opportunities while retaining baseline copies. `GPU-STAGE` reports
+30-frame staged/uploaded byte totals and repeated/saved immutable vertex bytes.
+`GPU-BATCH`/`GPU-PASS` and Metal debug groups cover at most 256 batches per trace
+activation. Baseline bypasses reuse and tracing; timing runs are not FPS results.
