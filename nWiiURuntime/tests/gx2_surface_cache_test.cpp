@@ -1,6 +1,9 @@
 #include "runtime/gx2_surface_cache.h"
 #include "test_support.h"
 
+#include <optional>
+#include <vector>
+
 namespace {
 using namespace nwii::runtime;
 
@@ -67,7 +70,41 @@ void test_revalidation_only_for_guest_surfaces() {
 }
 }  // namespace
 
+// gpu_source() fallback must equal a full walk: first gpu_valid same-backing
+// entry in key order (the range walk only looks at the same image address).
+void test_gpu_source_matches_full_walk() {
+    SurfaceCache cache;
+    std::vector<Gx2RtKey> keys;
+    for (const uint32_t image : {0x10000000u, 0x30000000u, 0x30001000u})
+        for (const uint32_t width : {256u, 512u, 1024u})
+            for (const uint32_t format : {0x19u, 0x1Au})
+                keys.push_back({image, width, width / 2, format, 0x80000, 4, 0, 1024});
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (i % 3 == 0) cache.on_gpu_write(keys[i], 1, kRoleColor);
+        else cache.touch(keys[i]).roles |= kRoleSampled;
+    }
+    std::vector<Gx2RtKey> views = keys;
+    views.push_back({0x30000000, 128, 64, 0x19, 0x80000, 4, 0, 1024});
+    views.push_back({0x20000000, 128, 64, 0x19, 0x80000, 4, 0, 1024});
+    for (const auto& view : views) {
+        std::optional<Gx2RtKey> expected;
+        if (const auto* exact = cache.find(view); exact && exact->gpu_valid) {
+            expected = view;
+        } else {
+            for (const auto& [key, state] : cache.entries()) {
+                if (state.gpu_valid && rt_same_backing(key, view)) {
+                    expected = key;
+                    break;
+                }
+            }
+        }
+        test::require(cache.gpu_source(view) == expected,
+                      "gpu_source range walk equals the full walk");
+    }
+}
+
 int main() {
+    test_gpu_source_matches_full_walk();
     test_state_machine();
     test_overlap_lookup();
     test_revalidation_only_for_guest_surfaces();

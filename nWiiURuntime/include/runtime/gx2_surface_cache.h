@@ -87,12 +87,17 @@ public:
             it != entries_.end() && it->second.gpu_valid) {
             return wanted;
         }
-        for (const auto& [key, state] : entries_) {
-            if (state.gpu_valid && rt_same_backing(key, wanted)) {
-                return key;
-            }
-        }
-        return std::nullopt;
+        // Only entries with the same image address can share the backing;
+        // walk that key range (first match in key order, as before). The full
+        // walk ran per sampled texture and grew with every texture touched.
+        std::optional<Gx2RtKey> found;
+        for_each_same_backing(entries_, wanted,
+                              [&](const Gx2RtKey& key, const SurfaceState& state) {
+                                  if (!state.gpu_valid) return false;
+                                  found = key;
+                                  return true;
+                              });
+        return found;
     }
 
     SampleSource sample_source(const Gx2RtKey& wanted) const {
