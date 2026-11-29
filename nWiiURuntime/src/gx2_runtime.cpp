@@ -5,6 +5,7 @@
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/display_list_retire.h"
 #include "runtime/env_profile.h"
 #include "runtime/load_overlay.h"
 #include "runtime/gx2_state_regs.h"
@@ -1947,17 +1948,34 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
 void Gx2Runtime::retire_stale_display_lists() {
     if (state_.swap_count - last_display_list_gc_swap_ < 120) return;
     last_display_list_gc_swap_ = state_.swap_count;
+    // Idle lists give back their arena block but stay callable; host copies
+    // are dropped only over budget (display_list_retire.h).
+    std::vector<std::map<uint32_t, RecordedDisplayList>::iterator> lists;
+    std::vector<dlretire::Entry> entries;
+    lists.reserve(recorded_display_lists_.size());
+    entries.reserve(recorded_display_lists_.size());
     for (auto it = recorded_display_lists_.begin();
-         it != recorded_display_lists_.end();) {
-        if (it->second.last_used + 120 < state_.swap_count) {
-            if (it->second.replay_capacity != 0) {
-                replay_free_blocks_.emplace(it->second.replay_capacity,
-                                            it->second.replay_address);
-            }
-            it = recorded_display_lists_.erase(it);
-        } else {
-            ++it;
+         it != recorded_display_lists_.end(); ++it) {
+        lists.push_back(it);
+        entries.push_back({it->second.last_used,
+                           uint64_t{it->second.payload_size} +
+                               it->second.commands.size() *
+                                   sizeof(RecordedDisplayListCommand),
+                           it->second.replay_capacity != 0});
+    }
+    const auto plan = dlretire::plan(entries, state_.swap_count);
+    const auto give_back = [&](RecordedDisplayList& list) {
+        if (list.replay_capacity != 0) {
+            replay_free_blocks_.emplace(list.replay_capacity,
+                                        list.replay_address);
         }
+        list.replay_capacity = 0;
+        list.replay_address = 0;
+    };
+    for (const size_t i : plan.release) give_back(lists[i]->second);
+    for (const size_t i : plan.erase) {
+        give_back(lists[i]->second);
+        recorded_display_lists_.erase(lists[i]);
     }
 }
 

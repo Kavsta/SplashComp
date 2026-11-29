@@ -2527,6 +2527,72 @@ void test_uncalled_display_lists_do_not_reserve_replay_arena() {
                   "index scratch avoids the baseline resident-index arena exhaustion");
 }
 
+// A list recorded during scene preparation may be called much later. Idle
+// retirement must keep it callable (hardware keeps guest display lists).
+void test_idle_uncalled_display_list_stays_callable() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 2 * 0x200, {true, true, false});
+    image.memory.map(kIndexData, 0x100000, {true, true, false});
+    image.imports.emplace(
+        kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(
+        kDrawIndexedImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+    image.imports.emplace(
+        kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(
+        kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
+    image.imports.emplace(
+        kSwapScanBuffersImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SwapScanBuffers"});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+
+    const auto record = [&](uint32_t list) {
+        CPUContext begin;
+        begin.pc = kBeginDisplayListImport;
+        begin.lr = kReturn;
+        begin.gpr[3] = list;
+        begin.gpr[4] = 0x200;
+        executor.run(begin, 1);
+        CPUContext draw;
+        draw.pc = kDrawIndexedImport;
+        draw.lr = kReturn;
+        draw.gpr[3] = 0x13;
+        draw.gpr[4] = 0x80000;
+        draw.gpr[5] = 4;
+        draw.gpr[6] = kIndexData;
+        executor.run(draw, 1);
+        CPUContext end;
+        end.pc = kEndDisplayListImport;
+        end.lr = kReturn;
+        executor.run(end, 1);
+        return end.gpr[3];
+    };
+    const uint32_t size = record(kDisplayList);
+    for (int swap = 0; swap < 300; ++swap) {
+        CPUContext cpu;
+        cpu.pc = kSwapScanBuffersImport;
+        cpu.lr = kReturn;
+        executor.run(cpu, 1);
+    }
+    test::require(runtime.gx2().state().swap_count >= 300,
+                  "idle-list fixture advances the swap count");
+    record(kDisplayList + 0x200);  // a later End runs idle retirement
+    CPUContext call;
+    call.pc = kCallDisplayListImport;
+    call.lr = kReturn;
+    call.gpr[3] = kDisplayList;
+    call.gpr[4] = size;
+    executor.run(call, 1);
+    test::require(runtime.gx2().state().draw_count == 1,
+                  "an idle, never-called display list stays callable");
+}
+
 void test_small_display_list_preserves_remainder_of_recycled_block() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x500, {true, true, false});
@@ -4413,6 +4479,7 @@ int main() {
     test_display_list_counts_hle_commands();
     test_display_list_rerecord_reuses_transient_storage();
     test_uncalled_display_lists_do_not_reserve_replay_arena();
+    test_idle_uncalled_display_list_stays_callable();
     // This fixture asserts persistent index addresses after later draws. The
     // opt-in path deliberately reuses those addresses after capture/consumption;
     // test its contract above, and retain the unchanged allocator test off-flag.
