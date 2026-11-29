@@ -1,5 +1,4 @@
-nWiiURecomp: macOS collaborator build guide
-===========================================
+# macOS build guide
 
 This guide builds the command-line tools and, optionally, generates and builds
 the experimental Paper Mario: Color Splash native runner. The project is still
@@ -10,35 +9,37 @@ or renders correctly.
 ---------------
 
 - A Mac with Xcode Command Line Tools and Homebrew.
-- GitHub access to the private Paper-Mario-Color-Splash-Recomp repository.
+- GitHub access to Kavsta/Paper-Mario-Color-Splash-Recomp if the repository is
+  private.
 - A legally obtained Wii U game dump for the optional game build. Game files,
   keys, shader caches, and generated game output are not part of this repository
   and must not be committed or shared through it.
-- For the graphical runner, a Metal-capable Mac and Vulkan through MoltenVK.
-  The current renderer explicitly asks SDL3 for its Vulkan GPU backend.
+- A Metal-capable Mac for the graphical runner. The Color Splash profile uses
+  SDL3's direct Metal backend; Vulkan through MoltenVK remains an optional
+  backend selection.
 
 Install the development tools and libraries:
 
     xcode-select --install
-    brew install cmake pkgconf openssl@3 zlib shaderc sdl3 molten-vk
+    brew install cmake pkgconf openssl@3 zlib shaderc sdl3
+    brew install molten-vk   # only if you plan to use the Vulkan backend
 
 If Command Line Tools are already installed, macOS may report that they are up
-to date. Homebrew's `molten-vk` provides the Vulkan-to-Metal implementation. If
-SDL cannot create a Vulkan GPU device at runtime, install the official macOS
-Vulkan SDK, which includes MoltenVK, and follow its runtime setup instructions.
+to date. Homebrew's `molten-vk` provides Vulkan through Metal. If SDL cannot
+create a GPU device at runtime, check which backend the profile selects and
+install the matching macOS graphics runtime.
 
 2. Get the source
 -----------------
 
-Clone the integrated working line, branch `wiiu/main` (the default branch of
-the fork; the collaborator's GitHub account must have access to the private
-repository). No submodules and no extra downloads are needed:
+Clone the user's publication repository from its main branch. If it is
+private, the collaborator needs access to Kavsta/Paper-Mario-Color-Splash-Recomp.
+The friend repository supplied the base history for this line; it is not the
+clone or push destination. See [WORKING-LINE.md](../../WORKING-LINE.md) for
+details.
 
-    git clone -b wiiu/main https://github.com/computerguy526/Paper-Mario-Color-Splash-Recomp.git
+    git clone https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp.git
     cd Paper-Mario-Color-Splash-Recomp
-
-(The upstream Kavsta/Paper-Mario-Color-Splash-Recomp `main` does not contain
-the work on `wiiu/main`; see WORKING-LINE.md.)
 
 Do not clone the upstream nWiiURecomp repository for this game-specific work;
 it does not contain this project's current Color Splash changes.
@@ -56,7 +57,8 @@ They do not need game files or the graphical Vulkan runtime:
       -DCMAKE_PREFIX_PATH="$(brew --prefix)"
     cmake --build build -j4
 
-Run the project's CTest suite (84 tests, about 40 seconds, all should pass):
+Run the current CTest suite. Test count and run time change as the project
+evolves:
 
     ctest --test-dir build --output-on-failure
 
@@ -143,7 +145,7 @@ profile and the `wwhd` target prefix (also the CMake default):
 
 The executable is `build/wwhd/wwhd-native`. Run it like the Color Splash runner
 (RPX, `--max-instructions`, `--save-root`) with `NWIIU_PROFILE=wwhd` (or
-`wwhd-fast`) exported, see README.md:
+`wwhd-fast`) exported, see [README.md](../../README.md):
 
     NWIIU_PROFILE=wwhd ./build/wwhd/wwhd-native "$GAME_RPX" \
       --max-instructions 4000000000 --save-root "$HOME/nwiiu-saves/wwhd"
@@ -160,9 +162,9 @@ in separate `export/` and `build/` subdirectories as above.
   to every CMake configure command.
 - `Could NOT find SDL3`: confirm `brew install sdl3` completed, then configure
   with `-DCMAKE_PREFIX_PATH="$(brew --prefix)"`.
-- SDL reports no Vulkan GPU device: confirm the Mac supports Metal and
-  MoltenVK/Vulkan SDK is installed and visible to the process. The renderer
-  currently requests Vulkan directly; this is not a CMake compile failure.
+- SDL reports no GPU device: confirm the Mac supports Metal and check the
+  selected SDL3 backend. Color Splash profiles select Metal; Vulkan requires
+  MoltenVK or the Vulkan SDK. This is a runtime device issue, not a CMake error.
 - A guest fault, missing HLE import, black screen, or corrupted image after
   launch is a runtime limitation in the current project, not a collaborator
   setup step. Keep the Terminal output and share the error text with the team.
@@ -171,8 +173,8 @@ in separate `export/` and `build/` subdirectories as above.
   contain game data or personal information.
 
 Current repository dependencies and supported commands are also described in
-README.md and AGENTS.md. This guide is specific to macOS and the Color Splash
-profile.
+[README.md](../../README.md) and [AGENTS.md](../../AGENTS.md). This guide is
+specific to macOS and the Color Splash profile.
 
 References
 ----------

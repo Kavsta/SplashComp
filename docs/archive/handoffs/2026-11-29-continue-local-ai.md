@@ -1,8 +1,10 @@
+> Archived continuation checkpoint dated 2026-11-29. Process IDs, branch state and priorities below are historical; read [the current handoff](../../handoffs/current.md).
+
 # Local AI continuation checkpoint — 2026-11-29
 
 ## Stopped for model handoff — 2026-11-30
 
-Read **LUNA-HANDOFF.md first** for the concise current state and commit review
+Read **docs/handoffs/current.md first** for the concise current state and commit review
 plan. User requested documentation and a stop: no more boots, experiments,
 commits or GitHub operations in this wrap-up. Older checkpoints below are history.
 
@@ -473,9 +475,9 @@ The earlier checkpoint below is historical where superseded above.
 ## Task and user constraints
 
 Continue Paper Mario: Color Splash native macOS gameplay performance work in
-`/Users/kavi/Downloads/Paper-Mario-Color-Splash-Recomp-playtest`.
-Read `AGENTS.md`, this note, `TODO.md`, `RENDERING-HANDOFF.md` and
-`FRAGMENTATION-INVESTIGATION.md`. Preserve **all uncommitted changes**. Branch:
+the local Paper Mario: Color Splash playtest checkout.
+Read `AGENTS.md`, this note, `TODO.md`, `docs/archive/handoffs/2026-11-30-rendering-history.md` and
+`docs/investigations/2026-11-30-fragmentation.md`. Preserve **all uncommitted changes**. Branch:
 `wiiu/pm-handoff-2026-11-28`, locally ahead by two existing commits.
 
 Priority: stable 30 gameplay FPS first; movie scenes second; silhouettes and
@@ -502,7 +504,7 @@ another local AI. Stop the old comparison wrapper before continuing (done).
   finally block restored baseline. Exit 130/KeyboardInterrupt is the wrapper's
   intentional handoff interruption, not a game crash.
 - The native executable is `build/color-splash/paper-mario-color-splash-native`.
-  Game dump: `/Users/kavi/Downloads/Games/Paper Mario Color Splash [Game] [000500001f600b00]`.
+  Game dump: the user-provided Paper Mario: Color Splash game dump directory.
 - No logged guest fault, index-capture failure or arena exhaustion at wrap-up.
 
 ## What the previous work achieved

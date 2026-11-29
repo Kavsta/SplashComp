@@ -9,8 +9,8 @@ own legally obtained dump.
 
 ## Build and run
 
-Build the toolchain as in `README.md`, then use `tools/build-wwhd-port.sh` /
-`MACOS_BUILD.txt` with `--config configs/wwhd-eu-v0.toml` and your own dump.
+Build the toolchain as in `../../README.md`, then use `tools/build-wwhd-port.sh` /
+`[macOS build guide](../building/macos.md)` with `--config configs/wwhd-eu-v0.toml` and your own dump.
 Export the gates below before launching the runner. Scripted input is
 available through `NWIIU_PAD_SCRIPT=<file>`; sample scripts for WWHD are in
 `tools/wwhd-pad-*.txt` (input scripts only: swap number, buttons, frames).

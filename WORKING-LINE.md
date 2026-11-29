@@ -1,51 +1,36 @@
 # Color Splash working line
 
-Updated 2026-11-26. Current state of the Color Splash Metal/MetalFX work and the open
-Wind Waker HD regression: [`docs/STATUS-2026-11-28.md`](docs/STATUS-2026-11-28.md).
+Updated 2026-11-30. The canonical publication repository is
+[Kavsta/Paper-Mario-Color-Splash-Recomp](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp),
+with `main` as its publication branch.
 
-## Repositories
+## Source history
 
-- The user's repository, `Kavsta/Paper-Mario-Color-Splash-Recomp`, is the
-  publication target and canonical home for this project.
-- The friend repository, `computerguy526/Paper-Mario-Color-Splash-Recomp`, is
-  the source of the integrated `wiiu/main` line brought into this checkout.
-  Its baseline here is commit `f202a32`.
-- The current local branch is `codex/friend-eu-rebuild`. Its changes are being
-  carried forward for publication to the user's repository `main`; the friend
-  repository is not the push destination.
+This working line was based on the friend repository
+`computerguy526/Paper-Mario-Color-Splash-Recomp`, branch
+`wiiu/pm-handoff-2026-11-28`, at base commit `ac475101`. The friend branch is
+the source history, not the publication destination. The changes and follow-up
+work were carried into Kavsta's repository with their history preserved.
 
-Do not check or synchronize either remote during ordinary work. The user will
-request any future repository synchronization or publication explicitly. Never
-force-push or discard local work to resolve a remote conflict.
+The local handoff branch may keep the source branch's name. For current
+publication state and later changes, use this repository's `main`. Do not push
+to the friend repository by mistake.
 
 ## Project contents
 
-The integrated line includes the Color Splash and Wind Waker HD profiles,
-shared Wii U analysis/recompilation/runtime code, the native runner, and the
-optional Cemu port. See [`CHANGELOG.md`](CHANGELOG.md) for the imported work,
-[`RENDERING-HANDOFF.md`](RENDERING-HANDOFF.md) for the current Color Splash
-run, and [`TODO.md`](TODO.md) for the next steps.
+The repository contains the shared Wii U analysis/recompilation/runtime code,
+the Paper Mario: Color Splash profile and the Wind Waker HD EU v0 bring-up
+profile. Game-specific status is in the [current handoff](docs/handoffs/current.md)
+and [active backlog](TODO.md). The [changelog](CHANGELOG.md) records published
+work.
 
-## Build
+## Build and collaboration
 
-Install the Homebrew dependencies listed in the README, then configure and
-build the host tools:
+Use the [macOS build guide](docs/building/macos.md) for setup and game builds.
+The [documentation index](docs/README.md) links runtime references and archived
+reports.
 
-```sh
-export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
-  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" -DCMAKE_PREFIX_PATH="$(brew --prefix)"
-cmake --build build -j4
-ctest --test-dir build --output-on-failure
-```
-
-For game-specific macOS builds and launch instructions, see
-[`MACOS_BUILD.txt`](MACOS_BUILD.txt). Game files and keys are never stored in
-the repository.
-
-## Recommended rendering profiles
-
-- Color Splash: `configs/color-splash.toml`; the recommended profile and
-  optional speed gates are documented there.
-- Wind Waker HD: `configs/wwhd-eu-v0.toml`; this profile documents the required
-  position-invariant setting and optional rendering gates.
+Do not synchronize either remote during ordinary work. Fetch and publish only
+when the user requests it; never force-push or discard local changes to resolve
+a conflict. Game dumps, title keys, generated shards, caches and build output
+stay outside version control.

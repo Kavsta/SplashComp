@@ -1,24 +1,18 @@
 # Changelog
 
-## 2026-11-26 (macOS movie and post-movie investigation)
+## 2026-11-30 (renderer handoff and documentation organization)
 
-- VideoToolbox now receives the guest presentation timestamp for H.264 access
-  units, and each queued movie callback gets its own argument storage.
-- Color Splash filesystem paths now resolve relative to each client's current
-  directory; startup, input, audio, H.264, and callback diagnostics were added
-  for local investigation.
-- Added a macOS launch helper for the generated native runner.
-- The controlled native run decoded 2,500 1280x720 movie frames through
-  83.416 seconds; H264DECEnd and H264DECClose succeeded. The guest then stopped
-  in coreinit.OSLockMutex with address 0 before a post-movie scene appeared.
-  See RENDERING-HANDOFF.md.
-- This handoff did not run a fresh build or CTest. The current app was the
-  existing native build; git diff --check passed.
-
-Changes on the fork's working line (`wiiu/main`). Everything below is dated
-2026-11-25 unless noted. Gates are default off unless stated; every change that
-landed here ships with synthetic-data unit tests. Numbers are from Apple M5-class
-test machines (+-20 % noise on the shared base M5).
+- Added an opt-in GPU-batch cache for repeated immutable vertex staging and
+  bounded batch/pass diagnostics. Focused runtime tests pass; a live gameplay
+  A/B comparison has not established an FPS gain, so reuse remains off by default.
+- At the fountain, a baseline upload sample counted about 6.02 MB/frame of
+  repeated immutable vertex data within 38.04 MB/frame of total staging. Baseline
+  mode saved no bytes. A Metal trace found heavy GPU activity, but its channel
+  intervals overlap and the expensive passes are not mapped to game shader IDs.
+- Stable 30 FPS and long-run transition stability remain unverified. Current
+  measurements and next steps are in docs/handoffs/current.md.
+- Added a documentation index and archive index, moved setup and investigation
+  guides under docs/, and recorded archived snapshots using YYYY-MM-DD filenames.
 
 ## 2026-11-28 (Color Splash gameplay follow-up)
 
@@ -45,6 +39,26 @@ test machines (+-20 % noise on the shared base M5).
   switching away from the game; the new sample logs frontmost-app status, though
   the baseline focus record covers only part of its window. Stable 30 FPS remains
   the goal. Movie work and visual correctness remain deferred.
+
+## 2026-11-26 (macOS movie and post-movie investigation)
+
+- VideoToolbox now receives the guest presentation timestamp for H.264 access
+  units, and each queued movie callback gets its own argument storage.
+- Color Splash filesystem paths now resolve relative to each client's current
+  directory; startup, input, audio, H.264, and callback diagnostics were added
+  for local investigation.
+- Added a macOS launch helper for the generated native runner.
+- The controlled native run decoded 2,500 1280x720 movie frames through
+  83.416 seconds; H264DECEnd and H264DECClose succeeded. The guest then stopped
+  in coreinit.OSLockMutex with address 0 before a post-movie scene appeared.
+  See docs/handoffs/current.md.
+- This handoff did not run a fresh build or CTest. The current app was the
+  existing native build; git diff --check passed.
+
+Changes on the fork's working line (`wiiu/main`). Everything below is dated
+2026-11-25 unless noted. Gates are default off unless stated; every change that
+landed here ships with synthetic-data unit tests. Numbers are from Apple M5-class
+test machines (+-20 % noise on the shared base M5).
 
 ## 2026-11-25 (documentation)
 

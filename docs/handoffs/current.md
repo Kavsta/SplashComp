@@ -1,0 +1,59 @@
+# Current Color Splash handoff
+
+Updated 2026-11-30. This is the current engineering snapshot; archived reports
+are listed in [the documentation index](../README.md).
+
+## Current state
+
+The native build has reached the fountain area. In the latest stationary
+baseline window there, it ran at about 15.3 presented frames per second. The
+user reports lighter parts of the earlier area can reach 28–30 FPS. These are
+different scenes and are not a matched before/after comparison. Stable 30 FPS
+in the fountain remains unverified.
+
+The 120-swap baseline collection counted about 38.04 MB of staged GPU data per
+frame, including about 6.02 MB of repeated immutable vertex data (roughly 15.8%
+of all uploads). Baseline mode saved zero bytes by design. This measures an
+optimization opportunity, not a performance gain.
+
+A Metal trace showed substantial GPU activity. For regular traced frames, the
+median active interval union was about 52.67 ms; Fragment, Vertex and Compute
+channel medians were 41.02, 28.86 and 11.86 ms. The channels overlap and must
+not be added. These traced intervals include possible scheduling and stalls and
+are not a normal-play FPS measurement. The heavier passes have not yet been
+mapped to specific game shaders or assets.
+
+## Built but not validated in gameplay
+
+An opt-in GPU staging cache can reuse a staged vertex vector when the same
+immutable decoded vector appears again in a GPU batch. It keeps shared ownership
+until the batch finishes and copies mutable, different or overflow inputs as
+usual. Guest memory validation and draw execution remain unchanged. The option
+is off in baseline mode and has not had a live gameplay A/B test.
+
+The native target built and five focused runtime tests passed before this
+documentation update. The cache must remain opt-in until a same-scene comparison
+shows real saved bytes and a repeatable gameplay benefit without rendering
+differences.
+
+The opt-in display-list index scratch path helped the previously failing area
+transition once. That single passage does not establish long-session stability
+or fully resolve arena/descriptor fragmentation.
+
+## Next steps
+
+1. Compare baseline / stage-reuse / baseline at the same stationary fountain
+   scene, with a warm shader cache, matched settings and no input or focus loss.
+2. If the candidate saves uploads, check image correctness, movement and area
+   transitions before considering broader use. If results are inconclusive, leave
+   it disabled.
+3. Identify the shader IDs and attachment dependencies behind the heavy fragment
+   passes before changing render targets, depth behavior or shaders.
+4. Continue transition-stability checks after the performance comparison. Movie
+   audio/video glitches and remaining visual artifacts are separate open issues.
+
+Older checkpoints and the fragmentation report are preserved in
+[the archive](../archive/README.md) and
+[the investigations folder](../investigations/2026-11-30-fragmentation.md).
+Raw traces, game files and temporary run logs are local test artifacts and are
+not stored in this repository.

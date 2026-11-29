@@ -41,7 +41,8 @@ NO_GitHub/
 
 NWii-documentation/
 
-docs/
+# Authored documentation belongs in version control.
+/docs/generated/
 .*/
 !.github/
 

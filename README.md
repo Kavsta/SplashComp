@@ -8,8 +8,8 @@ Games are **profiles** on one shared runtime (`configs/`), not forks. Two
 profiles exist: **Paper Mario: Color Splash** (the primary target) and
 **The Legend of Zelda: The Wind Waker HD** (bring-up).
 
-This is the fork's working line (`wiiu/main`); see [`WORKING-LINE.md`](WORKING-LINE.md)
-for how it relates to upstream and [`CHANGELOG.md`](CHANGELOG.md) for what changed.
+The `main` branch of this repository is the publication line. See [`WORKING-LINE.md`](WORKING-LINE.md)
+for its source history and [`CHANGELOG.md`](CHANGELOG.md) for published changes.
 Neither game is a finished port: both are experimental and incomplete.
 
 No game content is included. You must supply your own legally obtained game
@@ -26,23 +26,26 @@ swaps (presented frames) per second.
 | Paper Mario: Color Splash | Title screen renders and matches a reference renderer (Cemu) closely: grid mean difference about 3/255 at swap 600 with `NWIIU_SCAN_SRGB=1` (not pixel-exact). Opening movie plays (brighter and closer to the reference after the sRGB fixes; frame-exact comparison not possible). Port Prisma harbour renders about 2/255 from the reference except water, and reaches **controllable Mario** (HUD, walking, camera, "Read" prompt, hammer press) within 150 s. Paper characters no longer hatch or flicker with `NWIIU_POS_INVARIANT=2`. | With `NWIIU_SWAP_PACE=1`: held at 29.95-29.99 swaps/s (the console rate; interval 2) with the guest clock tied to wall time. Uncapped (`NWIIU_SWAP_PACE=0`), harbour: 20 swaps/s with no speed gates, 34-35 with the speed set, 39.0 with `NWIIU_GMEM_FAST=1`, 40.8 with `SCAN_GUEST_LAZY` + `VTX_VIEW` as well (M5 test machine; frames byte-identical across these sets). | First battle, painting/paint use and leaving the harbour have **not been reached** in a run yet (runs are 150 s capped and no save is available to continue from). First visit to a new area stutters while shaders compile (169 frames over 50 ms in a cold-cache run, 15 warm); boat close-up runs 22-25 swaps/s. Water and movie colour are close, not exact. |
 | The Wind Waker HD (EU v0) | Title, file select, name entry (`NWIIU_SWKBD`), Outset cutscene and HUD render correctly with the profile gates. | With `NWIIU_SWAP_PACE=1`: 29.97-29.99 flips/s on a 16 GB base M5 (the slower of the two test machines). Uncapped Outset cutscene, 150 s: median 20.6 fps without `NWIIU_GMEM_FAST`, 32.4 with it (about +50 % swaps; +-20 % box noise). | Walking out of the house is not yet shown (the scripted pad scripts do not get past the dialogue). Placeholder glyphs ("no"/"ha") leak into some layout text. No 2x run done. `NWIIU_POS_INVARIANT=1` is required or black tiles appear on characters. |
 
-Latest local check (2026-11-26): a controlled native run decoded 2,500
-1280x720 frames from gojika_op.mp4 through timestamp 83.416 s, and
-H264DECEnd and H264DECClose returned success. After the movie, that run stopped
-in coreinit.OSLockMutex with a null mutex argument before reaching a verified
-post-movie scene. Earlier controllable-harbour results came from a separate
-run. This controlled run stops earlier, so the current transition still needs
-verification. See RENDERING-HANDOFF.md.
+Movie diagnostic run (2026-11-26): a controlled native run decoded 2,500
+1280x720 frames through timestamp 83.416 s; H264DECEnd and H264DECClose returned
+success. That run stopped in coreinit.OSLockMutex with a null mutex argument
+before a post-movie scene appeared. A later manual run reached the fountain.
+Its latest stationary baseline measured about 15.3 swaps/s; stable 30 FPS remains
+unverified, and the GPU staging candidate has not had a gameplay A/B test.
+These runs use different scenes and are not comparable. See the
+[current handoff](docs/handoffs/current.md) for current findings and next steps.
 
-Not verified: other titles, non-macOS hosts, Intel Macs, and anything later in
-either game than described above. A passing build does not mean a game is playable.
+Not verified: the first battle, painting mechanics, leaving the harbour, later
+gameplay, other titles, non-macOS hosts and Intel Macs. A passing build does not
+mean a game is fully playable.
 
 ## Requirements
 
 - macOS on Apple Silicon (tested on M-series; the recommended speed gates were measured on M5).
 - Xcode Command Line Tools, Homebrew, CMake, a C++20 compiler, OpenSSL, zlib,
-  shaderc, SDL3, and Vulkan/MoltenVK for the graphical runner (build steps below).
-- Your own legally obtained game dump (see [`MACOS_BUILD.txt`](MACOS_BUILD.txt)).
+  shaderc and SDL3 for the graphical runner. Color Splash defaults to direct
+  Metal; Vulkan/MoltenVK is needed only when selecting that backend.
+- Your own legally obtained game dump (see [`docs/building/macos.md`](docs/building/macos.md)).
 - Optional: MetalFX (`NWIIU_UPSCALE=metalfx`) needs a macOS version that provides it.
 - macOS H.264 movie decoding uses VideoToolbox; there is no equivalent on other systems.
 
@@ -81,12 +84,11 @@ or validation status.
 | `nWiiURuntime/` | Guest memory, interpreter, Cafe OS HLE, GX2/Latte renderer, input, and platform services. |
 | `configs/` | Per-game profiles (Color Splash, Wind Waker HD EU v0). |
 | `tools/` | Build and Cemu-port helper scripts. |
-| `MACOS_BUILD.txt` | macOS setup and Color Splash build guide for collaborators. |
-| `TODO.md` | Known issues and planned work. |
-| `RENDERING-HANDOFF.md` | Historical notes on the earlier uniform-block investigation. |
-| `docs/env.md` | Every `NWIIU_*` gate the profiles set, plus the optional ones. |
+| `docs/` | Build guide, runtime reference, game bring-up notes, handoffs, and dated archive. Start at [docs/README.md](docs/README.md). |
+| `TODO.md` | Current issues and next work. |
+| `RENDERING-HANDOFF.md` | Compatibility pointer to the current handoff and archived rendering history. |
 | `CHANGELOG.md` | Dated changes on the working line. |
-| `WORKING-LINE.md` | How this fork relates to upstream. |
+| `WORKING-LINE.md` | How this repository relates to its source branch. |
 
 `nWiiUStudio/` contains an imported GUI prototype. It is off by default and is
 not currently a supported build target.
@@ -163,7 +165,7 @@ cmake --build build -j4
 These commands build the toolchain; they do not include a game executable.
 Game files and title keys are not included in this repository. To generate and
 build the experimental Color Splash runner, use your own legally obtained
-dump and follow the complete steps in [`MACOS_BUILD.txt`](MACOS_BUILD.txt).
+dump and follow the complete steps in [`docs/building/macos.md`](docs/building/macos.md).
 Keep game files, keys, generated shards, and build output outside version
 control.
 

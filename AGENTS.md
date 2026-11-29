@@ -192,8 +192,8 @@ No arrays, no inline tables, and no external dependency.
   `pr/NN-topic`.
 - **Never commit** game files, dumps, generated manifests (`wwhd-manifest.json`),
   traces, runner output, `*.ppm`, `*.rpx`, or anything under `build*/`.
-  `.gitignore` also swallows `docs/`, `.*/`, and `*.txt` except `CMakeLists.txt`,
-  so a new plain-text doc is silently untracked.
+  `.gitignore` ignores `/docs/generated/`, `.*/`, and `*.txt` except
+  `CMakeLists.txt`. Authored Markdown under `docs/` is tracked normally.
 
 ## Important Files
 
