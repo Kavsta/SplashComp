@@ -1,6 +1,119 @@
 # Project backlog
 
-## Current priorities
+## Current priorities — paused for handoff
+
+- [x] Complete final focused baseline upload measurement: 6.02 MB/frame repeated
+  immutable vertices out of 38.04 MB total staging (15.8% opportunity; zero saved
+  bytes in baseline). Read LUNA-HANDOFF.md first for current state and scope.
+- [x] Restore baseline and stop comparison work; normal PID 64929 stays open.
+- [ ] After user resumes engineering: matched baseline / stage-reuse / baseline
+  gameplay comparison, then actual savings/correctness checks if useful.
+- [ ] Identify heavy fragment shader IDs and attachment dependencies. Five-color-
+  target metadata is a lead, not a demonstrated defect.
+
+### Earlier investigation checklist (historical state superseded above)
+
+- [x] Trace actual fountain GPU activity with xctrace. Regular-frame median
+  active union ~52.67 ms, fragment ~41.02 ms (overlapping channels; do not add).
+  Two fragment passes and an upload/blit pass stand out. Evidence in latest handoff.
+- [ ] Measure/test GPU immutable vertex staging reuse in live PID 64929 at the
+  fountain. New opt-in controller modes and bounded batch/pass counters are built;
+  five focused checks pass. Upload opportunity measured; gameplay A/B pending. No FPS gain measured yet.
+
+- [x] Record focused normal fountain baseline: 20 samples, 15.265 FPS median,
+  time 1.000x and no input/focus interruptions, ~1452 draws/swap.
+- [x] Measure separate dispatch-grouping candidate at focused fountain: 14.935
+  FPS vs normal 15.265, matching draw traffic and pacing. No gameplay gain;
+  leave generator and normal project build unchanged. Temporary candidate PID 63589 was stopped; normal PID 64929 replaced it.
+- [ ] Stable fountain/second-area 30 FPS remains unresolved. Avoid adopting
+  copy/allocation/grouping experiments solely from isolated operation gains.
+- [x] Collect focused guest trace: ~115.3M native entries and ~22.3M yields in
+  8.07 s, DirectCallDisplayList ~16 ms handler wall/frame. Ranking is incomplete
+  because of row overflow and deterministic sampling; do not infer exact waits.
+- [x] Remove temporary guest-cost hot-path hooks/header/mode, restore executor
+  source, rebuild native and pass five focused checks. Normal build reopened.
+
+- [x] Link native work-queue loop 025E1F04/025E2100 to OSYieldThread import
+  C00047E0 and shared HLE gate. Lookup-cache prototype stays outside repo:
+  ~5 ns/call pair saved synthetically, no demonstrated gameplay benefit.
+
+- [x] Compare live uniform reservation at the focused fountain: baseline
+  14.98 / candidate 14.99 / baseline 15.06 FPS. No meaningful gameplay gain.
+  Keep opt-in/disabled; baseline restored, PID 61310 remains running.
+- [ ] Attribute native guest execution and shared HLE waits at the confirmed
+  fountain scene before another throughput change. Executor samples include
+  time inside native callees; direct GPU execution time remains unmeasured.
+- [x] Collect 120 focused fountain swaps: ~27–28 ms/frame total host GPU draw
+  preparation, including ~3 ms uniforms and ~10–11 ms host submission; snapshot
+  finalization ~5–7 ms/frame on the guest side. Timings overlap; no direct GPU
+  timestamps or single dominant bottleneck established. Baseline restored.
+
+
+- [x] Compare live vertex reuse at the focused fountain: baseline 15.23 /
+  vertex reuse 14.94 / baseline 15.32 FPS. Local copies fell but new cache copies
+  and comparisons still cost work; no gameplay gain. Baseline restored, PID
+  60047 remains running. Fresh CPU sample and results in latest handoff.
+- [ ] Attribute GPU stream staging/uniform packing, replay/capture and guest/HLE
+  dispatch costs per frame before another caching change; fresh sample includes
+  all of these and substantial waits. Direct GPU execution time is unmeasured.
+
+- **Handoff:** user stopped for usage limit. Read `CONTINUE-LOCAL-AI.md` first.
+  PID 58818 remains running, muted/keyboard; capture mode restored to baseline.
+- [x] Break down actual copied snapshot blocks: vertices 49.41%, uniforms
+  15.59%, descriptors 15.32%, shaders 8.94%, samplers 6.16%, indices 4.57%.
+  Exact class totals reconcile; overlap/unknown zero in the fountain sample.
+- [x] Compare shader reuse in the same live fountain scene. One valid focused
+  20-second pair: 14.985 baseline vs 14.97 reuse flips/sec; lower new-copy traffic
+  but no FPS gain. Five-window sequence interrupted at user request; invalid
+  focus windows discarded. Baseline restored, wrapper stopped, game left open.
+- [ ] Investigate dominant vertex-buffer copying: unchanged ranges, unused bound
+  slots and exact-validated immutable reuse. No vertex-reuse mode exists yet.
+  See handoff for earlier used-range experiments and dirty-tracking limitations.
+
+- [x] Collect fountain CPU samples, including a fresh user-confirmed focused
+  sample after the tabbed-out samples. Record the focus/sampling caveats; no
+  direct GPU execution timing or definitive single bottleneck is established.
+- [x] Build/test contiguous shader descriptor/program reads with identical hash
+  inputs and scalar fallback. Snapshot microbenchmarks improve; gameplay FPS
+  remains unvalidated. Native and three focused checks pass.
+- [x] Measure the shader-read candidate at the user-confirmed focused/idle
+  fountain: 15-second median 15.45 flips/sec (13.97–16.68), guest time 1.000x.
+  CPU helper samples are lower but no material gameplay FPS gain is established.
+  The baseline lacks an equivalent explicit steady window; no A/B percentage.
+- [ ] Target remaining replay/capture/rendering costs in this scene: ~1,450
+  draws/swap, ~1 GB/sec reported snapshot traffic and substantial copying/HLE
+  waiting. Separate copy attribution and GPU submission cost before another
+  change. Candidate PID 58003 is still running with keyboard and muted audio.
+
+- [x] Manual keyboard test of the original next-scene transition with index
+  scratch: user confirms it loaded; no logged arena/capture fault. One successful
+  transition does not establish long-play stability; candidate remains opt-in.
+- [ ] Profile the now-reachable slower area: user reports about 15 FPS, logs
+  show roughly 1,200–1,300 draws/swap versus about 600 earlier, and teen rates
+  persist after shader compilation ends. Separate CPU replay/capture, renderer
+  and GPU costs. Character introductions still dip to 17–18 by user observation.
+- [ ] Rendering backlog: translucent central blue strip in fountain cutscene;
+  user reports flicker and resemblance to earlier central coin artifact. Draw
+  identity/cause and relationship to the earlier artifact remain unproven.
+
+- [x] Implement/test default-off `NWIIU_DL_INDEX_SCRATCH=1`: disjoint nested
+  replay ranges, immutable async index snapshots and persistent fallback.
+  Candidate exits normally at swap 8,400; peak sampled reservation is 21.2 MiB
+  persistent + 16 MiB scratch versus 156.7 MiB previously. Movement rate is
+  effectively unchanged (27.48 vs 27.49 flips/sec); do not call it an FPS fix.
+- [ ] Review index scratch after the successful manual transition before
+  enabling it by default. Descriptor fragmentation, longer transitions and visual
+  correctness still need validation. Continue measured cost work for stable 30 FPS.
+
+- [x] Measure arena payload classes with opt-in bounded reports. Corrected
+  scripted run exited normally at swap 8,400; highest sampled resident payload
+  was 88.3% indices. Native build, GX2 checks and terminal pressure regression
+  pass. Preserve manual launch overrides and clear inherited tracing flags.
+- [ ] Audit separate transient index staging: synchronous consumption, async
+  index snapshot completeness and nested replay. Keep retained descriptors at
+  stable addresses. Reproduce the manual transition failure and compare confirmed
+  gameplay scenes before claiming a fragmentation fix or FPS gain. Corrected
+  scripted movement median was 27.48 flips/sec, guest time 1.000x; 30 is unmet.
 
 - [ ] **Transition blocker from manual playtest:** replay arena exhaustion near
   swap 8520, requested 413744 bytes, 27921 lists / 8345 free blocks. Failure-only
