@@ -1,0 +1,53 @@
+#!/usr/bin/env python3
+# Unit test for tools/run-color-splash-macos.sh: the launcher must leave host
+# threads and the async renderer to the profile (cutscene frame drops when it
+# forced NWIIU_HOST_THREADS=3 + NWIIU_ASYNC_RENDER=1), still honour an explicit
+# opt-in, and keep its other defaults. Fake binary and fake RPX, no game data.
+import os, stat, subprocess, sys, tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+LAUNCHER = os.path.join(os.path.dirname(HERE), "run-color-splash-macos.sh")
+
+
+def launch(tmp, extra_env):
+    binary = os.path.join(tmp, "fake-native")
+    with open(binary, "w") as f:
+        f.write("#!/bin/sh\nenv | grep '^NWIIU_' | sort\necho ARGS \"$@\"\n")
+    os.chmod(binary, os.stat(binary).st_mode | stat.S_IXUSR)
+    game = os.path.join(tmp, "game", "code")
+    os.makedirs(game, exist_ok=True)
+    open(os.path.join(game, "main.rpx"), "wb").close()
+    env = {k: v for k, v in os.environ.items() if not k.startswith("NWIIU_")}
+    env.update({"NWIIU_NATIVE_BINARY": binary, "NWIIU_SHARED_FONT": "/nonexistent",
+                "HOME": tmp})
+    env.update(extra_env)
+    out = subprocess.run(["bash", LAUNCHER, os.path.join(tmp, "game")], env=env,
+                         check=True, capture_output=True, text=True).stdout
+    return dict(line.split("=", 1) for line in out.splitlines() if "=" in line
+                and line.startswith("NWIIU_")), out
+
+
+def expect(cond, what, out):
+    if not cond:
+        print("FAIL:", what)
+        print(out)
+        sys.exit(1)
+
+
+with tempfile.TemporaryDirectory() as tmp:
+    env, out = launch(tmp, {})
+    expect("NWIIU_HOST_THREADS" not in env, "launcher does not force host threads", out)
+    expect("NWIIU_ASYNC_RENDER" not in env, "launcher does not force the async renderer", out)
+    expect(env.get("NWIIU_PROFILE") == "color-splash-fast", "profile default kept", out)
+    expect(env.get("NWIIU_GPU_BACKEND") == "metal", "Metal default kept", out)
+    expect("ARGS" in out and "main.rpx" in out, "game RPX passed to the runner", out)
+    args = out.split("ARGS", 1)[1].split()
+    budget = int(args[args.index("--max-instructions") + 1])
+    expect(budget >= 10**15, "desktop launch budget does not stop a session early", out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    env, out = launch(tmp, {"NWIIU_HOST_THREADS": "3", "NWIIU_ASYNC_RENDER": "1"})
+    expect(env.get("NWIIU_HOST_THREADS") == "3" and env.get("NWIIU_ASYNC_RENDER") == "1",
+           "explicit opt-in is honoured", out)
+
+print("launcher_env_test OK")

@@ -7,11 +7,13 @@ binary=${NWIIU_NATIVE_BINARY:-$root/build/color-splash/paper-mario-color-splash-
 if [[ -d "$game" ]]; then game="$game/code/main.rpx"; fi
 [[ -f "$game" && -x "$binary" ]] || { echo "Missing game RPX or built native runner" >&2; exit 2; }
 export NWIIU_PROFILE=${NWIIU_PROFILE:-color-splash-fast}
-# Vblank waits on a single guest host thread delay startup work on other Cafe
-# cores. Three host threads let that work proceed while the render core waits.
-export NWIIU_HOST_THREADS=${NWIIU_HOST_THREADS:-3}
+# Host threads and the async renderer are left to the profile. The single-
+# host-thread boot stall they once worked around is fixed by the profile's
+# NWIIU_PACE_VSYNC_SLEEP. Forcing NWIIU_HOST_THREADS=3 + NWIIU_ASYNC_RENDER=1
+# here cost cutscene frames: same fresh-save intro route, 8.2 % of flips over
+# 38 ms (dips to 14-24 fps) vs 0.7 % with the profile alone. Export either
+# variable to opt back in.
 export NWIIU_GPU_BACKEND=${NWIIU_GPU_BACKEND:-metal}
-export NWIIU_ASYNC_RENDER=${NWIIU_ASYNC_RENDER:-1}
 export NWIIU_NATIVE_MOVIE=${NWIIU_NATIVE_MOVIE:-2}
 export NWIIU_NATIVE_MOVIE_MATRIX=${NWIIU_NATIVE_MOVIE_MATRIX:-bt601_full}
 export NWIIU_NATIVE_MOVIE_GAMMA=${NWIIU_NATIVE_MOVIE_GAMMA:-2.2}
@@ -22,4 +24,6 @@ export NWIIU_SHADER_PREWARM_HOLD=${NWIIU_SHADER_PREWARM_HOLD:-1}
 args=()
 font=${NWIIU_SHARED_FONT:-/Applications/Cemu.app/Contents/SharedSupport/resources/sharedFonts/CafeStd.ttf}
 if [[ -f "$font" ]]; then args+=(--shared-font "$font"); fi
-exec "$binary" "$game" --max-instructions 20000000000 --window "${args[@]}" "$@"
+# The runner stops at --max-instructions. On one host thread 1e11 ran out after
+# ~200 s (b2), so 2e10 would end a session in under a minute; run until closed.
+exec "$binary" "$game" --max-instructions "${NWIIU_MAX_INSTRUCTIONS:-1000000000000000}" --window ${args[@]+"${args[@]}"} "$@"
