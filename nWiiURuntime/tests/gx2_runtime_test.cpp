@@ -2623,6 +2623,41 @@ void test_display_list_captures_transient_uniform_data() {
         "GX2 display lists capture transient uniform-register data");
 }
 
+void test_uniform_word_reads_cross_unaligned_page_boundary() {
+    auto image = make_image();
+    image.memory.map(kUniformData, 0x2000, {true, true, false});
+    image.imports.emplace(kSetVertexUniformRegImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2SetVertexUniformReg"});
+    constexpr uint32_t data = kUniformData + 0xFFD;
+    constexpr std::array<uint32_t, 4> expected{0x12345678, 0x80000001, 0xABCDEF09, 0x3F800000};
+    for (size_t i = 0; i < expected.size(); ++i)
+        image.memory.write32(data + i * 4, expected[i], 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext call;
+    call.pc = kSetVertexUniformRegImport;
+    call.lr = kReturn;
+    call.gpr[3] = 7;
+    call.gpr[4] = expected.size();
+    call.gpr[5] = data;
+    executor.run(call, 1);
+    test::require(std::equal(expected.begin(), expected.end(),
+                      runtime.gx2().state().vertex_uniform_registers.begin() + 7),
+                  "uniform word reads preserve unaligned cross-page big-endian data");
+    CPUContext invalid;
+    invalid.pc = kSetVertexUniformRegImport;
+    invalid.lr = kReturn;
+    invalid.gpr[3] = 7;
+    invalid.gpr[4] = 4;
+    invalid.gpr[5] = kUniformData + 0x1FFC;
+    const auto stop = executor.run(invalid, 1);
+    test::require(stop.category == StopCategory::guest_fault &&
+                      std::equal(expected.begin(), expected.end(),
+                          runtime.gx2().state().vertex_uniform_registers.begin() + 7),
+                  "invalid uniform input faults before partially updating registers");
+}
+
 void test_display_list_payloads_survive_later_replays() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
@@ -4196,6 +4231,7 @@ int main() {
     test_display_list_captures_transient_index_data();
     test_display_list_payloads_survive_later_replays();
     test_display_list_captures_transient_uniform_data();
+    test_uniform_word_reads_cross_unaligned_page_boundary();
     test_call_display_list_validates_guest_commands();
     test_calc_surface_rejects_unreached_layout();
     test_init_texture_regs_emits_exact_resource_words();

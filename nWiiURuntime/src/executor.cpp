@@ -1,5 +1,6 @@
 #include "runtime/executor.h"
 #include "runtime/env_cache.h"
+#include "runtime/hle_time_profile.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -18,6 +19,39 @@ namespace nwii::runtime {
 std::atomic<bool> nwii_ring_dump_req{false};
 namespace {
 using nwiiu::analyzer::PpcInstruction;
+
+struct HleTimingTotals {
+    struct Entry { std::string name; uint64_t calls{}, wait{}, wall{}, held{}, maximum{}; };
+    std::map<uint32_t, Entry> entries;
+    uint64_t started{hle_time_profile::now()}, report{started};
+    uint32_t reports{};
+    void add(uint32_t pc, uint32_t thread, const ImportTarget& import,
+             uint64_t wait, uint64_t wall, uint64_t held) {
+        const uint64_t current = hle_time_profile::now();
+        static const uint64_t delay = [] {
+            const char* text = NWII_CACHED_GETENV("NWIIU_HLE_TIME_START_MS");
+            return text ? std::strtoull(text, nullptr, 10) * 1000000ull : 0ull;
+        }();
+        if (current - started < delay || reports >= 32) { report = current; return; }
+        auto& entry = entries[pc];
+        if (entry.name.empty()) entry.name = import.module + "::" + import.symbol;
+        ++entry.calls; entry.wait += wait; entry.wall += wall; entry.held += held;
+        entry.maximum = std::max(entry.maximum, held);
+        if (current - report < 2000000000ull) return;
+        std::vector<std::pair<uint64_t, uint32_t>> sorted;
+        for (const auto& [address, e] : entries) sorted.emplace_back(e.held, address);
+        std::sort(sorted.begin(), sorted.end(), std::greater<>{});
+        for (size_t i = 0; i < std::min<size_t>(12, sorted.size()); ++i) {
+            const auto address = sorted[i].second;
+            const auto& e = entries[address];
+            std::fprintf(stderr, "HLE-TIME thread=%08X pc=%08X name=%s window_ms=%.1f calls=%llu wait_ms=%.3f wall_ms=%.3f held_ms=%.3f max_held_ms=%.3f\n",
+                thread, address, e.name.c_str(), (current-report)/1e6,
+                static_cast<unsigned long long>(e.calls), e.wait/1e6,
+                e.wall/1e6, e.held/1e6, e.maximum/1e6);
+        }
+        entries.clear(); report = current; ++reports;
+    }
+};
 
 ExecutionStop make_stop(StopCategory category, const char* reason,
                         const CPUContext& cpu) {
@@ -1471,17 +1505,34 @@ ExecutionSlice Executor::run_slice(
             cpu.current_instruction.reset();
             struct GateScope {
                 HleGate* gate;
-                explicit GateScope(HleGate* g) : gate(g) {
-                    if (gate != nullptr) {
-                        gate->enter();
+                uint32_t pc, thread;
+                const ImportTarget& import;
+                bool profile;
+                uint64_t start{}, acquired{}, ownership{};
+                GateScope(HleGate* g, uint32_t address, uint32_t tid,
+                          const ImportTarget& target)
+                    : gate(g), pc(address), thread(tid), import(target),
+                      profile(g != nullptr && hle_time_profile::enabled()) {
+                    if (profile) start = hle_time_profile::now();
+                    if (gate != nullptr) gate->enter();
+                    if (profile) {
+                        acquired = hle_time_profile::now();
+                        ownership = hle_time_profile::ownership_time();
                     }
                 }
                 ~GateScope() {
-                    if (gate != nullptr) {
-                        gate->leave();
+                    uint64_t wall = 0, held = 0;
+                    if (profile) {
+                        wall = hle_time_profile::now() - acquired;
+                        held = hle_time_profile::ownership_time() - ownership;
+                    }
+                    if (gate != nullptr) gate->leave();
+                    if (profile) {
+                        static thread_local HleTimingTotals totals;
+                        totals.add(pc, thread, import, acquired-start, wall, held);
                     }
                 }
-            } gate_scope{hle_gate_};
+            } gate_scope{hle_gate_, cpu.pc, active_thread, import->second};
             // NWIIU_IMPORT_TRACE=1 logs the first call of every import
             // (thread, lr) and a per-import call count table at exit.
             {

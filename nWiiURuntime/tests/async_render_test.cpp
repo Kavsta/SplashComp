@@ -29,6 +29,11 @@ void check_snapshot(uint32_t shift) {
     memory.fill(0x10000, 0x5000, std::array<uint8_t, 1>{0xA5}, 0);
     RenderMemory view(memory);
     view.bind(&snapshot);
+    std::array<uint8_t, 0x1000> contiguous{};
+    view.read_bytes(0x11FF0, contiguous, 0);
+    test::require(std::equal(contiguous.begin(), contiguous.end(),
+                             original.begin() + 0x1FF0),
+                  "bulk captured reads cross blocks and retain snapshot bytes");
     const auto* span = view.flat_span(0x11FF0, 0x30);
     test::require(span != nullptr, "captured spans can cross adjacent guest pages");
     for (size_t i = 0; i < 0x30; ++i)
@@ -105,6 +110,29 @@ void check_partial_capture(uint32_t shift) {
     test::require(snapshot.flat_span(base + 2 * block, 1) == nullptr &&
                       snapshot.flat_span(base + 3 * block, block)[0] == 0x93,
                   "unmapped capture blocks are omitted without losing later data");
+}
+
+void check_compacted_capture_runs(uint32_t shift) {
+    GuestMemory memory;
+    const uint32_t block = 1u << shift;
+    constexpr uint32_t base = 0x500000;
+    memory.map(base, block, {true, true, false});
+    memory.map(base + 2 * block, 4 * block, {true, true, false});
+    memory.fill(base, block, std::array<uint8_t, 1>{0x31}, 0);
+    memory.fill(base + 2 * block, 4 * block, std::array<uint8_t, 1>{0x72}, 0);
+    RenderSnapshot snapshot(shift);
+    snapshot.add(base, 6 * block);
+    snapshot.finalize(memory);
+    std::vector<uint32_t> expected{base >> shift};
+    for (uint32_t i = 2; i < 6; ++i) expected.push_back((base >> shift) + i);
+    test::require(snapshot.pages == expected && snapshot.size_bytes() == 5 * block,
+                  "overlapping metadata compaction preserves a bulk run after a hole");
+    for (size_t i = 0; i < snapshot.bytes.size(); ++i)
+        test::require(snapshot.bytes[i] == (i < block ? 0x31 : 0x72),
+                      "compacted bulk run remains aligned with its captured bytes");
+    snapshot.finalize(memory);
+    test::require(snapshot.pages.empty() && snapshot.bytes.empty(),
+                  "empty reuse discards all previous compacted captures");
 }
 
 void check_range_union(uint32_t shift) {
@@ -188,7 +216,80 @@ void check_lookup_lifetime(uint32_t shift) {
                   "unbinding cached captures restores current live bytes");
 }
 
+void check_used_vertex_capture() {
+    GuestMemory memory;
+    constexpr uint32_t base = 0x50000;
+    memory.map(base, 0x4000, {true, true, false});
+    for (const uint32_t stride : {0u, 16u, 32u}) {
+        memory.fill(base, 0x4000, std::array<uint8_t, 3>{17, 29, 43}, 0);
+        const drawprep::StreamKey key{base, stride, 4, 29, 0, 0, 0, 32, 8, 128};
+        uint64_t begin = 0, end = 0;
+        test::require(drawprep::stream_span(key, begin, end), "used stream has a capture span");
+        const auto expected = drawprep::raw_stream_signature(memory, key);
+        const auto interleaved = drawprep::span_signature_of(memory, begin, end);
+        RenderSnapshot snapshot(8);
+        snapshot.add(static_cast<uint32_t>(begin), end - begin);
+        snapshot.finalize(memory);
+        test::require(snapshot.size_bytes() < 0x4000, "used vertices capture less than the full buffer");
+        memory.fill(base, 0x4000, std::array<uint8_t, 1>{99}, 0);
+        RenderMemory view(memory);
+        view.bind(&snapshot);
+        test::require(drawprep::raw_stream_signature(view, key) == expected,
+                      "used vertex capture preserves attribute data after live writes");
+        test::require(drawprep::span_signature_of(view, begin, end) == interleaved,
+                      "used vertex capture includes interleaved signature bytes");
+        test::require(view.misses() == 0, "used vertex reads need no live fallback");
+    }
+}
+
+void check_shared_shader_captures() {
+    GuestMemory memory;
+    constexpr uint32_t base = 0x90000;
+    memory.map(base, 0x4000, {true, true, false});
+    memory.fill(base, 0x4000, std::array<uint8_t, 1>{17}, 0);
+    SharedShaderCaptures cache;
+    RenderSnapshot first(8), same(8), changed(8);
+    test::require(cache.add(memory, first, base + 240, 80), "shared capture spans blocks");
+    test::require(cache.add(memory, same, base + 240, 80) &&
+                      first.shared[0] == same.shared[0],
+                  "unchanged bytes reuse immutable shader storage");
+    memory.write32(base + 252, 0x12345678, 0);
+    test::require(cache.add(memory, changed, base + 240, 80) &&
+                      first.shared[0] != changed.shared[0],
+                  "shader rewrite at the same address creates new storage");
+    RenderMemory view(memory);
+    view.bind(&first);
+    test::require(view.read32(base + 252, 0) == 0x11111111,
+                  "queued shader captures survive later writes");
+    view.bind(&changed);
+    test::require(view.read32(base + 252, 0) == 0x12345678 && view.misses() == 0,
+                  "new shader capture reads the updated captured bytes");
+    test::require(changed.flat_span(base + 240, 80) != nullptr,
+                  "shared captures support direct bulk spans");
+    memory.write32(base + 252, 0x55667788, 0);
+    changed.add(base, 256);
+    changed.finalize(memory);
+    view.bind(&changed);
+    test::require(view.read32(base + 252, 0) == 0x55667788,
+                  "local draw capture takes precedence over shared storage");
+    std::array<uint8_t, 80> mixed{};
+    view.read_bytes(base + 240, mixed, 0);
+    test::require(changed.flat_span(base + 240, 80) == nullptr &&
+                      mixed[12] == 0x55 && mixed[15] == 0x88 && mixed[16] == 17,
+                  "bulk reads preserve precedence across local and shared blocks");
+    test::require(!cache.add(memory, changed, base + 0x4000, 256),
+                  "unmapped shaders retain the normal capture fallback");
+    cache = SharedShaderCaptures{};
+    view.bind(&first);
+    test::require(view.read32(base + 252, 0) == 0x11111111,
+                  "cache eviction does not invalidate queued captures");
+}
+
 int main() {
+    check_compacted_capture_runs(8);
+    check_compacted_capture_runs(12);
+    check_shared_shader_captures();
+    check_used_vertex_capture();
     check_lookup_lifetime(8);
     check_lookup_lifetime(12);
     check_range_union(8);

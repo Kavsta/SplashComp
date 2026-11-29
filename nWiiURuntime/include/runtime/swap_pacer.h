@@ -129,8 +129,8 @@ private:
                                static_cast<int64_t>(interval) * period_ns_ -
                                period_ns_ / 2;
         if (when < spaced) when = spaced;
-        if (cap_period_ns_ > 0 && when < last_flip_ns_ + cap_period_ns_)
-            when = last_flip_ns_ + cap_period_ns_;
+        if (cap_period_ns_ > 0 && when < last_present_ns_ + cap_period_ns_)
+            when = last_present_ns_ + cap_period_ns_;
         return when;
     }
     void start(int64_t now) {

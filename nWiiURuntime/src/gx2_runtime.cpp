@@ -166,10 +166,16 @@ std::string surface_error_reason(const char* service,
            " error=" + std::to_string(static_cast<unsigned>(error.code));
 }
 uint32_t read_be32(const GuestMemory& memory, uint32_t address, uint32_t pc) {
-    return (static_cast<uint32_t>(memory.read8(address, pc)) << 24) |
-           (static_cast<uint32_t>(memory.read8(address + 1, pc)) << 16) |
-           (static_cast<uint32_t>(memory.read8(address + 2, pc)) << 8) |
-           memory.read8(address + 3, pc);
+    try {
+        return memory.read32(address, pc);
+    } catch (const GuestFault&) {
+        // A word may span separate valid mappings that the scalar word API
+        // rejects. Preserve the original byte-wise behavior and fault location.
+        return (static_cast<uint32_t>(memory.read8(address, pc)) << 24) |
+               (static_cast<uint32_t>(memory.read8(address + 1, pc)) << 16) |
+               (static_cast<uint32_t>(memory.read8(address + 2, pc)) << 8) |
+               memory.read8(address + 3, pc);
+    }
 }
 
 uint8_t unorm8(uint32_t bits) {
@@ -253,9 +259,19 @@ void set_uniform_registers(GuestMemory& memory, const CPUContext& cpu,
                          count * 4, cpu.pc, MemoryAccess::read);
     }
     memory.validate_range(data, count * 4, cpu.pc, MemoryAccess::read);
-    for (uint32_t index = 0; index < count; ++index) {
-        registers[offset + index] =
-            read_be32(memory, data + index * 4, cpu.pc);
+    if (const auto* source = memory.checked_span(
+            data, count * 4, cpu.pc, MemoryAccess::read)) {
+        // The whole source range is already validated. Decode consecutive
+        // words directly so each uniform need not repeat memory dispatch.
+        for (uint32_t index = 0; index < count; ++index) {
+            uint32_t raw;
+            std::memcpy(&raw, source + index * 4, sizeof(raw));
+            registers[offset + index] = NWII_BSWAP32(raw);
+        }
+    } else {
+        for (uint32_t index = 0; index < count; ++index)
+            registers[offset + index] =
+                read_be32(memory, data + index * 4, cpu.pc);
     }
     valid = true;
 }
@@ -845,13 +861,15 @@ bool copy_surface_from_table(const std::array<uint32_t, 13>& key,
     struct Plan {
         Key key{};
         std::vector<std::pair<uint32_t, uint32_t>> offsets;
+        struct Run { uint32_t source, destination, bytes; };
+        std::vector<Run> runs;
     };
     // Two bounded plans per caller thread; no cross-runtime shared state.
     static thread_local std::array<Plan, 2> plans;
     static thread_local unsigned next_plan = 0;
     Plan* plan = nullptr;
     for (auto& entry : plans) {
-        if (entry.key == key && !entry.offsets.empty()) plan = &entry;
+        if (entry.key == key && (!entry.offsets.empty() || !entry.runs.empty())) plan = &entry;
     }
     if (plan == nullptr) {
         Plan built;
@@ -876,11 +894,36 @@ bool copy_surface_from_table(const std::array<uint32_t, 13>& key,
                 built.offsets.emplace_back(src, dst);
             }
         }
+        if (!Scaled || (source_width == destination_width &&
+                        source_height == destination_height)) {
+            // Equal-size color copies also preserve coordinates, so they can
+            // use the same contiguous runs as depth copies.
+            // Source bytes are immutable during this staged copy. Ordering by
+            // destination joins physically adjacent tiled pixels while leaving
+            // destination padding untouched.
+            std::sort(built.offsets.begin(), built.offsets.end(),
+                      [](const auto& a, const auto& b) { return a.second < b.second; });
+            for (const auto& [src, dst] : built.offsets) {
+                if (!built.runs.empty() &&
+                    built.runs.back().source + built.runs.back().bytes == src &&
+                    built.runs.back().destination + built.runs.back().bytes == dst) {
+                    built.runs.back().bytes += bytes_per_element;
+                } else {
+                    built.runs.push_back({src, dst, bytes_per_element});
+                }
+            }
+            built.offsets.clear();
+            built.offsets.shrink_to_fit();
+        }
         plan = &plans[next_plan];
         *plan = std::move(built);
         next_plan ^= 1;
     }
-    if (bytes_per_element == 4) {
+    if (!plan->runs.empty()) {
+        for (const auto& run : plan->runs)
+            std::memcpy(dst_bytes.data() + run.destination,
+                        src_bytes.data() + run.source, run.bytes);
+    } else if (bytes_per_element == 4) {
         for (const auto& [src, dst] : plan->offsets) {
             std::memcpy(dst_bytes.data() + dst, src_bytes.data() + src, 4);
         }
@@ -3172,6 +3215,34 @@ runtime.register_handler(
                         required >
                             kDisplayListReplayScratchSize -
                                 replay_data_cursor_) {
+                        uint64_t live = 0, free = 0, payload = 0;
+                        uint32_t largest = 0, oldest_age = 0;
+                        size_t resident = 0;
+                        for (const auto& [address, list] : recorded_display_lists_) {
+                            // The current list's old allocation was returned
+                            // above; its map entry is replaced only on success.
+                            if (address == display_list.address) continue;
+                            live += list.replay_capacity;
+                            if (list.replay_capacity != 0) {
+                                ++resident;
+                                oldest_age = std::max<uint32_t>(oldest_age,
+                                    state_.swap_count - list.last_used);
+                            }
+                            for (const auto& cmd : list.commands) payload += cmd.data.size();
+                        }
+                        for (const auto& [bytes, address] : replay_free_blocks_) {
+                            (void)address;
+                            free += bytes; largest = std::max(largest, bytes);
+                        }
+                        std::fprintf(stderr,
+                            "DL-ARENA accounting: live=%llu payload=%llu free=%llu "
+                            "largest_free=%u bump_remaining=%u resident=%zu "
+                            "oldest_age=%u swap=%u\n",
+                            static_cast<unsigned long long>(live),
+                            static_cast<unsigned long long>(payload),
+                            static_cast<unsigned long long>(free), largest,
+                            kDisplayListReplayScratchSize-replay_data_cursor_, resident,
+                            oldest_age, state_.swap_count);
                         std::fprintf(stderr,
                                      "DL-ARENA exhausted: required=%u lists=%zu "
                                      "free_blocks=%zu\n",

@@ -148,7 +148,36 @@ void test_chunked_signature_matches_contiguous() {
     }
 }
 
+void test_sample_cache_preserves_signature() {
+    TextureSampleSignature cache;
+    for (const size_t size : {size_t{0}, size_t{3}, size_t{8}, size_t{43},
+                             size_t{32767}, size_t{65527}, size_t{1048583}}) {
+        auto bytes = image(size);
+        const auto check = [&] {
+            test::require(cache.signature(bytes) == texture_signature(bytes),
+                          "sample cache matches reference after mutation or reuse");
+        };
+        check(); check();
+        const size_t words = size / 8;
+        const size_t stride = std::max<size_t>(1, words / kTextureSignatureMaxSamples);
+        for (const size_t offset : {size_t{0}, words > 1 ? (words - 1) * 8 : 0,
+                                   words > stride ? stride * 8 : 0, size ? size - 1 : 0}) {
+            if (offset < size) { bytes[offset] ^= 0x5a; check(); check(); }
+        }
+        if (stride > 1) { bytes[8] ^= 0x71; check(); }
+    }
+    auto bytes = image(1024);
+    TextureSignatureState state;
+    auto compute = [&] { return cache.signature(bytes); };
+    validate_texture_signature(state, 3, compute);
+    bytes[0] ^= 1;
+    texture_signature_invalidate(state);
+    test::require(validate_texture_signature(state, 3, compute) == TextureValidation::changed,
+                  "same-swap invalidation detects rewrites with sample cache");
+}
+
 int main() {
+    test_sample_cache_preserves_signature();
     test_chunked_signature_matches_contiguous();
     test_guest_memory_zero_copy_signature();
     test_same_bytes_same_signature();

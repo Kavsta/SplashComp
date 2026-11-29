@@ -69,6 +69,18 @@ void test_fast_host_40fps_is_capped_to_30() {
     test::require(rate(f) > 29.9 && rate(f) < 30.05, "40fps host -> 29.97/s");
 }
 
+void test_explicit_30fps_cap_does_not_add_a_vblank() {
+    Fake clock;
+    auto pacer = clock.make(30.0);
+    const auto presents = run_frames(clock, *pacer, 2, 600, 25000000);
+    test::require(rate(presents) > 29.9 && rate(presents) <= 30.0,
+                  "explicit 30fps cap preserves interval-2 throughput");
+    for (size_t i = 1; i < presents.size(); ++i) {
+        test::require(presents[i] - presents[i - 1] >= 33333333,
+                      "explicit cap spaces presents by at least 1/30 second");
+    }
+}
+
 void test_no_bursts_and_no_debt() {
     Fake a;
     auto p = a.make();
@@ -369,6 +381,7 @@ void test_swap_wait_ns_matches_host_sleep_path() {
 int main() {
     test_interval_rates();
     test_fast_host_40fps_is_capped_to_30();
+    test_explicit_30fps_cap_does_not_add_a_vblank();
     test_no_bursts_and_no_debt();
     test_wait_for_vsync_wakes_on_vblank();
     test_counters_monotonic();

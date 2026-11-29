@@ -2,6 +2,30 @@
 
 ## Current priorities
 
+- [ ] **Transition blocker from manual playtest:** replay arena exhaustion near
+  swap 8520, requested 413744 bytes, 27921 lists / 8345 free blocks. Failure-only
+  live/free/largest-block accounting is now built. Determine fragmentation vs
+  live pressure and preserve bound/queued payload lifetimes when fixing it.
+- [ ] Diagnose Mario/Peach character-introduction slowdowns and severe audio
+  glitches. Screenshots/logs confirm ~15–18 FPS in the Mario window without
+  shader compilation at that point. Also investigate first-A audio separately.
+- [x] Manual test confirms free movement, interactions and 28–30 FPS in lighter
+  parts of the initial area; initial busy scene remains about 22–25 FPS.
+
+
+- [x] Capture a fresh three-host-thread CPU sample in confirmed rendered
+  post-movie Port Prisma dialogue. Main rendering has substantial queue waits;
+  guest execution, GX2 replay/capture and shared HLE contention remain visible.
+- [x] Attribute shared HLE-gate hold duration by import with bounded opt-in
+  clocks. Direct display-list replay and surface copying are large holders;
+  millions of no-op yield imports also contend. A 25-us yield pause worsened FPS
+  and was removed. Equal-size color copies now use coalesced runs; focused
+  tests and native build pass. See latest handoff for game/operation results.
+- [ ] Continue reducing graphics replay/capture cost within direct display-list
+  calls. Preserve scheduling, affinities, pinning and source snapshot semantics;
+  lock waiting alone does not justify changing priorities or enabling parking.
+
+
 1. **Gameplay frame rate first:** work toward stable 30 FPS in confirmed gameplay
    scenes, measuring actual FPS separately from swap rate and game speed.
 2. **Movie scenes second:** return to movie playback after gameplay frame-rate
@@ -54,6 +78,18 @@
   with guest time at 1.000x. Whole-game FPS benefit remains unproven because
   the scenes vary; stable 30 FPS remains the priority.
   See the latest handoff subsection and `colorsplash-fps-coalesce-20261128.log`.
+- [x] Investigate display-list replay setup/payload copying. Drop the inconclusive
+  payload comparison/setup experiments. Use checked word reads with a byte
+  fallback for split mappings; decode validated contiguous uniforms in bulk.
+  Correctness regressions and native build pass; uniform-heavy replay operation
+  benchmarks improve about 90%, while actual gameplay FPS remains unmeasured.
+- [x] Reduce per-draw snapshot metadata allocations: compact the request list
+  in place and reserve the small interval list once. Short alternating operation
+  benchmarks improve with matching captures; full-game FPS benefit is unverified.
+- [x] Short game comparison of `NWIIU_TEX_SAMPLE_CACHE=1`: median 23.0 FPS
+  versus 22.8 control; no demonstrated benefit. Keep disabled. A borrowed decode
+  experiment also showed no game benefit and was removed. Three host threads
+  measured 23.6 FPS median in the early rendered scene; stable 30 remains unmet.
 - [ ] **Current priority: stable 30 FPS in Plaza/gameplay.** The latest paced
   Plaza run without replay timing measured 17.2 FPS median (11.11–21.05 across
   changing Plaza scenes).

@@ -20,6 +20,9 @@
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <map>
+#include <memory>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -41,6 +44,7 @@ struct RenderSnapshot {
         }();
         return shift;
     }
+    std::vector<std::shared_ptr<const RenderSnapshot>> shared;
     uint32_t page_shift;
     uint32_t page_size() const { return 1u << page_shift; }
     std::vector<uint32_t> pages; // sorted capture-block numbers (copied)
@@ -57,6 +61,10 @@ struct RenderSnapshot {
         const uint64_t end =
             std::min<uint64_t>(uint64_t{address} + size, 0x100000000ull);
         if (page_shift == 8) {
+            // Draws collect many descriptors and bindings before finalization.
+            // Allocate their small interval list once instead of growing it
+            // through several allocations and copies on every draw.
+            if (ranges.capacity() == 0) ranges.reserve(32);
             ranges.emplace_back(address >> page_shift,
                                 static_cast<uint32_t>((end - 1) >> page_shift));
         } else {
@@ -96,8 +104,8 @@ struct RenderSnapshot {
             std::sort(pending.begin(), pending.end());
             pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
         }
-        pages.clear();
-        pages.reserve(pending.size());
+        // Compact successful captures in the request list itself. Moving that
+        // list into pages avoids a second per-draw allocation and metadata copy.
         bytes.resize(pending.size() * kPage);
         size_t used = 0;
         for (size_t begin = 0; begin < pending.size();) {
@@ -115,8 +123,9 @@ struct RenderSnapshot {
                     memory.read_bytes(pending[begin] << page_shift,
                         std::span<uint8_t>(bytes.data() + used * kPage,
                                            (end - begin) * kPage), 0);
-                    pages.insert(pages.end(), pending.begin() + begin,
-                                 pending.begin() + end);
+                    if (used != begin)
+                        std::memmove(pending.data() + used, pending.data() + begin,
+                                     (end - begin) * sizeof(uint32_t));
                     used += end - begin;
                     begin = end;
                     continue;
@@ -153,12 +162,13 @@ struct RenderSnapshot {
                         continue;
                     }
                 }
-                pages.push_back(page);
-                ++used;
+                pending[used++] = page;
             }
             begin = end;
         }
         bytes.resize(used * kPage);
+        pending.resize(used);
+        pages.swap(pending);
         pending.clear();
         pending.shrink_to_fit();
     }
@@ -166,6 +176,18 @@ struct RenderSnapshot {
     size_t size_bytes() const { return bytes.size(); }
 
     const uint8_t* flat_span(uint32_t address, uint64_t size) const {
+        if (const auto* data = local_span(address, size)) return data;
+        if (shared.empty()) return nullptr;
+        if (size == 0 || size > 0x100000000ull - address) return nullptr;
+        const auto local = std::lower_bound(pages.begin(), pages.end(), address >> page_shift);
+        if (local != pages.end() && *local <= (uint64_t{address} + size - 1) >> page_shift)
+            return nullptr; // mixed local/shared range must resolve block by block
+        for (const auto& capture : shared)
+            if (const auto* data = capture->local_span(address, size)) return data;
+        return nullptr;
+    }
+
+    const uint8_t* local_span(uint32_t address, uint64_t size) const {
         if (size == 0 || size > 0x100000000ull - address) return nullptr;
         const uint32_t kPage = page_size();
         const uint32_t first_page = address >> page_shift;
@@ -182,6 +204,60 @@ struct RenderSnapshot {
         if (offset > bytes.size() || size > bytes.size() - offset) return nullptr;
         return bytes.data() + offset;
     }
+};
+
+// Guest-thread cache. Exact byte comparison detects changes at reused addresses.
+// Queued commands own immutable captures independently of cache eviction.
+class SharedShaderCaptures {
+public:
+    bool add(const GuestMemory& memory, RenderSnapshot& output,
+             uint32_t address, uint64_t size) {
+        if (size == 0) return true;
+        if (size > 0x100000000ull - address) return false;
+        const uint64_t block = output.page_size();
+        const uint64_t begin = uint64_t{address} & ~(block - 1);
+        const uint64_t end = (uint64_t{address} + size + block - 1) & ~(block - 1);
+        if (end > (uint64_t{1} << 32) || end <= begin || end - begin > (1u << 20))
+            return false;
+        try {
+            memory.validate_range(static_cast<uint32_t>(begin), end - begin,
+                                  0, MemoryAccess::read);
+            const auto key = std::make_pair(static_cast<uint32_t>(begin), end - begin);
+            const auto found = entries_.find(key);
+            if (found != entries_.end()) {
+                size_t offset = 0;
+                bool equal = true;
+                const auto& bytes = found->second->bytes;
+                const bool visited = memory.visit_bytes(key.first, key.second, 0,
+                    [&](const uint8_t* data, size_t count) {
+                        equal = equal && std::memcmp(bytes.data() + offset, data, count) == 0;
+                        offset += count;
+                    });
+                if (visited && equal && offset == bytes.size()) {
+                    output.shared.push_back(found->second);
+                    return true;
+                }
+            }
+            auto capture = std::make_shared<RenderSnapshot>(output.page_shift);
+            capture->add(key.first, key.second);
+            capture->finalize(memory);
+            if (entries_.size() >= 128 || retained_bytes_ + capture->size_bytes() > (16u << 20)) {
+                entries_.clear();
+                retained_bytes_ = 0;
+            }
+            const auto old = entries_.find(key);
+            if (old != entries_.end()) retained_bytes_ -= old->second->size_bytes();
+            retained_bytes_ += capture->size_bytes();
+            entries_[key] = capture;
+            output.shared.push_back(std::move(capture));
+            return true;
+        } catch (const GuestFault&) {
+            return false;
+        }
+    }
+private:
+    std::map<std::pair<uint32_t, uint64_t>, std::shared_ptr<const RenderSnapshot>> entries_;
+    size_t retained_bytes_{};
 };
 
 // Read view used by the renderer for all guest memory access.
@@ -264,6 +340,12 @@ public:
             live_.read_bytes(address, output, pc);
             return;
         }
+        // Captured adjacent blocks also occupy adjacent snapshot storage.
+        // Copy a complete span once instead of looking up each block again.
+        if (const uint8_t* data = snapshot_->flat_span(address, output.size())) {
+            std::copy_n(data, output.size(), output.data());
+            return;
+        }
         size_t done = 0;
         while (done < output.size()) {
             const uint32_t at = address + static_cast<uint32_t>(done);
@@ -300,6 +382,14 @@ private:
         const auto& pages = snapshot_->pages;
         const auto it = std::lower_bound(pages.begin(), pages.end(), page);
         if (it == pages.end() || *it != page) {
+            for (const auto& capture : snapshot_->shared) {
+                if (const auto* data = capture->local_span(
+                        page << snapshot_->page_shift, snapshot_->page_size())) {
+                    last_page_ = page;
+                    last_data_ = data;
+                    return data;
+                }
+            }
             ++misses_;
             if (logged_misses_ < missed_blocks_.size() &&
                 std::find(missed_blocks_.begin(),

@@ -68,18 +68,15 @@ inline uint64_t texture_signature(
 // Equal to texture_signature over the concatenated bytes.
 inline uint64_t texture_signature_chunks(size_t size, size_t lead,
                                          const std::vector<const uint8_t*>& chunks) {
-    const bool single = chunks.size() == 1;
+    if (chunks.size() == 1) {
+        return texture_signature(std::span<const uint8_t>(chunks[0], size));
+    }
     const auto byte_at = [&](size_t off) -> uint64_t {
-        if (single) return chunks[0][off];
         const size_t abs = off + lead;
         return abs < 0x1000u ? chunks[0][off] : chunks[abs >> 12][abs & 0xFFFu];
     };
     const auto word_at = [&](size_t off) -> uint64_t {
         uint64_t v;
-        if (single) {
-            std::memcpy(&v, chunks[0] + off, 8);
-            return v;
-        }
         const size_t abs = off + lead;
         if (abs + 8 <= 0x1000u) {
             std::memcpy(&v, chunks[0] + off, 8);
@@ -96,6 +93,59 @@ inline uint64_t texture_signature_chunks(size_t size, size_t lead,
     };
     return texture_signature_sampled(size, word_at, byte_at);
 }
+
+// Reuse the existing hash only after comparing every word and tail byte it
+// samples. This does not rely on GX2 invalidation or incomplete write tracking.
+class TextureSampleSignature {
+public:
+    uint64_t signature(std::span<const uint8_t> bytes) {
+        const size_t words = bytes.size() / 8;
+        const size_t stride = std::max<size_t>(1, words / kTextureSignatureMaxSamples);
+        const size_t count = words == 0 ? 0 : (words - 1) / stride + 2;
+        bool same = valid_ && size_ == bytes.size() && samples_.size() == count;
+        if (same) {
+            uint64_t difference = 0;
+            size_t sample = 0;
+            for (size_t i = 0; i < words; i += stride) {
+                uint64_t value;
+                std::memcpy(&value, bytes.data() + i * 8, 8);
+                difference |= value ^ samples_[sample++];
+            }
+            if (words != 0) {
+                uint64_t value;
+                std::memcpy(&value, bytes.data() + (words - 1) * 8, 8);
+                difference |= value ^ samples_[sample];
+            }
+            uint64_t tail = 0;
+            if (bytes.size() % 8 != 0)
+                std::memcpy(&tail, bytes.data() + words * 8, bytes.size() % 8);
+            same = difference == 0 && tail == tail_;
+        }
+        if (same) return signature_;
+        if (samples_.capacity() < count)
+            std::vector<uint64_t>(count).swap(samples_);
+        else
+            samples_.resize(count);
+        size_t sample = 0;
+        for (size_t i = 0; i < words; i += stride)
+            std::memcpy(&samples_[sample++], bytes.data() + i * 8, 8);
+        if (words != 0)
+            std::memcpy(&samples_[sample], bytes.data() + (words - 1) * 8, 8);
+        tail_ = 0;
+        if (bytes.size() % 8 != 0)
+            std::memcpy(&tail_, bytes.data() + words * 8, bytes.size() % 8);
+        size_ = bytes.size();
+        signature_ = texture_signature(bytes);
+        valid_ = true;
+        return signature_;
+    }
+private:
+    std::vector<uint64_t> samples_;
+    size_t size_{};
+    uint64_t signature_{};
+    uint64_t tail_{};
+    bool valid_{};
+};
 
 enum class TextureValidation {
     skip,       // already checked this swap

@@ -1854,7 +1854,8 @@ private:
     // Content signature of a guest-memory image (bounded read, one span).
     template <typename Memory>
     static uint64_t content_signature(const Memory& memory,
-                                      const Surface& value) {
+                                      const Surface& value,
+                                      TextureSampleSignature* sample_cache = nullptr) {
         constexpr uint32_t kMaxBytes = 16u << 20;
         const uint32_t bytes = std::min<uint32_t>(
             value.image_size != 0 ? value.image_size
@@ -1886,6 +1887,8 @@ private:
                         return 0;  // same as the copy path
                     }
                     if (ok && !chunks.empty()) {
+                        if (sample_cache != nullptr && chunks.size() == 1)
+                            return sample_cache->signature({chunks[0], bytes});
                         return texture_signature_chunks(bytes, lead, chunks);
                     }
                 }
@@ -6230,6 +6233,76 @@ private:
         };
     }
 
+    struct CaptureVertexLayout {
+        std::array<uint32_t, 0xD0 / 4> registers{};
+        std::vector<uint8_t> program;
+        std::vector<LatteVertexInput> inputs;
+    };
+    // Guest-thread only. Validate contents on every use so rewritten shaders
+    // at the same address cannot reuse an obsolete vertex layout.
+    std::map<std::pair<uint32_t, uint32_t>, CaptureVertexLayout> capture_vertex_layouts_;
+
+    bool capture_vertex_ranges(const Gx2State& state, RenderSnapshot& snapshot) {
+        const char* enabled = NWII_CACHED_GETENV("NWIIU_CAPTURE_VTX_RANGE");
+        if (enabled == nullptr || enabled[0] != '1' ||
+            NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr ||
+            NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr ||
+            !vtx_range_on_ || state.last_draw.count == 0 ||
+            state.last_draw.count > (1u << 20)) return false;
+        try {
+            auto& memory = image_.memory;
+            std::array<uint32_t, 0xD0 / 4> registers;
+            for (size_t i = 0; i < registers.size(); ++i)
+                registers[i] = memory.read32(state.vertex_shader_address + i * 4, 0);
+            const auto size = memory.read32(state.fetch_shader_address + 8, 0);
+            const auto address = memory.read32(state.fetch_shader_address + 12, 0);
+            if (size == 0 || size > 0x100000) return false;
+            static thread_local std::vector<uint8_t> program;
+            program.resize(size);
+            memory.read_bytes(address, program, 0);
+            if (capture_vertex_layouts_.size() >= 128) capture_vertex_layouts_.clear();
+            auto& layout = capture_vertex_layouts_[
+                {state.vertex_shader_address, state.fetch_shader_address}];
+            if (layout.program != program || layout.registers != registers) {
+                auto inputs = latte_vertex_inputs(program, registers);
+                layout = {registers, program, std::move(inputs)};
+            }
+            static thread_local std::vector<uint32_t> indices;
+            const auto range = drawprep::read_indices(
+                memory, drawprep_desc(state.last_draw), indices);
+            if (range.empty || range.max_index - range.min_index >=
+                                   drawprep::max_range_vertices) return false;
+            std::vector<std::pair<uint32_t, uint64_t>> ranges;
+            for (const auto& input : layout.inputs) {
+                if (input.buffer >= state.attribute_buffers.size()) return false;
+                const auto& buffer = state.attribute_buffers[input.buffer];
+                if (!buffer.valid || drawprep::element_bytes(input.data_format) == 0)
+                    return false;
+                const drawprep::StreamKey key{
+                    buffer.address, buffer.stride, input.offset, input.data_format,
+                    input.endian, input.num_format, input.is_signed,
+                    range.min_index, range.max_index - range.min_index + 1,
+                    buffer.stride == 0 ? 0u : buffer.size / buffer.stride};
+                uint64_t begin = 0, end = 0;
+                if (drawprep::stream_span(key, begin, end)) {
+                    if (end <= begin || end > (uint64_t{1} << 32)) return false;
+                    ranges.emplace_back(static_cast<uint32_t>(begin), end - begin);
+                }
+            }
+            // The software fallback decodes the entire first buffer for these
+            // layouts. Retain it even when the hardware draw uses a subset.
+            const auto& first = state.attribute_buffers[0];
+            if (first.valid && (first.stride == 8 || first.stride == 32))
+                ranges.emplace_back(first.address, first.size);
+            for (const auto& [begin, bytes] : ranges) snapshot.add(begin, bytes);
+            return true;
+        } catch (const std::exception&) {
+            return false;
+        }
+    }
+
+    SharedShaderCaptures shared_shader_captures_; // guest thread only
+
     // Every guest range the renderer reads for this event (see the reads in
     // surface(), translate_shader(), shader_content_hash(), gpu_uniforms(),
     // the vertex stream builder, draw_indices() and decoded_pixels()).
@@ -6258,11 +6331,17 @@ private:
             if (address == 0) {
                 return;
             }
-            snap.add(address, object_size);
+            const auto capture = [&](uint32_t at, uint64_t bytes) {
+                const char* enabled = NWII_CACHED_GETENV("NWIIU_SHARED_SHADER_CAPTURE");
+                if (enabled != nullptr && enabled[0] == '1' &&
+                    shared_shader_captures_.add(memory, snap, at, bytes)) return;
+                snap.add(at, bytes);
+            };
+            capture(address, object_size);
             try {
                 const uint32_t size = memory.read32(address + size_offset, 0);
                 const uint32_t data = memory.read32(address + data_offset, 0);
-                snap.add(data, std::min<uint32_t>(size, 0x100000u));
+                capture(data, std::min<uint32_t>(size, 0x100000u));
             } catch (...) {
             }
         };
@@ -6277,9 +6356,9 @@ private:
                 }
             }
         }
-        for (const auto& buffer : state.attribute_buffers) {
-            if (buffer.valid) {
-                snap.add(buffer.address, buffer.size);
+        if (!capture_vertex_ranges(state, snap)) {
+            for (const auto& buffer : state.attribute_buffers) {
+                if (buffer.valid) snap.add(buffer.address, buffer.size);
             }
         }
         const auto& draw = state.last_draw;
@@ -6324,7 +6403,20 @@ private:
                         [&] {
                             const auto start = profile ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-                            const auto signature = content_signature(memory, value);
+                            TextureSampleSignature* cached = nullptr;
+                            static const bool sample_cache_enabled = [] {
+                                const char* flag = NWII_CACHED_GETENV("NWIIU_TEX_SAMPLE_CACHE");
+                                return flag != nullptr && flag[0] == '1';
+                            }();
+                            if (sample_cache_enabled) {
+                                // Keep at most 128 textures (under 8 MiB of samples).
+                                // Clearing loses only a performance hint.
+                                if (async_sample_sigs_.size() >= 128 &&
+                                    !async_sample_sigs_.contains(key))
+                                    async_sample_sigs_.clear();
+                                cached = &async_sample_sigs_[key];
+                            }
+                            const auto signature = content_signature(memory, value, cached);
                             if (profile) {
                                 profile->signature_ns += std::chrono::duration_cast<
                                     std::chrono::nanoseconds>(
@@ -6701,6 +6793,7 @@ private:
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
     std::map<TextureKey, uint32_t> movie_tex_serials_;  // last tagged serial uploaded
     std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
+    std::map<TextureKey, TextureSampleSignature> async_sample_sigs_;
     const AsyncCommand* current_async_{};
     // NWIIU_RT_DIRECT_SAMPLE=1: sample live render targets on the GPU
     // (gx2_rt_sample.h). Default off until validated on more scenes/titles.

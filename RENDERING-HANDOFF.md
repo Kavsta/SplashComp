@@ -1158,3 +1158,536 @@ state or incorrect mode propagation. Also do not assume that every PM4 shader
 display list owns its uniform bindings; GX2 HLE API calls and display-list
 state may both contribute. Preserve the existing broad diagnostics and limit
 the next game run to the first failing draw window.
+
+### Local performance follow-up, 2026-11-29
+
+Retained handoff branch executable ac47510. Normal paced startup with cooperative
+scheduling (`NWIIU_HOST_THREADS=0`), async rendering, FPS cap 30, small snapshots,
+surface-copy table, shared vertex views, fast texture signatures and depth-copy
+view measured 21.4 FPS median after the movie (swaps 2700–3691). This is an
+early post-movie scene, not validation of a full Plaza walk. Guest clock 1.000x.
+Adding lazy guest scan copies did not reach 30 FPS either. No launcher defaults
+were changed. Startup-skip trials were excluded from normal-play conclusions
+because unpaced skipped startup produced audio lag and capture misses.
+A three-second paced CPU sample records memory-copy, texture-signature and
+RenderMemory lookup work. CPU sample and trial logs remain in /private/tmp under
+colorsplash-perf-* and colorsplash-paced-cpu.txt. Stable 30 FPS remains unmet.
+
+### Explicit FPS-cap correction, 2026-11-29
+
+The optional FPS cap used future scheduled flip time as its spacing origin,
+adding avoidable delay. It now spaces actual presentations using last_present_ns.
+Added an interval-2 / explicit 30 FPS fake-clock regression, including minimum
+present spacing. Rebuilt the native runner. Normal paced startup validation
+keeps FPS_CAP=30 and guest time at 1.000x. Gameplay remains below 30 FPS, so this
+fix alone does not resolve the original slowdown (earlier low-FPS runs had no
+explicit cap). Final run /private/tmp/colorsplash-pacer-fixed.log, CPU sample
+/private/tmp/colorsplash-pacer-fixed-cpu.txt. No startup skipping in this run.
+
+### Contiguous snapshot bulk reads, 2026-11-29
+
+RenderMemory::read_bytes now uses the existing validated snapshot flat_span
+when the whole request is captured contiguously, copying once instead of
+performing lookup/copy for each 256-byte block. Requests crossing uncaptured
+holes retain the previous path. Added a bulk-read regression spanning capture
+blocks after live guest memory mutation. Both async_render tests pass.
+Native runner rebuilt. Same normal-start capped configuration as the previous
+run measured 23.4 FPS median in early post-movie swaps 2700–3650 versus 22.7
+before (9 versus 8 FPS reports). Ranges overlap and scenes are matched only
+by swap window, so the single pair does not establish a whole-game speedup.
+Stable 30 FPS and a full Plaza walk remain unverified. Raw run log is
+/private/tmp/colorsplash-span-fixed.log. No accelerated/hidden startup used.
+
+### Persistent shader prewarming, 2026-11-29
+
+The macOS launcher now defaults to ~/Library/Caches/nWiiURecomp/color-splash/shaders
+and explicitly enables startup prewarming/hold. User overrides remain supported.
+Previously temporary-cache cleanup made repeated trials cold. The cold normal
+startup run recorded 78 compile stalls totaling 4837 ms and created about 20 MB
+of cache. A brief follow-up checks SHADER-PREWARM entries/built/failed.
+Shader cache test passes and launcher shell syntax passes. Keep the persistent
+cache across runs. This addresses first-encounter compile stutters, while
+sustained gameplay throughput remains below 30 FPS.
+
+### Completed-command reuse experiment, 2026-11-29
+
+Tested a mutex-protected pool of up to 16 completed async commands, excluding
+snapshot capacities above 1 MiB, retaining capture buffers between commands.
+Snapshots were recycled only after rendering/unbinding; per-command refresh,
+audio and invalidation state was reset. Both async tests passed. Normal paced
+startup with persistent shader cache measured median 22.2 FPS after swap 2700
+versus 23.2 FPS in the preceding unpooled run. Different cache warmth and host
+conditions limit this pair. No demonstrated gameplay benefit, so the pool and
+buffer-retention experiment were fully reverted and native runner rebuilt.
+Both async tests pass again. Existing bulk-read optimization remains.
+Raw experimental log /private/tmp/colorsplash-pool.log. Persistent shader cache
+was preserved. Stable 30 FPS is still unmet.
+
+### Depth conversion CPU optimization, 2026-11-29
+
+Temporarily moved opt-in replay/capture timers from swap 6000 to 2700 for
+short normal-start instrumented comparisons, then restored their thresholds.
+Depth conversion was second to indexed draws in measured replay self time.
+Non-scaling surface-copy plans now sort validated pixel mappings by destination
+and merge adjacent source/destination spans into bulk memcpy runs. Only copied
+pixels are included; destination padding retains its original bytes. Staged
+source semantics preserve overlap behavior. Scaling copies keep their path.
+Matched swaps 2800–3650: baseline median 22.9 FPS, bulk runs 24.0 FPS (7 FPS
+reports each). Depth median cost per call fell 1.211 to 0.697 ms (~42%).
+Ranges overlap and these short dialogue/camera windows do not prove stable
+Plaza walking performance. Follow-up staging-buffer reuse measured 21.85 FPS
+and 0.724 ms/call, so that addition was reverted. Native runner rebuilt with
+only the bulk-plan optimization retained. Final selected runtime, surface-copy,
+depth-view, async and pacing tests pass. Persistent cache preserved.
+Logs: /private/tmp/colorsplash-{stage-profile,depth-runs,depth-stage}.log.
+Stable 30 FPS remains unmet. Largest remaining capture-stage timings include
+texture content signatures (~134 ms/2s) and snapshot finalization (~129 ms/2s).
+
+### Texture-signature and snapshot allocation comparison, 2026-11-29
+
+Texture signatures now select a contiguous source once, calling the existing
+contiguous hashing implementation directly; split-page input retains its path.
+The same bytes, sampling positions and hash algorithm are preserved. Existing
+texture signature tests cover split/contiguous equivalence and sampled mutation.
+Also tested a default-initializing allocator for snapshot bytes to avoid zeroing
+immediately before capture. Partial capture zeros were preserved and tests
+passed, but finalization cost increased, so that allocator was fully removed.
+Normal paced startup, warm persistent cache, instrumented swaps 2800–3650:
+previous depth-copy build median signature cost 14.33 us/check, combined trial
+10.40, signature-only 10.85 (~24% reduction). Snapshot finalization 4.45 us/draw
+baseline, 4.99 with allocator, 4.48 after removal. Whole-scene FPS medians were
+24.0 / 23.3 / 22.45, so this pair does not demonstrate an FPS gain; do not call
+it a stable-30 fix. Host/scene variability remains a limitation. Final native
+binary retains only hashing specialization and all previous accepted fixes.
+Diagnostic timer thresholds restored; persistent shader cache retained.
+Logs /private/tmp/colorsplash-{memory-optimized,signature-only}.log.
+
+### Used vertex-buffer capture, 2026-11-29
+
+Added opt-in NWIIU_CAPTURE_VTX_RANGE=1. Guest capture parses fetch inputs with
+the same semantic filter as translation, caches parsed layouts with exact
+program/register revalidation, computes used indices and captures stream_span
+ranges including interleaved signature bytes. Preserves full capture on
+unsupported layouts, extreme/empty ranges and vertex diagnostics. First-buffer
+stride 8/32 is retained in full for the software renderer fallback. Indices,
+uniforms, shader data and textures retain existing capture behavior.
+New regression tests capture used stream spans, mutate live memory, verify
+attribute/interleaved hashes and assert no live fallback for stride 0/16/32.
+Both async tests and draw-preparation tests pass. Normal paced startup with
+warm persistent cache, matched swaps 2800–3650, seven FPS samples per run:
+baseline median 22.6 FPS vs narrowed 23.0, snapshot traffic 27.23 vs 25.94
+MB/frame (~4.8% reduction). Difference is too small to establish a whole-game
+FPS gain from one pair. Capture misses remain constant after scene loading in
+both runs. Keep opt-in; launcher defaults were not changed. No complete Plaza
+walk validation. Logs /private/tmp/colorsplash-vtx-{baseline,capture}.log.
+
+### Shared shader capture experiment, 2026-11-29
+
+Added opt-in NWIIU_SHARED_SHADER_CAPTURE=1. Shader descriptor/program captures
+share immutable block-aligned snapshots after exact byte comparison each use.
+Cache is guest-thread only, bounded to 128 entries / 16 MiB; queued draws retain
+references across rewrites/eviction. Local snapshots take priority, including
+mixed local/shared bulk reads. Unmapped/partial source ranges fall back to
+ordinary capture. Constant descriptors/programs only; uniforms remain local.
+Tests cover unchanged reuse, same-address rewrite, cross-block reads, local
+precedence, mixed spans, unmapped fallback and eviction lifetime, in both
+async test variants. Final native build and selected tests pass.
+Normal-start warm-cache pair, both with used-vertex capture enabled, matched
+swaps 2800–3650, seven FPS samples each: prior 23.0 FPS vs shared 22.7 FPS.
+Newly copied snapshot MB/frame 25.94 vs 23.42 (~9.7% reduction). This excludes
+shared-content validation reads and first shared-cache allocations. No
+demonstrated FPS gain. Capture misses stop growing after scene loading.
+Keep opt-in; launcher defaults unchanged. Stable 30 FPS remains unmet.
+Log /private/tmp/colorsplash-shared-shader.log, env inherited from
+/private/tmp/colorsplash-shared-shader.py. Persistent shader cache retained.
+
+
+### Texture validation investigation, 2026-11-29
+
+Continued in the Downloads playtest checkout on `wiiu/pm-handoff-2026-11-28`.
+Do not resume the older movie-only task from the historical sections above.
+Native scalar stores in `memory.h` write directly through flat/fast mappings;
+`mark_written` only establishes page residency, not a generation counter.
+Atomic compare-exchange, bulk writes, writable checked spans, HLE/DMA copies
+and external host writes also need coverage before dirty tracking can safely
+skip content validation. GX2 range invalidation alone is not sufficient.
+No guest-memory store path, ABI, scheduler or generator was changed.
+
+An opt-in `NWIIU_TEX_SAMPLE_CACHE=1` experiment instead compares every word and
+trailing byte used by the existing signature before reusing its hash. It uses
+the existing validated contiguous `visit_bytes` path; split-page input retains
+the existing hash path. The cache is guest-thread owned and bounded to 128
+textures / at most 8 MiB sample storage. Size changes or different samples
+recompute the original hash. Existing once-per-swap and same-swap invalidate
+rules are preserved. This retains sampled coverage; it does not upgrade the
+existing sampled signature into full-image validation.
+
+Focused tests cover size changes, repeated use, first/strided/final sample and
+tail writes, unsampled-byte compatibility, and forced revalidation in the same
+swap. The texture-signature, async-render, lookup-cache and draw-preparation
+tests pass; the native target builds. The isolated 1 MiB unchanged-sample
+benchmark preserves the reference hash and is faster, but does not establish
+whole-game improvement. Raw benchmark helper/results are under
+`/private/tmp/colorsplash-sample-cache-bench*`.
+
+A matched normal-start pair is being recorded by
+`/private/tmp/colorsplash-texture-validation-pair.py`. Both runs use cooperative
+scheduling, Metal, async rendering, explicit 30 FPS cap, persistent warm shader
+cache, small snapshots, surface/depth copy options, fast signatures and lazy
+scan copies. Vertex-range and shared-shader capture experiments are off. The
+input script ends all presses at swap 6100; both stop at 7400, capture swap
+7200, and sample host stacks after swap 7100. Compare windows after 6500 and
+before 7100 only after inspecting the scene captures. Logs, environment JSON,
+CPU samples and frames are `/private/tmp/colorsplash-texture-{reference,sample-cache}*`.
+The 440-second watchdog terminates and then kills/reaps if needed. Keep the
+new experiment disabled by default until the comparison is evaluated.
+
+
+The user requested shorter testing, so the extended pair was stopped. The
+reference reached its planned swap-7400 exit with zero missing imports. The
+candidate was deliberately terminated around startup swap 127; no candidate
+scene comparison or gameplay FPS gain is established. No game remains running.
+The reference's 15 capture windows at swaps 6500–7100 contain 128,663 checks
+and 378,422 draws: 11.47 microseconds/check, or about 2.39 ms per 612-draw frame.
+These are instrumented wall durations, not pure CPU or an additive frame budget.
+The available FRAME_DUMP BMPs show movie imagery rather than the intended
+swap-7200 gameplay capture, so scene identity remains unverified. Do not label
+this a confirmed stationary Plaza benchmark. The reference host sample is
+preserved, but no matching candidate sample exists.
+
+Future verification should use short targeted tests and bounded comparisons
+rather than repeating full startup-to-Plaza runs. Keep the texture sample cache
+opt-in; there is only correctness/microbenchmark evidence so far. The remaining
+baseline/profile outputs and summary are under `/private/tmp/colorsplash-texture-*`.
+
+
+### Snapshot metadata allocation reduction, 2026-11-29
+
+Used the existing host profile; no additional game boot. Snapshot finalization
+was a measured replay/capture cost. It allocated a second block-number vector
+and copied successful entries into it. It now compacts the request vector in
+place and transfers ownership to `pages`. Runs after omitted mapping holes use
+`memmove` because source and destination metadata may overlap. Bytes, sorting,
+partial-block padding and live fallback behavior remain unchanged. Small-block
+interval collection also reserves 32 entries at its first nonempty request,
+avoiding repeated tiny vector growth during ordinary draw capture. Empty
+commands allocate no interval storage. This is separate from the previously
+reverted completed-command pool and uninitialized snapshot-byte allocator.
+
+Seven alternating isolated runs, 4,000 fresh snapshots each, fast guest memory:
+
+| Workload | Block size | Before median ms | After median ms |
+| --- | --- | --- | --- |
+| Three scattered ranges | 256 B | 4.554 | 4.274 |
+| 48 overlapping requests | 256 B | 6.528 | 6.034 |
+| Two broad ranges | 256 B | 24.181 | 23.560 |
+| Three scattered ranges | 4 KiB | 5.077 | 4.894 |
+| 48 overlapping requests | 4 KiB | 11.861 | 11.498 |
+| Two broad ranges | 4 KiB | 22.681 | 22.099 |
+
+Checksums and captured sizes match for all runs. Improvements are operation
+measurements, not whole-game FPS. New regressions exercise overlapping metadata
+compaction after a mapping hole and empty snapshot reuse, for both block sizes.
+Existing snapshot tests check captured bytes, partial maps, rebind lifetime,
+shared captures and the guest address-space boundary. Benchmark helpers and
+results remain outside Git at `/private/tmp/colorsplash-block-list-*`.
+No remote checks, commits or pushes. Keep future checks short per user request.
+
+Final validation: native target builds; snapshot/lookup/signature tests pass,
+including both snapshot tests rerun with fast guest memory. Diff whitespace
+check passes. No game was launched for this follow-up.
+
+
+### Display-list replay investigation and GX2 word reads, 2026-11-29
+
+Investigated replay setup, payload staging, nested replay, uniforms and texture
+bindings using existing CPU/DL profiles and short actual HLE replay benchmarks.
+Precomputed offsets/argument routing and exact comparison before payload copies
+showed no worthwhile uniform-replay benefit. Those experiments were removed,
+including their fields and gates. Existing payload copying/ownership, arena
+allocation, nesting and command-prefix semantics are unchanged.
+
+Retained two improvements in `gx2_runtime.cpp`:
+
+- `read_be32` tries the existing big-endian GuestMemory word API, avoiding four
+  byte accesses for ordinary buffers. It falls back to the original four byte
+  reads on GuestFault. This fallback is necessary: the existing stack-argument
+  regression spans contiguous read-only mappings accepted by byte accesses but
+  rejected by the word API. A first attempt without fallback failed that test;
+  the final code preserves its behavior and original byte fault location.
+- `set_uniform_registers` retains its full range validation, then borrows a
+  checked contiguous read span when available and decodes its big-endian words
+  directly. This removes per-word mapping dispatch and permits vectorization.
+  Sparse/callback-backed memory retains the checked scalar path. There are no
+  guest pointers retained beyond the synchronous upload and no cache to stale.
+
+Five alternating actual HLE replay benchmarks, fast guest memory, 10,000 list
+calls with 64 commands each, final medians:
+
+| Workload | Before ms | Final ms |
+| --- | --- | --- |
+| Texture descriptor bindings | 12.559 | 12.349 |
+| 256-word uniform updates | 310.202 | 30.389 |
+
+Checksums match. Uniform-heavy replay is about 90% cheaper in this operation
+benchmark; this is not whole-game FPS or a representative frame-time saving.
+Original-byte-helper baseline binary, benchmark source and results are under
+`/private/tmp/colorsplash-replay-*`. No game boot or full-scene comparison was
+run. Real frame impact depends on uniform traffic; indexed draw capture remains
+the larger workload in prior game profiles.
+
+A new regression covers unaligned uniforms across a page boundary, bit-exact
+values, and invalid input faulting before any partial register update. All nine
+focused memory/GX2 runtime, surface/depth-copy, scan, uniform, state and format
+checks pass in about one second, plus GX2 runtime with fast memory. The existing
+stack-mapping regression passes with the fallback. The broad `memory_fast_test`
+was manually stopped after 49 seconds to honor the short-test request; no result
+is claimed for it. Future CTest invocations use a 15-second per-test limit.
+Native runner rebuilt successfully; whitespace diff check passes. No remote
+access, commit or push. All pre-existing uncommitted changes are preserved.
+Next measure accumulated changes during a short confirmed gameplay window;
+do not infer an FPS gain from these operation benchmarks.
+
+
+### Short FPS run after GX2 word/uniform optimization, 2026-11-29
+
+User requested an actual run with prior benchmark settings. Used the previous
+cooperative `colorsplash-vtx-baseline.py` environment, warm persistent shader
+cache, explicit 30 FPS cap, unchanged scripted input and 120-second watchdog.
+Vertex-range, shared-shader and texture-sample caches remain off. Log/script/env:
+`/private/tmp/colorsplash-gx2-word-fps*`. All 139 prewarm entries built, none failed.
+Movie windows held 30 FPS. Common early rendered-scene window swaps 2800–3150:
+current samples 23.6/24.0/23.8 FPS (median 23.8), prior baseline 21.9/23.6/22.6
+(median 22.6). This is about 5% higher, but only three reports per run and an
+historical baseline; scene progression, shader warmth and host conditions can
+vary. It does not isolate the uniform fix or prove a steady gameplay gain.
+Guest time ratio stayed 1.000. Zero missing imports and no logged guest fault.
+The watchdog deliberately ended the run; the wrapper returned 0 and the game
+process is confirmed stopped. This is not a full Plaza walk validation.
+One composited frame was captured at swap 2800, but image viewing returned a
+tool output-limit error; no new visual scene confirmation is claimed. Capture:
+`/private/tmp/colorsplash-gx2-word-fps-frames/present_2800.bmp` (PNG conversion
+`/private/tmp/colorsplash-gx2-word-scene.png`). Stable 30 FPS remains unmet.
+
+
+### Borrow contiguous draw decode inputs, 2026-11-29
+
+Existing profiles show indexed draw preparation and copies on the render thread.
+`read_indices` and uncached `decode_vertices` previously always copied their input
+into scratch even if RenderMemory already exposed the same captured contiguous
+bytes. They now borrow a bounded span for synchronous decoding through the same
+BulkView implementation. No pointer is retained. Missing/mixed snapshot spans,
+unsupported memory, faults, wrapping ranges and oversize requests keep the
+existing bulk-copy or scalar path. Caps and decoding coverage are unchanged.
+This does not enable narrower capture or any of the opt-in caches.
+
+New tests cover unaligned indices, all index endian families, offset wrapping,
+vertex equivalence, unavailable spans retaining bulk copy and range guards.
+Existing format, malformed-input and snapshot lifetime checks remain. Draw and
+snapshot tests pass both normally and with fast guest memory (three each), and
+the native runner rebuilds. Five alternating isolated trials, 3,000 decodes per
+case: 16,384-index median 44.856 ms copied / 43.078 borrowed; 4,096-vertex median
+16.621 / 13.765 ms. Checksums match. These are operation costs, not FPS claims.
+Evidence: `/private/tmp/colorsplash-borrow-decode-bench.cpp` and
+`/private/tmp/colorsplash-borrow-decode-results.log`. A 120-second matching game
+run uses `/private/tmp/colorsplash-borrow-decode-fps.py`; settings match the prior
+23.8-FPS run, with redundant single-frame dumping removed. Results follow below.
+
+Borrowed-decode run ended at the watchdog without faults, but early rendered
+samples were 23.5/21.8/22.2 FPS versus 23.6/24.0/23.8 previously. No confirmed
+scene match, so this is not proof of a regression; the decode changes and their
+new tests were nevertheless removed conservatively. Native target is being
+rebuilt to the prior implementation. The user noticed the long initial title
+wait and requested earlier input so more of each short run reaches gameplay.
+User then specified 15 seconds: future scripts should press first A at swap 450
+(~15 seconds), rather than 950
+(~32 seconds); this timing change requires a new baseline. Preserve normal
+paced startup and shader cache. Do not compare new swap windows to the old ones.
+
+
+### Earlier title input and cache control, 2026-11-29
+
+User asked for the first A press around 15 seconds and for continued optimization
+while runs proceed. A single guest-swap-450 press did not reliably leave the
+title by the window's swap 1000. Window/present counters and VPAD's GX2 swap
+counter differ; swap scheduling is not an exact wall-clock timer. The revised
+external pad script retries A for 8 swaps every 30 guest swaps from 450 through
+1080, then retains the prior dialogue/walking sequence. PAD_TRACE confirms held
+A at 450, 480, 510, etc., and movie playback now begins earlier. Input file:
+`/private/tmp/colorsplash-early-title.pad`. Runtime/default user controls unchanged.
+
+Matched 120-second runs with these retries and PAD_TRACE compare the existing
+opt-in texture sample cache against disabled control. Post-movie window
+present swaps 2700–3300: control samples 24.0/22.3/23.6/21.3/22.8 (median 22.8),
+cache 24.0/21.7/19.9/23.0/23.6 (median 23.0). No convincing FPS benefit; keep
+`NWIIU_TEX_SAMPLE_CACHE` disabled. Scene confirmation remains limited and no
+stable 30 FPS or full walk is demonstrated. Input timing differs from the
+historical 23.8 run, so these cannot establish a code regression or speedup.
+Logs/scripts/env: `/private/tmp/colorsplash-texture-{control,cache}-fps*`.
+
+Next control changes only HOST_THREADS from 0 to 3 (the official launcher
+setting), using `/private/tmp/colorsplash-host3-fps.py`. Do not attribute any
+resulting difference to code edits. The borrowed draw decode experiment remains
+removed; its negative game comparison was documented above. No new source
+optimization was retained in this continuation, and no remote operation occurred.
+
+
+The HOST_THREADS=3 run completed its deliberate watchdog cutoff. Post-movie
+present swaps 2700–3300 samples: 23.6/23.6/23.0/24.0/23.6, median 23.6 FPS,
+versus cooperative control median 22.8. This short historical pair suggests a
+small gain, not stable 30 FPS; scene/counter offsets differ with threading.
+Guest time stayed 1.000, with zero missing imports and no logged guest fault.
+All test game processes are confirmed stopped. Keep the normal launcher's three
+threads; leave the inconclusive capture/sample-cache experiments disabled.
+Further progress needs fresh post-movie CPU/frame-stage attribution in this
+three-thread configuration. Capture that during the next useful playtest rather
+than adding another full startup solely for a short sample. This continuation
+added no retained runtime code changes beyond the earlier validated uniform fix;
+unhelpful borrowed decoding was reverted and all pre-existing work preserved.
+
+
+### Fresh three-thread post-movie CPU sample, 2026-11-29
+
+One bounded normal-start run, same warm-cache three-thread settings and title
+retries. At presented swap 3000, captured three seconds with macOS sample.
+The 480-pixel scene capture was inspected: Port Prisma dock dialogue with Peach,
+Mario and Toad, text "We...have come to the right place, haven't we? Port Prisma?".
+This is confirmed rendered post-movie dialogue, not a full free-movement walk.
+The run ended normally at EXIT-SWAP 3500 with zero missing imports; no game
+process remains. No runtime edits or compilation occurred in this step.
+
+Evidence: `/private/tmp/colorsplash-host3-profile.py`, `*-env.json`, `.log`,
+`-cpu.txt`, and `-scene.jpg` / `-frames/present_3000.bmp`.
+Do not overwrite these when following up. The sample has 1149 observations per
+principal thread. Main async_service has a 629-observation wait branch and a
+475-observation execution branch: presentation is not continuously GPU/render
+thread busy. One guest worker has a 1062-observation run branch containing
+substantial native/executor work and HLE GX2 replay (279 inclusive observations,
+166 nested replay). Within that branch snapshot finalization/copying and texture
+signatures remain visible. Another worker has substantial HLE-lock/scheduler
+contention; a third is largely waiting. Top-of-stack collapsed entries include
+memmove 268, SpinThenBlockMutex::lock 151, Executor::run_slice 144, RenderMemory
+lookup 72, texture signatures 56, select_for_core 53, yield_would_switch 46.
+These counts overlap across branches/threads and must not be added into a
+frame budget or interpreted as recoverable time. FPS during sampling includes
+profiler overhead and must not be advertised as a new performance comparison.
+
+Source review: host HLE gate spins then yields; parking control was already
+rejected after black-screen comparisons, so keep it off. select_for_core checks
+pinned-thread availability during candidate selection, and yield_would_switch
+scans ready priorities. Preserve strict priority, affinity and pinning in any
+future optimization. Lock waits alone do not prove lock implementation is the
+root cause: long graphics replay/capture under the shared gate can cause them.
+The async render consumer also waits when no command is queued. Next useful
+work is attribute shared-gate hold time to specific HLE calls and scheduler
+selection separately, using bounded in-process timers, before changing global
+scheduling or adding another unproven copy/cache optimization. Stable 30 FPS
+remains unmet. No GitHub check, commit or push was performed.
+
+
+### HLE ownership attribution and equal-size color copies, 2026-11-29
+
+Added opt-in `NWIIU_HLE_TIME_PROFILE` / `NWIIU_HLE_TIME_START_MS`. Instrumentation
+is confined to executor.cpp, machine_host_threads.cpp and new helper
+`runtime/hle_time_profile.h`; no executor/public ABI or generated shards changed.
+The shared gate's lock/unlock/try-lock paths maintain a thread-local ownership
+clock. Import scopes measure entry wait, handler wall time, and ownership-clock
+delta, excluding deliberate gate releases such as sleep_host_until. Reporting
+is after unlock, per host worker (the printed guest thread is the last caller),
+bounded to 32 top-12 reports at two-second intervals. Worker collection starts
+at its first profiled call, then honors the configured delay. Enabled clocks and
+reporting perturb throughput: never treat diagnostic-run FPS as an acceptance
+measurement or sum nested/overlapping sample branches into a frame budget.
+
+Executor/machine/host-sleep tests pass normally, and executor/host-sleep tests
+pass with profiling enabled. A real run with delay 70 seconds reached post-movie
+rendering and stopped at its bounded watchdog. Evidence:
+`/private/tmp/colorsplash-hle-timing*`. Reported rows associated with presented
+swaps 2700–3700 show substantial GX2DirectCallDisplayList ownership (~8.9 s
+across ~40 s of reported worker windows), plus CopySurface (~2.1 s), EndDisplayList
+(~1.4 s across ~80 s of multi-worker windows), CopyColorBufferToScanBuffer (~1 s).
+There are also ~54 million OSYieldThread calls across ~80 s of reported worker
+windows, ~1.9 s holding and ~10.2 s waiting. These are sums of reported top rows,
+not complete per-frame budgets. Millions of calls are consistent with the fresh
+sample's lock contention, but waiting time alone does not prove a lock bug.
+
+Tested a default-off 25-us host pause for no-op yields, with the HLE gate released
+and the current guest context retained; it activated only after 70 seconds.
+Scheduler/host contention/sleep regressions passed. The actual game median at
+present swaps 2700–3300 was 20.7 FPS, below the earlier 23.6 baseline. Removed the
+entire pause implementation afterward; no pause flag remains in runtime code.
+Do not restore it based only on the polling count. Raw scripts/logs remain under
+`/private/tmp/colorsplash-yield-pause-fps*`.
+
+CopySurface falls back to CPU staging in async mode, making it a measurable gate
+holder. Equal-size color copies were using the scaled table's per-pixel copy
+loop even though coordinates are unchanged. They now use the existing sorted,
+coalesced runs already validated for depth copies; resized color copies keep
+their former offset loop. Staged source/destination ownership remains intact.
+No pixels, padding or invalidation checks are skipped. Existing surface tests
+verify linear/micro/macro layouts, 16/32-bit formats, rewritten source pixels,
+and layout changes into scaled copies; all three runtime/table/depth variants
+pass. Native build succeeds.
+
+Three alternating warm 720p-copy trials, 100 copies each, same current sources
+except the coalescing condition (baseline compiled as a temporary replacement
+object): linear equal-size 56.740 -> 42.410 ms; tiled equal-size 53.175 -> 43.284;
+resized control 54.196 -> 57.142. Matching checksums; resized control is unchanged
+algorithmically and its timing variation is not a speedup. Helpers/results:
+`/private/tmp/colorsplash-copy-plan-*`. Initial benchmark used unsupported tile
+mode 0 and aborted; fixed harness to valid linear-special mode 16 before these
+measurements. Game validation now runs with clocks/pause disabled via
+`/private/tmp/colorsplash-color-copy-fps.py`; results follow below.
+
+Final color-copy game result, presented swaps 2700–3300: {'fps': [23.9, 24.3, 22.6, 24.0], 'median': 23.95} versus earlier {'fps': [23.6, 23.6, 23.0, 24.0, 23.6], 'median': 23.6}. Short historical comparison only: no claim of stable 30 FPS or isolated causality. No logged guest fault, zero missing imports, paced guest time remains 1.000; watchdog deliberately ended the run and process is stopped. Retain the validated equal-size copy optimization; no extra cache or yield pause enabled. New HLE timers remain opt-in. Further work should focus on graphics replay/capture within GX2DirectCallDisplayList and copying; the lock-wait totals are symptoms as well as possible overhead.
+
+
+### Manual full gameplay report and transition fault, 2026-11-29 18:30–18:36
+
+User playtest ran the latest native binary with three host threads, keyboard
+input (no script/automatic presses), 30 FPS cap, persistent shader cache and the
+same small-snapshot/surface-copy/depth-view settings as benchmarks. No watchdog
+or practical instruction limit was active. Metadata/log:
+`/private/tmp/colorsplash-current-manual.json` and
+`/private/tmp/colorsplash-manual-20261129-183044.{json,log}`. Preserve these.
+
+User reported: small audio glitches at first A; severe slowdown/audio glitches
+in Mario and Peach introduction animations; stationary initial scene ~22–25 FPS;
+less demanding areas approach/reach 30; next scene exits ~2 seconds into loading.
+Screenshots confirm Mario card 18.5 FPS at swap 4350 and 15.7 at 4366; later
+actual movement/interactions show 28.5 at 6359, 28.6 at 6568 and 30 at 6792.
+Files are the five Desktop screenshots at 18:33:27/28 and 18:34:57/18:35:04/13.
+This is now user-confirmed free movement and interaction, beyond automated dock
+dialogue tests. It is still not a complete-area/transition stability validation.
+
+The log confirms sustained intro slowdown (~15 FPS PACE windows near 4366, also
+FPS 12.3 at 4559 and 15.4 at 5334). No SHADER-LIVE entries occur at the first
+Mario intro window, so shader compilation alone does not explain it. Audio
+production/queue tracing was not enabled: audio causes remain unverified.
+The later new-scene transition does compile new shaders/pipelines (one 403-ms
+pipeline), with 38 stalls totaling 2990 ms across the run. Preserve the cache;
+this explains part of transition stutter, not the fatal exit or all intro lows.
+
+The actual exit is a structured guest fault, not a macOS crash or harness cutoff:
+`GX2 display list replay arena exhausted`, at PC C0004EB8, LR 02363AA0,
+address 5FFBF650, required 413744 bytes (~404 KiB), near presented swap 8520.
+Allocator logged 27921 lists and 8345 free blocks. Zero missing imports. The
+arena is the runtime's private 256 MiB range [50000000,60000000). Existing GC
+retires old lists after 120 swaps and merges/splits free blocks, but was not
+sufficient for this transition. Free-block count alone cannot distinguish
+fragmentation from live-capacity pressure. Do not claim corrupt dump or system
+RAM exhaustion, lower the retirement age blindly, or discard potentially live
+lists as a fix. Bound descriptors/queued snapshots may outlive an individual call.
+
+Added failure-only accounting before the existing throw: live capacity, host
+payload bytes, total/largest free block, bump remainder, resident-list count,
+oldest resident age and guest swap. Excludes the current list's retired old
+allocation, whose map entry is replaced only on successful commit. This has no
+normal-frame accounting cost and does not fix the allocator. Three GX2 runtime/
+table/depth regression variants pass; native binary rebuilt with the diagnostic.
+No new game launch was performed. No remote checks, commits or pushes.
+
+Priority now: (1) reproduce/resolve arena exhaustion at the next area transition;
+(2) profile the character-card animation windows and correlate audio production;
+(3) continue scene-specific FPS work and first-A audio. Keep user-reported audio
+separate from verified timing evidence until instrumented. All processes stopped.

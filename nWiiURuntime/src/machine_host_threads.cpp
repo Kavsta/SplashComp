@@ -28,6 +28,7 @@
 
 #include "runtime/machine.h"
 #include "runtime/env_cache.h"
+#include "runtime/hle_time_profile.h"
 
 #include <algorithm>
 #include <atomic>
@@ -63,6 +64,7 @@ public:
         for (int spin = 0; spin < 2000; ++spin) {
             if (!locked_.load(std::memory_order_relaxed) &&
                 !locked_.exchange(true, std::memory_order_acquire)) {
+                hle_time_profile::acquired();
                 return;
             }
 #if defined(__aarch64__)
@@ -76,12 +78,16 @@ public:
                 std::this_thread::yield();
             }
         }
+        hle_time_profile::acquired();
     }
     bool try_lock() {
-        return !locked_.load(std::memory_order_relaxed) &&
+        const bool acquired = !locked_.load(std::memory_order_relaxed) &&
                !locked_.exchange(true, std::memory_order_acquire);
+        if (acquired) hle_time_profile::acquired();
+        return acquired;
     }
     void unlock() {
+        hle_time_profile::released();
         locked_.store(false, std::memory_order_release);
         if (hle_wait_parking_enabled()) locked_.notify_one();
     }
