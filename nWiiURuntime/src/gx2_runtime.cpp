@@ -2291,6 +2291,8 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     if (transient_indices) index_scratch_cursor_ += scratch_size;
     reserve_display_list_replay(address, pc, transient_indices);
     found->second.last_used = state_.swap_count;
+    ++stat_lists_replayed_;
+    stat_replays_older_ += found->second.recorded_swap != state_.swap_count;
     const auto& display_list = found->second;
     // Opt-in, bounded wall-time attribution. Nested list calls contribute to
     // their parent's inclusive time but are subtracted from its self time.
@@ -2845,12 +2847,18 @@ runtime.register_handler(
                 NWII_CACHED_GETENV("NWIIU_DRAW_STATS") != nullptr) {
                 std::fprintf(
                     stderr,
-                    "DRAW-STATS swap=%llu draws=%llu (+%llu) dl_calls=+%llu\n",
+                    "DRAW-STATS swap=%llu draws=%llu (+%llu) dl_calls=+%llu "
+                    "lists_recorded=+%llu lists_replayed=+%llu "
+                    "replays_of_older_recording=+%llu\n",
                     static_cast<unsigned long long>(state_.swap_count),
                     static_cast<unsigned long long>(state_.draw_count),
                     static_cast<unsigned long long>(state_.draw_count -
                                                     stat_last_draws_),
-                    static_cast<unsigned long long>(stat_display_list_calls_));
+                    static_cast<unsigned long long>(stat_display_list_calls_),
+                    static_cast<unsigned long long>(stat_lists_recorded_),
+                    static_cast<unsigned long long>(stat_lists_replayed_),
+                    static_cast<unsigned long long>(stat_replays_older_));
+                stat_lists_recorded_ = stat_lists_replayed_ = stat_replays_older_ = 0;
                 stat_last_draws_ = state_.draw_count;
                 stat_display_list_calls_ = 0;
             }
@@ -3493,6 +3501,9 @@ runtime.register_handler(
             recorded_display_lists_[display_list.address].max_index_size = max_index_size;
             recorded_display_lists_[display_list.address].last_used =
                 state_.swap_count;
+            recorded_display_lists_[display_list.address].recorded_swap =
+                state_.swap_count;
+            ++stat_lists_recorded_;
             retire_stale_display_lists();
             if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
                 static uint64_t last_report = std::numeric_limits<uint64_t>::max();

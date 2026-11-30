@@ -838,6 +838,8 @@ public:
                     std::make_shared<const std::vector<uint8_t>>(std::move(data)),
                     signature, swap);
     }
+    // pm-prepdraw: a key ever found stale (re-verified on every use).
+    bool is_dynamic(const StreamKey& key) const { return dynamic_.count(key) != 0; }
     // pmgmem: insert already-shared bytes (no copy); the caller keeps a
     // reference as the draw's view. Returns false when the cache refused it.
     bool insert_shared(const StreamKey& key,
