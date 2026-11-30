@@ -271,6 +271,14 @@ public:
                      uint32_t pc);
     void fill(uint32_t address, uint32_t size,
               std::span<const uint8_t> pattern, uint32_t pc);
+    // pmspike2 NWIIU_MEMCPY_FAST: guest-to-guest memmove (overlap-safe) for the
+    // memcpy / memmove / OSBlockMove imports. Validates the source (read) then
+    // the destination (write) like the bounce-buffer path, marks the pages
+    // written and copies in place. Returns false without touching anything when
+    // the memory has no arena or a memory trace env is set (callers then use
+    // read_bytes / write_bytes, which honour the traces).
+    bool move_bytes(uint32_t destination, uint32_t source, uint32_t count,
+                    uint32_t pc);
     void validate(uint32_t address, uint32_t width, uint32_t pc,
                   MemoryAccess access) const {
         if (width != 0 && access != MemoryAccess::execute &&
@@ -355,6 +363,7 @@ private:
     uint8_t* arena_{};  // base of the mapping (attribute table), or null
     GmemMode mode_{GmemMode::legacy};
     bool fast_bits_{};
+    bool trace_on_{};  // a memory trace env was set at construction
     GuestMemoryCallbacks callbacks_{};
     const uint8_t* flat_base_{};
     std::vector<Mapping> mappings_;

@@ -26,6 +26,19 @@ constexpr uint32_t kErreulaStub = 0xC1000000;
 constexpr uint32_t kOSExitThreadStub = 0xC1000004;
 constexpr uint32_t kYaz0Decompress = 0x0275F480;
 
+// pmspike2 NWIIU_MEMCPY_FAST=1: memcpy / memmove / OSBlockMove copy guest to
+// guest in place (GuestMemory::move_bytes) instead of a zero-filled 4 KiB
+// bounce buffer (memcpy / memmove) or per-byte read8/write8 (OSBlockMove).
+// Same bytes (memmove semantics, which the old paths had for every overlap
+// they handled), same faults; memories without an arena keep the old path.
+bool memcpy_fast_on() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_MEMCPY_FAST");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
 // Opt-in queue provenance, including the original LR before an HLE reschedule.
 // Use 1 for all queues, movie for queues used by Mp4 threads, or a hex address.
 void trace_message_queue(GuestMemory& memory, Machine& machine,
@@ -2681,6 +2694,11 @@ runtime.register_handler(
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
+            if (memcpy_fast_on() &&
+                memory.move_bytes(destination, source, count, cpu.pc)) {
+                cpu.gpr[3] = destination;
+                return HleAction::return_to_lr;
+            }
             memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);
@@ -4233,6 +4251,11 @@ runtime.register_handler(
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
+            if (memcpy_fast_on() &&
+                memory.move_bytes(destination, source, count, cpu.pc)) {
+                cpu.gpr[3] = destination;
+                return HleAction::return_to_lr;
+            }
             memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);
@@ -4266,6 +4289,11 @@ runtime.register_handler(
             const uint32_t destination = cpu.gpr[3];
             const uint32_t source = cpu.gpr[4];
             const uint32_t count = cpu.gpr[5];
+            if (memcpy_fast_on() &&
+                memory.move_bytes(destination, source, count, cpu.pc)) {
+                cpu.gpr[3] = destination;
+                return HleAction::return_to_lr;
+            }
             memory.validate_range(source, count, cpu.pc, MemoryAccess::read);
             memory.validate_range(destination, count, cpu.pc,
                                   MemoryAccess::write);

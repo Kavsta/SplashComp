@@ -6,6 +6,8 @@
 #include "test_support.h"
 
 #include <array>
+#include <cstdlib>
+#include <memory>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -695,6 +697,85 @@ void test_memcpy_memset_and_ghs_pointer_abi() {
                          {0x60000000, 0x70000000, 1})
                           .category == StopCategory::guest_fault,
                   "invalid memcpy guest range hard-faults");
+}
+
+// pmspike2 NWIIU_MEMCPY_FAST=1 (set at the top of main): memcpy / memmove /
+// OSBlockMove on an arena memory take GuestMemory::move_bytes; a legacy
+// memory keeps the bounce path. Random copies (overlapping, page-crossing,
+// > 4 KiB) leave identical bytes and return values on both, and a bad range
+// faults without writing.
+void test_memcpy_fast_matches_bounce_path() {
+    using nwii::runtime::GmemMode;
+    using nwii::runtime::GuestMemory;
+    constexpr uint32_t copy = kImportBase;
+    constexpr uint32_t move = kImportBase + 4;
+    constexpr uint32_t block = kImportBase + 8;
+    constexpr uint32_t kSize = 0x6000;
+    struct Rig {
+        ExecutionImage image;
+        std::unique_ptr<Machine> machine;
+    };
+    const auto make_rig = [&](GmemMode mode) {
+        auto rig = std::make_unique<Rig>();
+        rig->image.memory = GuestMemory(mode);
+        rig->image.stack_base = 0x4FF00000;
+        rig->image.stack_top = 0x50000000;
+        rig->image.memory.map(kReturn, 0x20, {true, false, true},
+                              {reinterpret_cast<const uint8_t*>(
+                                   "\x60\0\0\0\x60\0\0\0\x60\0\0\0\x60\0\0\0"
+                                   "\x60\0\0\0\x60\0\0\0\x60\0\0\0\x60\0\0\0"),
+                               0x20});
+        rig->image.imports.emplace(copy, nwii::runtime::ImportTarget{"coreinit", "memcpy"});
+        rig->image.imports.emplace(move, nwii::runtime::ImportTarget{"coreinit", "memmove"});
+        rig->image.imports.emplace(block,
+                                   nwii::runtime::ImportTarget{"coreinit", "OSBlockMove"});
+        rig->image.memory.map(kData, kSize, {true, true, false});
+        rig->machine = std::make_unique<Machine>(rig->image);
+        return rig;
+    };
+    auto legacy = make_rig(GmemMode::legacy);
+    auto arena = make_rig(GmemMode::fast);
+    test::require(!legacy->image.memory.has_arena() && arena->image.memory.has_arena(),
+                  "rigs: one legacy, one arena memory");
+    uint32_t seed = 0x1234567u;
+    const auto next = [&] {
+        seed = seed * 1664525u + 1013904223u;
+        return seed >> 8;
+    };
+    for (uint32_t i = 0; i < kSize; ++i) {
+        const auto b = static_cast<uint8_t>(next());
+        legacy->image.memory.write8(kData + i, b, 0);
+        arena->image.memory.write8(kData + i, b, 0);
+    }
+    for (uint32_t op = 0; op < 400; ++op) {
+        const uint32_t which = op % 3 == 0 ? copy : op % 3 == 1 ? move : block;
+        const uint32_t count = op % 7 == 0 ? 0x1000 + next() % 0x1800 : next() % 64;
+        const uint32_t src = kData + next() % (kSize - count);
+        // memcpy: disjoint or overlapping by at most 4 KiB (where the old
+        // chunked forward copy already had memmove semantics).
+        uint32_t dst = kData + next() % (kSize - count);
+        if (which == copy && count > 0x1000 && (dst > src ? dst - src : src - dst) < count) {
+            dst = src;
+        }
+        invoke(*legacy->machine, which, {dst, src, count});
+        invoke(*arena->machine, which, {dst, src, count});
+        test::require(legacy->machine->main_context().gpr[3] == dst &&
+                          arena->machine->main_context().gpr[3] == dst,
+                      "fast copy returns the destination");
+    }
+    bool same = true;
+    for (uint32_t i = 0; i < kSize; i += 8) {
+        same &= legacy->image.memory.read64(kData + i, 0) == arena->image.memory.read64(kData + i, 0);
+    }
+    test::require(same, "fast memcpy/memmove/OSBlockMove bytes equal the bounce path");
+    test::require(invoke(*arena->machine, block, {0x11110000, 0x22220000, 0, 1}).category !=
+                      StopCategory::guest_fault,
+                  "fast zero-sized OSBlockMove accepts unmapped pointers");
+    arena->image.memory.write32(kData, 0xA5A5A5A5u, 0);
+    test::require(invoke(*arena->machine, copy, {kData, kData + kSize - 4, 8}).category ==
+                          StopCategory::guest_fault &&
+                      arena->image.memory.read32(kData, 0) == 0xA5A5A5A5u,
+                  "fast memcpy faults on a bad source before writing");
 }
 
 void test_scalar_preflights_reject_split_objects_atomically() {
@@ -2504,6 +2585,9 @@ void test_wwhd_yaz0_decompressor() {
 } // namespace
 
 int main() {
+    // Gate read once per process: on for every memcpy test below (legacy
+    // memories keep the bounce path, so the older tests are unaffected).
+    setenv("NWIIU_MEMCPY_FAST", "1", 1);
     test_abi_constants_and_guest_fields();
     test_sparse_cafe_memory_and_collision();
     test_frame_and_expanded_heaps();
@@ -2516,6 +2600,7 @@ int main() {
     test_scalar_preflights_reject_split_objects_atomically();
     test_os_get_system_info();
     test_os_block_move();
+    test_memcpy_fast_matches_bounce_path();
     test_os_block_set();
     test_dc_zero_range();
     test_uc_open_and_close();

@@ -311,6 +311,44 @@ void test_atomics_patch_fetch_move() {
     test::require(other.read32(0x40000100, 0) == 9, "moved memory still fast-writable");
 }
 
+// pmspike2 move_bytes: in-place guest memmove on an arena; false (nothing
+// touched) on legacy memories and when a memory trace env was set.
+void test_move_bytes() {
+    GuestMemory m(GmemMode::fast);
+    m.map(0x40000000, 0x3000, {true, true, false});
+    m.map(0x40003000, 0x1000, {true, false, false});
+    for (uint32_t i = 0; i < 16; ++i) m.write8(0x40000FF8 + i, static_cast<uint8_t>(i), 0);
+    test::require(m.move_bytes(0x40000FFA, 0x40000FF8, 14, 0) &&
+                      m.read64(0x40000FF8, 0) == 0x0001000102030405ULL &&
+                      m.read64(0x40001000, 0) == 0x060708090A0B0C0DULL,
+                  "move_bytes: forward overlap across a page, memmove result");
+    test::require(m.move_bytes(0x40000FF8, 0x40000FFA, 14, 0) &&
+                      m.read64(0x40000FF8, 0) == 0x0001020304050607ULL,
+                  "move_bytes: backward overlap");
+    m.write32(0x40002000, 0x11223344, 0);
+    test::require(m.move_bytes(0x40002F00, 0x40002000, 0, 0) && m.move_bytes(0x50000000, 0x60000000, 0, 0),
+                  "move_bytes: zero count needs no mapping");
+    test::require(run([&] { m.move_bytes(0x40003000, 0x40002000, 4, 7); return 0ull; }).faulted &&
+                      m.read32(0x40003000, 0) == 0,
+                  "move_bytes: read-only destination faults before copying");
+    test::require(run([&] { m.move_bytes(0x40002000, 0x40004000, 4, 7); return 0ull; }).faulted &&
+                      m.read32(0x40002000, 0) == 0x11223344,
+                  "move_bytes: unmapped source faults before copying");
+    m.write32(0x40001800, 0xCAFEF00D, 0);
+    test::require(m.move_bytes(0x40002004, 0x40001800, 4, 0) && m.read32(0x40002004, 0) == 0xCAFEF00D,
+                  "move_bytes: copied bytes visible to reads");
+    GuestMemory legacy(GmemMode::legacy);
+    legacy.map(0x40000000, 0x1000, {true, true, false});
+    test::require(!legacy.move_bytes(0x40000000, 0x40000010, 4, 0), "move_bytes: legacy memory declines");
+    setenv("NWIIU_FS_TRACE", "1", 1);
+    GuestMemory traced(GmemMode::fast);
+    unsetenv("NWIIU_FS_TRACE");
+    traced.map(0x40000000, 0x1000, {true, true, false});
+    test::require(!traced.move_bytes(0x40000000, 0x40000010, 4, 0), "move_bytes: trace env declines");
+    GuestMemory moved(std::move(traced));
+    test::require(!moved.move_bytes(0x40000000, 0x40000010, 4, 0), "move_bytes: trace flag survives a move");
+}
+
 double bench(GmemMode mode, bool write, uint32_t size, uint32_t step) {
     GuestMemory m(mode);
     const uint32_t base = 0x10000000;
@@ -354,6 +392,7 @@ int main() {
     test_cross_page();
     test_trace_env_disables_bits();
     test_atomics_patch_fetch_move();
+    test_move_bytes();
     const uint32_t ops = 1000000;
     test_fuzz(GmemMode::fast, 1, ops);
     test_fuzz(GmemMode::fast, 2, ops);

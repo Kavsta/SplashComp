@@ -3,7 +3,10 @@
 #include <utility>
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace nwii::runtime {
 
@@ -50,6 +53,55 @@ inline std::array<uint8_t, 16> decode_bcn_channel(const uint8_t* block,
         out[p] = static_cast<uint8_t>(v[(indices >> (3u * p)) & 7u]);
     }
     return out;
+}
+
+// pmspike2: GX2 component map (4 selectors, 0-3 = R/G/B/A, 4 = 0, 5 = one,
+// anything else = 0) applied to RGBA8 texels. Reference form = the
+// renderer's original per-texel loop; the fast form (NWIIU_TEX_COMP_FAST=1)
+// returns at once for the identity map 0x00010203 and otherwise remaps whole
+// texel words (vectorises). Byte-identical (gx2_bcn_test compares both).
+inline void component_map_reference(uint32_t component_map, uint8_t* pixels, size_t size,
+                                    uint8_t one) {
+    const std::array<uint32_t, 4> selectors{(component_map >> 24) & 0xFFu,
+                                            (component_map >> 16) & 0xFFu,
+                                            (component_map >> 8) & 0xFFu, component_map & 0xFFu};
+    for (size_t pixel = 0; pixel + 3 < size; pixel += 4) {
+        const std::array<uint8_t, 6> source{pixels[pixel + 0], pixels[pixel + 1],
+                                            pixels[pixel + 2], pixels[pixel + 3], 0, one};
+        for (uint32_t component = 0; component < 4; ++component) {
+            pixels[pixel + component] =
+                selectors[component] < source.size() ? source[selectors[component]] : 0;
+        }
+    }
+}
+inline void component_map_fast(uint32_t component_map, uint8_t* pixels, size_t size,
+                               uint8_t one) {
+    if (component_map == 0x00010203u) return;
+    if constexpr (std::endian::native != std::endian::little) {
+        component_map_reference(component_map, pixels, size, one);
+        return;
+    }
+    // Output byte c = ((texel >> shift[c]) & mask[c]) | constant[c] on the
+    // little-endian texel word (byte 0 = R): a selector 0-3 picks a byte,
+    // 5 is `one`, 4 and out-of-range values are 0. Same shift for every texel,
+    // so the loop vectorises.
+    uint32_t shift[4], mask[4], constant[4];
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t v = (component_map >> (24 - 8 * c)) & 0xFFu;
+        shift[c] = v < 4 ? 8 * v : 0;
+        mask[c] = v < 4 ? 0xFFu : 0;
+        constant[c] = v == 5 ? one : 0;
+    }
+    const size_t texels = size / 4;
+    for (size_t i = 0; i < texels; ++i) {
+        uint32_t w;
+        std::memcpy(&w, pixels + 4 * i, 4);
+        const uint32_t out = (((w >> shift[0]) & mask[0]) | constant[0]) |
+                             ((((w >> shift[1]) & mask[1]) | constant[1]) << 8) |
+                             ((((w >> shift[2]) & mask[2]) | constant[2]) << 16) |
+                             ((((w >> shift[3]) & mask[3]) | constant[3]) << 24);
+        std::memcpy(pixels + 4 * i, &out, 4);
+    }
 }
 
 // pmspike NWIIU_TEX_FAST_DECODE: block-row bands for a threaded BCn decode.

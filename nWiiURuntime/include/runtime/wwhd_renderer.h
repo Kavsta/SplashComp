@@ -926,22 +926,16 @@ private:
     static void apply_component_map(uint32_t component_map,
                                     std::vector<uint8_t>& pixels,
                                     uint8_t one = 255) {
-        const std::array<uint32_t, 4> selectors{
-            (component_map >> 24) & 0xFFu,
-            (component_map >> 16) & 0xFFu,
-            (component_map >> 8) & 0xFFu,
-            component_map & 0xFFu,
-        };
-        for (size_t pixel = 0; pixel < pixels.size(); pixel += 4) {
-            const std::array<uint8_t, 6> source{
-                pixels[pixel + 0], pixels[pixel + 1], pixels[pixel + 2],
-                pixels[pixel + 3], 0, one};
-            for (uint32_t component = 0; component < 4; ++component) {
-                pixels[pixel + component] =
-                    selectors[component] < source.size()
-                        ? source[selectors[component]]
-                        : 0;
-            }
+        // pmspike2 NWIIU_TEX_COMP_FAST=1: identity maps return at once, others
+        // remap whole texel words (gx2_bcn.h; byte-identical to the reference).
+        static const bool fast = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_COMP_FAST");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        if (fast) {
+            component_map_fast(component_map, pixels.data(), pixels.size(), one);
+        } else {
+            component_map_reference(component_map, pixels.data(), pixels.size(), one);
         }
     }
 

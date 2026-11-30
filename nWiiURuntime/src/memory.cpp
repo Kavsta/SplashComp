@@ -140,6 +140,7 @@ GmemMode GuestMemory::mode_from_env() {
 
 void GuestMemory::init_store(GmemMode mode) {
     mode_ = mode;
+    trace_on_ = trace_env_set();
     fast_attr_ = const_cast<uint8_t*>(zero_attr_table());
     if (mode != GmemMode::legacy) {
         void* base = ::mmap(nullptr, kArenaBytes, PROT_READ | PROT_WRITE,
@@ -484,6 +485,7 @@ GuestMemory::GuestMemory(GuestMemory&& other) noexcept
       page_table_(std::move(other.page_table_)),
       page_perm_(std::move(other.page_perm_)),
       resident_pages_(other.resident_pages_.load()) {
+    trace_on_ = other.trace_on_;
     other.resident_pages_ = 0;
     other.arena_ = nullptr;
     other.fast_attr_ = const_cast<uint8_t*>(zero_attr_table());
@@ -836,6 +838,21 @@ void GuestMemory::write_bytes(uint32_t address,
         std::memcpy(page(current), input.data() + copied, count);
         copied += count;
     }
+}
+
+bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
+                             uint32_t count, uint32_t pc) {
+    if (arena_ == nullptr || flat_base_ != nullptr || external() || trace_on_) {
+        return false;
+    }
+    validate_range(source, count, pc, MemoryAccess::read);
+    validate_range(destination, count, pc, MemoryAccess::write);
+    if (count != 0) {
+        mark_written(destination, count);
+        std::memmove(arena_ + kAttrBytes + destination,
+                     arena_ + kAttrBytes + source, count);
+    }
+    return true;
 }
 
 void GuestMemory::fill(uint32_t address, uint32_t size,

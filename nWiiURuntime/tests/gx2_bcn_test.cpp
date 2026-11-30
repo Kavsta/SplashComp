@@ -119,6 +119,37 @@ int main() {
     s = decode_bcn_channel(b, true);
     require(static_cast<int8_t>(s[6]) == -127 && static_cast<int8_t>(s[7]) == 127,
             "snorm 6-step extras");
+    // pmspike2 component map: fast form == reference for every selector
+    // value class (0-5 and out of range), identity and random maps.
+    {
+        uint32_t seed = 99;
+        const auto next = [&] { seed = seed * 1664525u + 1013904223u; return seed >> 8; };
+        std::vector<uint32_t> maps{0x00010203u, 0x03020100u, 0x00000000u, 0x04050405u,
+                                   0x00040405u, 0x070000FFu, 0x01010101u, 0x05040302u};
+        for (int i = 0; i < 300; ++i) {
+            uint32_t m = 0;
+            for (int c = 0; c < 4; ++c) m = (m << 8) | (next() % 9 == 0 ? next() & 0xFFu : next() % 6);
+            maps.push_back(m);
+        }
+        bool same = true;
+        for (const uint32_t m : maps) {
+            for (const uint8_t one : {uint8_t{255}, uint8_t{127}}) {
+                std::vector<uint8_t> a(4 * 37 + 4), b;
+                for (auto& x : a) x = static_cast<uint8_t>(next());
+                b = a;
+                nwii::runtime::component_map_reference(m, a.data(), a.size(), one);
+                nwii::runtime::component_map_fast(m, b.data(), b.size(), one);
+                same &= a == b;
+            }
+        }
+        require(same, "component_map_fast == reference");
+        std::vector<uint8_t> id{1, 2, 3, 4, 5, 6, 7, 8};
+        nwii::runtime::component_map_fast(0x00010203u, id.data(), id.size(), 255);
+        require(id == std::vector<uint8_t>{1, 2, 3, 4, 5, 6, 7, 8}, "identity map leaves texels");
+        std::vector<uint8_t> sw{1, 2, 3, 4};
+        nwii::runtime::component_map_fast(0x02010405u, sw.data(), sw.size(), 127);
+        require(sw == std::vector<uint8_t>{3, 2, 0, 127}, "swizzle with 0 and one");
+    }
     std::puts("gx2_bcn_test ok");
     return 0;
 }
