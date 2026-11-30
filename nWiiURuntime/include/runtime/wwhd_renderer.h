@@ -1801,6 +1801,20 @@ private:
                          value.image, pixels[0], pixels[1], pixels[2],
                          pixels[3]);
         }
+        // pmgrain NWIIU_TEX_DUMP_DIR=<dir>: write every decoded static texture
+        // (level 0, RGBA8) as <dir>/tex_<image>_<w>x<h>_<fmt>.pam. Diagnostic.
+        if (const char* dir = NWII_CACHED_GETENV("NWIIU_TEX_DUMP_DIR");
+            dir != nullptr && pixels.size() >= size_t{value.width} * value.height * 4) {
+            char path[512];
+            std::snprintf(path, sizeof(path), "%s/tex_%08X_%ux%u_%X.pam", dir,
+                          value.image, value.width, value.height, value.format);
+            if (FILE* f = std::fopen(path, "wb")) {
+                std::fprintf(f, "P7\nWIDTH %u\nHEIGHT %u\nDEPTH 4\nMAXVAL 255\nTUPLTYPE RGB_ALPHA\nENDHDR\n",
+                             value.width, value.height);
+                std::fwrite(pixels.data(), 1, size_t{value.width} * value.height * 4, f);
+                std::fclose(f);
+            }
+        }
         if (texture_revalidate_ && !async_) {
             validate_texture_signature(
                 gpu_texture_sigs_[key], swap_count_,
@@ -3943,7 +3957,16 @@ private:
                                         : lo;
                 return std::pair{lo, hi};
             }();
-            if (swap_count_ >= range.first && swap_count_ <= range.second) {
+            // pmgrain NWIIU_VISUAL_TRACE_FMT=<hex>: only draws whose colour
+            // output 0 has this GX2 format (long windows stay small).
+            static const long trace_fmt = [] {
+                const char* v = NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE_FMT");
+                return v != nullptr ? std::strtol(v, nullptr, 16) : -1L;
+            }();
+            if (swap_count_ >= range.first && swap_count_ <= range.second &&
+                (trace_fmt < 0 ||
+                 static_cast<long>(color_surface(state.color_buffers[0].args[0]).format) ==
+                     trace_fmt)) {
                 // pmfix: shaders loaded from the shader cache carry no GLSL
                 // (diagnostics only, never cached): re-translate once, bypassing
                 // the cache, for the dump. Keyed by content hash, file name has

@@ -114,6 +114,8 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_TEX_GUEST_MIPS=1` | With `NWIIU_TEX_MIPS`: static 2D textures upload the guest's own (authored) mip levels 1..n instead of a GPU-generated chain (per-level 2D -> 1D tile-mode degrade from the addrlib layout). Any level that cannot be laid out or decoded keeps the generated chain (`TEX-GUEST-MIPS fallback` line). Default off. |
 | `NWIIU_TEX_MIPS_LOG=1` | One `TEX-MIPS` line per created static texture: guest mip count, host levels, guest levels uploaded. |
 | `NWIIU_TILE_LEGACY=1` | A/B only: the pre-2026-11-30 micro-tile orders (renderer: 32 bpp order for 8/16 bpp texels; GX2CopySurface/scan: 32 bpp order for 8/64/128 bpp and a 32 bpp macro tile). |
+| `NWIIU_VISUAL_TRACE_FMT=<hex>` | Diagnostic: with `NWIIU_VISUAL_TRACE`, only print draws whose colour output 0 has this GX2 format (e.g. `1` = R8 paint masks), so long swap windows stay small. |
+| `NWIIU_TEX_DUMP_DIR=<dir>` | Diagnostic: write every decoded static texture (level 0, RGBA8) as `<dir>/tex_<image>_<w>x<h>_<fmt>.pam`. Game-derived output; keep it on the run box. |
 
 `NWIIU_CAPTURE_EXPERIMENT_FILE=<absolute path>` enables a development-only live
 capture comparison. The guest side reads its first word once per swap: `baseline`
