@@ -13,6 +13,10 @@ are listed in [the documentation index](../README.md).
 > Swap-1000 spike solved (fifth agent): it was not a busy poll. A census shows the 0x02119EC8 loop is an idle 100 µs sleep poll. The 42 ms core-2 slice is the first VideoToolbox session, created inside the movie's first H264DECExecute (34 ms).
 > `NWIIU_H264_PREWARM=1` creates one session at boot. Cluster 250/256 to 198/199 ms, gt50 11 to 10, boot and headroom neutral, frames identical outside the movie phase. It is **in `color-splash-fast`**.
 > New diagnostics: `NWIIU_IMPORT_CENSUS`, `NWIIU_PC_SAMPLE`.
+> Late (sixth agent): the scene-load spikes are broken down; see the day doc.
+> `NWIIU_TEX_COMP_FAST=1` is **in `color-splash-fast`**: texdec at the loads 26-37 to 10-12 ms, and the swap ~587 and ~2713 frames 79-86 to 56-70 ms.
+> `NWIIU_MEMCPY_FAST` (in-place guest memcpy) was neutral and stays opt-in.
+> The swap-1001-1003 remainder is game work: a codec-like routine on worker 4D899848, plus scattered main-thread code. New diagnostic: `NWIIU_PC_SAMPLE_TOP`.
 > Scene-load spikes are cut about 20-30 ms by the shader content memo and fast texture decode.
 > Prepared draws reuse 98-99 % of the draw geometry, with verify at 0 mismatches.
 > All three are in `color-splash-fast`. Flat-span is NEUTRAL and parked.
