@@ -522,12 +522,13 @@ private:
 
     // pmstreak: instance-rate fetches (see the vertex stream builder).
     static bool instance_fetch_on() {
-        static const bool on = NWII_CACHED_GETENV("NWIIU_INSTANCE_FETCH") != nullptr;
+        static const bool on =
+            drawprep::instance_fetch_enabled(NWII_CACHED_GETENV("NWIIU_INSTANCE_FETCH"));
         return on;
     }
     static bool instancing_on() {
         static const bool on = instance_fetch_on() &&
-                               NWII_CACHED_GETENV("NWIIU_INSTANCING") != nullptr;
+                               drawprep::instancing_enabled(NWII_CACHED_GETENV("NWIIU_INSTANCING"));
         return on;
     }
     uint64_t deinstanced_draws_ = 0;
@@ -3237,10 +3238,12 @@ private:
             if (async_) why = "async render";
             else if (!vtx_range_on_ || !vtx_cache_on_ || !vtx_cache_fast_on_ || !shader_memo_on_)
                 why = "needs VTX_RANGE + VTX_CACHE + VTX_CACHE_FAST + SHADER_MEMO";
+            else if (instancing_on())
+                why = "NWIIU_INSTANCING";
             else {
                 for (const char* k : {"NWIIU_VISUAL_TRACE", "NWIIU_GPU_DRAW_TRACE", "NWIIU_RENDER_TRACE",
                                       "NWIIU_TARGET_DUMP", "NWIIU_DRAW_INPUT_DUMP", "NWIIU_VTX_CACHE_VERIFY",
-                                      "NWIIU_RECT_DUMP", "NWIIU_FRAG_DUMP", "NWIIU_INSTANCING"}) {
+                                      "NWIIU_RECT_DUMP", "NWIIU_FRAG_DUMP"}) {
                     if (std::getenv(k) != nullptr) { why = k; break; }
                 }
             }

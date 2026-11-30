@@ -24,7 +24,8 @@ void test_flag_gates_default_off() {
     using Gate = bool (*)(const char*);
     const Gate gates[] = {envparse::flag, mrt_active_enabled, vtx_int_enabled, tex_r16_enabled,
                           rt_mip_enabled, state_regs_enabled, raster_state_enabled,
-                          scan_srgb_enabled, scan_async_enabled};
+                          scan_srgb_enabled, scan_async_enabled,
+                          drawprep::instance_fetch_enabled, drawprep::instancing_enabled};
     for (Gate g : gates) {
         test::require(!g(nullptr) && !g("") && !g("0") && !g("00") && !g("0x1"),
                       "unset / empty / leading 0 = gate off");

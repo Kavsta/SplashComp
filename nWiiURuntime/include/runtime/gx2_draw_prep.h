@@ -1237,6 +1237,12 @@ typename Map::mapped_type content_memo_get(Map& map, uint64_t content, size_t ca
 }
 
 // ---- pmstreak NWIIU_INSTANCING: CPU de-instancing ---------------------------
+// Gates (repo convention, envparse::flag: unset / empty / leading '0' = off).
+// NWIIU_INSTANCE_FETCH is set by the color-splash profiles, so an explicit
+// NWIIU_INSTANCE_FETCH=0 has to opt out (env_profile never overrides it).
+inline bool instance_fetch_enabled(const char* value) { return envparse::flag(value); }
+inline bool instancing_enabled(const char* value) { return envparse::flag(value); }
+
 // The SDL_GPU path draws one instance. A draw with `instances` > 1 is expanded
 // into instances * vertex_count vertices: per-vertex streams repeat, each
 // instance-rate element is repeated for all of its instance's vertices, and the
