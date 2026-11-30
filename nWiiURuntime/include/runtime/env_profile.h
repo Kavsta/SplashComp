@@ -111,6 +111,11 @@ inline Vars profile_vars(std::string_view name) {
         // headroom 18.66 vs 18.53 ms/flip, second scene load ~29 swaps earlier,
         // 256 calls / 173.6 MB native, 0 declines (verify 0 mismatches).
         v.emplace_back("NWIIU_HLE_LZ11", "1");
+        // pmspike 2026-11-30 (b2 cut.sh, 2 runs/arm): the swap-1000 spike was
+        // the first VideoToolbox session, created inside the movie's first
+        // H264DECExecute (~34 ms). Prewarm: cluster 250/256 -> 198/199 ms,
+        // c2 84 -> 42 ms, gt50 11 -> 10; boot and headroom neutral.
+        v.emplace_back("NWIIU_H264_PREWARM", "1");
     }
     return v;
 }

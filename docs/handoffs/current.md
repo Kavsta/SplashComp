@@ -10,7 +10,9 @@ are listed in [the documentation index](../README.md).
 > The hook is not the cause of the swap-1000 spike.
 > Finding: any registered HLE patch costs about 18 % of guest time in the dispatchers' `is_patched` lookup (this also hits WWHD's Yaz0). The fix belongs in the generator; see the day doc.
 > Evening (hookcov, `74938e3`): the generator emits the patch test only at blocks that start at a profile hook, and the runtime refuses a hook the module does not cover (regenerate the export after any `[hle_hooks]` change). Mainline vs new is neutral or slightly better; LZ11 on is now a win (boot -7 ms c1, +0.13 ms/flip, scene 2 about 1 s earlier) and is **in `color-splash-fast`**. WWHD old vs new codegen is neutral at the 30 fps pace.
-> Swap-1000 spike sampled (ssB1): the 60 ms core-2 slice is a likely busy poll of a job list (lock, check, unlock) in the function at 0x02119EC8. Next: a census, then a profile-gated spin-yield hook (see the day doc).
+> Swap-1000 spike solved (fifth agent): it was not a busy poll. A census shows the 0x02119EC8 loop is an idle 100 µs sleep poll. The 42 ms core-2 slice is the first VideoToolbox session, created inside the movie's first H264DECExecute (34 ms).
+> `NWIIU_H264_PREWARM=1` creates one session at boot. Cluster 250/256 to 198/199 ms, gt50 11 to 10, boot and headroom neutral, frames identical outside the movie phase. It is **in `color-splash-fast`**.
+> New diagnostics: `NWIIU_IMPORT_CENSUS`, `NWIIU_PC_SAMPLE`.
 > Scene-load spikes are cut about 20-30 ms by the shader content memo and fast texture decode.
 > Prepared draws reuse 98-99 % of the draw geometry, with verify at 0 mismatches.
 > All three are in `color-splash-fast`. Flat-span is NEUTRAL and parked.

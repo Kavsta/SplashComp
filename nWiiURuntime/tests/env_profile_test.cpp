@@ -211,7 +211,8 @@ void test_user_values_win() {
 
 // pmspike: scene-load spike gates in color-splash-fast only.
 void test_spike_gates() {
-    for (const char* k : {"NWIIU_TEX_FAST_DECODE", "NWIIU_SHADER_CONTENT_MEMO", "NWIIU_PREP_DRAW"}) {
+    for (const char* k : {"NWIIU_TEX_FAST_DECODE", "NWIIU_SHADER_CONTENT_MEMO", "NWIIU_PREP_DRAW",
+                          "NWIIU_H264_PREWARM"}) {
         test::require(has(profile_vars("color-splash-fast"), k, "1"),
                       "color-splash-fast enables the pmspike gates");
         for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
