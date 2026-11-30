@@ -9,6 +9,7 @@
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_format.h"
+#include "runtime/latte_tiling.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_rt_mip.h"
@@ -338,48 +339,15 @@ private:
         return {target_key(value), value.component_map};
     }
 
+    // pmgrain: shared addrlib element order (runtime/latte_tiling.h).
     static uint32_t tiled_offset(uint32_t x, uint32_t y, uint32_t pitch,
                                  uint32_t mode, uint32_t swizzle,
                                  uint32_t bytes_per_element) {
-        if (mode != 2 && mode != 4) {
-            return (y * pitch + x) * bytes_per_element;
-        }
-        const uint32_t x0 = x & 1u;
-        const uint32_t x1 = (x >> 1) & 1u;
-        const uint32_t x2 = (x >> 2) & 1u;
-        const uint32_t y0 = y & 1u;
-        const uint32_t y1 = (y >> 1) & 1u;
-        const uint32_t y2 = (y >> 2) & 1u;
-        uint32_t pixel_index;
-        if (bytes_per_element == 8) {
-            pixel_index = x0 | (y0 << 1) | (x1 << 2) | (x2 << 3) |
-                          (y1 << 4) | (y2 << 5);
-        } else if (bytes_per_element == 16) {
-            pixel_index = y0 | (x0 << 1) | (x1 << 2) | (x2 << 3) |
-                          (y1 << 4) | (y2 << 5);
-        } else {
-            pixel_index = x0 | (x1 << 1) | (y0 << 2) | (x2 << 3) |
-                          (y1 << 4) | (y2 << 5);
-        }
-        if (mode == 2) {
-            const uint32_t micro_tile =
-                ((x >> 3) + (pitch >> 3) * (y >> 3)) *
-                (64u * bytes_per_element);
-            return micro_tile + pixel_index * bytes_per_element;
-        }
-        const uint32_t pipe = ((y >> 3) ^ (x >> 3)) & 1u;
-        const uint32_t bank =
-            (((y >> 5) ^ (x >> 3)) & 1u) |
-            ((((y >> 4) ^ (x >> 4)) & 1u) << 1);
-        const uint32_t bank_pipe =
-            (pipe + 2u * bank) ^ ((swizzle >> 8) & 7u);
-        const uint32_t macro_tile =
-            (512u * bytes_per_element) *
-            ((x >> 5) + (pitch >> 5) * (y >> 4));
-        const uint32_t total =
-            pixel_index * bytes_per_element + (macro_tile >> 3);
-        return ((total & ~0xFFu) << 3) | ((bank_pipe >> 1) << 9) |
-               ((bank_pipe & 1u) << 8) | (total & 0xFFu);
+        return latte::tile_legacy()
+                   ? latte::legacy_renderer_offset(x, y, pitch, mode, swizzle,
+                                                   bytes_per_element)
+                   : latte::tiled_offset(x, y, pitch, mode, swizzle,
+                                         bytes_per_element);
     }
 
     static std::array<uint8_t, 4> rgb565(uint16_t value) {

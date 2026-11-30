@@ -14,6 +14,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/execution_image.h"
 #include "runtime/latte_surface.h"
+#include "runtime/latte_tiling.h"
 #include "runtime/memory.h"
 #include "runtime/latte_shader.h"
 #include "runtime/pm4_shader.h"
@@ -128,35 +129,15 @@ bool supported_surface_mode(uint32_t mode) {
     return mode == 1 || mode == 2 || mode == 4 || mode == 16;
 }
 
+// pmgrain: shared addrlib element order (runtime/latte_tiling.h).
 uint32_t surface_pixel_offset(uint32_t x, uint32_t y, uint32_t pitch,
                               uint32_t mode, uint32_t swizzle,
                               uint32_t bytes_per_element) {
-    if (mode != 2 && mode != 4) {
-        return (y * pitch + x) * bytes_per_element;
-    }
-    const uint32_t pixel_index =
-        bytes_per_element == 2
-            ? (x & 7u) | ((y & 7u) << 3)
-            : (x & 1u) | (x & 2u) | ((y & 1u) << 2) |
-                  ((x & 4u) << 1) | ((y & 2u) << 3) | ((y & 4u) << 3);
-    if (mode == 2) {
-        const uint32_t micro_tile =
-            ((x >> 3) + (pitch >> 3) * (y >> 3)) *
-            (64u * bytes_per_element);
-        return micro_tile + pixel_index * bytes_per_element;
-    }
-    const uint32_t pipe = ((y >> 3) ^ (x >> 3)) & 1u;
-    const uint32_t bank =
-        (((y >> 5) ^ (x >> 3)) & 1u) |
-        ((((y >> 4) ^ (x >> 4)) & 1u) << 1);
-    const uint32_t bank_pipe =
-        (pipe + 2u * bank) ^ ((swizzle >> 8) & 7u);
-    const uint32_t macro_tile =
-        2048u * ((x >> 5) + (pitch >> 5) * (y >> 4));
-    const uint32_t total =
-        pixel_index * bytes_per_element + (macro_tile >> 3);
-    return ((total & ~0xFFu) << 3) | ((bank_pipe >> 1) << 9) |
-           ((bank_pipe & 1u) << 8) | (total & 0xFFu);
+    return latte::tile_legacy()
+               ? latte::legacy_copy_offset(x, y, pitch, mode, swizzle,
+                                           bytes_per_element)
+               : latte::tiled_offset(x, y, pitch, mode, swizzle,
+                                     bytes_per_element);
 }
 
 std::string surface_error_reason(const char* service,

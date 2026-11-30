@@ -148,6 +148,10 @@ add_executable(gx2_bcn_test tests/gx2_bcn_test.cpp)
 target_include_directories(gx2_bcn_test PRIVATE include)
 add_test(NAME gx2_bcn_test COMMAND gx2_bcn_test)
 
+add_executable(latte_tiling_test tests/latte_tiling_test.cpp)
+target_include_directories(latte_tiling_test PRIVATE include)
+add_test(NAME latte_tiling_test COMMAND latte_tiling_test)
+
 add_executable(latte_shader_test tests/latte_shader_test.cpp)
 target_link_libraries(latte_shader_test PRIVATE nwiiu_runtime)
 target_include_directories(latte_shader_test PRIVATE ../nWiiUAnalyzer/tests)
