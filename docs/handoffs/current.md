@@ -5,6 +5,12 @@ are listed in [the documentation index](../README.md).
 
 ## Current state
 
+> Day 2026-11-30 (box b2): see [2026-11-30-day.md](2026-11-30-day.md).
+> Scene-load spikes are cut about 20-30 ms by the shader content memo and fast texture decode.
+> Prepared draws reuse 98-99 % of the draw geometry, with verify at 0 mismatches.
+> All three are in `color-splash-fast`. Flat-span is NEUTRAL and parked.
+> S block: the suspect draw is i=523 (rainbow ramp shader); narrow-BCn decode and mip causes are ruled out.
+
 > Overnight 2026-11-30: see [2026-11-30-overnight.md](2026-11-30-overnight.md).
 > The crash past the fountain is fixed (arena pressure, `e64731c`), and the route now reaches the next area at 30 fps.
 > Cutscenes hold 30 fps; the only spikes are at scene loads. The canal beam streaks are fixed (`f2779a7`).

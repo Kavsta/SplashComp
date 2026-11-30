@@ -102,6 +102,10 @@ inline Vars profile_vars(std::string_view name) {
         // >100 ms frames 2 -> 1 (boot only).
         v.emplace_back("NWIIU_TEX_FAST_DECODE", "1");
         v.emplace_back("NWIIU_SHADER_CONTENT_MEMO", "1");
+        // pm-prepdraw stage 1 (b2): fountain dip 98-99 % of draws reused,
+        // verify 0 mismatches over ~240k compares (fountain + cut route),
+        // dip fps 25.7/25.8 -> 26.3/27.1; cut.sh frame dumps match off-runs.
+        v.emplace_back("NWIIU_PREP_DRAW", "1");
     }
     return v;
 }
