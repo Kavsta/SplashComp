@@ -155,9 +155,34 @@ bool consume_patch_bypass(const CPUContext& cpu, uint32_t pc) {
     return true;
 }
 
+namespace {
+std::string uncovered_patch_message(uint32_t address) {
+    char text[64];
+    std::snprintf(text, sizeof text, "%08X", address);
+    return std::string("native patch at ") + text +
+           " is not covered by the recompiled code: the generator emits patch "
+           "tests only at the hook addresses of the profile it was given "
+           "([hle_hooks]) that start a block. Regenerate with the profile that "
+           "names this hook.";
+}
+} // namespace
+
+void Executor::declare_patch_coverage(std::span<const uint32_t> addresses) {
+    std::set<uint32_t> coverage(addresses.begin(), addresses.end());
+    for (const uint32_t address : patched_addresses_) {
+        if (!coverage.contains(address)) {
+            throw std::runtime_error(uncovered_patch_message(address));
+        }
+    }
+    patch_coverage_ = std::move(coverage);
+}
+
 void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     if ((address & 3) != 0) {
         throw std::invalid_argument("patch address must be word aligned");
+    }
+    if (patch_coverage_ && !patch_coverage_->contains(address)) {
+        throw std::runtime_error(uncovered_patch_message(address));
     }
     if (!patched_addresses_.insert(address).second) {
         throw std::invalid_argument("patch address already registered");

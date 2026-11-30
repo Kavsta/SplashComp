@@ -770,6 +770,35 @@ void test_dispatch_precedence_and_native_thunks() {
                           cpu.gpr[5] == 0 && stop.instruction_count == 2,
                       "chained native yields to runtime patch exactly once");
     }
+    {
+        // A generated module declares where its dispatchers test for patches;
+        // a patch anywhere else would be run straight through, so it is
+        // refused whether it was registered before or after the declaration.
+        ExecutionImage image;
+        Executor executor(image);
+        const std::array<uint32_t, 2> coverage{kCode, kCode + 8};
+        executor.declare_patch_coverage(coverage);
+        executor.register_patch(kCode + 8, patched_exit);
+        test::require(executor.is_patched(kCode + 8), "covered patch installs");
+        test::require_throws(
+            [&] { executor.register_patch(kCode + 4, patched_exit); },
+            "not covered", "uncovered patch refused after the declaration");
+        test::require(!executor.is_patched(kCode + 4),
+                      "a refused patch is not installed");
+    }
+    {
+        ExecutionImage image;
+        Executor executor(image);
+        executor.register_patch(kCode + 4, patched_exit);
+        const std::array<uint32_t, 1> coverage{kCode};
+        test::require_throws(
+            [&] { executor.declare_patch_coverage(coverage); }, "not covered",
+            "an uncovered patch registered before the declaration is refused");
+        Executor legacy(image);
+        legacy.register_patch(kCode + 4, patched_exit);
+        test::require(legacy.is_patched(kCode + 4),
+                      "without a declaration any patch is accepted");
+    }
 
 }
 

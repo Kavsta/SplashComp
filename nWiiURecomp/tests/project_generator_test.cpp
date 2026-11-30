@@ -149,8 +149,13 @@ void test_deterministic_project() {
                      "ADDR16_LO relocation reaches native instruction");
     require_contains(shard, "switch (cpu.pc)",
                      "shard dispatches local blocks without executor lookup");
-    require_contains(shard, "cpu.native_executor->is_patched(cpu.pc)",
-                     "shard yields to runtime patches between blocks");
+    test::require(shard.find("is_patched") == std::string::npos,
+                  "a profile without hooks emits no patch test at all");
+    const auto coverage = read_file(first / "registry.cpp");
+    require_contains(coverage, "std::array<uint32_t, 0> kPatchCoverage",
+                     "a profile without hooks declares an empty coverage");
+    require_contains(coverage, "executor.declare_patch_coverage(kPatchCoverage);",
+                     "the module declares its patch coverage when registering");
     require_contains(shard,
                      "memory.read32(0x0200000C, 0x0200000C) != 0x3D80C001",
                      "external host verifies a relocated word before running "
@@ -309,6 +314,73 @@ void test_profile_names_and_gates_reach_the_generated_project() {
     std::filesystem::remove_all(root);
 }
 
+// Only blocks that start at a profile hook address test Executor::is_patched;
+// a test on every block transition cost ~18 % of guest time once any patch
+// was registered. Hook addresses inside a block are reported and left out of
+// the declared coverage so the runtime refuses them.
+void test_patch_test_only_in_hooked_blocks() {
+    auto image = make_image({0x60000000, 0x60000000, 0x60000000, 0x60000000,
+                             0x60000000, 0x60000000, 0x60000000});
+    Analysis analysis;
+    add_block(analysis, kTextAddress);           // hooked (Yaz0Decode)
+    add_block(analysis, kTextAddress + 4);       // plain
+    add_block(analysis, kTextAddress + 8, 2);    // holds 0x0200000C inside
+    add_block(analysis, kTextAddress + 16);      // Lz11Loop hook
+    add_block(analysis, kTextAddress + 20);      // the Lz11Loop exit (verify)
+
+    auto config = profile();
+    config.hle_hooks = {
+        {0x02000000u, "Yaz0Decode"},
+        {0x0200000Cu, "Yaz0Decode"},
+        {0x02000010u, "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=02000014)"},
+        {0x02100000u, "Yaz0Decode"},  // outside every block: interpreter only
+    };
+
+    const auto root = std::filesystem::temp_directory_path() /
+                      "nwiiu_project_generator_hook_test";
+    std::filesystem::remove_all(root);
+    const auto summary = generate_native_project(image, analysis, root, config);
+
+    const auto shard = read_file(root / "block_0000.cpp");
+    const auto count = [&](std::string_view needle) {
+        size_t n = 0;
+        for (size_t at = shard.find(needle); at != std::string::npos;
+             at = shard.find(needle, at + 1)) {
+            ++n;
+        }
+        return n;
+    };
+    test::require(count("is_patched(") == 3,
+                  "exactly the three hooked block starts test for a patch");
+    require_contains(shard, "is_patched(0x02000000)", "hooked function entry");
+    require_contains(shard, "is_patched(0x02000010)", "hooked loop head");
+    require_contains(shard, "is_patched(0x02000014)",
+                     "companion verify checkpoint at the loop exit");
+    test::require(shard.find("is_patched(cpu.pc)") == std::string::npos,
+                  "no per-transition patch test in the dispatcher loop");
+    test::require(shard.find("is_patched(0x02000004)") == std::string::npos &&
+                      shard.find("is_patched(0x02000008)") == std::string::npos,
+                  "blocks without a hook carry no patch test");
+    // The test sits in the hooked case, before the block runs.
+    const auto hooked_case = shard.find("case 0x02000010:");
+    const auto hooked_call = shard.find("recomp_02000010(cpu, memory);",
+                                        hooked_case);
+    const auto hooked_test = shard.find("is_patched(0x02000010)", hooked_case);
+    test::require(hooked_case != std::string::npos &&
+                      hooked_test < hooked_call,
+                  "patch test precedes the block call in its own case");
+
+    test::require(summary.uncovered_hooks ==
+                      std::vector<uint32_t>{0x0200000Cu},
+                  "a hook inside a block is reported as uncovered");
+    const auto registry = read_file(root / "registry.cpp");
+    require_contains(registry,
+                     "std::array<uint32_t, 4> kPatchCoverage{{0x02000000, "
+                     "0x02000010, 0x02000014, 0x02100000, }}",
+                     "coverage = hook addresses minus the one inside a block");
+    std::filesystem::remove_all(root);
+}
+
 void test_branch_override_is_sliced_into_own_block() {
     auto image = make_image({0x48000000, 0x60000000});
     image.relocations.push_back(Relocation{
@@ -381,6 +453,7 @@ void test_strict_diagnostics_preserve_existing_output() {
 int main() {
     test_deterministic_project();
     test_profile_names_and_gates_reach_the_generated_project();
+    test_patch_test_only_in_hooked_blocks();
     test_branch_override_is_sliced_into_own_block();
     test_strict_diagnostics_preserve_existing_output();
     return 0;

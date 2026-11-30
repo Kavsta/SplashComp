@@ -606,6 +606,23 @@ std::vector<std::pair<uint32_t, NativeThunk>> native_hook_patches(
     return patches;
 }
 
+std::vector<uint32_t> native_hook_addresses(uint32_t address,
+                                            std::string_view spec) {
+    const NativeThunk thunk = find_native_hook(spec);
+    if (thunk == nullptr) {
+        throw std::runtime_error("unknown HLE hook '" + std::string(spec) + "'");
+    }
+    if (thunk == &lz11_loop) {
+        // Gate-independent: the verify mode adds a checkpoint at the exit.
+        return {address, parse_lz11_params(spec).exit};
+    }
+    if (!hook_params(spec).empty()) {
+        throw std::runtime_error("HLE hook '" + std::string(spec) +
+                                 "' takes no parameters");
+    }
+    return {address};
+}
+
 Lz11HookStats lz11_hook_stats() {
     return {g_lz11.calls.load(), g_lz11.native.load(), g_lz11.declined.load(),
             g_lz11.verified.load(), g_lz11.mismatches.load(), g_lz11.bytes.load()};

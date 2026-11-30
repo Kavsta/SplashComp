@@ -3,6 +3,7 @@
 #include "nwiiu/analyzer/analysis.h"
 #include "nwiiu/recomp/native_generator.h"
 #include "runtime/execution_image.h"
+#include "runtime/native_hooks.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -75,6 +76,9 @@ struct TranslatedBlock {
     uint32_t first_instruction;
     bool external_safe;
     bool external_check;
+    // The block starts at an address the profile can hook, so its case tests
+    // Executor::is_patched before running (see generate_native_project).
+    bool hook_check{};
     // Instruction words inside this block that the loader relocates, paired
     // with the value the generated code was built from. An external host has
     // to agree on these before the block may run.
@@ -183,7 +187,8 @@ std::map<uint32_t, uint32_t> block_overrides(
 }
 
 std::string registry_source(std::span<const TranslatedBlock> blocks,
-                            size_t shard_count) {
+                            size_t shard_count,
+                            const std::set<uint32_t>& patch_coverage) {
     std::ostringstream output;
     output << "#include \"runtime/executor.h\"\n\n"
               "#include <algorithm>\n"
@@ -240,8 +245,20 @@ std::string registry_source(std::span<const TranslatedBlock> blocks,
               "    }\n"
               "    return index[(address - kBlockRangeLo) / 4];\n"
               "}\n\n"
+              "namespace {\n"
+              "// Hook addresses the dispatchers test for a patch (the profile's\n"
+              "// [hle_hooks] at generation time). The executor refuses a patch\n"
+              "// anywhere else: recompiled code would run straight through it.\n"
+              "constexpr std::array<uint32_t, "
+           << patch_coverage.size() << "> kPatchCoverage{{";
+    for (const uint32_t address : patch_coverage) {
+        output << hex32(address) << ", ";
+    }
+    output << "}};\n"
+              "}\n\n"
               "void register_recompiled_blocks("
-              "nwii::runtime::Executor& executor) {\n";
+              "nwii::runtime::Executor& executor) {\n"
+              "    executor.declare_patch_coverage(kPatchCoverage);\n";
     for (size_t shard = 0; shard < shard_count; ++shard) {
         output << "    " << registration_name(shard) << "(executor);\n";
     }
@@ -604,6 +621,20 @@ ProjectSummary generate_native_project(
 
     const auto execution_image = nwii::runtime::make_execution_image(image);
     const auto blocks = ordered_blocks(analysis);
+    // Every address a profile hook may patch, whatever its runtime gate. Only
+    // blocks starting at one of these test Executor::is_patched; testing on
+    // every block transition cost ~18 % of guest time once any patch existed
+    // (a std::set lookup per block). A hook address strictly inside a block
+    // cannot be honoured by the chained dispatcher, so it is left out of the
+    // coverage and the runtime refuses to install it.
+    std::set<uint32_t> hook_addresses;
+    for (const auto& [address, spec] : config.hle_hooks) {
+        for (const uint32_t at : nwii::runtime::native_hook_addresses(address, spec)) {
+            hook_addresses.insert(at);
+        }
+    }
+    std::set<uint32_t> patch_coverage = hook_addresses;
+    std::vector<uint32_t> uncovered_hooks;
     std::vector<TranslatedBlock> translated;
     translated.reserve(blocks.size());
     std::vector<std::pair<uint32_t, std::string>> diagnostics;
@@ -643,9 +674,16 @@ ProjectSummary generate_native_project(
                     word_address,
                     execution_image.memory.fetch32(word_address));
             }
+            for (auto hook = hook_addresses.upper_bound(block.start);
+                 hook != hook_addresses.end() && *hook < block.end; ++hook) {
+                if (patch_coverage.erase(*hook) != 0) {
+                    uncovered_hooks.push_back(*hook);
+                }
+            }
             translated.push_back(
                 {block, symbol, instructions.front(), external_safe,
                  external_safe && !overrides.contains(block.start),
+                 hook_addresses.contains(block.start),
                  std::move(relocated_words),
                  generate_native_block(symbol, block.start, instructions,
                                        overrides)});
@@ -686,8 +724,6 @@ ProjectSummary generate_native_project(
                   "nwii::runtime::GuestMemory& memory) {\n"
                   "    while (cpu.instruction_count < "
                   "cpu.native_instruction_endpoint) {\n"
-                  "        if (cpu.native_executor != nullptr &&\n"
-                  "            cpu.native_executor->is_patched(cpu.pc)) return;\n"
                   "        switch (cpu.pc) {\n";
         for (size_t index = begin; index < end; ++index) {
             const auto& translated_block = translated[index];
@@ -697,6 +733,15 @@ ProjectSummary generate_native_project(
                       hex32(translated_block.block.start) + ", " +
                       std::to_string(translated_block.block.instruction_count) +
                       ")) return;\n";
+            if (translated_block.hook_check) {
+                // A profile hook may be installed here; hand the transition
+                // back so the executor runs the patch (or the guest code when
+                // the hook's gate is off and nothing is registered).
+                source += "            if (cpu.native_executor != nullptr &&\n"
+                          "                cpu.native_executor->is_patched(" +
+                          hex32(translated_block.block.start) +
+                          ")) return;\n";
+            }
             if (!translated_block.external_safe) {
                 // These blocks hold loader-relocated words. The execution image
                 // already applied those relocations, so the baked code is
@@ -747,7 +792,8 @@ ProjectSummary generate_native_project(
         source += "}\n";
         files.emplace_back(shard_name(shard), std::move(source));
     }
-    files.emplace_back("registry.cpp", registry_source(translated, shard_count));
+    files.emplace_back("registry.cpp", registry_source(translated, shard_count,
+                                                       patch_coverage));
     files.emplace_back("main.cpp", runner_source(config));
     files.emplace_back("module.cpp", module_source(config));
     files.emplace_back("program.cmake",
@@ -773,6 +819,7 @@ ProjectSummary generate_native_project(
     summary.block_count = translated.size();
     summary.instruction_count = instruction_count;
     summary.shard_count = shard_count;
+    summary.uncovered_hooks = std::move(uncovered_hooks);
     for (const auto& [path, contents] : files) {
         (void)contents;
         summary.emitted_files.push_back(path);

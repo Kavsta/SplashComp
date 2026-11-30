@@ -1045,6 +1045,52 @@ void test_lz11_loop_hook_off_installs_nothing() {
                   "Lz11Loop off: the guest loop runs unchanged");
 }
 
+// The generator asks which addresses a profile entry can patch to place its
+// is_patched tests. The answer must not depend on the runtime gate: a module
+// generated with NWIIU_HLE_LZ11 unset still has to honour =verify later.
+void test_native_hook_addresses_gate_independent() {
+    for (const char* mode : {"", "1", "verify"}) {
+        if (*mode == '\0') {
+            unsetenv("NWIIU_HLE_LZ11");
+        } else {
+            setenv("NWIIU_HLE_LZ11", mode, 1);
+        }
+        test::require(nwii::runtime::native_hook_addresses(kLzHook, kLzSpec) ==
+                          std::vector<uint32_t>{kLzHook, kReturnA},
+                      "Lz11Loop covers its hook and its verify exit in every mode");
+    }
+    unsetenv("NWIIU_HLE_LZ11");
+    test::require(nwii::runtime::native_hook_addresses(0x02000000u, "Yaz0Decode") ==
+                      std::vector<uint32_t>{0x02000000u},
+                  "a plain hook covers its own address");
+    test::require_throws(
+        [] { nwii::runtime::native_hook_addresses(0x02000000u, "NoSuchHook"); },
+        "unknown HLE hook", "unknown hook names fail at generation time");
+    test::require_throws(
+        [] { nwii::runtime::native_hook_addresses(0x02000000u, "Yaz0Decode(x=1)"); },
+        "takes no parameters", "parameters on a plain hook fail");
+}
+
+// End to end: a module whose generator did not know the hook refuses it at
+// startup instead of silently running recompiled code through it.
+void test_uncovered_profile_hook_refused() {
+    setenv("NWIIU_HLE_LZ11", "1", 1);
+    auto image = make_lz_image(false);
+    const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    const std::vector<uint32_t> stale{0x02000000u};
+    test::require_throws(
+        [&] { machine.executor().declare_patch_coverage(stale); }, "not covered",
+        "a hook the generated code does not test for is refused");
+    const auto covered = nwii::runtime::native_hook_addresses(kLzHook, kLzSpec);
+    auto fresh = make_lz_image(false);
+    Machine ok(fresh, {}, std::nullopt, std::nullopt, hooks);
+    ok.executor().declare_patch_coverage(covered);
+    test::require(ok.executor().is_patched(kLzHook),
+                  "a covered hook stays installed after the declaration");
+    unsetenv("NWIIU_HLE_LZ11");
+}
+
 void test_lz11_loop_hook_verify(bool wrong_guest) {
     setenv("NWIIU_HLE_LZ11", "verify", 1);
     nwii::runtime::reset_lz11_hook_stats();
@@ -1178,6 +1224,8 @@ int main(int argc, char** argv) {
     }
     test_lz11_loop_hook_native();
     test_lz11_loop_hook_off_installs_nothing();
+    test_native_hook_addresses_gate_independent();
+    test_uncovered_profile_hook_refused();
     test_lz11_loop_hook_verify(false);
     test_lz11_loop_hook_verify(true);
     test_lz11_loop_hook_in_place_streams();

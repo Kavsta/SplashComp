@@ -11,6 +11,7 @@
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -86,6 +87,16 @@ public:
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
     }
+    // Generated dispatchers chain blocks through a switch without returning
+    // to the executor, so a patch is only honoured where the generator emitted
+    // an is_patched test: at the start of each block whose address the profile
+    // could hook ([hle_hooks], see native_hook_addresses). A generated module
+    // declares that set here. From then on (and for patches registered
+    // earlier) a patch outside the set is refused with std::runtime_error,
+    // because recompiled code would run straight through it. Without a
+    // declaration (hand-written dispatchers, tests, older modules that tested
+    // every transition) any address is accepted.
+    void declare_patch_coverage(std::span<const uint32_t> addresses);
     uint64_t native_dispatch_count() const {
         return native_dispatch_count_.load(std::memory_order_relaxed);
     }
@@ -119,6 +130,7 @@ private:
     std::vector<std::unique_ptr<NativePage>> native_pages_;
     std::map<uint32_t, RegisteredNative> unaligned_native_thunks_;
     std::set<uint32_t> patched_addresses_;
+    std::optional<std::set<uint32_t>> patch_coverage_;
     std::atomic<uint64_t> native_dispatch_count_{};
     std::atomic<uint64_t> native_fallback_count_{};
     HleGate* hle_gate_{};

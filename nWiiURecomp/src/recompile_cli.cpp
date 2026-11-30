@@ -8,6 +8,7 @@
 #include "nwiiu/recomp/shader_identity.h"
 
 #include <exception>
+#include <iomanip>
 #include <locale>
 #include <ostream>
 #include <sstream>
@@ -171,6 +172,13 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << "Blocks: " << summary.block_count << '\n'
              << "Instructions: " << summary.instruction_count << '\n'
              << "Shards: " << summary.shard_count << '\n';
+        for (const uint32_t hook : summary.uncovered_hooks) {
+            text << "WARNING: hook " << std::hex << std::uppercase
+                 << std::setw(8) << std::setfill('0') << hook << std::dec
+                 << std::nouppercase
+                 << " is inside a recompiled block; the runtime will refuse "
+                    "it (hooks must sit at a block start)\n";
+        }
         output << text.str();
         return 0;
     } catch (const std::exception& exception) {

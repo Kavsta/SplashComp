@@ -17,6 +17,9 @@ struct ProjectSummary {
     uint64_t instruction_count{};
     uint64_t shard_count{};
     std::vector<std::filesystem::path> emitted_files;
+    // Profile hook addresses strictly inside a recompiled block. The chained
+    // dispatchers cannot stop there, so the runtime refuses these hooks.
+    std::vector<uint32_t> uncovered_hooks;
 };
 
 // The profile decides what the emitted project is called (`<prefix>-native`,

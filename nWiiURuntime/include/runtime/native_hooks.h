@@ -39,6 +39,13 @@ NativeThunk find_native_hook(std::string_view name);
 std::vector<std::pair<uint32_t, NativeThunk>> native_hook_patches(
     uint32_t address, std::string_view spec);
 
+// Every guest address `spec` may patch at `address` in any gate setting (the
+// hook itself plus companion patches such as the LZ11 verify checkpoint). The
+// generator uses this to decide which recompiled blocks must test for a
+// patch; see Executor::declare_patch_coverage. Throws like native_hook_patches.
+std::vector<uint32_t> native_hook_addresses(uint32_t address,
+                                            std::string_view spec);
+
 // Counters of the LZ11 loop hook (NWIIU_HLE_LZ11), for tests and logs.
 struct Lz11HookStats {
     uint64_t calls = 0;       // hook entries
