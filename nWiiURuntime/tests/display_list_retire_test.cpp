@@ -50,7 +50,29 @@ void test_list_count_limit() {
 }
 } // namespace
 
+void test_pressure_release_frees_all_but_the_last_swaps() {
+    using nwii::runtime::dlretire::kPressureKeepSwaps;
+    using nwii::runtime::dlretire::pressure_release;
+    // pmroute: ~40k lists used inside the 120-swap idle window (fountain).
+    const std::vector<Entry> entries{
+        {1000, 100, true},                       // this swap: keep
+        {1000 - kPressureKeepSwaps, 100, true},  // inside keep window: keep
+        {1000 - kPressureKeepSwaps - 1, 100, true},  // just outside: release
+        {950, 100, true},                        // young for plan(), released here
+        {900, 100, false},                       // no block: nothing to give
+    };
+    const auto idle_only = plan(entries, 1000);
+    test::require(idle_only.release.empty(),
+                  "the idle pass alone frees nothing (all lists < 120 swaps old)");
+    const auto r = pressure_release(entries, 1000);
+    test::require(r.size() == 2 && r[0] == 2 && r[1] == 3,
+                  "pressure releases every block older than the keep window");
+    test::require(pressure_release(entries, 1000, 100).empty(),
+                  "a wide keep window releases nothing");
+}
+
 int main() {
+    test_pressure_release_frees_all_but_the_last_swaps();
     test_idle_lists_release_blocks_but_are_kept();
     test_recent_lists_are_never_touched();
     test_over_budget_erases_oldest_idle_first();

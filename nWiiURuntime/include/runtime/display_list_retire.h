@@ -67,4 +67,23 @@ inline Plan plan(std::span<const Entry> entries, uint64_t swap,
     return out;
 }
 
+// Arena pressure (pmroute 2026-11-30): when a recording cannot get a replay
+// block even after the idle pass and coalescing, every list not called in the
+// last `keep_swaps` swaps gives its block back. Payloads are re-staged on each
+// call, so this only costs a re-reservation; lists stay recorded. Without it a
+// scene that records many short-lived lists (the Port Prisma fountain, ~40k
+// lists inside the 120-swap idle window) fragments the 256 MiB arena and the
+// next large list faults.
+inline constexpr uint64_t kPressureKeepSwaps = 2;
+
+inline std::vector<size_t> pressure_release(std::span<const Entry> entries,
+                                            uint64_t swap,
+                                            uint64_t keep_swaps = kPressureKeepSwaps) {
+    std::vector<size_t> out;
+    for (size_t i = 0; i < entries.size(); ++i)
+        if (entries[i].has_block && entries[i].last_used + keep_swaps < swap)
+            out.push_back(i);
+    return out;
+}
+
 } // namespace nwii::runtime::dlretire

@@ -1960,6 +1960,34 @@ void Gx2Runtime::retire_stale_display_lists() {
     }
 }
 
+size_t Gx2Runtime::release_display_list_blocks_under_pressure(uint32_t skip_list) {
+    std::vector<std::map<uint32_t, RecordedDisplayList>::iterator> lists;
+    std::vector<dlretire::Entry> entries;
+    lists.reserve(recorded_display_lists_.size());
+    entries.reserve(recorded_display_lists_.size());
+    for (auto it = recorded_display_lists_.begin();
+         it != recorded_display_lists_.end(); ++it) {
+        // The list being recorded already returned its old block; its map
+        // entry still names it until the new recording is stored.
+        if (it->first == skip_list) continue;
+        lists.push_back(it);
+        entries.push_back({it->second.last_used, 0,
+                           it->second.replay_capacity != 0});
+    }
+    const auto release = dlretire::pressure_release(entries, state_.swap_count);
+    for (const size_t i : release) {
+        RecordedDisplayList& list = lists[i]->second;
+        replay_free_blocks_.emplace(list.replay_capacity, list.replay_address);
+        list.replay_capacity = 0;
+        list.replay_address = 0;
+    }
+    if (!release.empty()) {  // rare: only when the arena is exhausted
+        std::fprintf(stderr, "DL-ARENA pressure: released=%zu swap=%u\n",
+                     release.size(), state_.swap_count);
+    }
+    return release.size();
+}
+
 void Gx2Runtime::report_replay_arena(bool failure, uint32_t failed_list) {
     static const bool enabled =
         NWII_CACHED_GETENV("NWIIU_DL_ARENA_CLASSES") != nullptr;
@@ -2127,6 +2155,7 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                 // blocks. Deferred reservations may not fill the arena soon.
                 last_display_list_gc_swap_ = 0;
                 retire_stale_display_lists();
+                const auto coalesce = [&] {
                 std::vector<std::pair<uint32_t, uint32_t>> by_address;
                 by_address.reserve(replay_free_blocks_.size());
                 for (const auto& [capacity, address] : replay_free_blocks_) {
@@ -2157,7 +2186,15 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                 for (const auto& [address, capacity] : merged) {
                     replay_free_blocks_.emplace(capacity, address);
                 }
+                };
+                coalesce();
                 reused = reuse_free_block();
+                if (!reused &&
+                    required > kDisplayListReplayScratchSize - replay_data_cursor_ &&
+                    release_display_list_blocks_under_pressure(address) != 0) {
+                    coalesce();
+                    reused = reuse_free_block();
+                }
             }
             if (!reused &&
                 required >

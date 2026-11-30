@@ -338,6 +338,8 @@ private:
     };
     Gx2DisplayListContext& current_display_list();
     void retire_stale_display_lists();
+    // pmroute: give back the arena blocks of lists idle for > 2 swaps.
+    size_t release_display_list_blocks_under_pressure(uint32_t skip_list);
     void copy_color_buffer_to_scan(uint32_t descriptor,
                                    const Gx2ScanBufferState& scan,
                                    uint32_t pc, int scan_target = -1);
