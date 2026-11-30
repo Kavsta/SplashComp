@@ -9,6 +9,7 @@ are listed in [the documentation index](../README.md).
 > Late 2026-11-30: there is a native LZ11 loop hook (`NWIIU_HLE_LZ11=1|verify`). Verify passed with 0 mismatches over 173 MB. The A/B is NEUTRAL, so it is not promoted.
 > The hook is not the cause of the swap-1000 spike.
 > Finding: any registered HLE patch costs about 18 % of guest time in the dispatchers' `is_patched` lookup (this also hits WWHD's Yaz0). The fix belongs in the generator; see the day doc.
+> Evening (hookcov, `74938e3`): the generator emits the patch test only at blocks that start at a profile hook, and the runtime refuses a hook the module does not cover (regenerate the export after any `[hle_hooks]` change). Mainline vs new is neutral or slightly better; LZ11 on is now a win (boot -7 ms c1, +0.13 ms/flip, scene 2 about 1 s earlier) and is **in `color-splash-fast`**. WWHD old vs new codegen is neutral at the 30 fps pace.
 > Scene-load spikes are cut about 20-30 ms by the shader content memo and fast texture decode.
 > Prepared draws reuse 98-99 % of the draw geometry, with verify at 0 mismatches.
 > All three are in `color-splash-fast`. Flat-span is NEUTRAL and parked.

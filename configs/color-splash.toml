@@ -11,9 +11,11 @@ sha256   = ""
 title_id = "000500001F600B00"
 
 [hle_hooks]
-# Inlined LZ11 decode loop of the resource loader (the swap ~1000 scene-load
-# spike). Installed only with NWIIU_HLE_LZ11=1 (native) or =verify (runs the
-# guest loop too and compares at the exit); unset = not installed.
+# Inlined LZ11 decode loop of the resource loader. Installed with NWIIU_HLE_LZ11=1
+# (native; set by NWIIU_PROFILE=color-splash-fast since hookcov 2026-11-30) or =verify
+# (runs the guest loop too and compares at the exit); unset/0 = not installed. The
+# generator emits patch tests only at these addresses (and the hook's exit), so a
+# module must be regenerated with this profile after a hook is added or moved.
 "0233C76C" = "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=0233CB44)"
 
 # Runtime environment used for Color Splash (the runtime has no per-profile

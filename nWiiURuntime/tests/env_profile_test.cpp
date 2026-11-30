@@ -43,10 +43,17 @@ void test_color_splash() {
     test::require(has(v, "NWIIU_DL_PATCH_SHADERS", "1"), "DL_PATCH_SHADERS is in the set (the UI fix)");
     test::require(has(v, "NWIIU_POS_INVARIANT", "2"), "POS_INVARIANT=2");
     test::require(!has(v, "NWIIU_GMEM_FAST", "1"), "no speed gates in the plain profile");
+    test::require(!has(v, "NWIIU_HLE_LZ11", "1"), "no LZ11 hook in the plain profile");
     const auto f = profile_vars("color-splash-fast");
     test::require(f.size() > v.size() && has(f, "NWIIU_GMEM_FAST", "1") &&
                       has(f, "NWIIU_GPU_BATCH", "2") && has(f, "NWIIU_DL_PATCH_SHADERS", "1"),
                   "fast = plain + speed set");
+    test::require(has(f, "NWIIU_HLE_LZ11", "1"),
+                  "fast installs the profile's native LZ11 loop hook");
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        test::require(!has(profile_vars(name), "NWIIU_HLE_LZ11", "1"),
+                      "WWHD profiles do not set the LZ11 gate");
+    }
     // no duplicates
     for (size_t i = 0; i < f.size(); ++i) {
         for (size_t j = i + 1; j < f.size(); ++j) {
