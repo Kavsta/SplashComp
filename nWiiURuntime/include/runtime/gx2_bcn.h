@@ -1,5 +1,6 @@
 #pragma once
 
+#include <utility>
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -49,6 +50,23 @@ inline std::array<uint8_t, 16> decode_bcn_channel(const uint8_t* block,
         out[p] = static_cast<uint8_t>(v[(indices >> (3u * p)) & 7u]);
     }
     return out;
+}
+
+// pmspike NWIIU_TEX_FAST_DECODE: block-row bands for a threaded BCn decode.
+// Small textures (< 64K texels) or < 32 block rows decode on one thread; else
+// up to 4 bands of at least 16 block rows. Band t covers [first, last).
+inline uint32_t bcn_decode_bands(uint32_t width, uint32_t height) {
+    const uint32_t block_rows = (height + 3) / 4;
+    if (static_cast<uint64_t>(width) * height < 65536u) return 1;
+    const uint32_t by_rows = block_rows / 16u;
+    return by_rows < 1 ? 1 : (by_rows > 4 ? 4 : by_rows);
+}
+inline std::pair<uint32_t, uint32_t> bcn_band(uint32_t t, uint32_t bands, uint32_t height) {
+    const uint32_t block_rows = (height + 3) / 4;
+    const uint32_t step = (block_rows + bands - 1) / bands;
+    const uint32_t first = t * step < block_rows ? t * step : block_rows;
+    const uint32_t last = (t + 1) * step < block_rows ? (t + 1) * step : block_rows;
+    return {first, last};
 }
 
 }  // namespace nwii::runtime

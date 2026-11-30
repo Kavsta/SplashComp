@@ -1,5 +1,6 @@
 #pragma once
 
+#include "runtime/frame_cost.h"
 #include "runtime/compile_progress.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_mrt.h"
@@ -2141,6 +2142,7 @@ private:
         std::span<const HostFormat> formats, uint64_t raster_key,
         uint32_t mrt_masks = 0,
         const std::array<uint32_t, 7>& mrt_blend = {}) {
+        framecost::Scope pipe_cost(framecost::Pipeline);
         const uint64_t format_pack =
             host_format_pack(formats.data(), formats.size());
         const PipelineKey pkey{std::get<0>(base_key), std::get<1>(base_key),

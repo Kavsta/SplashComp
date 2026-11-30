@@ -1,3 +1,4 @@
+#include "runtime/frame_cost.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
@@ -1159,6 +1160,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         return success(client);
     });
     bind("coreinit", "FSReadFile", [this](CPUContext& cpu) {
+        framecost::Scope fs_cost(framecost::FsRead);
         const auto client = cpu.gpr[3];
         const auto mask = cpu.gpr[10];
         if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
@@ -1253,6 +1255,7 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                        static_cast<int32_t>(transferred / cpu.gpr[6]));
     });
     bind("coreinit", "FSReadFileWithPos", [this](CPUContext& cpu) {
+        framecost::Scope fs_cost(framecost::FsRead);
         const auto client = cpu.gpr[3];
         const uint64_t mask_address =
             static_cast<uint64_t>(cpu.gpr[1]) + 8;

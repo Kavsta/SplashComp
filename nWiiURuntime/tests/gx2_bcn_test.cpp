@@ -12,7 +12,29 @@ static void require(bool ok, const char* what) {
     }
 }
 
+// pmspike: band split for the threaded BCn decode covers every block row once.
+static void test_bcn_bands() {
+    using nwii::runtime::bcn_band;
+    using nwii::runtime::bcn_decode_bands;
+    if (bcn_decode_bands(128, 128) != 1) { std::fprintf(stderr, "FAIL small texture one band\n"); std::exit(1); }
+    if (bcn_decode_bands(512, 128) != 2) { std::fprintf(stderr, "FAIL 32 block rows -> 2 bands\n"); std::exit(1); }
+    if (bcn_decode_bands(256, 256) != 4) { std::fprintf(stderr, "FAIL 256x256 -> 4 bands of 16 rows\n"); std::exit(1); }
+    if (bcn_decode_bands(1024, 32) != 1) { std::fprintf(stderr, "FAIL 8 block rows -> 1 band\n"); std::exit(1); }
+    if (bcn_decode_bands(1024, 1024) != 4) { std::fprintf(stderr, "FAIL 1024 -> 4 bands\n"); std::exit(1); }
+    for (const uint32_t h : {512u, 1000u, 1024u, 2048u, 723u}) {
+        const uint32_t bands = bcn_decode_bands(1024, h);
+        uint32_t next = 0;
+        for (uint32_t t = 0; t < bands; ++t) {
+            const auto [lo, hi] = bcn_band(t, bands, h);
+            if (lo != next || hi < lo) { std::fprintf(stderr, "FAIL bands contiguous\n"); std::exit(1); }
+            next = hi;
+        }
+        if (next != (h + 3) / 4) { std::fprintf(stderr, "FAIL bands cover all rows\n"); std::exit(1); }
+    }
+}
+
 int main() {
+    test_bcn_bands();
     // unsigned 8-step: e0=255 e1=0, index p -> palette entry p&7
     uint8_t b[8] = {255, 0, 0, 0, 0, 0, 0, 0};
     // pixels 0..7 take indices 0..7 (3 bits each, little endian bit stream)

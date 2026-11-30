@@ -10,6 +10,7 @@
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
+#include "runtime/frame_cost.h"
 #include "runtime/latte_surface.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
@@ -35,6 +36,8 @@
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
 
+#include <thread>
+#include <exception>
 #include <SDL3/SDL.h>
 
 #include <algorithm>
@@ -364,7 +367,7 @@ private:
         const uint32_t block_pitch = surface.pitch;
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        for (uint32_t by = band_lo(); by < std::min(block_height, band_hi()); ++by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, block_pitch, surface.mode, surface.swizzle, 8);
@@ -374,7 +377,7 @@ private:
                 std::array<uint8_t, 8> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
+                        src8(surface.image + offset + i);
                 }
                 const uint16_t c0 =
                     static_cast<uint16_t>(block[0] | (block[1] << 8));
@@ -429,7 +432,7 @@ private:
     void decode_bc3(const Surface& surface, std::vector<uint8_t>& pixels) const {
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        for (uint32_t by = band_lo(); by < std::min(block_height, band_hi()); ++by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, surface.pitch, surface.mode, surface.swizzle, 16);
@@ -439,7 +442,7 @@ private:
                 std::array<uint8_t, 16> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
+                        src8(surface.image + offset + i);
                 }
 
                 std::array<uint8_t, 8> alpha{block[0], block[1]};
@@ -508,7 +511,7 @@ private:
         const uint32_t block_pitch = surface.pitch;
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        for (uint32_t by = band_lo(); by < std::min(block_height, band_hi()); ++by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, block_pitch, surface.mode, surface.swizzle, 8);
@@ -518,7 +521,7 @@ private:
                 std::array<uint8_t, 8> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
+                        src8(surface.image + offset + i);
                 }
                 std::array<uint8_t, 8> values{block[0], block[1]};
                 if (block[0] > block[1]) {
@@ -601,6 +604,33 @@ private:
         return e.rates;
     }
 
+    // pmspike NWIIU_TEX_FAST_DECODE=1: decoders read the surface from one bulk
+    // copy (src8) and large BC textures decode in block-row bands on threads.
+    struct DecodeSrc {
+        uint32_t base = 0, size = 0;
+        const uint8_t* data = nullptr;
+        uint32_t lo = 0, hi = 0xFFFFFFFFu;
+    };
+    static DecodeSrc& decode_src() {
+        static thread_local DecodeSrc s;
+        return s;
+    }
+    static uint32_t band_lo() { return decode_src().lo; }
+    static uint32_t band_hi() { return decode_src().hi; }
+    uint8_t src8(uint32_t address) const {
+        const DecodeSrc& s = decode_src();
+        if (s.data != nullptr && address - s.base < s.size) return s.data[address - s.base];
+        return mem_.read8(address, 0);
+    }
+    static uint64_t count_byte_diffs(const std::vector<uint8_t>& a,
+                                     const std::vector<uint8_t>& b) {
+        return framecost::count_byte_diffs(a.data(), a.size(), b.data(), b.size());
+    }
+    static bool tex_fast_decode_on() {
+        static const bool on = NWII_CACHED_GETENV("NWIIU_TEX_FAST_DECODE") != nullptr;
+        return on;
+    }
+
     // pmvisual NWIIU_TEX_SNORM=1: BC5 with the GX2 snorm number format (0x200).
     static bool snorm_bc5(const Surface& surface) {
         static const bool on = NWII_CACHED_GETENV("NWIIU_TEX_SNORM") != nullptr;
@@ -611,7 +641,7 @@ private:
     void decode_bc5(const Surface& surface, std::vector<uint8_t>& pixels) const {
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
-        for (uint32_t by = 0; by < block_height; ++by) {
+        for (uint32_t by = band_lo(); by < std::min(block_height, band_hi()); ++by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
                     bx, by, surface.pitch, surface.mode, surface.swizzle, 16);
@@ -621,7 +651,7 @@ private:
                 std::array<uint8_t, 16> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
-                        mem_.read8(surface.image + offset + i, 0);
+                        src8(surface.image + offset + i);
                 }
                 const auto channel = [&block](uint32_t base) {
                     std::array<uint8_t, 8> values{
@@ -705,18 +735,18 @@ private:
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
                 const uint8_t c0 =
-                    mem_.read8(surface.image + source, 0);
+                    src8(surface.image + source);
                 const uint8_t c1 =
-                    mem_.read8(surface.image + source + 1, 0);
+                    src8(surface.image + source + 1);
                 const uint8_t c2 =
-                    mem_.read8(surface.image + source + 2, 0);
+                    src8(surface.image + source + 2);
                 pixels[destination] =
                     (surface.format & 0x3Fu) == 0x19 ? c2 : c0;
                 pixels[destination + 1] = c1;
                 pixels[destination + 2] =
                     (surface.format & 0x3Fu) == 0x19 ? c0 : c2;
                 pixels[destination + 3] =
-                    mem_.read8(surface.image + source + 3, 0);
+                    src8(surface.image + source + 3);
             }
         }
     }
@@ -775,7 +805,7 @@ private:
                 const size_t destination =
                     (static_cast<size_t>(y) * surface.width + x) * 4;
                 pixels[destination + 0] =
-                    mem_.read8(surface.image + source, 0);
+                    src8(surface.image + source);
                 pixels[destination + 1] = 0;
                 pixels[destination + 2] = 0;
                 pixels[destination + 3] = 255;
@@ -1500,34 +1530,107 @@ private:
     }
 
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
+        framecost::Scope dec_cost(framecost::TexDecode);
         std::vector<uint8_t> pixels(
             static_cast<size_t>(value.width) * value.height * 4);
         if (movie_pixels(value, pixels)) {
             return pixels;
         }
-        switch (value.format & 0x3Fu) {
-        case 0x01: decode_r8(value, pixels); break;
-        case 0x07: decode_rg8(value, pixels); break;
-        case 0x05:
-            if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
-                throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
+        const auto decode = [&] {
+            switch (value.format & 0x3Fu) {
+            case 0x01: decode_r8(value, pixels); break;
+            case 0x07: decode_rg8(value, pixels); break;
+            case 0x05:
+                if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
+                    throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
+                }
+                decode_r16(value, pixels);
+                break;
+            case 0x19:
+            case 0x1A: decode_rgba8(value, pixels); break;
+            case 0x0E: decode_r32_float(value, pixels); break;
+            case 0x11: decode_r24_unorm_x8(value, pixels); break;
+            case 0x10: decode_r16g16_float(value, pixels); break;
+            case 0x16: decode_r11g11b10_float(value, pixels); break;
+            case 0x31: decode_bc1(value, pixels); break;
+            case 0x33: decode_bc3(value, pixels); break;
+            case 0x34: decode_bc4(value, pixels); break;
+            case 0x35: decode_bc5(value, pixels); break;
+            default:
+                throw std::runtime_error(
+                    "unsupported sampled GX2 texture format " +
+                    std::to_string(value.format));
             }
-            decode_r16(value, pixels);
-            break;
-        case 0x19:
-        case 0x1A: decode_rgba8(value, pixels); break;
-        case 0x0E: decode_r32_float(value, pixels); break;
-        case 0x11: decode_r24_unorm_x8(value, pixels); break;
-        case 0x10: decode_r16g16_float(value, pixels); break;
-        case 0x16: decode_r11g11b10_float(value, pixels); break;
-        case 0x31: decode_bc1(value, pixels); break;
-        case 0x33: decode_bc3(value, pixels); break;
-        case 0x34: decode_bc4(value, pixels); break;
-        case 0x35: decode_bc5(value, pixels); break;
-        default:
-            throw std::runtime_error(
-                "unsupported sampled GX2 texture format " +
-                std::to_string(value.format));
+        };
+        const uint32_t hw_format = value.format & 0x3Fu;
+        const bool bc = hw_format == 0x31 || hw_format == 0x33 || hw_format == 0x34 ||
+                        hw_format == 0x35;
+        if (tex_fast_decode_on() &&
+            (bc || hw_format == 0x1A || hw_format == 0x19 || hw_format == 0x01) &&
+            value.image_size != 0 && value.image_size <= (64u << 20)) {
+            std::vector<uint8_t> bulk(value.image_size);
+            mem_.read_bytes(value.image, bulk, 0);
+            struct Use {
+                Use(uint32_t base, uint32_t size, const uint8_t* data, uint32_t lo, uint32_t hi) {
+                    decode_src() = {base, size, data, lo, hi};
+                }
+                ~Use() { decode_src() = {}; }
+            };
+            const uint32_t bands = bc ? bcn_decode_bands(value.width, value.height) : 1u;
+            if (bands <= 1) {
+                Use use(value.image, value.image_size, bulk.data(), 0, 0xFFFFFFFFu);
+                decode();
+            } else {
+                std::vector<std::thread> workers;
+                std::vector<std::exception_ptr> errors(bands);
+                for (uint32_t t = 1; t < bands; ++t) {
+                    workers.emplace_back([&, t] {
+                        const auto [lo, hi] = bcn_band(t, bands, value.height);
+                        Use use(value.image, value.image_size, bulk.data(), lo, hi);
+                        try {
+                            decode();
+                        } catch (...) {
+                            errors[t] = std::current_exception();
+                        }
+                    });
+                }
+                {
+                    const auto [lo, hi] = bcn_band(0, bands, value.height);
+                    Use use(value.image, value.image_size, bulk.data(), lo, hi);
+                    try {
+                        decode();
+                    } catch (...) {
+                        errors[0] = std::current_exception();
+                    }
+                }
+                for (auto& w : workers) w.join();
+                for (const auto& e : errors)
+                    if (e) std::rethrow_exception(e);
+            }
+            // NWIIU_TEX_FAST_DECODE_VERIFY=1: decode again on the slow path
+            // (per-byte guest reads, one thread) and count differing bytes.
+            if (NWII_CACHED_GETENV("NWIIU_TEX_FAST_DECODE_VERIFY") != nullptr) {
+                std::vector<uint8_t> fast = pixels;
+                std::fill(pixels.begin(), pixels.end(), uint8_t{0});
+                decode();
+                const uint64_t diff = count_byte_diffs(fast, pixels);
+                static uint64_t checked = 0, bad = 0, bytes = 0;
+                ++checked;
+                bad += diff != 0;
+                bytes += diff;
+                if (diff != 0 || (checked & (checked - 1)) == 0) {
+                    std::fprintf(stderr,
+                                 "TEX-FAST-VERIFY checked=%llu mismatched=%llu bytes=%llu "
+                                 "last fmt=0x%x %ux%u bands=%u diff=%llu\n",
+                                 static_cast<unsigned long long>(checked),
+                                 static_cast<unsigned long long>(bad),
+                                 static_cast<unsigned long long>(bytes),
+                                 value.format, value.width, value.height, bands,
+                                 static_cast<unsigned long long>(diff));
+                }
+            }
+        } else {
+            decode();
         }
         apply_component_map(comp_replicate_on()
                                 ? comp_map_replicate(value.format & 0x3Fu,
@@ -1820,6 +1923,7 @@ private:
             }
             return found->second;
         }
+        framecost::Scope tex_cost(framecost::Texture);
         auto pixels = decoded_pixels(value);
         if (pixels.empty()) {  // movie frame no longer in the store
             pixels.assign(static_cast<size_t>(value.width) * value.height * 4, 0);
@@ -2047,6 +2151,7 @@ private:
             if (last == tag->serial) {
                 return;
             }
+            framecost::Scope tex_cost(framecost::Texture);
             auto pixels = decoded_pixels(value);
             if (pixels.empty()) {
                 return;  // frame gone: keep the previous picture
@@ -3273,7 +3378,10 @@ private:
         }
         const LatteTranslation* translated_ptr{};
         try {
-            translated_ptr = cached_shader_or_null(state);
+            {
+                framecost::Scope cost(framecost::Translate);
+                translated_ptr = cached_shader_or_null(state);
+            }
             if (translated_ptr == nullptr) {
                 return true;  // NWIIU_SHADER_ASYNC: translating, skip the draw
             }
@@ -4968,6 +5076,7 @@ private:
     }
 
     void draw(const Gx2State& state) {
+        framecost::Scope draw_cost(framecost::Draw);
         if (const char* render = NWII_CACHED_GETENV("NWIIU_GPU_RENDER_SWAP");
             render != nullptr &&
             swap_count_ != std::strtoull(render, nullptr, 10)) {
@@ -5785,7 +5894,10 @@ private:
             const uint64_t interval = text == nullptr
                 ? uint64_t{64}
                 : std::max<uint64_t>(1, std::strtoull(text, nullptr, 10));
-            if (swap_count_ % interval == 0) {
+            // pmspike: the movie path honours NWIIU_FRAME_DUMP_FROM/_TO like the
+            // scan path (INTV=1 with a window dumped every movie frame and
+            // filled b2's disk on 2026-11-29).
+            if (swap_count_ % interval == 0 && frame_dump_window_open(swap_count_)) {
                 std::filesystem::create_directories(dir);
                 SDL_Texture* shot_target = SDL_CreateTexture(
                     renderer_, SDL_PIXELFORMAT_RGBA32, SDL_TEXTUREACCESS_TARGET,
@@ -7102,8 +7214,15 @@ private:
                 frame_gt50_ += ms > 50.0;
                 frame_gt100_ += ms > 100.0;
                 if (ms > 50.0) {
-                    std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f\n", swap,
-                                 ms);
+                    if (framecost::on()) {
+                        std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f cost %s\n", swap,
+                                     ms, framecost::take_and_reset().c_str());
+                    } else {
+                        std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f\n", swap,
+                                     ms);
+                    }
+                } else if (framecost::on()) {
+                    framecost::take_and_reset();
                 }
             }
             frame_prev_ns_ = ns;
