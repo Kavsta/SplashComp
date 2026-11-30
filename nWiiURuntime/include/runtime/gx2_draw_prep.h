@@ -1217,4 +1217,53 @@ const V& memo_get_capped(Map& map, const Key& key, size_t cap, V& overflow,
     return map.emplace(key, make()).first->second;
 }
 
+// ---- pmstreak NWIIU_INSTANCING: CPU de-instancing ---------------------------
+// The SDL_GPU path draws one instance. A draw with `instances` > 1 is expanded
+// into instances * vertex_count vertices: per-vertex streams repeat, each
+// instance-rate element is repeated for all of its instance's vertices, and the
+// triangle list is copied once per instance with a vertex_count offset.
+// (Vertex shaders still see instance ID 0 in R0.w.)
+inline constexpr uint32_t kMaxDeinstanceInstances = 1024;
+inline constexpr uint64_t kMaxDeinstanceVertices = 1u << 20;
+
+inline bool deinstance_fits(uint32_t instances, uint32_t vertex_count,
+                            size_t index_count) {
+    return instances > 1 && instances <= kMaxDeinstanceInstances &&
+           vertex_count != 0 &&
+           uint64_t{instances} * vertex_count <= kMaxDeinstanceVertices &&
+           uint64_t{instances} * index_count <= (uint64_t{1} << 24);
+}
+
+// stream of `vertex_count` vertices -> the same bytes `instances` times.
+inline std::vector<uint8_t> repeat_stream(std::span<const uint8_t> bytes,
+                                          uint32_t instances) {
+    std::vector<uint8_t> out;
+    out.reserve(bytes.size() * instances);
+    for (uint32_t k = 0; k < instances; ++k)
+        out.insert(out.end(), bytes.begin(), bytes.end());
+    return out;
+}
+
+// `instances` elements of `pitch` bytes -> element k repeated vertex_count times.
+inline std::vector<uint8_t> spread_instance_stream(std::span<const uint8_t> elements,
+                                                   uint32_t pitch, uint32_t instances,
+                                                   uint32_t vertex_count) {
+    std::vector<uint8_t> out(size_t{pitch} * instances * vertex_count);
+    for (uint32_t k = 0; k < instances; ++k) {
+        const uint8_t* e = elements.data() + size_t{k} * pitch;
+        for (uint32_t v = 0; v < vertex_count; ++v)
+            std::copy(e, e + pitch, out.data() + (size_t{k} * vertex_count + v) * pitch);
+    }
+    return out;
+}
+
+inline void repeat_indices(std::vector<uint32_t>& indices, uint32_t vertex_count,
+                           uint32_t instances) {
+    const size_t n = indices.size();
+    indices.reserve(n * instances);
+    for (uint32_t k = 1; k < instances; ++k)
+        for (size_t i = 0; i < n; ++i)
+            indices.push_back(indices[i] + k * vertex_count);
+}
+
 }  // namespace nwii::runtime::drawprep

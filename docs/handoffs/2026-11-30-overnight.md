@@ -113,3 +113,55 @@ ctest passes 100/100 on b2 and 101/101 on the laptop.
   - New areas: median 29.97 fps. Every >50 ms frame after swap 4000 falls on the frame-dump interval.
   - One real dip: the fountain just before the transition, swaps 3750-3960, at 23.5-26.5 fps, with spikes at 3817 / 3884 / 3927. This is the scene that builds ~39k display lists, worth profiling next.
 - **Next route step.** Explore from the dock: the right/up exits, and A near the barrel and the sign.
+
+## Third pass (same night)
+
+### Fountain dip (swaps 3750-3960): profiled, not fixed
+
+- **Measurement.** A swap-triggered `sample` (b2 `~/wiiu/pmb2/profsw.sh`, 8 s from swap 3692, no dumps) plus the ioreg GPU sampler.
+  - FPS windows: 26.5 / 20.0 / 24.2. GPU utilisation 53-62%.
+  - The main thread is ~88% busy (semwait + cvwait about 12%), so the dip is **CPU-bound** on the emulation thread, not the GPU.
+- **Inclusive split of the main thread:**
+
+  | Component | Share |
+  |---|---|
+  | Recompiled guest code | 36.5% |
+  | `replay_display_list` | 29.8% (of which `WwhdRenderer::draw` is 25%) |
+  | `stream_draw` | 6.9% |
+  | `gpu_sampled_texture` | 4.1% |
+  | `WwhdGpu::flush` | 4.1% |
+  | `content_signature` (texture revalidation) | 2.4% |
+  | `read_indices` | 2.3% |
+  | `gpu_uniforms` | 2.2% |
+
+  - Roughly 1,500 draws a frame at ~6.7 us each.
+  - Inside draw, a third of the self time is memmove, spread over vector copies of cached vertex data, `flush_stream`, `stage_vertex` and the texture signature.
+- **Tried, each one run on the same pad6 route** (metric: the mean of the FPS lines with swap in 3650-4050):
+
+  | Setting | Mean fps |
+  |---|---|
+  | Baseline | 26.17 (26.13 in r6) |
+  | `NWIIU_VTX_VIEW=1` | 26.23 (no gain; not promoted) |
+  | `NWIIU_ASYNC_RENDER=1` | median 15 fps, 2,150 spikes (much worse; the async path is not usable for Color Splash) |
+
+- **Next (needs design).** Making the replayed draws cheaper as a whole: a per-display-list "prepared draw" cache (stream, uniform and texture lookups reused while the list's guest bytes are unchanged). This is Kav's stage-reuse idea moved to the synchronous path. Guest code alone is about 15 ms of the frame here, so a 30 fps floor needs the draw path at about half its current cost.
+
+### Real instancing: implemented as opt-in `NWIIU_INSTANCING=1`
+
+- **Design: CPU de-instancing.** It is contained, needs no pipeline, batching or SDL_GPU changes, and only runs in VTX_RANGE mode.
+  - For a draw with N > 1 instances over a vertex range V:
+    - each per-vertex stream is repeated N times;
+    - each instance-rate stream gets its N elements decoded, and element k fills vertices k*V..k*V+V-1;
+    - the triangle list is copied N times with a k*V offset.
+  - Caps: N <= 1024, N*V <= 1M vertices, N*indices <= 16M.
+  - Helpers: `drawprep::{deinstance_fits, repeat_stream, spread_instance_stream, repeat_indices}`, tested in `gx2_draw_prep_test`.
+- **Limit.** The vertex shader's R0.w (instance ID) stays 0, and R0.x (vertex ID) runs over the expanded range. Shaders that derive anything from them would need SDL_GPU instance-rate vertex buffers plus `num_instances`/`first_instance` in the batched paths. That is the real-instancing alternative; it is larger, because batching merges draws by rebasing indices.
+- **Result.**
+  - In the canal run, the expansion fired (first at swap 774: 6 instances x 4 vertices).
+  - Frame 2480 is clean, with no beam, at 29.9-30.0 fps.
+  - Not added to the profile until an effect is visually confirmed against a reference.
+- **"S" block.** It is unchanged with instancing, so its missing "S" face (Cemu shows a rainbow block with an S) is a separate, still-open render issue.
+
+### Scene-load spikes
+
+Not worked on this pass. See section 3.

@@ -564,6 +564,12 @@ private:
         static const bool on = NWII_CACHED_GETENV("NWIIU_INSTANCE_FETCH") != nullptr;
         return on;
     }
+    static bool instancing_on() {
+        static const bool on = instance_fetch_on() &&
+                               NWII_CACHED_GETENV("NWIIU_INSTANCING") != nullptr;
+        return on;
+    }
+    uint64_t deinstanced_draws_ = 0;
     static const std::vector<LatteFetchRate>& no_fetch_rates() {
         static const std::vector<LatteFetchRate> none;
         return none;
@@ -3621,6 +3627,45 @@ private:
             indices.reserve(triangles.size());
             for (const int index : triangles) {
                 indices.push_back(static_cast<uint32_t>(index));
+            }
+        }
+        // pmstreak NWIIU_INSTANCING=1 (needs INSTANCE_FETCH and VTX_RANGE): draw
+        // every instance by expanding them on the CPU (drawprep::deinstance_*).
+        if (instancing_on() && range_mode && state.last_draw.instances > 1 &&
+            streams.size() == translated.vertex_inputs.size()) {
+            const uint32_t n = state.last_draw.instances;
+            const uint32_t vcount = max_index - range_first + 1;
+            bool any = false;
+            for (const auto& input : translated.vertex_inputs)
+                any |= instance_rate_input(rates, input.semantic);
+            if (any && drawprep::deinstance_fits(n, vcount, indices.size())) {
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    const auto& input = translated.vertex_inputs[i];
+                    auto& stream = streams[i];
+                    if (instance_rate_input(rates, input.semantic)) {
+                        const auto& src = state.attribute_buffers[input.buffer];
+                        const drawprep::InputFmt fmt{
+                            input.data_format, input.offset, input.endian,
+                            input.num_format, input.is_signed,
+                            vtx_int_on_ && vertex_attr_is_int(true, input.num_format)};
+                        const uint32_t available =
+                            src.stride == 0 ? 0u : src.size / src.stride;
+                        std::vector<uint8_t> elements(size_t{n} * stream.pitch, 0);
+                        drawprep::decode_vertices(mem_, fmt, src.address, src.stride,
+                                                  available, 0, n, elements.data());
+                        stream.data = drawprep::spread_instance_stream(
+                            elements, stream.pitch, n, vcount);
+                    } else {
+                        stream.data = drawprep::repeat_stream(stream.bytes(), n);
+                    }
+                    stream.view.reset();
+                }
+                drawprep::repeat_indices(indices, vcount, n);
+                if (++deinstanced_draws_ <= 3 || deinstanced_draws_ % 10000 == 0) {
+                    std::fprintf(stderr, "DEINSTANCE draws=%llu swap=%llu instances=%u vertices=%u\n",
+                                 static_cast<unsigned long long>(deinstanced_draws_),
+                                 static_cast<unsigned long long>(swap_count_), n, vcount);
+                }
             }
         }
         const TargetKey output_key =

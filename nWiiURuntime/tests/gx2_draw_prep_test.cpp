@@ -1011,7 +1011,30 @@ void test_stream_cache_view() {
                   "view: changed raw bytes are still detected");
 }
 
+// pmstreak NWIIU_INSTANCING: CPU de-instancing helpers on synthetic data.
+void test_deinstance_helpers() {
+    using namespace nwii::runtime::drawprep;
+    // 3 vertices (pitch 2) x 2 instances
+    const std::vector<uint8_t> vtx{1, 1, 2, 2, 3, 3};
+    const auto rep = repeat_stream(vtx, 2);
+    test::require(rep == std::vector<uint8_t>({1, 1, 2, 2, 3, 3, 1, 1, 2, 2, 3, 3}),
+                  "per-vertex stream repeats once per instance");
+    const std::vector<uint8_t> inst{7, 7, 9, 9};  // 2 elements, pitch 2
+    const auto spread = spread_instance_stream(inst, 2, 2, 3);
+    test::require(spread == std::vector<uint8_t>({7, 7, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9}),
+                  "instance element k fills instance k's vertices");
+    std::vector<uint32_t> idx{0, 1, 2};
+    repeat_indices(idx, 3, 2);
+    test::require(idx == std::vector<uint32_t>({0, 1, 2, 3, 4, 5}),
+                  "triangles copied per instance with a vertex_count offset");
+    test::require(!deinstance_fits(1, 3, 3), "one instance needs no expansion");
+    test::require(deinstance_fits(5, 100, 300), "small draws expand");
+    test::require(!deinstance_fits(4096, 4, 6), "instance cap");
+    test::require(!deinstance_fits(2, 1u << 20, 6), "vertex cap");
+}
+
 int main() {
+    test_deinstance_helpers();
     test_stream_cache_view();
     test_span_signature_and_memo();
     test_bulk_path_matches_per_access();
