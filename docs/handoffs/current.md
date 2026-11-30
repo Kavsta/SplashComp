@@ -10,6 +10,7 @@ are listed in [the documentation index](../README.md).
 > Prepared draws reuse 98-99 % of the draw geometry, with verify at 0 mismatches.
 > All three are in `color-splash-fast`. Flat-span is NEUTRAL and parked.
 > S block: the suspect draw is i=523 (rainbow ramp shader); narrow-BCn decode and mip causes are ruled out.
+> Later: a Latte SIN/COS bug (turns, not radians) is fixed behind `NWIIU_LATTE_TRIG_TURNS=1` (in both profiles, `66680d1`); it changes only the rainbow block. The S is still missing (parked); Cemu issues the same draws.
 
 > Overnight 2026-11-30: see [2026-11-30-overnight.md](2026-11-30-overnight.md).
 > The crash past the fountain is fixed (arena pressure, `e64731c`), and the route now reaches the next area at 30 fps.
