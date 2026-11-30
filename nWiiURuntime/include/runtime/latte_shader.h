@@ -21,6 +21,7 @@ struct LatteVertexInput {
     bool is_signed{};         // FORMAT_COMP_SIGNED
     std::array<uint32_t, 4> dst_sel{};  // SQ_SEL destination swizzle
     uint32_t endian{};        // SQ_ENDIAN swap applied by the fetch
+    bool operator==(const LatteVertexInput&) const = default;  // pmspike content-memo verify
 };
 
 // pmstreak (2026-11-30): per-input fetch rate read straight from a fetch
@@ -72,6 +73,7 @@ struct LatteTranslation {
     std::array<uint64_t, 2> cache_key{};
     std::string vertex_glsl;    // diagnostics / tests
     std::string fragment_glsl;  // diagnostics / tests
+    bool operator==(const LatteTranslation&) const = default;  // pmspike content-memo verify
 };
 
 // One translated shader stage. The translator reads only (VS) the vs program,

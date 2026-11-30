@@ -3225,9 +3225,47 @@ private:
                 // content hash covers both programs' registers and bytes, the
                 // fetch shader and the cube mask = everything translate reads.
                 if (shader_content_memo_on()) {
-                    return drawprep::content_memo_get(
+                    const bool stored = shader_content_memo_.count(content) != 0;
+                    auto t = drawprep::content_memo_get(
                         shader_content_memo_, content, kShaderContentMemoCap,
                         [&] { return translate_shader(state); });
+                    // NWIIU_SHADER_CONTENT_MEMO_VERIFY=1: every memo hit is
+                    // translated again and compared field by field.
+                    static const bool verify =
+                        NWII_CACHED_GETENV("NWIIU_SHADER_CONTENT_MEMO_VERIFY") != nullptr;
+                    if (verify && stored) {
+                        static uint64_t checked = 0, bad = 0;
+                        const auto fresh = translate_shader(state);
+                        const bool same = fresh == t;
+                        const int spirv_same = fresh.vertex_spirv == t.vertex_spirv &&
+                                               fresh.fragment_spirv == t.fragment_spirv;
+                        // bit per differing field (declaration order of LatteTranslation)
+                        const unsigned diff =
+                            (fresh.vertex_spirv != t.vertex_spirv) << 0 |
+                            (fresh.fragment_spirv != t.fragment_spirv) << 1 |
+                            (fresh.vertex_inputs != t.vertex_inputs) << 2 |
+                            (fresh.vs_sampler_slots != t.vs_sampler_slots) << 3 |
+                            (fresh.ps_sampler_slots != t.ps_sampler_slots) << 4 |
+                            (fresh.vertex_uniform_blocks != t.vertex_uniform_blocks) << 5 |
+                            (fresh.fragment_uniform_blocks != t.fragment_uniform_blocks) << 6 |
+                            (fresh.vertex_fetch_blocks != t.vertex_fetch_blocks) << 7 |
+                            (fresh.fragment_fetch_blocks != t.fragment_fetch_blocks) << 8 |
+                            (fresh.cache_key != t.cache_key) << 9 |
+                            (fresh.vertex_glsl != t.vertex_glsl) << 10 |
+                            (fresh.fragment_glsl != t.fragment_glsl) << 11;
+                        ++checked;
+                        bad += !same;
+                        if (!same || (checked & (checked - 1)) == 0) {
+                            std::fprintf(stderr,
+                                         "SHADER-CMEMO-VERIFY checked=%llu mismatched=%llu "
+                                         "vs=%08X ps=%08X fs=%08X same=%d spirv_same=%d diff=%03X\n",
+                                         static_cast<unsigned long long>(checked),
+                                         static_cast<unsigned long long>(bad),
+                                         state.vertex_shader_address, state.pixel_shader_address,
+                                         state.fetch_shader_address, same ? 1 : 0, spirv_same, diff);
+                        }
+                    }
+                    return t;
                 }
                 return translate_shader(state);
             });
