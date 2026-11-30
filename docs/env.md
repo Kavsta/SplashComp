@@ -116,6 +116,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_TILE_LEGACY=1` | A/B only: the pre-2026-11-30 micro-tile orders (renderer: 32 bpp order for 8/16 bpp texels; GX2CopySurface/scan: 32 bpp order for 8/64/128 bpp and a 32 bpp macro tile). |
 | `NWIIU_VISUAL_TRACE_FMT=<hex>` | Diagnostic: with `NWIIU_VISUAL_TRACE`, only print draws whose colour output 0 has this GX2 format (e.g. `1` = R8 paint masks), so long swap windows stay small. |
 | `NWIIU_TEX_DUMP_DIR=<dir>` | Diagnostic: write every decoded static texture (level 0, RGBA8) as `<dir>/tex_<image>_<w>x<h>_<fmt>.pam`. Game-derived output; keep it on the run box. |
+| `NWIIU_INSTANCE_FETCH=1` | Instance-rate vertex inputs (fetch shader FETCH_TYPE instance) read instance 0's element for every vertex instead of element[vertex]. The renderer still draws one instance. Fixes screen-wide "beam" streaks from Color Splash effect quads. On in the color-splash profiles. |
 
 `NWIIU_CAPTURE_EXPERIMENT_FILE=<absolute path>` enables a development-only live
 capture comparison. The guest side reads its first word once per swap: `baseline`

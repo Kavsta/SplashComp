@@ -23,6 +23,16 @@ struct LatteVertexInput {
     uint32_t endian{};        // SQ_ENDIAN swap applied by the fetch
 };
 
+// pmstreak (2026-11-30): per-input fetch rate read straight from a fetch
+// shader (SQ_VTX_WORD0 FETCH_TYPE / SRC_SEL_X). Kept out of LatteVertexInput
+// so the shader-cache translation format does not change.
+struct LatteFetchRate {
+    uint32_t semantic{};
+    bool instance{};    // FETCH_TYPE == INSTANCE_DATA
+    uint32_t src_sel{}; // 3 = SEL_W (divisor 1), 1/2 = custom divisor 0/1
+};
+std::vector<LatteFetchRate> latte_fetch_rates(std::span<const uint8_t> fetch_program);
+
 struct LatteShaderInput {
     // Register arrays are host-endian words decoded from the big-endian
     // GX2VertexShader/GX2PixelShader `regs` blobs.

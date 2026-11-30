@@ -244,6 +244,31 @@ std::vector<uint8_t> fetch_program() {
 }
 
 
+// pmstreak: per-vertex entry (semantic 0) + an instance-rate entry
+// (semantic 5, FETCH_TYPE INSTANCE_DATA, SRC_SEL_X = W / divisor 1).
+void test_fetch_rates_mark_instance_inputs() {
+    std::vector<uint8_t> bytes(48);
+    put_word(bytes, 0, 2);
+    put_word(bytes, 4, cf_normal(2, 3, 2));
+    put_word(bytes, 8, 0);
+    put_word(bytes, 12, cf_normal(0, 0x14, 1));
+    put_word(bytes, 16, 0x1C00A001u);
+    put_word(bytes, 20, 0x27961000u);
+    put_word(bytes, 24, 0x000A0000u);
+    put_word(bytes, 32, 0x1C00A001u | (1u << 5) | (3u << 24));
+    put_word(bytes, 36, 0x27961000u | 5u);
+    put_word(bytes, 40, 0x000A0000u);
+    const auto rates = nwii::runtime::latte_fetch_rates(bytes);
+    test::require(rates.size() == 2, "both fetch entries reported");
+    test::require(rates[0].semantic == 0 && !rates[0].instance, "vertex-rate entry");
+    test::require(rates[1].semantic == 5 && rates[1].instance && rates[1].src_sel == 3,
+            "instance-rate entry with SEL_W (divisor 1)");
+    const auto plain = nwii::runtime::latte_fetch_rates(fetch_program());
+    test::require(plain.size() == 1 && !plain[0].instance, "ordinary fetch is per-vertex");
+    test::require(nwii::runtime::latte_fetch_rates(std::vector<uint8_t>(4)).empty(),
+            "truncated program reports nothing");
+}
+
 uint32_t tex_dst_word1(uint32_t destination, uint32_t sx, uint32_t sy,
                        uint32_t sz, uint32_t sw) {
     return 0xF0000000u | destination | (sx << 9) | (sy << 12) |
@@ -1426,6 +1451,7 @@ void test_pos_invariant_gate() {
 }
 
 int main() {
+    test_fetch_rates_mark_instance_inputs();
     setenv("NWIIU_ALPHA_TEST", "1", 1);
     setenv("NWIIU_EXPORT_BURST", "1", 1);
     setenv("NWIIU_SPI_MAP", "1", 1);

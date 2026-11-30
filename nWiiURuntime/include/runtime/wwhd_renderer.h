@@ -559,6 +559,42 @@ private:
         }
     }
 
+    // pmstreak: instance-rate fetches (see the vertex stream builder).
+    static bool instance_fetch_on() {
+        static const bool on = NWII_CACHED_GETENV("NWIIU_INSTANCE_FETCH") != nullptr;
+        return on;
+    }
+    static const std::vector<LatteFetchRate>& no_fetch_rates() {
+        static const std::vector<LatteFetchRate> none;
+        return none;
+    }
+    static bool instance_rate_input(const std::vector<LatteFetchRate>& rates,
+                                    uint32_t semantic) {
+        for (const auto& r : rates)
+            if (r.semantic == semantic) return r.instance;
+        return false;
+    }
+    // Fetch rates of the bound fetch shader, cached per shader address and
+    // re-read when its program bytes change.
+    const std::vector<LatteFetchRate>& fetch_rates(const Gx2State& state) {
+        struct Entry { std::vector<uint8_t> program; std::vector<LatteFetchRate> rates; };
+        static std::map<uint32_t, Entry> cache;
+        const uint32_t fs = state.fetch_shader_address;
+        if (fs == 0) return no_fetch_rates();
+        const uint32_t size = mem_.read32(fs + 8, 0);
+        const uint32_t address = mem_.read32(fs + 12, 0);
+        if (size == 0 || size > 0x10000) return no_fetch_rates();
+        std::vector<uint8_t> program(size);
+        mem_.read_bytes(address, program, 0);
+        if (cache.size() > 4096) cache.clear();
+        auto& e = cache[fs];
+        if (e.program != program) {
+            e.rates = latte_fetch_rates(program);
+            e.program = std::move(program);
+        }
+        return e.rates;
+    }
+
     // pmvisual NWIIU_TEX_SNORM=1: BC5 with the GX2 snorm number format (0x200).
     static bool snorm_bc5(const Surface& surface) {
         static const bool on = NWII_CACHED_GETENV("NWIIU_TEX_SNORM") != nullptr;
@@ -3313,11 +3349,20 @@ private:
         const uint32_t range_first = range_mode ? index_range.min_index : 0;
         std::vector<WwhdGpu::VertexStream> streams;
         streams.reserve(translated.vertex_inputs.size());
+        const auto& rates = instance_fetch_on() ? fetch_rates(state)
+                                                : no_fetch_rates();
         for (const auto& input : translated.vertex_inputs) {
             if (input.buffer >= state.attribute_buffers.size()) {
                 return fallback("vertex-input-buffer-index-out-of-range");
             }
-            const auto& source = state.attribute_buffers[input.buffer];
+            auto source = state.attribute_buffers[input.buffer];
+            // pmstreak NWIIU_INSTANCE_FETCH=1: an instance-rate input reads
+            // instance 0's element for every vertex (the renderer draws one
+            // instance), not element[vertex] of the instance buffer, which
+            // stretched Color Splash effect quads into screen-wide beams.
+            if (instance_rate_input(rates, input.semantic)) {
+                source.stride = 0;
+            }
             if (!source.valid) {
                 return fallback("vertex-input-buffer-invalid", input.buffer);
             }
@@ -4051,6 +4096,10 @@ private:
                         std::fprintf(stderr, " depth=none attached=0");
                     }
                     std::fprintf(stderr, " vin=");
+                    std::fprintf(stderr, "inst=%u ", state.last_draw.instances);
+                    for (const auto& f : fetch_rates(state))
+                        if (f.instance) std::fprintf(stderr, "I%u/s%u;", f.semantic, f.src_sel);
+                    std::fprintf(stderr, " ");
                     for (const auto& vi : translated.vertex_inputs) {
                         std::fprintf(stderr, "%u:%u/%u%c@b%u+%u;", vi.semantic,
                                      vi.data_format, vi.num_format,

@@ -91,6 +91,8 @@ void test_discard_fragdepth() {
     for (const char* name : {"color-splash", "color-splash-fast"}) {
         test::require(has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH", "1"),
                       "color-splash profiles enable NWIIU_DISCARD_FRAGDEPTH");
+        test::require(has(profile_vars(name), "NWIIU_INSTANCE_FETCH", "1"),
+                      "color-splash profiles read instance-rate inputs per instance");
         test::require(has(profile_vars(name), "NWIIU_GPU_BACKEND", "metal"),
                       "color-splash profiles select the direct Metal backend");
         test::require(has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH_PS", "d0ca8833446d8862"),
@@ -99,6 +101,8 @@ void test_discard_fragdepth() {
     for (const char* name : {"wwhd", "wwhd-fast"}) {
         test::require(!has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH", "1"),
                       "wwhd profiles leave NWIIU_DISCARD_FRAGDEPTH off");
+        test::require(!has(profile_vars(name), "NWIIU_INSTANCE_FETCH", "1"),
+                      "wwhd profiles leave NWIIU_INSTANCE_FETCH off (unmeasured)");
         test::require(!has(profile_vars(name), "NWIIU_GPU_BACKEND", "metal"),
                       "wwhd profiles keep the default backend");
         test::require(!has(profile_vars(name), "NWIIU_DISCARD_FRAGDEPTH_PS", "d0ca8833446d8862"),

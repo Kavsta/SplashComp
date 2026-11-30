@@ -1311,6 +1311,24 @@ uint32_t decode_latte_vertex_word(uint32_t word, uint32_t endian) {
     }
 }
 
+std::vector<LatteFetchRate> latte_fetch_rates(std::span<const uint8_t> program) {
+    std::vector<LatteFetchRate> out;
+    if (program.size() < 16) return out;
+    const uint32_t address = word(program, 0, "fetch");
+    const uint32_t cf = word(program, 4, "fetch");
+    if (((cf >> 23) & 0x7Fu) != 3) return out;
+    const uint32_t count = ((cf >> 10) & 7u) + (((cf >> 19) & 1u) << 3) + 1;
+    for (uint32_t i = 0; i < count; ++i) {
+        const size_t offset = static_cast<size_t>(address) * 8 + i * 16;
+        if (offset + 8 > program.size()) break;
+        const uint32_t w0 = word(program, offset, "fetch");
+        const uint32_t w1 = word(program, offset + 4, "fetch");
+        if ((w0 & 0x1Fu) != 1) break;
+        out.push_back({w1 & 0xFFu, ((w0 >> 5) & 3u) == 1u, (w0 >> 24) & 3u});
+    }
+    return out;
+}
+
 std::vector<LatteVertexInput> latte_vertex_inputs(
     std::span<const uint8_t> fetch_program, std::span<const uint32_t> vs_regs) {
     std::vector<LatteVertexInput> inputs = parse_fetch(fetch_program);
