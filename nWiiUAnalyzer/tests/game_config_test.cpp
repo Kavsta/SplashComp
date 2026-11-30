@@ -197,7 +197,14 @@ void test_checked_in_color_splash_profile_loads() {
                   "color splash title id");
     test::require(!config.target.verifies_hash(),
                   "color splash profile is permissive about the dump hash");
-    test::require(config.hle_hooks.empty(), "color splash has no native hooks");
+    // One opt-in hook (NWIIU_HLE_LZ11): the inlined LZ11 loop of the resource
+    // loader. Its parameter list must survive the TOML string intact.
+    test::require(config.hle_hooks.size() == 1 &&
+                      config.hle_hooks.count(0x0233C76Cu) == 1 &&
+                      config.hle_hooks.at(0x0233C76Cu) ==
+                          "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,"
+                          "exit=0233CB44)",
+                  "color splash names the LZ11 loop hook with its parameters");
 }
 // The checked-in Wind Waker HD profile must stay equal to the built-in default
 // (kWwhdEuV0 + default_hle_hooks), which the Cemu port scripts rely on.

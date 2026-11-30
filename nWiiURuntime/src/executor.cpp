@@ -1,6 +1,7 @@
 #include "runtime/executor.h"
 #include "runtime/env_cache.h"
 #include "runtime/hle_time_profile.h"
+#include "runtime/patch_bypass.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
@@ -132,6 +133,26 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
         page = std::make_unique<NativePage>();
     }
     (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk};
+}
+
+namespace {
+struct PatchBypass {
+    const CPUContext* cpu = nullptr;
+    uint32_t pc = 0;
+};
+thread_local PatchBypass t_patch_bypass;
+} // namespace
+
+void request_patch_bypass(const CPUContext& cpu, uint32_t pc) {
+    t_patch_bypass = {&cpu, pc};
+}
+
+bool consume_patch_bypass(const CPUContext& cpu, uint32_t pc) {
+    if (t_patch_bypass.cpu != &cpu || t_patch_bypass.pc != pc) {
+        return false;
+    }
+    t_patch_bypass = {};
+    return true;
 }
 
 void Executor::register_patch(uint32_t address, NativeThunk thunk) {
@@ -1419,6 +1440,9 @@ ExecutionSlice Executor::run_slice(
         } else if (const auto found = unaligned_native_thunks_.find(cpu.pc);
                    found != unaligned_native_thunks_.end()) {
             native = &found->second;
+        }
+        if (native != nullptr && consume_patch_bypass(cpu, cpu.pc)) {
+            native = nullptr;  // a hook handed this dispatch to the guest code
         }
         if (native != nullptr &&
             native->instruction_count <=

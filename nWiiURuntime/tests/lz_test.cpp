@@ -2,6 +2,7 @@
 #include "runtime/lz.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <vector>
 
@@ -202,6 +203,103 @@ void L12_overrun_and_garbage() {
           "L12 zero-size output");
 }
 
+
+// ---- lz11_decode_body: the in-game loop semantics (no header, clamp, history)
+
+std::vector<uint8_t> body_of(const std::vector<uint8_t>& stream) {
+    return std::vector<uint8_t>(stream.begin() + 4, stream.end());  // 0x11 + 24-bit size
+}
+
+// Reference: the hostile-input decoder above, which is independent code.
+void B1_body_matches_reference_on_all_forms() {
+    uint32_t seed = 12345;
+    const auto rnd = [&](uint32_t n) {
+        seed = seed * 1103515245u + 12345u;
+        return (seed >> 8) % n;
+    };
+    for (int round = 0; round < 300; ++round) {
+        std::vector<Op> ops;
+        std::vector<uint8_t> want;
+        const int count = 1 + static_cast<int>(rnd(60));
+        for (int k = 0; k < count; ++k) {
+            if (want.empty() || rnd(3) == 0) {
+                const uint8_t b = static_cast<uint8_t>(rnd(256));
+                ops.push_back(lit(b));
+                want.push_back(b);
+                continue;
+            }
+            uint32_t len;
+            switch (rnd(4)) {
+            case 0: len = 3 + rnd(14); break;              // hi >= 2 form (3..16)
+            case 1: len = 0x11 + rnd(0x100); break;        // hi == 0 form
+            case 2: len = 0x111 + rnd(0x800); break;       // hi == 1 form
+            default: len = 0x10 + rnd(3); break;           // form boundaries
+            }
+            const uint32_t max_disp = std::min<uint32_t>(0x1000, static_cast<uint32_t>(want.size()));
+            const uint32_t disp = 1 + rnd(max_disp);         // includes overlapping disp < len
+            ops.push_back(ref(len, disp));
+            for (uint32_t i = 0; i < len; ++i) want.push_back(want[want.size() - disp]);
+        }
+        const auto stream = encode(ops, static_cast<uint32_t>(want.size()), 0x11);
+        const auto ref_out = lz11_decompress(stream);
+        const auto body = body_of(stream);
+        std::vector<uint8_t> out(want.size());
+        const auto r = lz11_decode_body(body, out.data(), out.size(), 0);
+        check(ref_out && *ref_out == want, "B1 reference decoder agrees with the model");
+        check(r.ok && out == want && r.produced == want.size(),
+              "B1 body decode equals the reference (all length forms, overlaps)");
+        check(r.consumed == body.size(), "B1 consumed == token bytes");
+        check(r.literals + r.references == ops.size(), "B1 token counts");
+    }
+}
+
+void B2_overrunning_copy_is_clamped() {
+    std::vector<Op> ops = literals({1, 2});
+    ops.push_back(ref(10, 2));  // 12 bytes, but only 5 are asked for
+    const auto body = body_of(encode(ops, 12, 0x11));
+    std::vector<uint8_t> out(5);
+    const auto r = lz11_decode_body(body, out.data(), 5, 0);
+    check(r.ok && out == std::vector<uint8_t>({1, 2, 1, 2, 1}), "B2 copy clamped to out_len");
+    check(r.consumed == body.size(), "B2 clamped token still consumed whole");
+}
+
+void B3_stops_at_len_before_next_flag() {
+    // 8 literals fill one flag group exactly; out_len 8 must not read the next flag
+    const auto body = body_of(encode(literals({1, 2, 3, 4, 5, 6, 7, 8, 9}), 9, 0x11));
+    std::vector<uint8_t> out(8);
+    const auto r = lz11_decode_body(body, out.data(), 8, 0);
+    check(r.ok && r.consumed == 9, "B3 stops after the 8th literal, next flag unread");
+    const auto r0 = lz11_decode_body(body, out.data(), 0, 0);
+    check(r0.ok && r0.consumed == 0, "B3 zero-length output reads nothing");
+}
+
+void B4_history_before_output() {
+    // a reference 3 bytes before the output start reads the history window
+    std::vector<uint8_t> buf{7, 8, 9, 0, 0, 0, 0, 0, 0};
+    std::vector<uint8_t> body{0x80, static_cast<uint8_t>((6 - 1) << 4), 2};  // len 6, disp 3
+    const auto r = lz11_decode_body(body, buf.data() + 3, 6, 3);
+    check(r.ok && buf == std::vector<uint8_t>({7, 8, 9, 7, 8, 9, 7, 8, 9}),
+          "B4 reference into history (overlapping)");
+    const auto bad = lz11_decode_body(body, buf.data() + 3, 6, 2);
+    check(!bad.ok, "B4 reference before the history is rejected");
+}
+
+void B5_truncated_source_everywhere() {
+    std::vector<Op> ops = literals({1, 2, 3, 4, 5, 6, 7, 8});
+    ops.push_back(ref(20, 4));
+    ops.push_back(ref(0x200, 8));
+    ops.push_back(ref(0x30, 3));
+    const uint32_t size = 8 + 20 + 0x200 + 0x30;
+    const auto body = body_of(encode(ops, size, 0x11));
+    std::vector<uint8_t> out(size);
+    check(lz11_decode_body(body, out.data(), size, 0).ok, "B5 full body decodes");
+    for (size_t cut = 0; cut < body.size(); ++cut) {
+        const auto r = lz11_decode_body(std::span<const uint8_t>(body).first(cut),
+                                        out.data(), size, 0);
+        check(!r.ok, "B5 truncation at every offset is reported, never overread");
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -217,6 +315,11 @@ int main() {
     L10_wrapped_probe();
     L11_lz10();
     L12_overrun_and_garbage();
+    B1_body_matches_reference_on_all_forms();
+    B2_overrunning_copy_is_clamped();
+    B3_stops_at_len_before_next_flag();
+    B4_history_before_output();
+    B5_truncated_source_everywhere();
     std::printf("lz_test: %d checks passed\n", g_checks);
     return 0;
 }

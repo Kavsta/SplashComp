@@ -13,6 +13,7 @@
 #include <optional>
 #include <thread>
 #include <type_traits>
+#include <vector>
 
 namespace {
 using nwii::runtime::CPUContext;
@@ -935,6 +936,167 @@ void test_an_unknown_hook_name_is_rejected_at_construction() {
         "a misspelled hook name fails the build, not the boot");
 }
 
+
+// ---- Lz11Loop: an inlined LZ11 loop replaced at a mid-function address ----
+// Synthetic stream: header (4 bytes, skipped), flags 0x10 = 3 literals then a
+// back-reference, 'A' 'B' 'C', then (len 6, disp 3) -> "ABCABCABC".
+constexpr uint32_t kLzHook = 0x02001000;
+constexpr uint32_t kLzStream = 0x10100000;
+constexpr uint32_t kLzOutput = 0x10200000;
+constexpr const char* kLzSpec =
+    "Lz11Loop(src=r4,skip=4,cur=r30,dst=r29,len=r31,exit=02000200)";
+
+void map_code(ExecutionImage& image, uint32_t address,
+              const std::vector<uint32_t>& words) {
+    std::vector<uint8_t> bytes;
+    for (const uint32_t w : words) {
+        for (int shift = 24; shift >= 0; shift -= 8) {
+            bytes.push_back(static_cast<uint8_t>(w >> shift));
+        }
+    }
+    image.memory.map(address, static_cast<uint32_t>(bytes.size()),
+                     {true, false, true}, bytes);
+}
+
+uint32_t branch_to(uint32_t from, uint32_t to) {
+    return 0x48000000u | ((to - from) & 0x03FFFFFCu);
+}
+
+// Guest stand-in for the loop: writes "ABCABCABC" (or a wrong 9th byte),
+// leaves r29 = end, r30 = stream end, r31 = 0 and branches to the exit.
+std::vector<uint32_t> lz_guest_loop(bool wrong) {
+    std::vector<uint32_t> code;
+    for (uint32_t i = 0; i < 9; ++i) {
+        const uint32_t ch = (wrong && i == 8) ? 'X' : "ABC"[i % 3];
+        code.push_back(0x38A00000u | ch);                // li r5, ch
+        code.push_back(0x98BD0000u | i);                 // stb r5, i(r29)
+    }
+    code.push_back(0x3BBD0009u);                         // addi r29, r29, 9
+    code.push_back(0x3BE00000u);                         // li r31, 0
+    code.push_back(0x3BC4000Au);                         // addi r30, r4, 10 (stream end)
+    const uint32_t at = kLzHook + static_cast<uint32_t>(code.size()) * 4;
+    code.push_back(branch_to(at, kReturnA));             // b exit
+    return code;
+}
+
+ExecutionImage make_lz_image(bool wrong_guest) {
+    auto image = make_image();
+    constexpr std::array<uint8_t, 10> stream{0x11, 9, 0, 0, 0x10, 'A', 'B', 'C', 0x50, 0x02};
+    image.memory.map(kLzStream, 0x1000, {true, true, false}, stream);
+    image.memory.map(kLzOutput, 0x1000, {true, true, false});
+    map_code(image, kLzHook, lz_guest_loop(wrong_guest));
+    return image;
+}
+
+CPUContext lz_cpu() {
+    CPUContext cpu;
+    cpu.pc = kLzHook;
+    cpu.lr = kReturnB;
+    cpu.gpr[1] = 0x4FFF0000;
+    cpu.gpr[4] = kLzStream;
+    cpu.gpr[29] = kLzOutput + 0x100;
+    cpu.gpr[31] = 9;
+    return cpu;
+}
+
+bool lz_output_ok(ExecutionImage& image, uint32_t at) {
+    const char* want = "ABCABCABC";
+    for (uint32_t i = 0; i < 9; ++i) {
+        if (image.memory.read8(at + i, 0) != static_cast<uint8_t>(want[i])) {
+            return false;
+        }
+    }
+    return image.memory.read8(at + 9, 0) == 0;  // nothing past the output
+}
+
+void test_lz11_loop_hook_native() {
+    setenv("NWIIU_HLE_LZ11", "1", 1);
+    nwii::runtime::reset_lz11_hook_stats();
+    auto image = make_lz_image(true);  // the guest loop would write a wrong byte
+    const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    auto cpu = lz_cpu();
+    const auto stop = machine.executor().run(cpu, 20);
+    const auto stats = nwii::runtime::lz11_hook_stats();
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      lz_output_ok(image, kLzOutput + 0x100) &&
+                      cpu.gpr[29] == kLzOutput + 0x109 &&
+                      cpu.gpr[30] == kLzStream + 10 && cpu.gpr[31] == 0 &&
+                      cpu.pc >= kReturnA && cpu.pc < kReturnA + 0x20 &&
+                      stats.native == 1 && stats.bytes == 9,
+                  "Lz11Loop=1 decodes natively and resumes at the exit");
+    test::require(!machine.executor().is_patched(kReturnA),
+                  "Lz11Loop=1 installs no exit checkpoint");
+    unsetenv("NWIIU_HLE_LZ11");
+}
+
+void test_lz11_loop_hook_off_installs_nothing() {
+    unsetenv("NWIIU_HLE_LZ11");
+    auto image = make_lz_image(false);
+    const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    test::require(!machine.executor().is_patched(kLzHook),
+                  "Lz11Loop with NWIIU_HLE_LZ11 unset is not installed");
+    auto cpu = lz_cpu();
+    machine.executor().run(cpu, 40);
+    test::require(lz_output_ok(image, kLzOutput + 0x100),
+                  "Lz11Loop off: the guest loop runs unchanged");
+}
+
+void test_lz11_loop_hook_verify(bool wrong_guest) {
+    setenv("NWIIU_HLE_LZ11", "verify", 1);
+    nwii::runtime::reset_lz11_hook_stats();
+    auto image = make_lz_image(wrong_guest);
+    const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    test::require(machine.executor().is_patched(kReturnA),
+                  "Lz11Loop=verify installs the exit checkpoint");
+    auto cpu = lz_cpu();
+    machine.executor().run(cpu, 60);
+    const auto stats = nwii::runtime::lz11_hook_stats();
+    test::require(stats.calls == 1 && stats.verified == 1 && stats.native == 0 &&
+                      cpu.pc >= kReturnA,
+                  "Lz11Loop=verify runs the guest loop and checks at the exit");
+    test::require(stats.mismatches == (wrong_guest ? 1u : 0u),
+                  wrong_guest ? "Lz11Loop=verify reports a differing guest byte"
+                              : "Lz11Loop=verify: matching guest output, 0 mismatches");
+    unsetenv("NWIIU_HLE_LZ11");
+}
+
+void test_lz11_loop_hook_declines_in_place_stream() {
+    setenv("NWIIU_HLE_LZ11", "1", 1);
+    nwii::runtime::reset_lz11_hook_stats();
+    auto image = make_lz_image(false);
+    const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    auto cpu = lz_cpu();
+    cpu.gpr[29] = kLzStream + 2;  // output overlaps the stream: guest order matters
+    machine.executor().run(cpu, 60);
+    const auto stats = nwii::runtime::lz11_hook_stats();
+    test::require(stats.declined == 1 && stats.native == 0 &&
+                      cpu.gpr[29] == kLzStream + 2 + 9 && cpu.pc >= kReturnA,
+                  "Lz11Loop declines an in-place stream and the guest loop runs");
+    unsetenv("NWIIU_HLE_LZ11");
+}
+
+void test_lz11_loop_hook_bad_parameters() {
+    for (const char* spec :
+         {"Lz11Loop(src=r4,skip=4,cur=r30,dst=r29,len=r31)",
+          "Lz11Loop(src=r4,skip=4,cur=r30,dst=r29,len=r31,exit=02000202)",
+          "Lz11Loop(src=r40,skip=4,cur=r30,dst=r29,len=r31,exit=02000200)",
+          "Lz11Loop(src=r4,skip=4,cur=r30,dst=r29,len=r31,exit=02000200,x=1)",
+          "Lz11Loop(src=r4,skip=4,cur=r30,dst=r29,len=r31,exit=02000200",
+          "Yaz0Decode(x=1)"}) {
+        auto image = make_image();  // a Machine maps into its image: one each
+        const std::map<uint32_t, std::string> hooks{{kLzHook, spec}};
+        test::require_throws(
+            [&] {
+                Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+            },
+            "HLE hook", "malformed hook parameters fail at construction");
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -950,6 +1112,12 @@ int main(int argc, char** argv) {
         test_host_hle_contention_preserves_progress(false);
         return 0;
     }
+    test_lz11_loop_hook_native();
+    test_lz11_loop_hook_off_installs_nothing();
+    test_lz11_loop_hook_verify(false);
+    test_lz11_loop_hook_verify(true);
+    test_lz11_loop_hook_declines_in_place_stream();
+    test_lz11_loop_hook_bad_parameters();
     test_quantum_global_budget_ticks_and_fifo();
     test_priority_selection();
     test_cross_core_affinity_scheduling();

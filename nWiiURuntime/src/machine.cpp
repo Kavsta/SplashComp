@@ -67,11 +67,11 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     olv_.register_handlers(cafe_runtime_);
     cafe_runtime_.register_imports(executor_);
     for (const auto& [address, name] : hle_hooks) {
-        const NativeThunk thunk = find_native_hook(name);
-        if (thunk == nullptr) {
-            throw std::runtime_error("unknown HLE hook '" + name + "'");
+        // Throws "unknown HLE hook" for a name the runtime does not know; an
+        // opt-in hook whose gate is off installs nothing.
+        for (const auto& [at, thunk] : native_hook_patches(address, name)) {
+            executor_.register_patch(at, thunk);
         }
-        executor_.register_patch(address, thunk);
     }
 
     CPUContext main;

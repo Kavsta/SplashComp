@@ -1,5 +1,7 @@
 #include "runtime/lz.h"
 
+#include <cstring>
+
 namespace nwii::runtime::lz {
 
 namespace {
@@ -95,6 +97,84 @@ std::optional<std::vector<uint8_t>> lz10_decompress(std::span<const uint8_t> dat
 std::optional<std::vector<uint8_t>> lz11_decompress(std::span<const uint8_t> data,
                                                     size_t max_output) {
     return decode(data, 0x11, max_output);
+}
+
+Lz11BodyResult lz11_decode_body(std::span<const uint8_t> src, uint8_t* out,
+                                size_t out_len, size_t history) {
+    Lz11BodyResult r;
+    const uint8_t* in = src.data();
+    const size_t in_size = src.size();
+    size_t pos = 0;
+    size_t produced = 0;
+    uint32_t flags = 0;
+    int bits = 0;
+    while (produced < out_len) {
+        if (bits == 0) {
+            if (pos >= in_size) {
+                return r;
+            }
+            flags = in[pos++];
+            bits = 8;
+        }
+        if ((flags & 0x80u) == 0) {
+            if (pos >= in_size) {
+                return r;
+            }
+            out[produced++] = in[pos++];
+            ++r.literals;
+        } else {
+            if (in_size - pos < 2) {
+                return r;
+            }
+            const uint32_t b0 = in[pos];
+            const uint32_t hi = b0 >> 4;
+            size_t length;
+            size_t disp;
+            if (hi == 0) {
+                if (in_size - pos < 3) {
+                    return r;
+                }
+                length = (((b0 & 0xF) << 4) | (in[pos + 1] >> 4)) + 0x11;
+                disp = (((in[pos + 1] & 0xFu) << 8) | in[pos + 2]) + 1;
+                pos += 3;
+            } else if (hi == 1) {
+                if (in_size - pos < 4) {
+                    return r;
+                }
+                length = (((b0 & 0xF) << 12) | (uint32_t{in[pos + 1]} << 4) |
+                          (in[pos + 2] >> 4)) + 0x111;
+                disp = (((in[pos + 2] & 0xFu) << 8) | in[pos + 3]) + 1;
+                pos += 4;
+            } else {
+                length = hi + 1;
+                disp = (((b0 & 0xF) << 8) | in[pos + 1]) + 1;
+                pos += 2;
+            }
+            if (disp > produced + history) {
+                return r;
+            }
+            if (length > out_len - produced) {
+                length = out_len - produced;  // the loaders clamp, not reject
+            }
+            uint8_t* to = out + produced;
+            const uint8_t* from = to - disp;
+            if (disp >= length) {
+                std::memcpy(to, from, length);
+            } else {
+                for (size_t i = 0; i < length; ++i) {
+                    to[i] = from[i];  // overlapping copies repeat
+                }
+            }
+            produced += length;
+            ++r.references;
+        }
+        flags <<= 1;
+        --bits;
+    }
+    r.ok = true;
+    r.consumed = pos;
+    r.produced = produced;
+    return r;
 }
 
 std::optional<std::vector<uint8_t>> decompress_wrapped(std::span<const uint8_t> data,

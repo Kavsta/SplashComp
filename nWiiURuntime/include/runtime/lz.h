@@ -20,6 +20,22 @@ std::optional<std::vector<uint8_t>> lz10_decompress(
 std::optional<std::vector<uint8_t>> lz11_decompress(
     std::span<const uint8_t> data, size_t max_output = kMaxOutput);
 
+// The token loop of an LZ11 stream without its header, decoded the way the
+// in-game loaders run it: decoding stops once `out_len` bytes are produced, a
+// back-reference that would run past `out_len` is clamped (not rejected), and
+// out[-history .. -1] are valid back-reference sources (bytes already in guest
+// memory before the destination). `ok` is false when the source ends early or
+// a reference reaches before the history; nothing else is damage here.
+struct Lz11BodyResult {
+    bool ok = false;
+    size_t consumed = 0;   // source bytes read (flag bytes + tokens)
+    size_t produced = 0;   // == out_len when ok
+    size_t literals = 0;
+    size_t references = 0;
+};
+Lz11BodyResult lz11_decode_body(std::span<const uint8_t> src, uint8_t* out,
+                                size_t out_len, size_t history);
+
 // Finds the LZ stream inside an optional wrapper (probes offsets 0xC, 8, 4, 0
 // for a type byte) and decompresses it. nullopt when no valid stream.
 std::optional<std::vector<uint8_t>> decompress_wrapped(

@@ -7,6 +7,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace nwii::runtime {
 // Native replacements for guest routines, addressed by name instead of by
@@ -19,7 +21,35 @@ namespace nwii::runtime {
 //
 // A name this table does not know is a load-time error. The alternative is a
 // hook that silently never fires, which costs a full rebuild to notice.
+//
+// A hook name may carry parameters in parentheses, for hooks that replace an
+// inlined loop rather than a whole function and so must be told which guest
+// registers hold their operands and where the guest code continues:
+//
+//     "0233C76C" = "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,exit=0233CB44)"
+//
+// find_native_hook looks up the bare name (parameters are ignored there).
 NativeThunk find_native_hook(std::string_view name);
+
+// The patches a profile entry installs: the hook at `address` and any
+// companion patch it needs (a verify checkpoint at a loop exit). Empty when
+// the hook's environment gate is off, so an opt-in hook can sit in a profile
+// without changing a run that does not ask for it. Throws std::runtime_error
+// for an unknown name or malformed parameters (load-time error, as above).
+std::vector<std::pair<uint32_t, NativeThunk>> native_hook_patches(
+    uint32_t address, std::string_view spec);
+
+// Counters of the LZ11 loop hook (NWIIU_HLE_LZ11), for tests and logs.
+struct Lz11HookStats {
+    uint64_t calls = 0;       // hook entries
+    uint64_t native = 0;      // decoded natively (=1)
+    uint64_t declined = 0;    // handed back to the guest code (overlap, short source, ...)
+    uint64_t verified = 0;    // verify: guest result compared
+    uint64_t mismatches = 0;  // verify: compares that differed
+    uint64_t bytes = 0;       // bytes produced natively or verified
+};
+Lz11HookStats lz11_hook_stats();
+void reset_lz11_hook_stats();
 
 // Every name find_native_hook accepts, sorted. `nwiiu-run --list-hooks` prints
 // this so a profile author does not have to read the source to learn the set.
