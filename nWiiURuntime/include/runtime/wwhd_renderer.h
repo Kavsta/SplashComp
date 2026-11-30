@@ -8,6 +8,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_draw_prep.h"
+#include "runtime/gx2_prep_draw.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/frame_cost.h"
@@ -3109,6 +3110,67 @@ private:
         return {d.indexed, d.mode, d.count, d.index_type, d.indices, d.offset};
     }
 
+    // pm-prepdraw stage 0 (NWIIU_PREP_DRAW=profile): key every eligible draw
+    // and count what a prepared-draw cache would reuse. Reads only; changes no
+    // draw. Uses real attribute-buffer addresses and the index/descriptor
+    // CONTENT, never a display-list arena address.
+    void prep_draw_profile(const Gx2State& state, const LatteTranslation& translated) {
+        auto& st = prep_draw_.stats();
+        ++st.draws;
+        const auto& d = state.last_draw;
+        prepdraw::Eligibility e;
+        e.translated = true;
+        e.rect_constant_index = d.mode == 0x13 && uses_constant_indexed_rect_shader(translated);
+        e.instances = d.instances == 0 ? 1 : d.instances;
+        e.indexed = d.indexed;
+        const auto& rates = fetch_rates(state);
+        for (const auto& input : translated.vertex_inputs) {
+            e.instance_rate_input |= instance_rate_input(rates, input.semantic);
+        }
+        const uint32_t index_size = d.index_type == 0 || d.index_type == 4 ? 2u : 4u;
+        const uint8_t* index_bytes = nullptr;
+        if (d.indexed && d.count != 0) {
+            index_bytes = mem_.flat_span(d.indices, uint64_t{d.count} * index_size);
+            e.index_span_flat = index_bytes != nullptr;
+        }
+        if (!prepdraw::eligible(e)) {
+            return;
+        }
+        ++st.eligible;
+        prepdraw::KeyBuilder k;
+        k.word(0x50D0'0001ull ^ (uint64_t{vtx_int_on_} << 8) ^
+               (uint64_t{instance_fetch_on()} << 9) ^ (uint64_t{instancing_on()} << 10));
+        k.word(current_shader_hash_);
+        k.word((uint64_t{d.indexed} << 63) ^ (uint64_t{d.mode} << 32) ^ d.count);
+        k.word((uint64_t{d.index_type} << 32) ^ d.offset);
+        k.word(e.instances);
+        if (index_bytes != nullptr) {
+            k.bytes(index_bytes, size_t{d.count} * index_size);
+        }
+        for (const auto& input : translated.vertex_inputs) {
+            if (input.buffer >= state.attribute_buffers.size()) return;
+            const auto& b = state.attribute_buffers[input.buffer];
+            k.word((uint64_t{b.valid} << 63) ^ (uint64_t{input.buffer} << 56) ^ b.address);
+            k.word((uint64_t{b.size} << 32) ^ b.stride);
+        }
+        const auto tex = [&](uint32_t descriptor) {
+            if (descriptor == 0) {
+                k.word(0);
+                return;
+            }
+            for (const uint32_t off : {0x04u, 0x08u, 0x14u, 0x24u, 0x84u}) {
+                k.word(mem_.read32(descriptor + off, 0));
+            }
+        };
+        for (const uint32_t slot : translated.vs_sampler_slots) {
+            tex(slot < state.vertex_texture_addresses.size() ? state.vertex_texture_addresses[slot] : 0);
+        }
+        for (const uint32_t slot : translated.ps_sampler_slots) {
+            tex(slot < state.pixel_texture_addresses.size() ? state.pixel_texture_addresses[slot] : 0);
+        }
+        prep_draw_.probe(k.digest(), swap_count_);
+    }
+
     // NWIIU_PREP_STATS=1: one stderr line per 150 swaps with the B gates'
     // counters (decoded vs legacy vertex counts, memo/cache hit rates).
     void prep_stats_tick(const Gx2State&) {
@@ -3444,6 +3506,15 @@ private:
         }
         if (range_mode || vtx_cache_on_ || shader_memo_on_) {
             prep_stats_tick(state);
+        }
+        if (prep_draw_mode_ == prepdraw::Mode::Profile) {
+            prep_draw_profile(state, translated);
+        } else if (prep_draw_mode_ != prepdraw::Mode::Off) {
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "PREP-DRAW disabled: only =profile is implemented (stage 0)\n");
+            }
         }
         if (!range_mode) {
             legacy_source_indices = draw_indices(state.last_draw);
@@ -5984,6 +6055,15 @@ private:
         }
         ++swap_count_;
         swap_base_draw_ = state.draw_count;
+        if (prep_draw_mode_ == prepdraw::Mode::Profile) {  // pm-prepdraw stage 0
+            prep_draw_.end_swap(swap_count_);
+            if (swap_count_ % 150 == 0) {
+                std::fprintf(stderr, "%s\n",
+                             prepdraw::stats_line(swap_count_, prep_draw_.stats(),
+                                                  prep_draw_.size()).c_str());
+                prep_draw_.stats() = {};
+            }
+        }
         flightrec::note_swap(state.draw_count);
         if (native_movie::enabled()) {
             movie_swap_housekeeping();
@@ -7650,6 +7730,10 @@ private:
     bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
     bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
     bool vtx_int_on_{vtx_int_enabled(NWII_CACHED_GETENV("NWIIU_VTX_INT"))};
+    // pm-prepdraw: NWIIU_PREP_DRAW (stage 0 implements only =profile; =1 and
+    // =verify are not implemented yet and behave as off).
+    prepdraw::Mode prep_draw_mode_{prepdraw::parse_mode(NWII_CACHED_GETENV("NWIIU_PREP_DRAW"))};
+    prepdraw::Table<uint8_t> prep_draw_;
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
     bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||

@@ -335,6 +335,7 @@ private:
         uint32_t payload_size{};  // computed once at End, reserved at replay
         uint32_t indexless_payload_size{};
         uint32_t max_index_size{};
+        uint64_t recorded_swap{};  // pm-prepdraw stage 0: swap of GX2EndDisplayList
     };
     Gx2DisplayListContext& current_display_list();
     void retire_stale_display_lists();
@@ -440,6 +441,11 @@ private:
     uint32_t index_scratch_cursor_{};
     uint64_t stat_last_draws_{0};
     uint64_t stat_display_list_calls_{0};
+    // pm-prepdraw stage 0 (NWIIU_DRAW_STATS): lists recorded / replayed since the
+    // last DRAW-STATS line, and replays of a list recorded in an earlier swap.
+    uint64_t stat_lists_recorded_{0};
+    uint64_t stat_lists_replayed_{0};
+    uint64_t stat_replays_older_{0};
     // Replay blocks released by re-recorded display lists: (address, size).
     // capacity -> address, allowing a best-fit lookup without a full scan.
     std::multimap<uint32_t, uint32_t> replay_free_blocks_;
