@@ -1217,6 +1217,23 @@ const V& memo_get_capped(Map& map, const Key& key, size_t cap, V& overflow,
     return map.emplace(key, make()).first->second;
 }
 
+// pmspike NWIIU_SHADER_CONTENT_MEMO: second-level translation memo keyed by
+// content only. A hit returns a copy of the stored value; a miss builds it with
+// make() and stores it while the map is below `cap` (never evicts). Returns
+// the value either way.
+template <class Map, class Make>
+typename Map::mapped_type content_memo_get(Map& map, uint64_t content, size_t cap,
+                                           Make&& make) {
+    if (const auto found = map.find(content); found != map.end()) {
+        return found->second;
+    }
+    auto value = make();
+    if (map.size() < cap) {
+        map.emplace(content, value);
+    }
+    return value;
+}
+
 // ---- pmstreak NWIIU_INSTANCING: CPU de-instancing ---------------------------
 // The SDL_GPU path draws one instance. A draw with `instances` > 1 is expanded
 // into instances * vertex_count vertices: per-vertex streams repeat, each

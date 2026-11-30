@@ -48,6 +48,7 @@
 #include <deque>
 #include <exception>
 #include <mutex>
+#include <unordered_map>
 #include <unordered_set>
 #include <bit>
 #include <cmath>
@@ -627,7 +628,10 @@ private:
         return framecost::count_byte_diffs(a.data(), a.size(), b.data(), b.size());
     }
     static bool tex_fast_decode_on() {
-        static const bool on = NWII_CACHED_GETENV("NWIIU_TEX_FAST_DECODE") != nullptr;
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_FAST_DECODE");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';  // =0 opts out of the profile
+        }();
         return on;
     }
 
@@ -3213,8 +3217,29 @@ private:
             state.fetch_shader_address, content};
         return drawprep::memo_get_capped(
             shader_translations_, key, translation_cap(), uncached_shader_,
-            [&] { return translate_shader(state); });
+            [&] {
+                framecost::Scope miss_cost(framecost::XlateMiss);
+                // pmspike NWIIU_SHADER_CONTENT_MEMO=1: the same shader bytes
+                // at new descriptor addresses (scene loads) reuse the
+                // translation instead of a disk-cache load / translate. The
+                // content hash covers both programs' registers and bytes, the
+                // fetch shader and the cube mask = everything translate reads.
+                if (shader_content_memo_on()) {
+                    return drawprep::content_memo_get(
+                        shader_content_memo_, content, kShaderContentMemoCap,
+                        [&] { return translate_shader(state); });
+                }
+                return translate_shader(state);
+            });
     }
+    static bool shader_content_memo_on() {
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_SHADER_CONTENT_MEMO");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';  // =0 opts out of the profile
+        }();
+        return on;
+    }
+    static constexpr size_t kShaderContentMemoCap = 8192;
 
     // pmasync (NWIIU_SHADER_ASYNC=1): a memo miss queues the translation on
     // the worker pool and returns nullptr (the caller skips the draw); the
@@ -7369,6 +7394,7 @@ private:
     uint64_t prep_verts_decoded_{}, prep_verts_legacy_{}, prep_draws_{},
         prep_fallback_draws_{};
     LatteTranslation uncached_shader_;
+    std::unordered_map<uint64_t, LatteTranslation> shader_content_memo_;  // pmspike
     std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
              LatteTranslation>

@@ -12,6 +12,7 @@
 #include <span>
 #include <stdexcept>
 #include <tuple>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -849,6 +850,21 @@ struct ProcNoBulk {
     uint32_t read32(uint32_t a, uint32_t p) const { return m.read32(a, p); }
 };
 
+// pmspike NWIIU_SHADER_CONTENT_MEMO: same content at a new address = no rebuild.
+void test_content_memo_get() {
+    std::unordered_map<uint64_t, std::vector<int>> memo;
+    int builds = 0;
+    const auto make = [&](int v) { return [&builds, v] { ++builds; return std::vector<int>{v}; }; };
+    test::require(content_memo_get(memo, 0xAA, 2, make(1)) == std::vector<int>{1} && builds == 1, "miss builds");
+    test::require(content_memo_get(memo, 0xAA, 2, make(9)) == std::vector<int>{1} && builds == 1,
+                  "same content hit returns the stored value, no build");
+    test::require(content_memo_get(memo, 0xBB, 2, make(2)) == std::vector<int>{2} && builds == 2, "other content builds");
+    test::require(content_memo_get(memo, 0xCC, 2, make(3)) == std::vector<int>{3} && memo.size() == 2,
+                  "at cap: built, returned, not stored");
+    test::require(content_memo_get(memo, 0xCC, 2, make(4)) == std::vector<int>{4} && builds == 4,
+                  "an unstored key builds again");
+}
+
 void test_memo_get_capped() {
     std::map<int, int> memo;
     int overflow = -1, built = 0;
@@ -1034,6 +1050,7 @@ void test_deinstance_helpers() {
 }
 
 int main() {
+    test_content_memo_get();
     test_deinstance_helpers();
     test_stream_cache_view();
     test_span_signature_and_memo();

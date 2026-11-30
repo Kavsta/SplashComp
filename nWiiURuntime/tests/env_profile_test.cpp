@@ -202,7 +202,21 @@ void test_user_values_win() {
 }
 }  // namespace
 
+// pmspike: scene-load spike gates in color-splash-fast only.
+void test_spike_gates() {
+    for (const char* k : {"NWIIU_TEX_FAST_DECODE", "NWIIU_SHADER_CONTENT_MEMO"}) {
+        test::require(has(profile_vars("color-splash-fast"), k, "1"),
+                      "color-splash-fast enables the pmspike gates");
+        for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+            for (const auto& [key, val] : profile_vars(name)) {
+                test::require(key != k, "other profiles leave the pmspike gates unset");
+            }
+        }
+    }
+}
+
 int main() {
+    test_spike_gates();
     test_unknown_and_empty();
     test_color_splash();
     test_wwhd();

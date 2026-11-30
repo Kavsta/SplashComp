@@ -1,4 +1,5 @@
 #include "runtime/machine.h"
+#include "runtime/frame_cost.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
 #include <map>
@@ -916,8 +917,13 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
         const auto profile_start = startup_trace::enabled()
             ? startup_trace::Clock::now() : startup_trace::Clock::time_point{};
         const uint32_t profile_pc = current_->cpu.pc;
+        const uint64_t cost_t0 = framecost::on() ? framecost::now_ns() : 0;
         auto slice = executor_.run_slice(current_->cpu, endpoint,
                                          current_->address);
+        if (cost_t0 != 0) {  // pmspike NWIIU_FRAME_COST: per-core / per-thread slice time
+            framecost::add_slice(current_core_, current_->address,
+                                 framecost::now_ns() - cost_t0);
+        }
         if (startup_trace::enabled()) {
             static thread_local std::map<std::pair<uint32_t, uint32_t>, double> costs;
             static thread_local double last_report = 0;

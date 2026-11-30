@@ -64,6 +64,8 @@ title_id = "000500001F600B00"
 #   NWIIU_VTX_CACHE=1      cache decoded vertex streams across draws/swaps
 #   NWIIU_SYNTH_FAST=1     front cache for the PM4 display-list shader synth
 #   NWIIU_SCAN_COPY_TABLE=1  per-surface tiled offset table for the guest scan copy
+#   NWIIU_TEX_FAST_DECODE=1  bulk surface read + banded threaded BCn decode (in color-splash-fast)
+#   NWIIU_SHADER_CONTENT_MEMO=1  translation memo keyed by shader content (scene-load spikes; in color-splash-fast)
 # pmspeed3 additions (frame-identical; harbour 31.6 -> ~34.8 swaps/s on an M5):
 #   NWIIU_HEAP_MIRROR_DELTA=1  expanded-heap mirror rewrites only the touched block headers
 #   NWIIU_VTX_CACHE_FAST=1     vertex-stream signature = zero-copy hash of the interleaved
