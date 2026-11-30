@@ -97,6 +97,20 @@ LatteSurfaceComputeResult
 calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface);
 std::optional<uint32_t> gx2_surface_format_bits(uint32_t format);
 
+// pmgrain: one mip level of a 2D texture (elements = 4x4 blocks for BC).
+struct LatteMipLevelLayout {
+    uint32_t tile_mode{};
+    uint32_t pitch{};
+    uint32_t width{};
+    uint32_t height{};
+    uint32_t size{};
+
+    bool operator==(const LatteMipLevelLayout&) const = default;
+};
+std::optional<LatteMipLevelLayout>
+latte_mip_level_layout(uint32_t tile_mode, uint32_t format, uint32_t width,
+                       uint32_t height, uint32_t level);
+
 LatteByteCountResult
 checked_surface_byte_count(uint32_t width, uint32_t height, uint32_t depth,
                            uint32_t bytes_per_element, uint32_t samples);

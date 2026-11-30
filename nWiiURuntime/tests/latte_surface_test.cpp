@@ -17,6 +17,8 @@ using nwii::runtime::calculate_surface_size_and_alignment;
 using nwii::runtime::calculate_tv_scan_buffer;
 using nwii::runtime::calculate_drc_scan_buffer;
 using nwii::runtime::checked_surface_byte_count;
+using nwii::runtime::LatteMipLevelLayout;
+using nwii::runtime::latte_mip_level_layout;
 
 void test_wide_1080p_rgba8_double_scan_buffer() {
     const auto result = calculate_tv_scan_buffer(5, 0x41A, 2);
@@ -282,6 +284,42 @@ void test_surface_rejects_unreached_combos() {
 }
 } // namespace
 
+// pmgrain NWIIU_TEX_GUEST_MIPS: per-level tile mode / pitch of guest mips.
+void test_mip_level_layout_degrades_2d_to_1d() {
+    // 64x64 BC4 (64 bpp blocks), explicit 2D thin1: level 0 is 16x16 blocks,
+    // pitch padded to one macro tile (32); level 1 (8x8 blocks) is smaller
+    // than a macro tile and drops to 1D thin1 (pitch align 8).
+    auto l0 = latte_mip_level_layout(4, 0x34, 64, 64, 0);
+    test::require(l0 && *l0 == LatteMipLevelLayout{4, 32, 16, 16, 32 * 16 * 8},
+                  "BC4 64x64 level 0 stays 2D, pitch 32 blocks");
+    auto l1 = latte_mip_level_layout(4, 0x34, 64, 64, 1);
+    test::require(l1 && *l1 == LatteMipLevelLayout{2, 8, 8, 8, 8 * 8 * 8},
+                  "BC4 64x64 level 1 degrades to 1D thin1");
+    auto l5 = latte_mip_level_layout(4, 0x34, 64, 64, 5);
+    test::require(l5 && l5->tile_mode == 2 && l5->width == 1 && l5->pitch == 8,
+                  "BC4 level 5 (2x2 px) is one block, 1D");
+    // 512x512 BC1: 2D down to level 2 (32x32 blocks), 1D from level 3 on.
+    auto b2 = latte_mip_level_layout(4, 0x31, 512, 512, 2);
+    test::require(b2 && b2->tile_mode == 4 && b2->pitch == 32 && b2->height == 32,
+                  "BC1 512 level 2 stays 2D");
+    auto b3 = latte_mip_level_layout(4, 0x31, 512, 512, 3);
+    test::require(b3 && b3->tile_mode == 2 && b3->pitch == 16,
+                  "BC1 512 level 3 degrades to 1D");
+    // sRGB / snorm number formats share the element size of their base.
+    auto s3 = latte_mip_level_layout(4, 0x431, 512, 512, 3);
+    test::require(s3 && *s3 == *b3, "BC1 sRGB lays out like BC1");
+    // RGBA8 256x256: 1D levels keep 8-element pitch alignment (32 bpp: 64/8)
+    auto r = latte_mip_level_layout(4, 0x1A, 256, 256, 4);  // 16x16 px
+    test::require(r && r->tile_mode == 2 && r->pitch == 16 && r->size == 16 * 16 * 4,
+                  "RGBA8 level 4 1D thin1");
+    // 1D and linear chains never change mode
+    auto m = latte_mip_level_layout(2, 0x1A, 256, 256, 3);
+    test::require(m && m->tile_mode == 2 && m->pitch == 32, "1D chain stays 1D");
+    // unsupported tile mode / level
+    test::require(!latte_mip_level_layout(7, 0x1A, 64, 64, 1), "thick mode rejected");
+    test::require(!latte_mip_level_layout(4, 0x1A, 64, 64, 14), "level 14 rejected");
+}
+
 int main() {
     test_wide_1080p_rgba8_double_scan_buffer();
     test_double_drc_rgba8_scan_buffer();
@@ -302,5 +340,6 @@ int main() {
     test_surface_reached_linear_special_16x8_is_tightly_packed();
     test_surface_reached_explicit_2d_mip_chain();
     test_surface_rejects_unreached_combos();
+    test_mip_level_layout_degrades_2d_to_1d();
     return 0;
 }

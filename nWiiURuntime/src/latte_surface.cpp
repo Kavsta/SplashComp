@@ -446,4 +446,48 @@ calculate_surface_size_and_alignment(const LatteSurfaceDescriptor& surface) {
     return layout;
 }
 
+// pmgrain NWIIU_TEX_GUEST_MIPS: layout of mip `level` of a 2D texture whose
+// level 0 already has its final (resolved) tile mode, as GX2 stores it after
+// GX2CalcSurfaceSizeAndAlignment. Same rules as the level loop above: a 2D
+// tiled chain degrades to 1D thin once a level is smaller than one macro tile
+// (pitch or height alignment) and stays there. Width/height/pitch are in
+// elements (4x4 blocks for BC formats).
+std::optional<LatteMipLevelLayout>
+latte_mip_level_layout(uint32_t tile_mode, uint32_t format, uint32_t width,
+                       uint32_t height, uint32_t level) {
+    const auto bits = surface_element_bits(format);
+    if (!bits || level > 13 ||
+        (tile_mode != kTileLinearAligned && tile_mode != kTile1DThin1 &&
+         tile_mode != kTile2DThin1)) {
+        return std::nullopt;
+    }
+    const bool bc = is_block_compressed(format);
+    const auto dims = [&](uint32_t l) {
+        uint32_t w = std::max<uint32_t>(1u, width >> l);
+        uint32_t h = std::max<uint32_t>(1u, height >> l);
+        if (bc) {
+            w = 1u + (w - 1u) / 4u;
+            h = 1u + (h - 1u) / 4u;
+        }
+        return std::pair{w, h};
+    };
+    uint32_t mode = tile_mode;
+    for (uint32_t l = 1; l <= level; ++l) {
+        if (mode == kTile2DThin1) {
+            const auto [w, h] = dims(l);
+            const auto info = compute_addr_surface_info(mode, *bits, w, h, 1);
+            if (w < info.pitch_align || h < info.height_align) {
+                mode = kTile1DThin1;
+            }
+        }
+    }
+    const auto [w, h] = dims(level);
+    const auto info = compute_addr_surface_info(mode, *bits, w, h, 1);
+    if (info.surf_size > std::numeric_limits<uint32_t>::max()) {
+        return std::nullopt;
+    }
+    return LatteMipLevelLayout{mode, info.pitch, w, h,
+                               static_cast<uint32_t>(info.surf_size)};
+}
+
 } // namespace nwii::runtime

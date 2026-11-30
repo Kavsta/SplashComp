@@ -10,6 +10,7 @@
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
+#include "runtime/latte_surface.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
 #include "runtime/gx2_rt_mip.h"
@@ -1827,11 +1828,37 @@ private:
         if (snorm_bc5(value)) {
             tex_format = HostFormat::rgba8_snorm;
         }
-        return gpu_textures_
+        if (tex_mips && guest_mips > 1 && tex_guest_mips_on() && !movie_tag(value)) {
+            auto texture = gpu_->create_texture(value.width, value.height, {},
+                                                tex_format, guest_mips);
+            if (texture.levels > 1) {
+                const auto g = guest_mips_of(descriptor, value, texture.levels);
+                const auto levels = guest_mip_pixels(value, g);
+                if (!levels.empty()) {
+                    guest_mips_[key] = g;
+                }
+                gpu_->upload_levels(texture, pixels, levels);  // empty: generated
+                if (NWII_CACHED_GETENV("NWIIU_TEX_MIPS_LOG") != nullptr) {
+                    std::fprintf(stderr, "TEX-MIPS image=%08X %ux%u fmt=%X guest=%u host=%u guest_levels=%zu\n",
+                                 value.image, value.width, value.height, value.format,
+                                 guest_mips, texture.levels, levels.size());
+                }
+            } else {
+                gpu_->upload(texture, pixels);
+            }
+            return gpu_textures_.emplace(key, texture).first->second;
+        }
+        auto& created = gpu_textures_
             .emplace(key, gpu_->create_texture(
                               value.width, value.height, pixels, tex_format,
                               tex_mips && guest_mips > 1 ? guest_mips : 1u))
             .first->second;
+        if (NWII_CACHED_GETENV("NWIIU_TEX_MIPS_LOG") != nullptr) {
+            std::fprintf(stderr, "TEX-MIPS image=%08X %ux%u fmt=%X guest=%u host=%u guest_levels=0\n",
+                         value.image, value.width, value.height, value.format,
+                         guest_mips, created.levels);
+        }
+        return created;
     }
 
     // Content signature of a guest-memory image (bounded read, one span).
@@ -1892,6 +1919,69 @@ private:
     // validated against a content signature, once per swap per texture.
     // Async mode: the guest thread decides (it owns live memory) and lists
     // the changed keys in the command; the render thread only sees snapshots.
+    // pmgrain NWIIU_TEX_GUEST_MIPS=1: decode the guest's authored mip levels
+    // 1..n-1 (the console samples those; the generated chain is a box filter
+    // of level 0 and keeps detail the game's own mips fade out). Empty when
+    // any level cannot be laid out or decoded (caller keeps generated mips).
+    // pmgrain NWIIU_TEX_GUEST_MIPS: where a static texture's own mip levels live
+    struct GuestMips {
+        uint32_t base1{};                      // level 1 address
+        std::array<uint32_t, 13> offsets{};    // level n>=2 at base1 + offsets[n-1]
+        uint32_t levels{};
+    };
+    static bool tex_guest_mips_on() {
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_GUEST_MIPS");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        return on;
+    }
+    GuestMips guest_mips_of(uint32_t descriptor, const Surface& value,
+                            uint32_t levels) const {
+        GuestMips g;
+        const uint32_t mip_ptr = mem_.read32(descriptor + 0x2C, 0);
+        const uint32_t offset0 = mem_.read32(descriptor + 0x40, 0);
+        g.base1 = mip_ptr != 0 ? mip_ptr
+                               : value.image + (offset0 != 0 ? offset0 : value.image_size);
+        for (uint32_t i = 1; i < 13; ++i) {
+            g.offsets[i] = mem_.read32(descriptor + 0x40 + 4u * i, 0);
+        }
+        // 2D textures only (dim 1); arrays / 3D / cube keep generated mips
+        g.levels = mem_.read32(descriptor + 0x00, 0) == 1 ? levels : 0u;
+        return g;
+    }
+    std::vector<std::vector<uint8_t>> guest_mip_pixels(const Surface& value,
+                                                       const GuestMips& g) {
+        std::vector<std::vector<uint8_t>> out;
+        if (g.levels <= 1) {
+            return out;
+        }
+        try {
+            for (uint32_t level = 1; level < g.levels && level < 14; ++level) {
+                const auto lay = latte_mip_level_layout(value.mode, value.format,
+                                                        value.width, value.height, level);
+                if (!lay) {
+                    return {};
+                }
+                Surface s = value;
+                s.width = std::max<uint32_t>(1u, value.width >> level);
+                s.height = std::max<uint32_t>(1u, value.height >> level);
+                s.mode = lay->tile_mode;
+                s.pitch = lay->pitch;
+                s.image = g.base1 + (level == 1 ? 0u : g.offsets[level - 1]);
+                s.image_size = lay->size;
+                out.push_back(decoded_pixels(s));
+            }
+        } catch (const std::exception& error) {
+            static int logged = 0;
+            if (logged++ < 8) {
+                std::fprintf(stderr, "TEX-GUEST-MIPS fallback image=%08X: %s\n",
+                             value.image, error.what());
+            }
+            return {};
+        }
+        return out;
+    }
     void refresh_gpu_texture(const TextureKey& key, const Surface& value,
                              WwhdGpu::Texture& texture) {
         if (const auto tag = movie_tag(value)) {
@@ -1933,7 +2023,14 @@ private:
                        uint64_t{value.width} << 32 | value.height,
                        value.format, 2);
         try {
-            gpu_->upload(texture, decoded_pixels(value));
+            const auto guest = guest_mips_.find(key);
+            if (guest != guest_mips_.end() && texture.levels > 1) {
+                const auto level0 = decoded_pixels(value);
+                gpu_->upload_levels(texture, level0,
+                                    guest_mip_pixels(value, guest->second));
+            } else {
+                gpu_->upload(texture, decoded_pixels(value));
+            }
         } catch (const std::exception& error) {
             std::fprintf(stderr, "GPU texture refresh failed image=%08X: %s\n",
                          value.image, error.what());
@@ -6952,6 +7049,7 @@ private:
     WwhdGpu::Texture gpu_null_texture_;
     std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
     std::map<TextureKey, WwhdGpu::Texture> gpu_textures_;
+    std::map<TextureKey, GuestMips> guest_mips_;
     std::map<TextureKey, WwhdGpu::Texture> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.

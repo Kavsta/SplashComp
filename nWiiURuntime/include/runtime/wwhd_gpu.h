@@ -538,6 +538,78 @@ public:
         return bits;
     }
 
+    // pmgrain NWIIU_TEX_GUEST_MIPS: level 0 plus the guest's own (authored)
+    // mip levels 1..n, RGBA8 each, uploaded as they are (no generated mips).
+    // Levels the texture has beyond the given ones are generated from the
+    // last given level's chain (SDL generates the whole chain from level 0,
+    // so the given levels are uploaded after it to replace the generated ones).
+    void upload_levels(Texture texture, std::span<const uint8_t> level0,
+                       const std::vector<std::vector<uint8_t>>& levels) {
+        if (texture.scale > 1 || levels.empty() || texture.levels <= 1) {
+            upload(texture, level0);
+            return;
+        }
+        const uint32_t count = std::min<uint32_t>(
+            static_cast<uint32_t>(levels.size()), texture.levels - 1u);
+        bool complete = count + 1u >= texture.levels;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint64_t lw = std::max<uint32_t>(1u, texture.width >> (i + 1));
+            const uint64_t lh = std::max<uint32_t>(1u, texture.height >> (i + 1));
+            if (levels[i].size() != lw * lh * 4) {
+                upload(texture, level0);  // malformed: generated chain
+                return;
+            }
+        }
+        flush_if_used(texture.handle);
+        if ((gpu_sync_bits() & 2u) != 0) {
+            flush();
+            SDL_WaitForGPUIdle(device_);
+        }
+        size_t total = level0.size();
+        for (uint32_t i = 0; i < count; ++i) total += levels[i].size();
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, total);
+        auto* mapped = static_cast<uint8_t*>(
+            SDL_MapGPUTransferBuffer(device_, transfer, false));
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_MapGPUTransferBuffer levels");
+        }
+        std::memcpy(mapped, level0.data(), level0.size());
+        size_t at = level0.size();
+        for (uint32_t i = 0; i < count; ++i) {
+            std::memcpy(mapped + at, levels[i].data(), levels[i].size());
+            at += levels[i].size();
+        }
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        const SDL_GPUTextureTransferInfo src0{transfer, 0, texture.width,
+                                              texture.height};
+        const SDL_GPUTextureRegion dst0{texture.handle, 0, 0, 0, 0, 0,
+                                        texture.width, texture.height, 1};
+        SDL_UploadToGPUTexture(copy, &src0, &dst0, false);
+        SDL_EndGPUCopyPass(copy);
+        if (!complete) {
+            // deeper levels the guest did not give: generated from level 0
+            SDL_GenerateMipmapsForGPUTexture(command, texture.handle);
+        }
+        copy = SDL_BeginGPUCopyPass(command);
+        at = level0.size();
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t lw = std::max<uint32_t>(1u, texture.width >> (i + 1));
+            const uint32_t lh = std::max<uint32_t>(1u, texture.height >> (i + 1));
+            const SDL_GPUTextureTransferInfo src{transfer, static_cast<uint32_t>(at),
+                                                 lw, lh};
+            const SDL_GPUTextureRegion dst{texture.handle, i + 1u, 0, 0, 0, 0,
+                                           lw, lh, 1};
+            SDL_UploadToGPUTexture(copy, &src, &dst, false);
+            at += levels[i].size();
+        }
+        SDL_EndGPUCopyPass(copy);
+        submit(command);
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+    }
+
     void upload(Texture texture, std::span<const uint8_t> pixels_in) {
         flush_if_used(texture.handle);
         // pmload: guest-size pixels into a scaled target (nearest).
