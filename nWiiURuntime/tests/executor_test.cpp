@@ -770,6 +770,21 @@ void test_dispatch_precedence_and_native_thunks() {
                           cpu.gpr[5] == 0 && stop.instruction_count == 2,
                       "chained native yields to runtime patch exactly once");
     }
+    {
+        // is_patched brackets the patched set before the set lookup; the
+        // bracket must never hide a patch or invent one.
+        ExecutionImage image;
+        Executor executor(image);
+        test::require(!executor.is_patched(0) && !executor.is_patched(0xFFFFFFFCu),
+                      "no patches: nothing is patched (empty bracket)");
+        executor.register_patch(0x02001000, patched_exit);
+        executor.register_patch(0x02003000, patched_exit);
+        test::require(executor.is_patched(0x02001000) && executor.is_patched(0x02003000),
+                      "both bracket ends are patched");
+        test::require(!executor.is_patched(0x02002000) && !executor.is_patched(0x02000FFC) &&
+                          !executor.is_patched(0x02003004),
+                      "inside, below and above the bracket are not patched");
+    }
 
 }
 

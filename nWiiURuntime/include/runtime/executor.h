@@ -83,8 +83,13 @@ public:
     void register_native(uint32_t address, uint64_t instruction_count,
                          NativeThunk thunk);
     void register_patch(uint32_t address, NativeThunk thunk);
+    // Every generated dispatcher asks this once per block transition. A bare
+    // std::set lookup there cost ~18 % of guest time as soon as one patch was
+    // registered (Color Splash boot frame 565 -> 665 ms, 2026-11-30), so the
+    // bracket [lo, hi] of the patched addresses rejects almost every pc first.
     bool is_patched(uint32_t address) const {
-        return patched_addresses_.contains(address);
+        return address >= patch_lo_ && address <= patch_hi_ &&
+               patched_addresses_.contains(address);
     }
     uint64_t native_dispatch_count() const {
         return native_dispatch_count_.load(std::memory_order_relaxed);
@@ -119,6 +124,8 @@ private:
     std::vector<std::unique_ptr<NativePage>> native_pages_;
     std::map<uint32_t, RegisteredNative> unaligned_native_thunks_;
     std::set<uint32_t> patched_addresses_;
+    uint32_t patch_lo_ = 0xFFFFFFFFu;  // bracket of patched_addresses_
+    uint32_t patch_hi_ = 0;
     std::atomic<uint64_t> native_dispatch_count_{};
     std::atomic<uint64_t> native_fallback_count_{};
     HleGate* hle_gate_{};

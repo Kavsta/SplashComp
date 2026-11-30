@@ -162,6 +162,8 @@ void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     if (!patched_addresses_.insert(address).second) {
         throw std::invalid_argument("patch address already registered");
     }
+    patch_lo_ = std::min(patch_lo_, address);
+    patch_hi_ = std::max(patch_hi_, address);
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
