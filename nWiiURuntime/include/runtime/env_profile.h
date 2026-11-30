@@ -116,6 +116,12 @@ inline Vars profile_vars(std::string_view name) {
         // H264DECExecute (~34 ms). Prewarm: cluster 250/256 -> 198/199 ms,
         // c2 84 -> 42 ms, gt50 11 -> 10; boot and headroom neutral.
         v.emplace_back("NWIIU_H264_PREWARM", "1");
+        // pmspike2 2026-11-30 (b2 cut.sh, 2 runs/arm, sp2Off1/2 vs sp2On1/2):
+        // texture component map fast path. texdec at the swap ~587 load
+        // 26/26 -> 10/11 ms (frame 85/79 -> 63/70 ms), at ~2713 36/37 -> 12/12 ms
+        // (frame 86/81 -> 59/56 ms); headroom neutral; byte-identical (unit test),
+        // frame dumps within off/off run noise.
+        v.emplace_back("NWIIU_TEX_COMP_FAST", "1");
     }
     return v;
 }

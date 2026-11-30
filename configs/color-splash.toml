@@ -74,6 +74,8 @@ title_id = "000500001F600B00"
 #   NWIIU_SHADER_CONTENT_MEMO=1  translation memo keyed by shader content (scene-load spikes; in color-splash-fast)
 #   NWIIU_PREP_DRAW=1     reuse decoded draw geometry by content key (=verify compares; in color-splash-fast)
 #   NWIIU_H264_PREWARM=1  create one VideoToolbox session at boot (movie-start spike at swap ~1000; in color-splash-fast)
+#   NWIIU_TEX_COMP_FAST=1  texture component map fast path (texdec -60 % at scene loads; in color-splash-fast)
+#   NWIIU_MEMCPY_FAST=1    in-place memcpy/memmove/OSBlockMove imports (opt-in; A/B neutral)
 # pmspeed3 additions (frame-identical; harbour 31.6 -> ~34.8 swaps/s on an M5):
 #   NWIIU_HEAP_MIRROR_DELTA=1  expanded-heap mirror rewrites only the touched block headers
 #   NWIIU_VTX_CACHE_FAST=1     vertex-stream signature = zero-copy hash of the interleaved

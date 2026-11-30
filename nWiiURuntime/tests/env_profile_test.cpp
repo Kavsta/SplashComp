@@ -211,8 +211,14 @@ void test_user_values_win() {
 
 // pmspike: scene-load spike gates in color-splash-fast only.
 void test_spike_gates() {
+    // pmspike2: NWIIU_MEMCPY_FAST was neutral in the A/B and stays opt-in.
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_MEMCPY_FAST", "no profile sets NWIIU_MEMCPY_FAST");
+        }
+    }
     for (const char* k : {"NWIIU_TEX_FAST_DECODE", "NWIIU_SHADER_CONTENT_MEMO", "NWIIU_PREP_DRAW",
-                          "NWIIU_H264_PREWARM"}) {
+                          "NWIIU_H264_PREWARM", "NWIIU_TEX_COMP_FAST"}) {
         test::require(has(profile_vars("color-splash-fast"), k, "1"),
                       "color-splash-fast enables the pmspike gates");
         for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
