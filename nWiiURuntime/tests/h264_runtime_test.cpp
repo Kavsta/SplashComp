@@ -540,6 +540,28 @@ int main(int argc, char** argv) {
     (void)argv;
 #endif
     test_parameter_and_stream_errors();
+    // NWIIU_H264_PREWARM: gate parsing, and the built-in parameter set makes
+    // a valid session that is not counted as a decode session.
+    unsetenv("NWIIU_H264_PREWARM");
+    test::require(!nwii::runtime::h264_prewarm::enabled(), "prewarm off by default");
+    setenv("NWIIU_H264_PREWARM", "0", 1);
+    test::require(!nwii::runtime::h264_prewarm::enabled(), "prewarm =0 is off");
+    setenv("NWIIU_H264_PREWARM", "1", 1);
+    test::require(nwii::runtime::h264_prewarm::enabled(), "prewarm =1 is on");
+    unsetenv("NWIIU_H264_PREWARM");
+#if defined(__APPLE__)
+    {
+        const uint32_t before = nwii::runtime::h264_stats::sessions.load();
+        double ms = -1;
+        test::require(nwii::runtime::h264_prewarm::run_once(&ms) == 0 && ms >= 0,
+                      "prewarm creates a session from the built-in 1280x720 parameter set");
+        test::require(nwii::runtime::h264_stats::sessions.load() == before,
+                      "a prewarm session is not counted as a decode session");
+    }
+#else
+    test::require(nwii::runtime::h264_prewarm::run_once() == -1,
+                  "prewarm reports VideoToolbox unavailable off Apple");
+#endif
 #if defined(__APPLE__)
     const uint32_t sessions_before = nwii::runtime::h264_stats::sessions.load();
     test_decode_delivers_frame_through_callback();

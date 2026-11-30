@@ -13,6 +13,9 @@
 #include <cmath>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <thread>
 #include <deque>
 #include <map>
 #include <memory>
@@ -26,6 +29,43 @@ namespace h264_stats {
 std::atomic<uint32_t> sessions{0};
 std::atomic<uint32_t> hardware_sessions{0};
 }  // namespace h264_stats
+namespace h264_prewarm {
+bool enabled() {
+    const char* raw = std::getenv("NWIIU_H264_PREWARM");
+    return raw != nullptr && raw[0] != '\0' && std::strcmp(raw, "0") != 0;
+}
+int run_once(double* ms) {
+    const auto start = std::chrono::steady_clock::now();
+    int result = -1;
+#if defined(__APPLE__)
+    // SPS/PPS of a 1280x720 High-profile stream (VideoToolbox encoder output).
+    static constexpr uint8_t kSps[]{0x27, 0x64, 0x00, 0x1F, 0xAC, 0x56,
+                                    0x50, 0x14, 0x01, 0x6E, 0x40};
+    static constexpr uint8_t kPps[]{0x28, 0xEE, 0x3C, 0xB0};
+    const uint8_t* parameters[]{kSps, kPps};
+    const size_t sizes[]{sizeof(kSps), sizeof(kPps)};
+    CMVideoFormatDescriptionRef format{};
+    result = static_cast<int>(CMVideoFormatDescriptionCreateFromH264ParameterSets(
+        kCFAllocatorDefault, 2, parameters, sizes, 4, &format));
+    if (result == 0) {
+        VTDecompressionSessionRef session{};
+        result = static_cast<int>(
+            VTDecompressionSessionCreate(nullptr, format, nullptr, nullptr, nullptr, &session));
+        if (session != nullptr) {
+            VTDecompressionSessionInvalidate(session);
+            CFRelease(session);
+        }
+    }
+    if (format != nullptr) CFRelease(format);
+#endif
+    if (ms != nullptr) {
+        *ms = std::chrono::duration<double, std::milli>(
+                  std::chrono::steady_clock::now() - start).count();
+    }
+    return result;
+}
+}  // namespace h264_prewarm
+
 namespace {
 constexpr uint32_t kInvalid = 0x1010000;
 constexpr uint32_t kBadStream = 0x1000000;
@@ -178,6 +218,16 @@ struct Decoder {
 }
 
 void register_h264_decoder(CafeRuntime& runtime, Machine*& machine) {
+    if (h264_prewarm::enabled()) {
+        static std::atomic<bool> started{false};
+        if (!started.exchange(true)) {
+            std::thread([] {
+                double ms = 0;
+                const int status = h264_prewarm::run_once(&ms);
+                std::fprintf(stderr, "H264-PREWARM status=%d ms=%.1f\n", status, ms);
+            }).detach();
+        }
+    }
     auto decoders = std::make_shared<std::map<uint32_t, std::shared_ptr<Decoder>>>();
     const auto bind = [&](const char* name, auto operation) {
         runtime.register_handler("h264", name,
