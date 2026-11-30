@@ -692,10 +692,15 @@ private:
                     break;
                 case 0x66: expression = "(1.0 / " + first + ")"; break;
                 case 0x69: expression = "inversesqrt(" + first + ")"; break;
-                // R700 scalar transcendental opcodes. The guest shader ISA
-                // defines SIN/COS directly on the input angle (radians).
-                case 0x6E: expression = "sin(" + first + ")"; break;
-                case 0x6F: expression = "cos(" + first + ")"; break;
+                // R700 scalar transcendental opcodes. Latte SIN/COS take the
+                // angle in turns (the GX2 compiler range-reduces to [-pi, pi]
+                // and then multiplies by 1/(2 pi) before SIN/COS); Cemu emits
+                // sin(x / 0.1591549367). NWIIU_LATTE_TRIG_TURNS=1 does the
+                // same; off keeps the old radians form.
+                case 0x6E:
+                case 0x6F:
+                    expression = latte_trig_expression(opcode == 0x6E, first);
+                    break;
                 case 0x6B:
                     expression = "intBitsToFloat(int(" + first + "))";
                     break;
@@ -1615,6 +1620,27 @@ bool latte_mul_nonieee_op(unsigned bit) {
 const char* latte_mul0_helper_text() {
     return "float latte_mul0(float a, float b) { return (a == 0.0 || b == 0.0)"
            " ? 0.0 : a * b; }\n";
+}
+
+namespace {
+std::atomic<int> g_trig_turns_override{-1};
+}
+
+void latte_set_trig_turns_for_test(int value) { g_trig_turns_override = value; }
+
+bool latte_trig_turns_enabled() {
+    const int o = g_trig_turns_override.load();
+    if (o >= 0) return o != 0;
+    const char* v = NWII_CACHED_GETENV("NWIIU_LATTE_TRIG_TURNS");
+    return v != nullptr && v[0] != '\0' && v[0] != '0';
+}
+
+std::string latte_trig_expression(bool sine, const std::string& operand) {
+    const char* fn = sine ? "sin(" : "cos(";
+    if (!latte_trig_turns_enabled()) {
+        return fn + operand + ")";
+    }
+    return std::string(fn) + "(" + operand + ") / 0.1591549367)";
 }
 
 namespace {

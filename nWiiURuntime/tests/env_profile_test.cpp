@@ -215,7 +215,21 @@ void test_spike_gates() {
     }
 }
 
+// pmsblock: Latte SIN/COS in turns, in both color-splash profiles only.
+void test_trig_turns() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        test::require(has(profile_vars(name), "NWIIU_LATTE_TRIG_TURNS", "1"),
+                      "color-splash profiles enable NWIIU_LATTE_TRIG_TURNS");
+    }
+    for (const char* name : {"wwhd", "wwhd-fast"}) {
+        for (const auto& [k, val] : profile_vars(name)) {
+            test::require(k != "NWIIU_LATTE_TRIG_TURNS", "wwhd profiles leave it unset");
+        }
+    }
+}
+
 int main() {
+    test_trig_turns();
     test_spike_gates();
     test_unknown_and_empty();
     test_color_splash();

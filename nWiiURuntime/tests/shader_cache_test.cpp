@@ -457,7 +457,30 @@ void test_progress_state_machine() {
 
 }  // namespace
 
+// pmsblock: NWIIU_LATTE_TRIG_TURNS changes the emitted SIN/COS, so it salts the
+// content key, the stage keys and the stamp-free ids; off leaves keys as before.
+void test_trig_turns_salts_keys() {
+    Fixture f;
+    const std::vector<uint8_t> ps{1, 2, 3, 4, 5, 6, 7, 8};
+    latte_set_trig_turns_for_test(0);
+    const auto k_off = content_key(f.input(), "s");
+    const auto st_off = ps_stage_key(ps, "s");
+    const auto id_off = ps_stage_id(ps);
+    latte_set_trig_turns_for_test(1);
+    const auto k_on = content_key(f.input(), "s");
+    const auto st_on = ps_stage_key(ps, "s");
+    const auto id_on = ps_stage_id(ps);
+    latte_set_trig_turns_for_test(-1);
+    test::require(!(k_off == k_on), "trig-turns salts the content key");
+    test::require(!(st_off == st_on), "trig-turns salts the PS stage key");
+    test::require(!(id_off == id_on), "trig-turns salts the stamp-free PS id");
+    latte_set_trig_turns_for_test(0);
+    test::require(content_key(f.input(), "s") == k_off, "off: key unchanged");
+    latte_set_trig_turns_for_test(-1);
+}
+
 int main() {
+    test_trig_turns_salts_keys();
     test_hash_stability();
     test_serialization_roundtrip();
     test_cache_hit_miss_and_persistence();

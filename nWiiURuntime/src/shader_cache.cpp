@@ -325,6 +325,9 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_pos_invariant_enabled()) {
         field("pos-invariant", 14);
     }
+    if (latte_trig_turns_enabled()) {
+        field("trig-turns", 11);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
@@ -403,6 +406,9 @@ public:
         if (latte_spi_map_enabled()) {
             field("spi-map", 8);
         }
+        if (latte_trig_turns_enabled()) {
+            field("trig-turns", 11);
+        }
         field(stage, std::strlen(stage));
     }
     // Stamp-free, env-free header for the shader ids (pmprep).
@@ -423,6 +429,9 @@ public:
         }
         if (latte_fetch4_enabled()) {
             field("fetch4", 7);
+        }
+        if (latte_trig_turns_enabled()) {
+            field("trig-turns", 11);
         }
         field(stage, std::strlen(stage));
     }

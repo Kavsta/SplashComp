@@ -118,6 +118,14 @@ bool latte_cube_enabled();
 // games that re-draw a depth pre-pass with EQUAL/LEQUAL (WWHD) need it.
 bool latte_pos_invariant_enabled();
 void latte_set_pos_invariant_for_test(int value);  // -1 = follow the env gate
+// pmsblock NWIIU_LATTE_TRIG_TURNS=1 (salted; in the color-splash profiles):
+// Latte SIN (0x6E) / COS (0x6F) take the angle in turns, as in Cemu
+// (sin(x / 0.1591549367)). Off: the old radians form sin(x). Without it,
+// shaders that animate with sin/cos (Color Splash rainbow block, swap ~2481)
+// get near-linear values and blow up the G-buffer colour.
+bool latte_trig_turns_enabled();
+void latte_set_trig_turns_for_test(int value);  // -1 = follow the env gate
+std::string latte_trig_expression(bool sine, const std::string& operand);
 bool latte_mul_nonieee_enabled();
 void latte_set_mul_nonieee_for_test(int value);  // -1 = follow the env gate
 const char* latte_mul0_helper_text();

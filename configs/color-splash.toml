@@ -93,6 +93,7 @@ title_id = "000500001F600B00"
 #                          (FNV-1a 64 of the Latte PS bytes; NWIIU_FRAGDEPTH_LOG=1 prints
 #                          PS-HASH addr= hash=). All discarding PS: 19.6 fps; character PS only:
 #                          30.0 fps, GPU 62 % (gate off 60 %), harbour + Plaza coloured.
+#   NWIIU_LATTE_TRIG_TURNS=1  (in the profile) Latte SIN/COS in turns, as in Cemu; =0 = old radians form.
 #   NWIIU_GPU_BACKEND=metal  direct SDL_GPU Metal (default in the profile); =vulkan = MoltenVK.
 #   NWIIU_ALPHA_FOLD=1     (in the profile, USER 2026-11-28) the alpha-test discard becomes a SPIR-V
 #                          spec constant folded to false for draws whose alpha test is off/ALWAYS:

@@ -1,4 +1,5 @@
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include "runtime/gx2_raster_state.h"
 #include "runtime/latte_shader.h"
@@ -580,6 +581,47 @@ void test_reached_title_alu_frontier_translates() {
         }
         test::require(supported, "reached title ALU opcode compiles to SPIR-V");
     }
+}
+
+
+// pmsblock: Latte SIN/COS take turns (Cemu: sin(x / 0.1591549367)). The gate
+// switches the emitted form; both forms compile to SPIR-V, and the turns form
+// maps a quarter turn to sin = 1 (radians form gives sin(0.25) ~ 0.247).
+void test_trig_turns_gate() {
+    using nwii::runtime::latte_set_trig_turns_for_test;
+    using nwii::runtime::latte_trig_expression;
+    latte_set_trig_turns_for_test(0);
+    test::require(latte_trig_expression(true, "R[1].x") == "sin(R[1].x)" &&
+                      latte_trig_expression(false, "R[1].x") == "cos(R[1].x)",
+                  "trig turns off: radians form");
+    latte_set_trig_turns_for_test(1);
+    test::require(latte_trig_expression(true, "R[1].x") == "sin((R[1].x) / 0.1591549367)" &&
+                      latte_trig_expression(false, "a + b") == "cos((a + b) / 0.1591549367)",
+                  "trig turns on: Cemu form, operand parenthesised");
+    test::require(std::abs(std::sin(0.25 / 0.1591549367) - 1.0) < 1e-6 &&
+                      std::abs(std::cos(0.5 / 0.1591549367) + 1.0) < 1e-6,
+                  "quarter turn -> sin 1, half turn -> cos -1");
+    const auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    for (const auto& [opcode, expected] :
+         std::array<std::pair<uint32_t, std::string_view>, 2>{{
+             {0x6E, "sin((R[1].x) / 0.1591549367)"},
+             {0x6F, "cos((R[1].x) / 0.1591549367)"},
+         }}) {
+        auto vs = conversion_vertex_program();
+        put_word(vs, 20, (opcode << 7) | (1u << 4));
+        bool ok = false;
+        try {
+            const auto result = translate_latte(LatteShaderInput{
+                no_registers, vs, no_registers, ps, fs});
+            ok = result.vertex_glsl.find(expected) != std::string::npos &&
+                 result.vertex_spirv.front() == 0x07230203u;
+        } catch (const std::exception&) {
+        }
+        test::require(ok, "trig turns: SIN/COS emit the turns form and compile");
+    }
+    latte_set_trig_turns_for_test(-1);
 }
 
 void test_sample_lz_translates() {
@@ -1503,6 +1545,7 @@ int main() {
     test_reciprocal_square_root_translates();
     test_uniform_block_source_records_compact_binding();
     test_reached_title_alu_frontier_translates();
+    test_trig_turns_gate();
     test_sample_lz_translates();
     test_sample_l_translates();
     test_get_gradients_v_translates();
