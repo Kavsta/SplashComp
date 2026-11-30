@@ -12,6 +12,7 @@ b2 from a fresh copy of the USER's Port Prisma save. Route scripts are
 | `35d61bd` | gx2: opt-in upload of the guest's own mip levels, `NWIIU_TEX_GUEST_MIPS` (test in `latte_surface_test`) |
 | `e64731c` | gx2: release idle replay blocks under arena pressure. Fixes the crash past the fountain (test in `display_list_retire_test`). |
 | `775ea1f` | renderer: diagnostics `NWIIU_VISUAL_TRACE_FMT` and `NWIIU_TEX_DUMP_DIR` |
+| `f2779a7` | renderer: instance-rate vertex inputs read instance 0, `NWIIU_INSTANCE_FETCH` (in the color-splash profiles). Fixes the canal "beam" streaks. |
 
 ctest passes 100/100 on b2 and 101/101 on the laptop.
 
@@ -56,7 +57,17 @@ ctest passes 100/100 on b2 and 101/101 on the laptop.
 - **Paint masks.**
   - Every character mask and the world mask are 1.0 (fully painted) in our build.
   - The mask shader reads a 32x512 BC4 step ramp at a per-character vertex UV, so the paint level comes from vertex data. Our decode of the ramp and of the BC5 offset texture looks correct.
-- **Next lead.** The normal buffer: the BC5 snorm path (`TEX_SNORM`), the paper-normal tiling at the Toad's scale, and lighting precision.
+- **BC5 snorm and the normal buffer: both correct.** (Second pass, the same night.)
+  - The decode (`gx2_bcn.h`) is right: signed endpoints, signed interpolation, -128 clamped to -127, Z left to the shader as on hardware. Upload is R8G8B8A8_SNORM with mips.
+  - The G-buffer normal target (0x21A, RGBA8 snorm) is smooth over the Toad. Only the faint paper-normal relief shows.
+- **Where the grain enters.** Per-draw dumps with the grain metric:
+  - albedo after the G-buffer: cap 1.81;
+  - after the first lighting draw: cap 5.33.
+- **So the "grain" is the cardstock relief.** It comes from the BC5 paper normal (s2, 64x64, trilinear, 7 mips), lit by the deferred light pass.
+- **Verdict.** I found no decode or precision fault, so I made no code change. Grain with the full profile at swap 2480: cap 4.57 / body 13.34 at 2x (unchanged).
+- **Reference.** title_loop.mp4 (direct feed) has Toads too small, and its compression removes this detail.
+  - A close hardware/release-Cemu screenshot of a Toad is needed to judge whether our relief is too strong.
+  - If it is, the next suspects are the lighting pass inputs (light intensity uniforms, the RGBA8 snorm normal precision, MetalFX sharpening at 2x), not the decode.
 
 ### Cemu reference: available, but not usable for this Toad
 
@@ -87,6 +98,18 @@ ctest passes 100/100 on b2 and 101/101 on the laptop.
 
 ## 4. Other findings
 
-- **White streaks in the canal frame.** Our canal frame (swap 2480) shows two thin white diagonal streaks from the top-left across the scene. Not root-caused.
+- **White streaks in the canal frame: fixed in `f2779a7`.**
+  - The streaks were the bright edges of a screen-wide translucent beam.
+  - It came from two alpha-blended effect draws (inst=2, ten instance-rate inputs, divisor 1). The renderer has no instance-step attributes, so it read the per-instance buffer per vertex.
+  - With `NWIIU_INSTANCE_FETCH=1`, instance-rate inputs read instance 0's element. The beam is gone and 30 fps holds. In this frame, 5 of ~920 draws have instance inputs (instance counts 1, 2, 5).
+  - Follow-up: real instancing (SDL_GPU instance-rate vertex buffers, `num_instances`). Instances 1..n of the inst>1 draws are still not drawn; the shimmering "S" block may be one of them (Cemu shows a rainbow S).
 - **Kav's handoff item 1.** The stage-reuse capture cache belongs to the async capture path, which the profile no longer uses; the plaza is already at 30 fps.
-- **Next route step.** pad5 reaches the shuttered-door area by ~swap 4000, and Mario then stands still. A pad6 that explores from there is next.
+- **Route, pad6** (b2 `~/wiiu/pmb2/prisma-pad6.txt`):
+  - pad5 up to the shuttered-door area (~swap 4000);
+  - then left, down the stairs and through an arch passage (~4900-5300);
+  - onto a dock by the water with a barrel (~5450).
+  - Mario then stands against the barrel until the cap (~7200). No crash, no new render faults seen.
+- **Performance on the route.**
+  - New areas: median 29.97 fps. Every >50 ms frame after swap 4000 falls on the frame-dump interval.
+  - One real dip: the fountain just before the transition, swaps 3750-3960, at 23.5-26.5 fps, with spikes at 3817 / 3884 / 3927. This is the scene that builds ~39k display lists, worth profiling next.
+- **Next route step.** Explore from the dock: the right/up exits, and A near the barrel and the sign.
