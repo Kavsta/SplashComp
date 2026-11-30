@@ -69,4 +69,51 @@ inline std::pair<uint32_t, uint32_t> bcn_band(uint32_t t, uint32_t bands, uint32
     return {first, last};
 }
 
+// pmsblock: one BC1 block (8 bytes) to 16 RGBA8 texels, row-major in the
+// 4x4 block. c0 > c1: 4-colour mode; else 3 colours + transparent black.
+inline std::array<std::array<uint8_t, 4>, 16> bc1_block_rgba(const uint8_t* block) {
+    const auto rgb565 = [](uint16_t v) {
+        return std::array<uint8_t, 4>{static_cast<uint8_t>(((v >> 11) & 31u) * 255u / 31u),
+                                      static_cast<uint8_t>(((v >> 5) & 63u) * 255u / 63u),
+                                      static_cast<uint8_t>((v & 31u) * 255u / 31u), 255};
+    };
+    const uint16_t c0 = static_cast<uint16_t>(block[0] | (block[1] << 8));
+    const uint16_t c1 = static_cast<uint16_t>(block[2] | (block[3] << 8));
+    std::array<std::array<uint8_t, 4>, 4> colors{rgb565(c0), rgb565(c1), {}, {}};
+    for (uint32_t c = 0; c < 3; ++c) {
+        if (c0 > c1) {
+            colors[2][c] = static_cast<uint8_t>((2u * colors[0][c] + colors[1][c]) / 3u);
+            colors[3][c] = static_cast<uint8_t>((colors[0][c] + 2u * colors[1][c]) / 3u);
+        } else {
+            colors[2][c] = static_cast<uint8_t>((colors[0][c] + colors[1][c]) / 2u);
+            colors[3][c] = 0;
+        }
+    }
+    colors[2][3] = 255;
+    colors[3][3] = c0 > c1 ? 255 : 0;
+    const uint32_t indices = static_cast<uint32_t>(block[4]) | (static_cast<uint32_t>(block[5]) << 8) |
+                             (static_cast<uint32_t>(block[6]) << 16) |
+                             (static_cast<uint32_t>(block[7]) << 24);
+    std::array<std::array<uint8_t, 4>, 16> out{};
+    for (uint32_t i = 0; i < 16; ++i) out[i] = colors[(indices >> (2u * i)) & 3u];
+    return out;
+}
+
+// pmsblock: write a decoded 4x4 block at block (bx, by) into a width x height
+// RGBA8 image, clipping texels outside it (textures narrower or shorter than
+// 4 texels, and the right/bottom edge of any non-multiple-of-4 size).
+inline void bcn_store_block(const std::array<std::array<uint8_t, 4>, 16>& texels, uint32_t bx,
+                            uint32_t by, uint32_t width, uint32_t height, uint8_t* pixels) {
+    for (uint32_t y = 0; y < 4; ++y) {
+        const uint32_t py = by * 4 + y;
+        if (py >= height) break;
+        for (uint32_t x = 0; x < 4; ++x) {
+            const uint32_t px = bx * 4 + x;
+            if (px >= width) break;
+            const auto& c = texels[y * 4 + x];
+            std::copy(c.begin(), c.end(), pixels + (static_cast<size_t>(py) * width + px) * 4);
+        }
+    }
+}
+
 }  // namespace nwii::runtime

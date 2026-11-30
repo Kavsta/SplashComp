@@ -2,6 +2,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 using nwii::runtime::decode_bcn_channel;
 
@@ -33,8 +34,61 @@ static void test_bcn_bands() {
     }
 }
 
+// pmsblock: BC1 decode of narrow / short textures (1x32 colour ramps, 2x2 and
+// 3x5 mip-tail levels) against a per-texel reference written from the spec.
+static void ref_bc1_texel(const uint8_t* b, uint32_t x, uint32_t y, uint8_t out[4]) {
+    const uint32_t c0 = b[0] | (b[1] << 8), c1 = b[2] | (b[3] << 8);
+    const uint32_t idx = (b[4 + y] >> (2 * x)) & 3u;  // one index byte per row
+    const auto ch = [](uint32_t c, int i) -> uint32_t {
+        return i == 0 ? ((c >> 11) & 31) * 255 / 31 : i == 1 ? ((c >> 5) & 63) * 255 / 63 : (c & 31) * 255 / 31;
+    };
+    for (int i = 0; i < 3; ++i) {
+        const uint32_t a = ch(c0, i), z = ch(c1, i);
+        out[i] = static_cast<uint8_t>(idx == 0 ? a : idx == 1 ? z
+                                     : c0 > c1 ? (idx == 2 ? (2 * a + z) / 3 : (a + 2 * z) / 3)
+                                               : (idx == 2 ? (a + z) / 2 : 0));
+    }
+    out[3] = (c0 <= c1 && idx == 3) ? 0 : 255;
+}
+
+static void test_bc1_narrow() {
+    using nwii::runtime::bc1_block_rgba;
+    using nwii::runtime::bcn_store_block;
+    const uint32_t sizes[][2] = {{1, 32}, {1, 1}, {2, 2}, {3, 5}, {4, 4}, {5, 3}, {32, 1}, {7, 9}};
+    uint32_t seed = 12345;
+    const auto rnd = [&] { seed = seed * 1103515245u + 12345u; return static_cast<uint8_t>(seed >> 16); };
+    for (const auto& sz : sizes) {
+        const uint32_t w = sz[0], h = sz[1], bw = (w + 3) / 4, bh = (h + 3) / 4;
+        std::vector<uint8_t> blocks(bw * bh * 8);
+        for (auto& v : blocks) v = rnd();
+        if (blocks.size() >= 16) {  // force both BC1 modes to appear
+            blocks[0] = 0x00; blocks[1] = 0xF8; blocks[2] = 0x1F; blocks[3] = 0x00;  // c0 > c1
+            blocks[8] = 0x1F; blocks[9] = 0x00; blocks[10] = 0x00; blocks[11] = 0xF8;  // c0 <= c1
+        }
+        const uint8_t canary = 0xA5;
+        std::vector<uint8_t> img(w * h * 4 + 64, canary);
+        for (uint32_t by = 0; by < bh; ++by)
+            for (uint32_t bx = 0; bx < bw; ++bx)
+                bcn_store_block(bc1_block_rgba(&blocks[(by * bw + bx) * 8]), bx, by, w, h, img.data());
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x) {
+                uint8_t ref[4];
+                ref_bc1_texel(&blocks[((y / 4) * bw + x / 4) * 8], x % 4, y % 4, ref);
+                for (int c = 0; c < 4; ++c)
+                    if (img[(y * w + x) * 4 + c] != ref[c]) {
+                        std::fprintf(stderr, "FAIL bc1 %ux%u texel %u,%u ch%d got %u want %u\n", w, h, x, y,
+                                     c, img[(y * w + x) * 4 + c], ref[c]);
+                        std::exit(1);
+                    }
+            }
+        for (size_t i = w * h * 4; i < img.size(); ++i)
+            require(img[i] == canary, "bc1 store clips: no write past width x height");
+    }
+}
+
 int main() {
     test_bcn_bands();
+    test_bc1_narrow();
     // unsigned 8-step: e0=255 e1=0, index p -> palette entry p&7
     uint8_t b[8] = {255, 0, 0, 0, 0, 0, 0, 0};
     // pixels 0..7 take indices 0..7 (3 bits each, little endian bit stream)

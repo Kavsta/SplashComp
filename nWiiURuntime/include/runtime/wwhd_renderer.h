@@ -380,52 +380,8 @@ private:
                     block[i] =
                         src8(surface.image + offset + i);
                 }
-                const uint16_t c0 =
-                    static_cast<uint16_t>(block[0] | (block[1] << 8));
-                const uint16_t c1 =
-                    static_cast<uint16_t>(block[2] | (block[3] << 8));
-                std::array<std::array<uint8_t, 4>, 4> colors{
-                    rgb565(c0), rgb565(c1), {}, {}};
-                for (uint32_t component = 0; component < 3; ++component) {
-                    if (c0 > c1) {
-                        colors[2][component] = static_cast<uint8_t>(
-                            (2u * colors[0][component] +
-                             colors[1][component]) /
-                            3u);
-                        colors[3][component] = static_cast<uint8_t>(
-                            (colors[0][component] +
-                             2u * colors[1][component]) /
-                            3u);
-                    } else {
-                        colors[2][component] = static_cast<uint8_t>(
-                            (colors[0][component] +
-                             colors[1][component]) /
-                            2u);
-                        colors[3][component] = 0;
-                    }
-                }
-                colors[2][3] = 255;
-                colors[3][3] = c0 > c1 ? 255 : 0;
-                const uint32_t indices =
-                    static_cast<uint32_t>(block[4]) |
-                    (static_cast<uint32_t>(block[5]) << 8) |
-                    (static_cast<uint32_t>(block[6]) << 16) |
-                    (static_cast<uint32_t>(block[7]) << 24);
-                for (uint32_t y = 0; y < 4; ++y) {
-                    for (uint32_t x = 0; x < 4; ++x) {
-                        const uint32_t px = bx * 4 + x;
-                        const uint32_t py = by * 4 + y;
-                        if (px >= surface.width || py >= surface.height) {
-                            continue;
-                        }
-                        const auto& color =
-                            colors[(indices >> (2u * (y * 4 + x))) & 3u];
-                        const size_t destination =
-                            (static_cast<size_t>(py) * surface.width + px) * 4;
-                        std::copy(color.begin(), color.end(),
-                                  pixels.begin() + destination);
-                    }
-                }
+                bcn_store_block(bc1_block_rgba(block.data()), bx, by, surface.width,
+                                surface.height, pixels.data());
             }
         }
     }
@@ -1533,6 +1489,60 @@ private:
         return true;
     }
 
+    // pmsblock NWIIU_TEX_RAW_DUMP=<image hex>[,<hex>..]: once per image, write
+    // the guest bytes (<= 1 MiB), our decoded RGBA8 (before the component map)
+    // and the surface fields + block offsets (legacy and addrlib tiling) to
+    // NWIIU_TEX_RAW_DUMP_DIR (default "."). Diagnostic only.
+    static bool tex_raw_listed(const char* list, uint32_t image) {
+        for (const char* p = list; *p;) {
+            const char* e = std::strchr(p, ',');
+            const size_t n = e ? size_t(e - p) : std::strlen(p);
+            if (std::strtoul(std::string(p, n).c_str(), nullptr, 16) == image) return true;
+            p += n + (e ? 1 : 0);
+        }
+        return false;
+    }
+    void tex_raw_dump(const Surface& value, const std::vector<uint8_t>& pixels) {
+        const char* list = NWII_CACHED_GETENV("NWIIU_TEX_RAW_DUMP");
+        if (list == nullptr) return;
+        char want[16];
+        std::snprintf(want, sizeof(want), "%X", value.image);
+        const bool hit = tex_raw_listed(list, value.image);
+        static std::set<uint32_t> done;
+        if (!hit || !done.insert(value.image).second) return;
+        const char* d = NWII_CACHED_GETENV("NWIIU_TEX_RAW_DUMP_DIR");
+        const std::filesystem::path dir = d ? d : ".";
+        std::filesystem::create_directories(dir);
+        const std::string base = (dir / ("texraw_" + std::string(want))).string();
+        std::vector<uint8_t> raw(std::min<uint32_t>(value.image_size, 1u << 20));
+        mem_.read_bytes(value.image, raw, 0);
+        std::ofstream(base + ".bin", std::ios::binary)
+            .write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+        std::ofstream(base + ".rgba", std::ios::binary)
+            .write(reinterpret_cast<const char*>(pixels.data()), static_cast<std::streamsize>(pixels.size()));
+        std::ofstream txt(base + ".txt");
+        txt << std::hex << "image=" << value.image << " size=" << value.image_size
+            << " fmt=" << value.format << std::dec << " w=" << value.width << " h=" << value.height
+            << " mode=" << value.mode << " swizzle=" << std::hex
+            << value.swizzle << std::dec << " pitch=" << value.pitch << " comp=" << std::hex
+            << value.component_map << std::dec << " legacy=" << latte::tile_legacy() << "\n";
+        const uint32_t hw = value.format & 0x3Fu;
+        const uint32_t bpe = hw == 0x31 || hw == 0x34 ? 8u : (hw == 0x33 || hw == 0x35) ? 16u : 4u;
+        const bool bc = bpe != 4u || hw == 0x31;
+        const uint32_t bw = bc ? (value.width + 3) / 4 : value.width;
+        const uint32_t bh = bc ? (value.height + 3) / 4 : value.height;
+        for (uint32_t by = 0; by < std::min(bh, 64u); ++by) {
+            for (uint32_t bx = 0; bx < std::min(bw, 16u); ++bx) {
+                txt << "blk " << bx << "," << by << " off=" << tiled_offset(bx, by, value.pitch, value.mode, value.swizzle, bpe)
+                    << " legacy=" << latte::legacy_renderer_offset(bx, by, value.pitch, value.mode, value.swizzle, bpe)
+                    << " addrlib=" << latte::tiled_offset(bx, by, value.pitch, value.mode, value.swizzle, bpe) << "\n";
+            }
+        }
+        std::fprintf(stderr, "TEX-RAW-DUMP image=%08X %ux%u fmt=%X mode=%u pitch=%u size=%u -> %s.*\n",
+                     value.image, value.width, value.height, value.format, value.mode, value.pitch,
+                     value.image_size, base.c_str());
+    }
+
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
         framecost::Scope dec_cost(framecost::TexDecode);
         std::vector<uint8_t> pixels(
@@ -1636,6 +1646,7 @@ private:
         } else {
             decode();
         }
+        tex_raw_dump(value, pixels);
         apply_component_map(comp_replicate_on()
                                 ? comp_map_replicate(value.format & 0x3Fu,
                                                      value.component_map,
@@ -2135,6 +2146,21 @@ private:
                 s.image = g.base1 + (level == 1 ? 0u : g.offsets[level - 1]);
                 s.image_size = lay->size;
                 out.push_back(decoded_pixels(s));
+                // pmsblock: with NWIIU_TEX_RAW_DUMP naming the base image, print
+                // each authored level's first column (narrow ramps).
+                if (const char* l = NWII_CACHED_GETENV("NWIIU_TEX_RAW_DUMP");
+                    l != nullptr && tex_raw_listed(l, value.image)) {
+                    std::string col;
+                    const auto& px = out.back();
+                    for (uint32_t y = 0; y < s.height && y < 32; ++y) {
+                        char h[12];
+                        const size_t o = static_cast<size_t>(y) * s.width * 4;
+                        std::snprintf(h, sizeof(h), " %02x%02x%02x%02x", px[o], px[o + 1], px[o + 2], px[o + 3]);
+                        col += h;
+                    }
+                    std::fprintf(stderr, "TEX-GUEST-MIP image=%08X level=%u %ux%u mode=%u at=%08X col0:%s\n",
+                                 value.image, level, s.width, s.height, s.mode, s.image, col.c_str());
+                }
             }
         } catch (const std::exception& error) {
             static int logged = 0;
