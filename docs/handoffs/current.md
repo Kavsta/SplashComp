@@ -6,6 +6,9 @@ are listed in [the documentation index](../README.md).
 ## Current state
 
 > Day 2026-11-30 (box b2): see [2026-11-30-day.md](2026-11-30-day.md).
+> Late 2026-11-30: there is a native LZ11 loop hook (`NWIIU_HLE_LZ11=1|verify`). Verify passed with 0 mismatches over 173 MB. The A/B is NEUTRAL, so it is not promoted.
+> The hook is not the cause of the swap-1000 spike.
+> Finding: any registered HLE patch costs about 18 % of guest time in the dispatchers' `is_patched` lookup (this also hits WWHD's Yaz0). The fix belongs in the generator; see the day doc.
 > Scene-load spikes are cut about 20-30 ms by the shader content memo and fast texture decode.
 > Prepared draws reuse 98-99 % of the draw geometry, with verify at 0 mismatches.
 > All three are in `color-splash-fast`. Flat-span is NEUTRAL and parked.
