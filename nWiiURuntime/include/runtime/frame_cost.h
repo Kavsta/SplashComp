@@ -216,7 +216,16 @@ inline void pc_sample_target(const uint32_t* pc, const uint32_t* lr, uint32_t th
     s.lr.store(lr, std::memory_order_release);
     s.pc.store(pc, std::memory_order_release);
 }
-inline std::string take_pc_samples(size_t top = 8) {
+// NWIIU_PC_SAMPLE_TOP=<n> (1..512, default 8): rows on each pcs= list.
+inline size_t pc_sample_top() {
+    static const size_t v = [] {
+        const char* e = std::getenv("NWIIU_PC_SAMPLE_TOP");
+        const unsigned long n = e == nullptr ? 8ul : std::strtoul(e, nullptr, 10);
+        return static_cast<size_t>(n < 1 ? 8ul : (n > 512 ? 512ul : n));
+    }();
+    return v;
+}
+inline std::string take_pc_samples(size_t top = pc_sample_top()) {
     PcSampler& s = pc_sampler();
     std::vector<std::pair<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>>> rows;
     {

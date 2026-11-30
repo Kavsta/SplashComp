@@ -2,6 +2,7 @@
 #include "runtime/frame_cost.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <cstdlib>
 #include <string>
 
@@ -82,6 +83,15 @@ int main() {
                       "pc samples counted per (thread, pc), most frequent first");
         test::require(fc::take_and_reset().find("pcs=") == std::string::npos,
                       "pc histogram resets per frame");
+        test::require(fc::pc_sample_top() == 8, "pcs= keeps the top 8 without NWIIU_PC_SAMPLE_TOP");
+        fc::pc_sampler().pc = &pc;
+        for (uint32_t i = 0; i < 12; ++i) {
+            pc = 0x02000000u + 4u * i;
+            fc::pc_sample_once();
+        }
+        fc::pc_sampler().pc = nullptr;
+        const std::string h = fc::take_pc_samples(10);
+        test::require(std::count(h.begin(), h.end(), '<') == 10, "explicit top bounds the rows");
         fc::pc_sample_target(&pc, &lr, 1);  // NWIIU_PC_SAMPLE unset: no-op
         test::require(fc::pc_sampler().pc.load() == nullptr, "sampler stays off without the gate");
     }
