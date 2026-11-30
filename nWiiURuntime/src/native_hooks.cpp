@@ -8,6 +8,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <atomic>
+#include <chrono>
+#include <memory>
+#include <thread>
 #include <cstring>
 #include <map>
 #include <mutex>
@@ -174,14 +177,158 @@ void lz11_decline(CPUContext& cpu, const char* why, uint32_t dst, uint32_t len) 
     request_patch_bypass(cpu, cpu.pc);  // run the guest loop this time
 }
 
+// One decode of [src, ...) into a host buffer laid out as
+// [history | len output bytes]. Reads guest memory only (no writes), so it can
+// run on a worker thread while the guest thread waits.
+struct Lz11Decode {
+    std::vector<uint8_t> buffer;  // history_want bytes of history, then the output
+    size_t history_want = 0;
+    lz::Lz11BodyResult result;
+    double ms = 0;
+    const uint8_t* out() const { return buffer.data() + history_want; }
+};
+
+void lz11_decode(GuestMemory& memory, uint32_t src, uint32_t dst, uint32_t len,
+                 uint32_t pc, Lz11Decode& d) {
+    const auto start = std::chrono::steady_clock::now();
+    // Worst case a stream spends 9 source bytes per 8 output bytes (literal
+    // groups) plus a partial group; read that much where it is readable.
+    const size_t src_bound = size_t{len} + len / 8 + 16;
+    d.history_want = std::min<size_t>(kLz11History, dst);
+    std::vector<uint8_t> source(src_bound);
+    d.buffer.resize(d.history_want + len);
+    const size_t src_avail = lz11_read_prefix(memory, src, src_bound, source.data(), pc);
+    // History: the readable bytes right before dst (a back-reference may
+    // reach them, as the guest's would). Whole window, else dst's own page.
+    size_t history = 0;
+    for (const size_t want :
+         {d.history_want, std::min<size_t>(d.history_want, dst & 0xFFFu)}) {
+        if (want != 0 &&
+            lz11_read_prefix(memory, dst - static_cast<uint32_t>(want), want,
+                             d.buffer.data() + (d.history_want - want), pc) == want) {
+            history = want;
+            break;
+        }
+    }
+    // In-place streams (the stream inside the output buffer, as the loader
+    // lays out large resources) are exact as long as the output never
+    // overwrites a stream byte before the guest would read it; the decoder
+    // checks every read against the bytes written so far.
+    d.result = lz::lz11_decode_body(
+        std::span<const uint8_t>(source.data(), src_avail),
+        d.buffer.data() + d.history_want, len, history,
+        int64_t{src} - int64_t{dst});
+    d.ms = std::chrono::duration<double, std::milli>(
+               std::chrono::steady_clock::now() - start).count();
+}
+
+// Large decodes run on a worker thread. The guest thread stays at the hook
+// and yields its slice (cooperative scheduling keeps running the other guest
+// threads) until the worker is done; then the output is written in bounded
+// chunks, one chunk per dispatch, so no single slice stalls the frame. A
+// one-shot decode of a 56 MB resource made a 100 ms frame (A/B 2026-11-30).
+struct Lz11Job {
+    uint32_t src = 0, dst = 0, len = 0;
+    std::atomic<bool> done{false};
+    Lz11Decode decode;
+    uint32_t written = 0;
+};
+std::mutex g_lz11_jobs_mutex;
+std::map<uint64_t, std::shared_ptr<Lz11Job>> g_lz11_jobs;  // (r1, hook) -> job
+
+size_t lz11_async_min() {
+    const char* raw = std::getenv("NWIIU_HLE_LZ11_ASYNC_MIN");  // once per decode
+    return raw == nullptr ? size_t{256} << 10 : std::strtoull(raw, nullptr, 0);
+}
+size_t lz11_write_chunk() {
+    const char* raw = std::getenv("NWIIU_HLE_LZ11_CHUNK");
+    const size_t v = raw == nullptr ? size_t{2} << 20 : std::strtoull(raw, nullptr, 0);
+    return v == 0 ? size_t{2} << 20 : v;
+}
+
+void lz11_yield(CPUContext& cpu) {
+    // End this slice without moving the guest: the scheduler runs the other
+    // guest threads and comes back to the hook later.
+    if (cpu.instruction_count < cpu.native_instruction_endpoint) {
+        cpu.instruction_count = cpu.native_instruction_endpoint;
+    }
+}
+
+void lz11_finish(CPUContext& cpu, const Lz11Params& p, uint32_t src, uint32_t dst,
+                 uint32_t len, size_t consumed) {
+    cpu.gpr[p.cur] = src + static_cast<uint32_t>(consumed);
+    cpu.gpr[p.dst] = dst + len;
+    cpu.gpr[p.len] = 0;
+    cpu.instruction_count += 32 + len / 8;
+    cpu.pc = p.exit;
+    const uint64_t n = g_lz11.native.fetch_add(1) + 1;
+    g_lz11.bytes.fetch_add(len);
+    if ((n & 0xFF) == 0) {
+        lz11_log_summary("summary");
+    }
+}
+
 void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
     const uint32_t hook = cpu.pc;
     const Lz11Params p = lz11_params_at(hook);
     const int mode = p.mode;
-    const uint64_t call = g_lz11.calls.fetch_add(1) + 1;
     const uint32_t src = cpu.gpr[p.src] + p.skip;
     const uint32_t dst = cpu.gpr[p.dst];
     const uint32_t len = cpu.gpr[p.len];
+    const uint64_t key = (uint64_t{cpu.gpr[1]} << 32) | hook;
+
+    if (mode == 1) {  // a running job for this guest thread?
+        std::shared_ptr<Lz11Job> job;
+        {
+            std::lock_guard lock(g_lz11_jobs_mutex);
+            const auto found = g_lz11_jobs.find(key);
+            if (found != g_lz11_jobs.end()) {
+                job = found->second;
+            }
+        }
+        if (NWII_CACHED_GETENV("NWIIU_HLE_LZ11_TRACE") != nullptr) {
+            std::fprintf(stderr, "LZ11-TRACE enter key=%016llX job=%d done=%d written=%u\n",
+                         static_cast<unsigned long long>(key), job != nullptr ? 1 : 0,
+                         job != nullptr && job->done.load() ? 1 : 0,
+                         job != nullptr ? job->written : 0u);
+        }
+        if (job != nullptr && job->src == src && job->dst == dst && job->len == len) {
+            if (!job->done.load(std::memory_order_acquire)) {
+                lz11_yield(cpu);
+                return;
+            }
+            const auto& r = job->decode.result;
+            if (!r.ok) {
+                std::lock_guard lock(g_lz11_jobs_mutex);
+                g_lz11_jobs.erase(key);
+            }
+            if (!r.ok) {
+                lz11_decline(cpu,
+                             r.hazard ? "in-place stream overtaken by its output"
+                                      : "short source or reference before memory",
+                             dst, len);
+                return;
+            }
+            const uint32_t chunk = static_cast<uint32_t>(
+                std::min<size_t>(lz11_write_chunk(), len - job->written));
+            memory.write_bytes(dst + job->written,
+                               std::span<const uint8_t>(job->decode.out() + job->written, chunk),
+                               hook);
+            job->written += chunk;
+            if (job->written < len) {
+                lz11_yield(cpu);
+                return;
+            }
+            {
+                std::lock_guard lock(g_lz11_jobs_mutex);
+                g_lz11_jobs.erase(key);
+            }
+            lz11_finish(cpu, p, src, dst, len, r.consumed);
+            return;
+        }
+    }
+
+    const uint64_t call = g_lz11.calls.fetch_add(1) + 1;
     if (call <= 4) {
         uint8_t head[8]{};
         const size_t got = lz11_read_prefix(memory, cpu.gpr[p.src], 8, head, hook);
@@ -193,37 +340,33 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
                      got, head[0], head[1], head[2], head[3], head[4], head[5],
                      head[6], head[7]);
     }
-    // Worst case a stream spends 9 source bytes per 8 output bytes (literal
-    // groups) plus a partial group; read that much where it is readable.
-    const size_t src_bound = size_t{len} + len / 8 + 16;
-    const size_t history_want = std::min<size_t>(kLz11History, dst);
-    thread_local std::vector<uint8_t> source;
-    thread_local std::vector<uint8_t> output;
-    source.resize(src_bound);
-    output.resize(history_want + len + kLz11Guard);
-    const size_t src_avail =
-        lz11_read_prefix(memory, src, src_bound, source.data(), hook);
-    // History: the readable bytes right before dst (a back-reference may
-    // reach them, as the guest's would). Whole window, else dst's own page.
-    size_t history = 0;
-    for (const size_t want :
-         {history_want, std::min<size_t>(history_want, dst & 0xFFFu)}) {
-        if (want != 0 &&
-            lz11_read_prefix(memory, dst - static_cast<uint32_t>(want), want,
-                             output.data() + (history_want - want), hook) == want) {
-            history = want;
-            break;
+
+    if (mode == 1 && len >= lz11_async_min()) {
+        auto job = std::make_shared<Lz11Job>();
+        job->src = src;
+        job->dst = dst;
+        job->len = len;
+        {
+            std::lock_guard lock(g_lz11_jobs_mutex);
+            g_lz11_jobs[key] = job;
         }
+        GuestMemory* mem = &memory;
+        std::thread([job, mem, hook] {
+            lz11_decode(*mem, job->src, job->dst, job->len, hook, job->decode);
+            if (job->len >= (1u << 20)) {
+                std::fprintf(stderr, "LZ11-HLE async dst=%08X len=%u decode_ms=%.1f ok=%d\n",
+                             job->dst, job->len, job->decode.ms,
+                             job->decode.result.ok ? 1 : 0);
+            }
+            job->done.store(true, std::memory_order_release);
+        }).detach();
+        lz11_yield(cpu);
+        return;
     }
-    uint8_t* out = output.data() + history_want;
-    // In-place streams (the stream inside the output buffer, as the loader
-    // lays out large resources) are exact as long as the output never
-    // overwrites a stream byte before the guest would read it; the decoder
-    // checks every read against the bytes written so far.
-    const int64_t src_minus_dst = int64_t{src} - int64_t{dst};
-    const lz::Lz11BodyResult result = lz::lz11_decode_body(
-        std::span<const uint8_t>(source.data(), src_avail), out, len, history,
-        src_minus_dst);
+
+    Lz11Decode d;
+    lz11_decode(memory, src, dst, len, hook, d);
+    const lz::Lz11BodyResult& result = d.result;
     if (!result.ok) {
         lz11_decline(cpu,
                      result.hazard ? "in-place stream overtaken by its output"
@@ -237,7 +380,7 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
         pending.dst = dst;
         pending.len = len;
         pending.src_end = src_end;
-        pending.expected.assign(out, out + len);
+        pending.expected.assign(d.out(), d.out() + len);
         pending.guard.resize(kLz11Guard);
         pending.guard.resize(lz11_read_prefix(memory, dst + len, kLz11Guard,
                                               pending.guard.data(), hook));
@@ -250,18 +393,9 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
         return;
     }
     if (len != 0) {
-        memory.write_bytes(dst, std::span<const uint8_t>(out, len), hook);
+        memory.write_bytes(dst, std::span<const uint8_t>(d.out(), len), hook);
     }
-    cpu.gpr[p.cur] = src_end;
-    cpu.gpr[p.dst] = dst + len;
-    cpu.gpr[p.len] = 0;
-    cpu.instruction_count += 32 + len / 8;
-    cpu.pc = p.exit;
-    g_lz11.native.fetch_add(1);
-    g_lz11.bytes.fetch_add(len);
-    if ((call & 0x3FF) == 0) {
-        lz11_log_summary("summary");
-    }
+    lz11_finish(cpu, p, src, dst, len, result.consumed);
 }
 
 // verify checkpoint at the loop exit: compare, then run the guest exit code.

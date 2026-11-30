@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstdint>
 #include <filesystem>
@@ -1105,6 +1106,43 @@ void test_lz11_loop_hook_in_place_streams() {
     unsetenv("NWIIU_HLE_LZ11");
 }
 
+
+void test_lz11_loop_hook_async_chunked() {
+    // Large decodes go to a worker; the guest thread yields at the hook until
+    // the output is written in chunks (forced here: async from 1 byte, 4-byte chunks).
+    setenv("NWIIU_HLE_LZ11", "1", 1);
+    setenv("NWIIU_HLE_LZ11_ASYNC_MIN", "1", 1);
+    setenv("NWIIU_HLE_LZ11_CHUNK", "4", 1);
+    nwii::runtime::reset_lz11_hook_stats();
+    auto image = make_lz_image(true);
+    const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+    auto cpu = lz_cpu();
+    int yields = 0;
+    for (int i = 0; i < 5000 && cpu.pc == kLzHook; ++i) {
+        // run() takes an absolute instruction endpoint; a yield spends it all.
+        machine.executor().run(cpu, cpu.instruction_count + 20);
+        if (cpu.pc == kLzHook) {
+            ++yields;
+            std::this_thread::sleep_for(std::chrono::microseconds(200));
+        }
+    }
+    const auto stats = nwii::runtime::lz11_hook_stats();
+    std::fprintf(stderr, "async: out=%d r29=%08X r30=%08X r31=%u pc=%08X native=%llu calls=%llu yields=%d\n",
+                 lz_output_ok(image, kLzOutput + 0x100) ? 1 : 0, cpu.gpr[29], cpu.gpr[30],
+                 cpu.gpr[31], cpu.pc, static_cast<unsigned long long>(stats.native),
+                 static_cast<unsigned long long>(stats.calls), yields);
+    test::require(lz_output_ok(image, kLzOutput + 0x100) &&
+                      cpu.gpr[29] == kLzOutput + 0x109 &&
+                      cpu.gpr[30] == kLzStream + 10 && cpu.gpr[31] == 0 &&
+                      cpu.pc >= kReturnA && stats.native == 1 && stats.calls == 1 &&
+                      yields >= 3,
+                  "Lz11Loop async: worker decode, chunked writes, then the exit");
+    unsetenv("NWIIU_HLE_LZ11");
+    unsetenv("NWIIU_HLE_LZ11_ASYNC_MIN");
+    unsetenv("NWIIU_HLE_LZ11_CHUNK");
+}
+
 void test_lz11_loop_hook_bad_parameters() {
     for (const char* spec :
          {"Lz11Loop(src=r4,skip=4,cur=r30,dst=r29,len=r31)",
@@ -1143,6 +1181,7 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_verify(false);
     test_lz11_loop_hook_verify(true);
     test_lz11_loop_hook_in_place_streams();
+    test_lz11_loop_hook_async_chunked();
     test_lz11_loop_hook_bad_parameters();
     test_quantum_global_budget_ticks_and_fifo();
     test_priority_selection();
