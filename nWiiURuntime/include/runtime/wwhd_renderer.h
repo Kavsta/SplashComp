@@ -574,6 +574,10 @@ private:
         return on;
     }
     uint64_t deinstanced_draws_ = 0;
+    static const std::vector<LatteVertexInput>& no_vertex_inputs() {
+        static const std::vector<LatteVertexInput> none;
+        return none;
+    }
     static const std::vector<LatteFetchRate>& no_fetch_rates() {
         static const std::vector<LatteFetchRate> none;
         return none;
@@ -3114,7 +3118,9 @@ private:
     // and count what a prepared-draw cache would reuse. Reads only; changes no
     // draw. Uses real attribute-buffer addresses and the index/descriptor
     // CONTENT, never a display-list arena address.
-    void prep_draw_profile(const Gx2State& state, const LatteTranslation& translated) {
+    // Returns false when the draw is not eligible; else fills `out`.
+    bool prep_draw_key(const Gx2State& state, const LatteTranslation& translated,
+                       prepdraw::Digest& out) {
         auto& st = prep_draw_.stats();
         ++st.draws;
         const auto& d = state.last_draw;
@@ -3130,11 +3136,22 @@ private:
         const uint32_t index_size = d.index_type == 0 || d.index_type == 4 ? 2u : 4u;
         const uint8_t* index_bytes = nullptr;
         if (d.indexed && d.count != 0) {
-            index_bytes = mem_.flat_span(d.indices, uint64_t{d.count} * index_size);
+            const uint64_t n = uint64_t{d.count} * index_size;
+            index_bytes = mem_.flat_span(d.indices, n);
+            if (index_bytes == nullptr && n <= (4u << 20)) {
+                // No flat mapping: one copy of the index bytes (profile only).
+                prep_draw_index_copy_.resize(n);
+                mem_.read_bytes(d.indices, prep_draw_index_copy_, 0);
+                index_bytes = prep_draw_index_copy_.data();
+                ++st.index_copied;
+            }
             e.index_span_flat = index_bytes != nullptr;
         }
         if (!prepdraw::eligible(e)) {
-            return;
+            st.no_rect += e.rect_constant_index;
+            st.no_instance += e.instance_rate_input || e.instances > 1;
+            st.no_span += e.indexed && !e.index_span_flat;
+            return false;
         }
         ++st.eligible;
         prepdraw::KeyBuilder k;
@@ -3148,7 +3165,7 @@ private:
             k.bytes(index_bytes, size_t{d.count} * index_size);
         }
         for (const auto& input : translated.vertex_inputs) {
-            if (input.buffer >= state.attribute_buffers.size()) return;
+            if (input.buffer >= state.attribute_buffers.size()) return false;
             const auto& b = state.attribute_buffers[input.buffer];
             k.word((uint64_t{b.valid} << 63) ^ (uint64_t{input.buffer} << 56) ^ b.address);
             k.word((uint64_t{b.size} << 32) ^ b.stride);
@@ -3168,7 +3185,55 @@ private:
         for (const uint32_t slot : translated.ps_sampler_slots) {
             tex(slot < state.pixel_texture_addresses.size() ? state.pixel_texture_addresses[slot] : 0);
         }
-        prep_draw_.probe(k.digest(), swap_count_);
+        out = k.digest();
+        return true;
+    }
+    void prep_draw_profile(const Gx2State& state, const LatteTranslation& translated) {
+        prepdraw::Digest d;
+        if (prep_draw_key(state, translated, d)) prep_draw_.probe(d, swap_count_);
+    }
+
+    // pm-prepdraw stage 1: one prepared record = the decoded geometry of a draw
+    // (stream views + rebased triangle list) and the source spans it was
+    // decoded from. Never uniforms, targets or state.
+    struct PrepRecord {
+        bool built{};
+        uint8_t stale{};
+        uint32_t max_index{}, range_first{};
+        std::vector<WwhdGpu::VertexStream> streams;  // view set, data empty
+        std::shared_ptr<const std::vector<uint32_t>> indices;
+        std::vector<std::pair<drawprep::StreamKey, uint64_t>> spans;
+        size_t bytes{};
+    };
+    // Reuse is supported in one configuration only (design 3.1); diagnostics
+    // keep the legacy path. Decided once, one log line.
+    bool prep_reuse_allowed() {
+        static const bool ok = [this] {
+            const char* why = nullptr;
+            if (async_) why = "async render";
+            else if (!vtx_range_on_ || !vtx_cache_on_ || !vtx_cache_fast_on_ || !shader_memo_on_)
+                why = "needs VTX_RANGE + VTX_CACHE + VTX_CACHE_FAST + SHADER_MEMO";
+            else {
+                for (const char* k : {"NWIIU_VISUAL_TRACE", "NWIIU_GPU_DRAW_TRACE", "NWIIU_RENDER_TRACE",
+                                      "NWIIU_TARGET_DUMP", "NWIIU_DRAW_INPUT_DUMP", "NWIIU_VTX_CACHE_VERIFY",
+                                      "NWIIU_RECT_DUMP", "NWIIU_FRAG_DUMP", "NWIIU_INSTANCING"}) {
+                    if (std::getenv(k) != nullptr) { why = k; break; }
+                }
+            }
+            if (why != nullptr) std::fprintf(stderr, "PREP-DRAW disabled: %s\n", why);
+            else std::fprintf(stderr, "PREP-DRAW reuse mode=%s budget_mb=%zu\n",
+                              prep_draw_mode_ == prepdraw::Mode::Verify ? "verify" : "1",
+                              prep_draw_budget_ >> 20);
+            return why == nullptr;
+        }();
+        return ok;
+    }
+    bool prep_spans_current(const PrepRecord& r) {
+        for (const auto& [key, sig] : r.spans) {
+            const bool fresh = stream_cache_.is_dynamic(key);
+            if (stream_cache_.span_signature(mem_, key, swap_count_, fresh) != sig) return false;
+        }
+        return true;
     }
 
     // NWIIU_PREP_STATS=1: one stderr line per 150 swaps with the B gates'
@@ -3494,10 +3559,48 @@ private:
         // vertices [min_index, max_index] decoded, triangles rebased by
         // min_index. Falls back to the legacy whole-buffer path for a
         // pathological range.
+        // pm-prepdraw stage 1 (NWIIU_PREP_DRAW=1|verify): look the draw up by
+        // content. A hit with current source spans skips index read, stream
+        // decode and triangle expansion (=1); verify also runs them and compares.
+        PrepRecord* prep_rec = nullptr;
+        prepdraw::Table<PrepRecord>::Entry* prep_entry = nullptr;
+        bool prep_build = false;
+        prepdraw::Digest prep_digest;
+        const bool prep_reuse = (prep_draw_mode_ == prepdraw::Mode::Reuse ||
+                                 prep_draw_mode_ == prepdraw::Mode::Verify) &&
+                                prep_reuse_allowed();
+        if (prep_reuse) {
+            auto& st = prep_draw_.stats();
+            if (prep_draw_key(state, translated, prep_digest) &&
+                prep_blacklist_.count(prep_digest.a ^ prep_digest.b) == 0) {
+                prepdraw::Table<PrepRecord>::Entry* entry = nullptr;
+                const auto probe = prep_draw_.probe(prep_digest, swap_count_, &entry);
+                prep_entry = entry;
+                if (entry != nullptr && entry->payload.built) {
+                    if (prep_spans_current(entry->payload)) {
+                        prep_rec = &entry->payload;
+                    } else {
+                        ++st.stale;
+                        const uint64_t tag = prep_digest.a ^ prep_digest.b;
+                        if (++prep_stale_counts_[tag] >= 3) {
+                            if (prep_blacklist_.size() >= 4096) prep_blacklist_.clear();
+                            prep_blacklist_.insert(tag);
+                        }
+                        prep_draw_bytes_ -= entry->payload.bytes;
+                        entry->payload = PrepRecord{};  // rebuilt below from the legacy path
+                        prep_build = true;
+                    }
+                } else if (entry != nullptr && probe != decltype(probe)::Miss) {
+                    prep_build = prep_draw_bytes_ < prep_draw_budget_;
+                }
+            }
+        }
+        const bool prep_skip = prep_rec != nullptr && prep_draw_mode_ == prepdraw::Mode::Reuse;
+        prep_keys_.clear();
         std::vector<uint32_t> legacy_source_indices;
         drawprep::IndexRange index_range;
         bool range_mode = false;
-        if (vtx_range_on_) {
+        if (vtx_range_on_ && !prep_skip) {
             index_range = drawprep::read_indices(
                 mem_, drawprep_desc(state.last_draw), prep_source_indices_);
             range_mode = !index_range.empty &&
@@ -3509,14 +3612,8 @@ private:
         }
         if (prep_draw_mode_ == prepdraw::Mode::Profile) {
             prep_draw_profile(state, translated);
-        } else if (prep_draw_mode_ != prepdraw::Mode::Off) {
-            static bool warned = false;
-            if (!warned) {
-                warned = true;
-                std::fprintf(stderr, "PREP-DRAW disabled: only =profile is implemented (stage 0)\n");
-            }
         }
-        if (!range_mode) {
+        if (!range_mode && !prep_skip) {
             legacy_source_indices = draw_indices(state.last_draw);
             if (vtx_range_on_) {
                 ++prep_fallback_draws_;
@@ -3524,19 +3621,23 @@ private:
         }
         const std::vector<uint32_t>& source_indices =
             range_mode ? prep_source_indices_ : legacy_source_indices;
-        const uint32_t max_index = source_indices.empty()
+        uint32_t max_index = source_indices.empty()
                                        ? 0
                                        : (range_mode
                                               ? index_range.max_index
                                               : *std::max_element(
                                                     source_indices.begin(),
                                                     source_indices.end()));
-        const uint32_t range_first = range_mode ? index_range.min_index : 0;
+        uint32_t range_first = range_mode ? index_range.min_index : 0;
+        if (prep_skip) {
+            max_index = prep_rec->max_index;
+            range_first = prep_rec->range_first;
+        }
         std::vector<WwhdGpu::VertexStream> streams;
         streams.reserve(translated.vertex_inputs.size());
         const auto& rates = instance_fetch_on() ? fetch_rates(state)
                                                 : no_fetch_rates();
-        for (const auto& input : translated.vertex_inputs) {
+        for (const auto& input : prep_skip ? no_vertex_inputs() : translated.vertex_inputs) {
             if (input.buffer >= state.attribute_buffers.size()) {
                 return fallback("vertex-input-buffer-index-out-of-range");
             }
@@ -3625,6 +3726,7 @@ private:
                         input.data_format, input.endian, input.num_format,
                         input.is_signed ? 1u : 0u, stream_first, range_count,
                         available};
+                    if (prep_build || prep_rec != nullptr) prep_keys_.push_back(key);
                     const auto signature = [&](bool fresh = true) {
                         if (vtx_cache_fast_on_) {
                             return stream_cache_.span_signature(
@@ -3796,7 +3898,9 @@ private:
         }
 
         std::vector<uint32_t> indices;
-        if (range_mode) {
+        if (prep_skip) {
+            // indices come from the record (indices_use below)
+        } else if (range_mode) {
             drawprep::expand_triangles(state.last_draw.mode, source_indices,
                                        range_first, prep_triangles_);
             indices = prep_triangles_;
@@ -4679,10 +4783,78 @@ private:
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
                              sampled, extras, raster);
         } else {
+            std::span<const WwhdGpu::VertexStream> streams_use = streams;
+            std::span<const uint32_t> indices_use = indices;
+            if (prep_skip) {
+                streams_use = prep_rec->streams;
+                indices_use = *prep_rec->indices;
+                ++prep_draw_.stats().reused;
+            } else if (prep_rec != nullptr) {
+                // verify: the record must equal what the legacy path built.
+                bool same = prep_rec->max_index == max_index &&
+                            prep_rec->range_first == range_first &&
+                            prep_rec->streams.size() == streams.size() &&
+                            *prep_rec->indices == indices;
+                for (size_t i = 0; same && i < streams.size(); ++i) {
+                    const auto& a = prep_rec->streams[i];
+                    const auto& b = streams[i];
+                    const auto ab = a.bytes(), bb = b.bytes();
+                    same = a.location == b.location && a.format == b.format &&
+                           a.pitch == b.pitch && ab.size() == bb.size() &&
+                           std::equal(ab.begin(), ab.end(), bb.begin());
+                }
+                auto& st = prep_draw_.stats();
+                ++st.verified;
+                if (!same) {
+                    if (st.mismatched++ < 32) {
+                        std::fprintf(stderr,
+                                     "PREP-DRAW-MISMATCH kind=geometry swap=%llu draw#=%llu "
+                                     "vs=%08X ps=%08X streams=%zu/%zu indices=%zu/%zu\n",
+                                     static_cast<unsigned long long>(swap_count_),
+                                     static_cast<unsigned long long>(state.draw_count),
+                                     state.vertex_shader_address, state.pixel_shader_address,
+                                     prep_rec->streams.size(), streams.size(),
+                                     prep_rec->indices->size(), indices.size());
+                    }
+                    prep_draw_bytes_ -= prep_rec->bytes;
+                    *prep_rec = PrepRecord{};
+                }
+            }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
-            gpu_->draw(pipeline_key, translated, output, streams, indices,
+            gpu_->draw(pipeline_key, translated, output, streams_use, indices_use,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
+            // Miss path: build the record from what was just drawn (admitted
+            // digests only; every stream came through the vertex cache).
+            if (prep_build && range_mode && !streams.empty() &&
+                prep_keys_.size() == streams.size() &&
+                streams.size() == translated.vertex_inputs.size()) {
+                prepdraw::Table<PrepRecord>::Entry* entry = prep_entry;
+                if (entry != nullptr && !entry->payload.built) {
+                    PrepRecord r;
+                    r.max_index = max_index;
+                    r.range_first = range_first;
+                    r.streams.reserve(streams.size());
+                    for (size_t i = 0; i < streams.size(); ++i) {
+                        WwhdGpu::VertexStream v{streams[i].location, streams[i].format,
+                                                streams[i].pitch, {}, streams[i].view};
+                        if (v.view == nullptr) {
+                            v.view = std::make_shared<const std::vector<uint8_t>>(streams[i].data);
+                        }
+                        r.bytes += v.view->size();
+                        r.streams.push_back(std::move(v));
+                        r.spans.emplace_back(prep_keys_[i],
+                                             stream_cache_.span_signature(mem_, prep_keys_[i],
+                                                                          swap_count_, false));
+                    }
+                    r.indices = std::make_shared<const std::vector<uint32_t>>(indices);
+                    r.bytes += indices.size() * 4 + sizeof(PrepRecord);
+                    r.built = true;
+                    prep_draw_bytes_ += r.bytes;
+                    entry->payload = std::move(r);
+                    ++prep_draw_.stats().built;
+                }
+            }
         }
         if (dumping) {
             target_dump_end(state, dump_group);
@@ -6055,8 +6227,16 @@ private:
         }
         ++swap_count_;
         swap_base_draw_ = state.draw_count;
-        if (prep_draw_mode_ == prepdraw::Mode::Profile) {  // pm-prepdraw stage 0
+        if (prep_draw_mode_ != prepdraw::Mode::Off) {  // pm-prepdraw stage 0/1
             prep_draw_.end_swap(swap_count_);
+            if (prep_draw_mode_ != prepdraw::Mode::Profile) {
+                size_t bytes = 0;
+                prep_draw_.for_each([&](const PrepRecord& r) { bytes += r.bytes; });
+                prep_draw_bytes_ = bytes;
+                if (bytes > prep_draw_budget_) {
+                    prep_draw_.drop_idle(swap_count_, 2);
+                }
+            }
             if (swap_count_ % 150 == 0) {
                 std::fprintf(stderr, "%s\n",
                              prepdraw::stats_line(swap_count_, prep_draw_.stats(),
@@ -7733,7 +7913,17 @@ private:
     // pm-prepdraw: NWIIU_PREP_DRAW (stage 0 implements only =profile; =1 and
     // =verify are not implemented yet and behave as off).
     prepdraw::Mode prep_draw_mode_{prepdraw::parse_mode(NWII_CACHED_GETENV("NWIIU_PREP_DRAW"))};
-    prepdraw::Table<uint8_t> prep_draw_;
+    prepdraw::Table<PrepRecord> prep_draw_;
+    std::vector<drawprep::StreamKey> prep_keys_;
+    std::unordered_map<uint64_t, uint8_t> prep_stale_counts_;
+    std::unordered_set<uint64_t> prep_blacklist_;
+    size_t prep_draw_bytes_{};
+    size_t prep_draw_budget_{[] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_PREP_DRAW_MB");
+        const unsigned long long mb = v != nullptr ? std::strtoull(v, nullptr, 10) : 64;
+        return static_cast<size_t>(mb == 0 ? 64 : mb) << 20;
+    }()};
+    std::vector<uint8_t> prep_draw_index_copy_;
     bool depth_copy_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_DEPTH_COPY"))};
     bool visual_trace_on_{NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr ||

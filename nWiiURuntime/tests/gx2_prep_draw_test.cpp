@@ -158,6 +158,32 @@ void test_eviction() {
     test::require(u.size() == 0, "idle > 600 swaps dropped at a 64-swap sweep");
 }
 
+// Stage 1 helpers: payload storage, byte walk, budget drop keeps recent records.
+void test_payload_and_budget() {
+    pd::Table<size_t> t;
+    pd::Table<size_t>::Entry* e = nullptr;
+    const pd::Digest a{1, 2}, b{3, 4};
+    t.probe(a, 1);
+    t.probe(a, 1, &e);
+    test::require(e != nullptr, "admission hands out the entry");
+    e->payload = 100;
+    t.probe(b, 1);
+    t.probe(b, 5, &e);
+    e->payload = 7;
+    pd::Table<size_t>::Entry* again = nullptr;
+    test::require(t.probe(a, 2, &again) == pd::Table<size_t>::Probe::Hit && again->payload == 100,
+                  "payload survives to the next probe");
+    size_t bytes = 0;
+    t.for_each([&](const size_t& v) { bytes += v; });
+    test::require(bytes == 107, "for_each walks every payload");
+    t.drop_idle(10, 2);  // a used at 2, b at 5: both older than 2 swaps
+    test::require(t.size() == 0, "budget drop removes idle records");
+    t.probe(a, 9);
+    t.probe(a, 10);
+    t.drop_idle(10, 2);
+    test::require(t.size() == 1, "a record used this swap is kept");
+}
+
 void test_stats_line() {
     pd::Stats s;
     s.draws = 200;
@@ -168,6 +194,11 @@ void test_stats_line() {
     test::require(line.find("hit_pct=80.0") != std::string::npos, "hit share of eligible");
     test::require(line.find("elig_pct=75.0") != std::string::npos, "eligible share of draws");
     test::require(line.find("entries=42") != std::string::npos, "entries");
+    s.reused = 5;
+    s.mismatched = 1;
+    const std::string l2 = pd::stats_line(450, s, 1);
+    test::require(l2.find("reused=5") != std::string::npos && l2.find("mismatched=1") != std::string::npos,
+                  "stage-1 counters in the line");
 }
 
 }  // namespace
@@ -181,5 +212,6 @@ int main() {
     test_filter_collision_never_false_hit();
     test_eviction();
     test_stats_line();
+    test_payload_and_budget();
     return 0;
 }

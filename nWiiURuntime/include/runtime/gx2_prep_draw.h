@@ -120,7 +120,10 @@ private:
 
 struct Stats {
     uint64_t draws{}, eligible{}, hit{}, miss{}, admitted{}, evicted{};
-    uint64_t key_words{};
+    // why draws were not eligible, and index spans read through a copy
+    uint64_t no_rect{}, no_instance{}, no_span{}, index_copied{};
+    // stage 1: records built, draws reused, stale records, verify compares
+    uint64_t built{}, reused{}, stale{}, verified{}, mismatched{};
 };
 
 // Stage 0 table: which digests a cache would hold. Entry payload is a template
@@ -163,6 +166,12 @@ public:
         if (map_.size() > max_entries_) drop_older_than(swap, 2);
     }
     size_t size() const { return map_.size(); }
+    template <class Fn>
+    void for_each(Fn&& fn) const {
+        for (const auto& [d, e] : map_) fn(e.payload);
+    }
+    // Drop everything not used in the last `age` swaps (budget pressure).
+    void drop_idle(uint64_t swap, uint64_t age) { drop_older_than(swap, age); }
     Stats& stats() { return stats_; }
     const Stats& stats() const { return stats_; }
 
@@ -186,17 +195,25 @@ private:
 // One stats line: "PREP-DRAW swap= draws= eligible= hit= miss= admitted= entries= evicted= hit_pct= elig_pct=".
 // Counts are since the previous line (the caller resets with take()).
 inline std::string stats_line(uint64_t swap, const Stats& s, size_t entries) {
-    char buf[320];
+    char buf[640];
     const double hp = s.eligible ? 100.0 * static_cast<double>(s.hit) / static_cast<double>(s.eligible) : 0.0;
     const double ep = s.draws ? 100.0 * static_cast<double>(s.eligible) / static_cast<double>(s.draws) : 0.0;
     std::snprintf(buf, sizeof(buf),
                   "PREP-DRAW swap=%llu draws=%llu eligible=%llu hit=%llu miss=%llu admitted=%llu "
-                  "entries=%zu evicted=%llu hit_pct=%.1f elig_pct=%.1f key_words=%llu",
+                  "entries=%zu evicted=%llu hit_pct=%.1f elig_pct=%.1f no_rect=%llu no_instance=%llu "
+                  "no_span=%llu index_copied=%llu built=%llu reused=%llu stale=%llu verified=%llu "
+                  "mismatched=%llu",
                   static_cast<unsigned long long>(swap), static_cast<unsigned long long>(s.draws),
                   static_cast<unsigned long long>(s.eligible), static_cast<unsigned long long>(s.hit),
                   static_cast<unsigned long long>(s.miss), static_cast<unsigned long long>(s.admitted),
                   entries, static_cast<unsigned long long>(s.evicted), hp, ep,
-                  static_cast<unsigned long long>(s.key_words));
+                  static_cast<unsigned long long>(s.no_rect),
+                  static_cast<unsigned long long>(s.no_instance),
+                  static_cast<unsigned long long>(s.no_span),
+                  static_cast<unsigned long long>(s.index_copied),
+                  static_cast<unsigned long long>(s.built), static_cast<unsigned long long>(s.reused),
+                  static_cast<unsigned long long>(s.stale), static_cast<unsigned long long>(s.verified),
+                  static_cast<unsigned long long>(s.mismatched));
     return buf;
 }
 
