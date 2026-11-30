@@ -5,6 +5,10 @@ are listed in [the documentation index](../README.md).
 
 ## Current state
 
+> Overnight 2026-11-30: see [2026-11-30-overnight.md](2026-11-30-overnight.md).
+> The crash past the fountain is fixed (arena pressure, `e64731c`), and the route now reaches the next area at 30 fps.
+> Cutscenes hold 30 fps; the only spikes are at scene loads. Toad grain is still open.
+
 The native build has reached the fountain area. In the latest stationary
 baseline window there, it ran at about 15.3 presented frames per second. The
 user reports lighter parts of the earlier area can reach 28–30 FPS. These are
