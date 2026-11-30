@@ -981,7 +981,8 @@ std::vector<uint32_t> lz_guest_loop(bool wrong) {
 
 ExecutionImage make_lz_image(bool wrong_guest) {
     auto image = make_image();
-    constexpr std::array<uint8_t, 10> stream{0x11, 9, 0, 0, 0x10, 'A', 'B', 'C', 0x50, 0x02};
+    // A trailing literal 'D' (10th byte) is only read when len is 10.
+    constexpr std::array<uint8_t, 11> stream{0x11, 9, 0, 0, 0x10, 'A', 'B', 'C', 0x50, 0x02, 'D'};
     image.memory.map(kLzStream, 0x1000, {true, true, false}, stream);
     image.memory.map(kLzOutput, 0x1000, {true, true, false});
     map_code(image, kLzHook, lz_guest_loop(wrong_guest));
@@ -1063,19 +1064,44 @@ void test_lz11_loop_hook_verify(bool wrong_guest) {
     unsetenv("NWIIU_HLE_LZ11");
 }
 
-void test_lz11_loop_hook_declines_in_place_stream() {
+void test_lz11_loop_hook_in_place_streams() {
     setenv("NWIIU_HLE_LZ11", "1", 1);
-    nwii::runtime::reset_lz11_hook_stats();
-    auto image = make_lz_image(false);
-    const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
-    Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
-    auto cpu = lz_cpu();
-    cpu.gpr[29] = kLzStream + 2;  // output overlaps the stream: guest order matters
-    machine.executor().run(cpu, 60);
-    const auto stats = nwii::runtime::lz11_hook_stats();
-    test::require(stats.declined == 1 && stats.native == 0 &&
-                      cpu.gpr[29] == kLzStream + 2 + 9 && cpu.pc >= kReturnA,
-                  "Lz11Loop declines an in-place stream and the guest loop runs");
+    {
+        // Output starts at the stream's tokens: the writer trails the reader,
+        // so the snapshot decode is exact and runs natively.
+        nwii::runtime::reset_lz11_hook_stats();
+        auto image = make_lz_image(true);
+        const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        auto cpu = lz_cpu();
+        cpu.gpr[29] = kLzStream + 4;
+        machine.executor().run(cpu, 20);
+        const auto stats = nwii::runtime::lz11_hook_stats();
+        bool ok = true;
+        for (uint32_t i = 0; i < 9; ++i) {
+            ok = ok && image.memory.read8(kLzStream + 4 + i, 0) == "ABC"[i % 3];
+        }
+        test::require(ok && stats.native == 1 && stats.declined == 0 &&
+                          cpu.gpr[30] == kLzStream + 10,
+                      "Lz11Loop decodes an in-place stream the writer never overtakes");
+    }
+    {
+        // Output one byte past the tokens and len 10: the back-reference
+        // writes over the trailing literal before it is read. Guest order
+        // matters, so the hook hands the call to the guest loop.
+        nwii::runtime::reset_lz11_hook_stats();
+        auto image = make_lz_image(false);
+        const std::map<uint32_t, std::string> hooks{{kLzHook, kLzSpec}};
+        Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
+        auto cpu = lz_cpu();
+        cpu.gpr[29] = kLzStream + 5;
+        cpu.gpr[31] = 10;
+        machine.executor().run(cpu, 60);
+        const auto stats = nwii::runtime::lz11_hook_stats();
+        test::require(stats.declined == 1 && stats.native == 0 &&
+                          cpu.gpr[29] == kLzStream + 5 + 9 && cpu.pc >= kReturnA,
+                      "Lz11Loop declines an overtaken in-place stream; the guest loop runs");
+    }
     unsetenv("NWIIU_HLE_LZ11");
 }
 
@@ -1116,7 +1142,7 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_off_installs_nothing();
     test_lz11_loop_hook_verify(false);
     test_lz11_loop_hook_verify(true);
-    test_lz11_loop_hook_declines_in_place_stream();
+    test_lz11_loop_hook_in_place_streams();
     test_lz11_loop_hook_bad_parameters();
     test_quantum_global_budget_ticks_and_fifo();
     test_priority_selection();

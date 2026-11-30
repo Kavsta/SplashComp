@@ -32,9 +32,15 @@ struct Lz11BodyResult {
     size_t produced = 0;   // == out_len when ok
     size_t literals = 0;
     size_t references = 0;
+    bool hazard = false;   // in-place: a source byte was overwritten before its read
 };
+// `src_minus_dst` (in-place streams): the source's address minus the
+// output's. Every source read is then checked against the bytes already
+// written; reading one of them sets `hazard` and stops (ok = false), since the
+// guest would read the overwritten value. Not given: no overlap is assumed.
 Lz11BodyResult lz11_decode_body(std::span<const uint8_t> src, uint8_t* out,
-                                size_t out_len, size_t history);
+                                size_t out_len, size_t history,
+                                std::optional<int64_t> src_minus_dst = std::nullopt);
 
 // Finds the LZ stream inside an optional wrapper (probes offsets 0xC, 8, 4, 0
 // for a type byte) and decompresses it. nullopt when no valid stream.

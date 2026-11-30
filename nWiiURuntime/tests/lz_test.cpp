@@ -300,6 +300,23 @@ void B5_truncated_source_everywhere() {
     }
 }
 
+void B6_in_place_hazard() {
+    // stream {flags 0x10, A B C, ref(len 6, disp 3), 'D'} decoded in one buffer
+    const std::vector<uint8_t> body{0x10, 'A', 'B', 'C', 0x50, 0x02, 'D'};
+    for (int64_t rel : {int64_t{0}, int64_t{1}, int64_t{-4}, int64_t{40}}) {
+        std::vector<uint8_t> out(10);
+        const auto r = lz11_decode_body(body, out.data(), 10, 0, rel);
+        // rel = src - dst. Reader at token k sits at rel + k; the writer is at
+        // produced. The 'D' (index 6) is read after 9 bytes are written.
+        const bool overtaken = rel + 6 < 9 && rel + 6 >= 0;
+        check(r.hazard == overtaken && r.ok == !overtaken,
+              "B6 in-place: hazard exactly when a written byte is read later");
+    }
+    std::vector<uint8_t> out(10);
+    const auto plain = lz11_decode_body(body, out.data(), 10, 0);
+    check(plain.ok && !plain.hazard && out[9] == 'D', "B6 no offset: no in-place check");
+}
+
 }  // namespace
 
 int main() {
@@ -320,6 +337,7 @@ int main() {
     B3_stops_at_len_before_next_flag();
     B4_history_before_output();
     B5_truncated_source_everywhere();
+    B6_in_place_hazard();
     std::printf("lz_test: %d checks passed\n", g_checks);
     return 0;
 }

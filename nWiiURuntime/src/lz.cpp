@@ -1,5 +1,6 @@
 #include "runtime/lz.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace nwii::runtime::lz {
@@ -100,8 +101,20 @@ std::optional<std::vector<uint8_t>> lz11_decompress(std::span<const uint8_t> dat
 }
 
 Lz11BodyResult lz11_decode_body(std::span<const uint8_t> src, uint8_t* out,
-                                size_t out_len, size_t history) {
+                                size_t out_len, size_t history,
+                                std::optional<int64_t> src_minus_dst) {
     Lz11BodyResult r;
+    const bool in_place = src_minus_dst.has_value();
+    const int64_t rel = src_minus_dst.value_or(0);
+    // True when source bytes [pos, pos+n) include one already overwritten.
+    const auto clobbered = [&](size_t pos, size_t n, size_t produced) {
+        if (!in_place) {
+            return false;
+        }
+        const int64_t lo = rel + static_cast<int64_t>(pos);
+        return lo < static_cast<int64_t>(produced) &&
+               lo + static_cast<int64_t>(n) > 0;
+    };
     const uint8_t* in = src.data();
     const size_t in_size = src.size();
     size_t pos = 0;
@@ -113,11 +126,19 @@ Lz11BodyResult lz11_decode_body(std::span<const uint8_t> src, uint8_t* out,
             if (pos >= in_size) {
                 return r;
             }
+            if (clobbered(pos, 1, produced)) {
+                r.hazard = true;
+                return r;
+            }
             flags = in[pos++];
             bits = 8;
         }
         if ((flags & 0x80u) == 0) {
             if (pos >= in_size) {
+                return r;
+            }
+            if (clobbered(pos, 1, produced)) {
+                r.hazard = true;
                 return r;
             }
             out[produced++] = in[pos++];
@@ -128,6 +149,11 @@ Lz11BodyResult lz11_decode_body(std::span<const uint8_t> src, uint8_t* out,
             }
             const uint32_t b0 = in[pos];
             const uint32_t hi = b0 >> 4;
+            const size_t token = hi == 0 ? 3 : hi == 1 ? 4 : 2;
+            if (clobbered(pos, std::min(token, in_size - pos), produced)) {
+                r.hazard = true;
+                return r;
+            }
             size_t length;
             size_t disp;
             if (hi == 0) {

@@ -83,9 +83,9 @@ void yaz0_decode(CPUContext& cpu, GuestMemory& memory) {
 // len = 0, exactly what the guest loop leaves in those registers. It never
 // writes guest memory outside [dst, dst+len).
 //
-// The hook declines (runs the guest loop instead) when the stream overlaps
-// the output or its history, the source ends early, or a reference reaches
-// before readable memory: the guest semantics there depend on write order.
+// The hook declines (runs the guest loop instead) when an in-place stream
+// would be overwritten before it is read, the source ends early, or a
+// reference reaches before readable memory.
 //
 // verify: the native result is computed but not written; the guest loop
 // runs, and a checkpoint patch at `exit` compares output bytes, the three
@@ -216,18 +216,19 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
         }
     }
     uint8_t* out = output.data() + history_want;
+    // In-place streams (the stream inside the output buffer, as the loader
+    // lays out large resources) are exact as long as the output never
+    // overwrites a stream byte before the guest would read it; the decoder
+    // checks every read against the bytes written so far.
+    const int64_t src_minus_dst = int64_t{src} - int64_t{dst};
     const lz::Lz11BodyResult result = lz::lz11_decode_body(
-        std::span<const uint8_t>(source.data(), src_avail), out, len, history);
+        std::span<const uint8_t>(source.data(), src_avail), out, len, history,
+        src_minus_dst);
     if (!result.ok) {
-        lz11_decline(cpu, "short source or reference before memory", dst, len);
-        return;
-    }
-    // In-place streams depend on the guest's write order: decline any overlap
-    // of the consumed stream with the output or the history it may read.
-    const uint64_t s_lo = src, s_hi = uint64_t{src} + result.consumed;
-    const uint64_t o_lo = uint64_t{dst} - history, o_hi = uint64_t{dst} + len;
-    if (s_lo < o_hi && o_lo < s_hi) {
-        lz11_decline(cpu, "stream overlaps output", dst, len);
+        lz11_decline(cpu,
+                     result.hazard ? "in-place stream overtaken by its output"
+                                   : "short source or reference before memory",
+                     dst, len);
         return;
     }
     const uint32_t src_end = src + static_cast<uint32_t>(result.consumed);
