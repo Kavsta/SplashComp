@@ -123,6 +123,8 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_TEX_DUMP_DIR=<dir>` | Diagnostic: write every decoded static texture (level 0, RGBA8) as `<dir>/tex_<image>_<w>x<h>_<fmt>.pam`. Game-derived output; keep it on the run box. |
 | `NWIIU_INSTANCE_FETCH=1` | Instance-rate vertex inputs (fetch shader FETCH_TYPE instance) read instance 0's element for every vertex instead of element[vertex]. The renderer still draws one instance. Fixes screen-wide "beam" streaks from Color Splash effect quads. On in the color-splash profiles. |
 | `NWIIU_INSTANCING=1` | Opt-in, with `NWIIU_INSTANCE_FETCH` and `NWIIU_VTX_RANGE`: draws with more than one instance are expanded on the CPU. Per-vertex streams repeat, instance element k fills instance k's vertices, and indices are copied with a vertex-count offset. Capped at 1024 instances and 1M vertices. Shaders still see instance ID 0. |
+| `NWIIU_IMPORT_CENSUS=<lo>-<hi>` | With `NWIIU_FRAME_COST=1` + `NWIIU_FRAME_TIMES=1`: counts import calls whose return address (lr) is in the hex range `[lo, hi]`, per call site, and appends ` census=LR:n,...` to each `FRAME-SPIKE` line. Shows how often a guest loop goes round (its lock / unlock / sleep imports) without a regenerated export. Up to 32 call sites. |
+| `NWIIU_PC_SAMPLE=<us>` | With `NWIIU_FRAME_COST=1` + `NWIIU_FRAME_TIMES=1` (cooperative scheduler): a host thread samples the running guest thread's block pc and lr every `<us>` microseconds; each `FRAME-SPIKE` line gets ` pcs=THREAD:PC<LR:n,...` (top 8). A pc in the import range (`C000xxxx`) means the time is inside that HLE import. |
 
 `NWIIU_CAPTURE_EXPERIMENT_FILE=<absolute path>` enables a development-only live
 capture comparison. The guest side reads its first word once per swap: `baseline`

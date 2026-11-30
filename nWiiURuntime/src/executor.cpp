@@ -1,5 +1,6 @@
 #include "runtime/executor.h"
 #include "runtime/env_cache.h"
+#include "runtime/frame_cost.h"
 #include "runtime/hle_time_profile.h"
 #include "runtime/patch_bypass.h"
 
@@ -1582,6 +1583,7 @@ ExecutionSlice Executor::run_slice(
                     }
                 }
             } gate_scope{hle_gate_, cpu.pc, active_thread, import->second};
+            framecost::census_hit(cpu.lr);  // NWIIU_IMPORT_CENSUS (off: one compare)
             // NWIIU_IMPORT_TRACE=1 logs the first call of every import
             // (thread, lr) and a per-import call count table at exit.
             {

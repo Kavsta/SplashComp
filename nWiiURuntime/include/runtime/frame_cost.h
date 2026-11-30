@@ -12,7 +12,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <mutex>
 #include <string>
+#include <thread>
+#include <utility>
+#include <vector>
 
 namespace nwii::runtime::framecost {
 
@@ -78,6 +83,161 @@ inline uint64_t count_byte_diffs(const uint8_t* a, size_t na, const uint8_t* b, 
     for (size_t i = 0; i < n; ++i) d += a[i] != b[i];
     return d;
 }
+// NWIIU_IMPORT_CENSUS=<lo>-<hi> (hex guest addresses, inclusive): counts the
+// import calls whose return address (lr) lies in [lo, hi], per call site, and
+// appends " census=LR:n,..." to the frame's cost line. A cheap way to see how
+// often a guest loop goes round (its lock / unlock / sleep calls) without a
+// regenerated export. Diagnostic only; up to kSites call sites per run.
+struct Census {
+    static constexpr size_t kSites = 32;
+    uint32_t lo = 0, hi = 0;
+    std::array<std::atomic<uint32_t>, kSites> lr{};
+    std::array<std::atomic<uint32_t>, kSites> n{};
+};
+// Parses "lo-hi"; false for anything else (census stays off).
+inline bool parse_census_range(const char* text, uint32_t& lo, uint32_t& hi) {
+    if (text == nullptr || text[0] == '\0') return false;
+    char* end = nullptr;
+    const unsigned long a = std::strtoul(text, &end, 16);
+    if (end == text || *end != '-') return false;
+    const char* rest = end + 1;
+    const unsigned long b = std::strtoul(rest, &end, 16);
+    if (end == rest || *end != '\0' || b < a || b > 0xFFFFFFFFul) return false;
+    lo = static_cast<uint32_t>(a);
+    hi = static_cast<uint32_t>(b);
+    return true;
+}
+inline Census& census() {
+    static Census c;
+    static const bool parsed = [] {
+        if (!parse_census_range(std::getenv("NWIIU_IMPORT_CENSUS"), c.lo, c.hi)) {
+            c.lo = 1;
+            c.hi = 0;  // empty range: off
+        }
+        return true;
+    }();
+    static_cast<void>(parsed);
+    return c;
+}
+// Tests: replace the range read from the environment (clears the sites).
+inline void set_census_range(uint32_t lo, uint32_t hi) {
+    Census& c = census();
+    c.lo = lo;
+    c.hi = hi;
+    for (size_t i = 0; i < Census::kSites; ++i) {
+        c.lr[i] = 0;
+        c.n[i] = 0;
+    }
+}
+inline void census_hit(uint32_t lr) {
+    Census& c = census();
+    if (lr < c.lo || lr > c.hi) return;
+    for (size_t i = 0; i < Census::kSites; ++i) {
+        uint32_t seen = c.lr[i].load(std::memory_order_relaxed);
+        if (seen == 0 && c.lr[i].compare_exchange_strong(seen, lr)) seen = lr;
+        if (seen == lr) {
+            c.n[i].fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+}
+// " census=LR:n,..." in call-site order of first sight (sites with n = 0 this
+// frame are skipped); the counts reset, the sites stay.
+inline std::string take_census() {
+    Census& c = census();
+    std::string out;
+    char buf[32];
+    for (size_t i = 0; i < Census::kSites; ++i) {
+        const uint32_t lr = c.lr[i].load(std::memory_order_relaxed);
+        if (lr == 0) break;
+        const uint32_t n = c.n[i].exchange(0);
+        if (n == 0) continue;
+        std::snprintf(buf, sizeof(buf), "%s%08X:%u", out.empty() ? " census=" : ",", lr, n);
+        out += buf;
+    }
+    return out;
+}
+
+// NWIIU_PC_SAMPLE=<us> (diagnostic; cooperative scheduler): a host thread
+// samples the guest pc of the running guest thread every <us> microseconds
+// and the frame's cost line gets " pcs=THREAD:PC<LR:n,..." (top 8). The pc is
+// the start of the block being run (generated dispatchers keep cpu.pc there),
+// read racily: good enough for a histogram, never used for anything else.
+struct PcSampler {
+    std::atomic<const volatile uint32_t*> pc{nullptr};
+    std::atomic<const volatile uint32_t*> lr{nullptr};
+    std::atomic<uint32_t> thread{0};
+    std::mutex mutex;
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> hist;  // (thread, pc) -> (n, lr)
+};
+inline PcSampler& pc_sampler() {
+    static PcSampler s;
+    return s;
+}
+inline uint32_t pc_sample_us() {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("NWIIU_PC_SAMPLE");
+        return e == nullptr ? 0u : static_cast<uint32_t>(std::strtoul(e, nullptr, 10));
+    }();
+    return v;
+}
+// One sample of the current target (tests call this directly).
+inline void pc_sample_once() {
+    PcSampler& s = pc_sampler();
+    const volatile uint32_t* pc = s.pc.load(std::memory_order_acquire);
+    const volatile uint32_t* lr = s.lr.load(std::memory_order_acquire);
+    if (pc == nullptr || lr == nullptr) return;
+    const uint32_t thread = s.thread.load(std::memory_order_relaxed);
+    const uint32_t at = *pc, link = *lr;
+    std::lock_guard lock(s.mutex);
+    auto& slot = s.hist[{thread, at}];
+    slot.first++;
+    slot.second = link;
+}
+// The scheduler names the guest thread it is about to run (null pc: none).
+// Starts the sampler thread on first use when NWIIU_PC_SAMPLE is set.
+inline void pc_sample_target(const uint32_t* pc, const uint32_t* lr, uint32_t thread) {
+    const uint32_t us = pc_sample_us();
+    if (us == 0) return;
+    static const bool started = [us] {
+        std::thread([us] {
+            for (;;) {
+                std::this_thread::sleep_for(std::chrono::microseconds(us));
+                pc_sample_once();
+            }
+        }).detach();
+        return true;
+    }();
+    static_cast<void>(started);
+    PcSampler& s = pc_sampler();
+    s.pc.store(nullptr, std::memory_order_release);
+    s.lr.store(nullptr, std::memory_order_release);
+    s.thread.store(thread, std::memory_order_relaxed);
+    s.lr.store(lr, std::memory_order_release);
+    s.pc.store(pc, std::memory_order_release);
+}
+inline std::string take_pc_samples(size_t top = 8) {
+    PcSampler& s = pc_sampler();
+    std::vector<std::pair<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>>> rows;
+    {
+        std::lock_guard lock(s.mutex);
+        if (s.hist.empty()) return {};
+        rows.assign(s.hist.begin(), s.hist.end());
+        s.hist.clear();
+    }
+    std::stable_sort(rows.begin(), rows.end(),
+                     [](const auto& a, const auto& b) { return a.second.first > b.second.first; });
+    std::string out;
+    char buf[48];
+    for (size_t i = 0; i < rows.size() && i < top; ++i) {
+        std::snprintf(buf, sizeof(buf), "%s%08X:%08X<%08X:%u", i == 0 ? " pcs=" : ",",
+                      rows[i].first.first, rows[i].first.second, rows[i].second.second,
+                      rows[i].second.first);
+        out += buf;
+    }
+    return out;
+}
+
 // "draw=12.3ms/1500 tex=4.0ms/3 ..." for the frame so far; resets the totals.
 inline std::string take_and_reset() {
     std::string out;
@@ -106,6 +266,8 @@ inline std::string take_and_reset() {
     }
     t.thread.fill(0);
     t.thread_ns.fill(0);
+    out += take_census();
+    out += take_pc_samples();
     return out;
 }
 
