@@ -1189,6 +1189,53 @@ void test_lz11_loop_hook_async_chunked() {
     unsetenv("NWIIU_HLE_LZ11_CHUNK");
 }
 
+void test_lz11_jobs_are_scoped_and_joined() {
+    using nwii::runtime::Executor;
+    setenv("NWIIU_HLE_LZ11", "1", 1);
+    setenv("NWIIU_HLE_LZ11_ASYNC_MIN", "1", 1);
+    auto first = make_lz_image(false);
+    auto second = make_lz_image(false);
+    second.memory.write8(kLzStream + 5, 'Z', 0);
+    const auto install = [&](nwii::runtime::NativeHookSession& owner, Executor& executor) {
+        for (const auto& [at, thunk] : owner.patches(kLzHook, kLzSpec))
+            executor.register_patch(at, thunk);
+    };
+    {
+        nwii::runtime::NativeHookSession a(first.memory), b(second.memory);
+        Executor ea(first), eb(second);
+        install(a, ea); install(b, eb);
+        auto ca = lz_cpu(), cb = lz_cpu();  // identical guest addresses and stacks
+        ea.run(ca, 20); eb.run(cb, 20);
+        test::require(a.pending_jobs() == 1 && b.pending_jobs() == 1,
+                      "identical guest hook keys belong to independent address spaces");
+        for (int i = 0; i < 5000 && cb.pc == kLzHook; ++i) {
+            eb.run(cb, cb.instruction_count + 20);
+            std::this_thread::yield();
+        }
+        test::require(second.memory.read8(kLzOutput + 0x100, 0) == 'Z' &&
+                          b.pending_jobs() == 0 && a.pending_jobs() == 1,
+                      "one machine completes its own decode while the other job is abandoned");
+    }  // joins the abandoned first worker without another guest dispatch
+    test::require(first.memory.read8(kLzOutput + 0x100, 0) == 0,
+                  "teardown does not publish abandoned decode output");
+    first.memory.write8(kLzStream + 5, 'Q', 0);
+    {
+        nwii::runtime::NativeHookSession fresh(first.memory);
+        Executor executor(first);
+        install(fresh, executor);
+        auto cpu = lz_cpu();
+        for (int i = 0; i < 5000 && cpu.pc == kLzHook; ++i) {
+            executor.run(cpu, cpu.instruction_count + 20);
+            std::this_thread::yield();
+        }
+        test::require(first.memory.read8(kLzOutput + 0x100, 0) == 'Q' &&
+                          fresh.pending_jobs() == 0,
+                      "a new session at the same memory address cannot reuse an abandoned job");
+    }
+    unsetenv("NWIIU_HLE_LZ11");
+    unsetenv("NWIIU_HLE_LZ11_ASYNC_MIN");
+}
+
 void test_lz11_loop_hook_bad_parameters() {
     for (const char* spec :
          {"Lz11Loop(src=r4,skip=4,cur=r30,dst=r29,len=r31)",
@@ -1230,6 +1277,7 @@ int main(int argc, char** argv) {
     test_lz11_loop_hook_verify(true);
     test_lz11_loop_hook_in_place_streams();
     test_lz11_loop_hook_async_chunked();
+    test_lz11_jobs_are_scoped_and_joined();
     test_lz11_loop_hook_bad_parameters();
     test_quantum_global_budget_ticks_and_fifo();
     test_priority_selection();

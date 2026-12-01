@@ -10,10 +10,12 @@
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gpu_stream.h"
 #include "runtime/gpu_submit.h"
+#include "runtime/resident_geometry.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/shader_optimizer.h"
 
 #include <memory>
 #include <SDL3/SDL.h>
@@ -37,13 +39,16 @@ namespace nwii::runtime {
 
 class WwhdGpu {
 public:
-    void stage_settings(bool reuse, bool trace, uint32_t swap) {
+    void stage_settings(bool reuse, bool trace, uint32_t swap,
+                        bool resident = false) {
         if (stage_reuse_ != reuse) vertex_stage_cache_.clear();
+        if (resident_reuse_ != resident) resident_vertices_.clear();
         if (trace && !stage_trace_) stage_trace_batches_ = 0;
         stage_reuse_ = reuse; stage_trace_ = trace; stage_swap_ = swap;
+        resident_reuse_ = resident;
     }
     void stage_frame_end() {
-        if (stage_reuse_ || stage_trace_) {
+        if (stage_reuse_ || stage_trace_ || resident_reuse_) {
             if (++stage_report_frames_ == 30) {
                 const auto& v = vertex_stage_cache_.stats;
                 std::fprintf(stderr, "GPU-STAGE swap=%u reuse=%u frames=30 batches=%llu draws=%llu passes=%llu uploaded=%llu vertex_requested=%llu repeated=%llu saved=%llu hits=%llu misses=%llu\n",
@@ -52,12 +57,24 @@ public:
                     (unsigned long long)stage_uploaded_, (unsigned long long)v.requested,
                     (unsigned long long)v.repeated, (unsigned long long)v.saved,
                     (unsigned long long)v.hits, (unsigned long long)v.misses);
+                const auto& r = resident_vertices_.stats;
+                std::fprintf(stderr, "GPU-RESIDENT swap=%u enabled=%u frames=30 requested=%llu saved=%llu hits=%llu misses=%llu bypasses=%llu evictions=%llu bytes=%zu entries=%zu\n",
+                    stage_swap_, resident_reuse_, (unsigned long long)r.requested,
+                    (unsigned long long)r.saved, (unsigned long long)r.hits,
+                    (unsigned long long)r.misses, (unsigned long long)r.bypasses,
+                    (unsigned long long)r.evictions, resident_vertices_.bytes(),
+                    resident_vertices_.size());
+                std::fprintf(stderr, "GPU-FLUSH-COST swap=%u frames=30 plan_ms=%.3f upload_ms=%.3f encode_ms=%.3f submit_ms=%.3f\n",
+                    stage_swap_, flush_cost_.plan, flush_cost_.upload,
+                    flush_cost_.encode, flush_cost_.submit);
                 stage_report_frames_=0;stage_batches_=stage_draws_=stage_passes_=stage_uploaded_=0;
                 vertex_stage_cache_.stats={};
+                resident_vertices_.stats={};flush_cost_={};
             }
         } else {
             stage_report_frames_=0;stage_batches_=stage_draws_=stage_passes_=stage_uploaded_=0;
             vertex_stage_cache_.stats={};
+            resident_vertices_.stats={};flush_cost_={};
         }
         stage_batch_in_frame_=0;
     }
@@ -207,7 +224,8 @@ public:
         std::array<uint32_t, 7> mrt_blend{};
     };
 
-    WwhdGpu() {
+    explicit WwhdGpu(bool optimize_fragments = spirvopt::enabled())
+        : optimize_fragments_(optimize_fragments && spirvopt::available()) {
         backend_ = msl::selected_backend();
         device_ = backend_ == msl::Backend::metal
                       ? SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, true,
@@ -314,6 +332,10 @@ public:
         } catch (...) {
         }
         SDL_WaitForGPUIdle(device_);
+        // Resource deleters capture device_: release owners before destroying it.
+        vb_pool_.clear();
+        resident_uploads_.clear();
+        resident_vertices_.clear();
         if (batch_transfer_ != nullptr) {
             SDL_ReleaseGPUTransferBuffer(device_, batch_transfer_);
         }
@@ -851,7 +873,9 @@ public:
             }
             vb.clear();
             for (uint32_t i = 0; i < rec.vb_count; ++i) {
-                vb.push_back({batch_buffer_, vb_pool_[rec.vb_first + i]});
+                const auto& binding = vb_pool_[rec.vb_first + i];
+                vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
+                              binding.offset});
             }
             if (!vb.empty()) {
                 SDL_BindGPUVertexBuffers(pass, 0, vb.data(), vb.size());
@@ -1045,8 +1069,14 @@ public:
             return;
         }
         const auto t0 = timing_now();
+        const auto phase_now = [&] {
+            return stage_trace_ ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
+        };
+        const auto plan_start = phase_now();
         stream::PlanStats stats;
         const auto plan = stream::build_plan(stream_, &stats);
+        const auto upload_start = phase_now();
         auto* command = command_buffer();
         const size_t bytes = arena_.used();
         if (bytes != 0) {
@@ -1063,8 +1093,14 @@ public:
             const SDL_GPUBufferRegion destination{
                 batch_buffer_, 0, static_cast<uint32_t>(bytes)};
             SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
+            for (const auto& upload : resident_uploads_) {
+                const SDL_GPUTransferBufferLocation from{batch_transfer_, upload.offset};
+                const SDL_GPUBufferRegion to{upload.buffer.get(), 0, upload.bytes};
+                SDL_UploadToGPUBuffer(copy_pass, &from, &to, false);
+            }
             SDL_EndGPUCopyPass(copy_pass);
         }
+        const auto encode_start = phase_now();
         const bool trace_batch = stage_trace_ && stage_trace_batches_ < 256;
         char group[128]{};
         if (trace_batch) {
@@ -1156,7 +1192,9 @@ public:
                 }
                 vb.clear();
                 for (uint32_t i = 0; i < rec.vb_count; ++i) {
-                    vb.push_back({batch_buffer_, vb_pool_[rec.vb_first + i]});
+                    const auto& binding = vb_pool_[rec.vb_first + i];
+                    vb.push_back({binding.buffer ? binding.buffer : batch_buffer_,
+                                  binding.offset});
                 }
                 if (!vb.empty()) {
                     SDL_BindGPUVertexBuffers(pass, 0, vb.data(), vb.size());
@@ -1248,8 +1286,18 @@ public:
             }
         }
         if (trace_batch) SDL_PopGPUDebugGroup(command);
+        const auto submit_start = phase_now();
         submit(command);
-        if (stage_reuse_ || stage_trace_) {
+        if (stage_trace_) {
+            const auto ms = [](auto a, auto b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            flush_cost_.plan += ms(plan_start, upload_start);
+            flush_cost_.upload += ms(upload_start, encode_start);
+            flush_cost_.encode += ms(encode_start, submit_start);
+            flush_cost_.submit += ms(submit_start, phase_now());
+        }
+        if (stage_reuse_ || stage_trace_ || resident_reuse_) {
             ++stage_batches_;stage_uploaded_+=bytes;stage_draws_+=stats.draws;
             stage_passes_+=stat_passes_-passes_before;
         }
@@ -1263,6 +1311,7 @@ public:
         stream_.clear();
         subs_.clear();
         vb_pool_.clear();
+        resident_uploads_.clear();
         uniforms_.clear();
         uniform_words_.clear();
         vertex_stage_cache_.clear();
@@ -1807,10 +1856,33 @@ private:
                           tex_pool_.begin() + bf);
     }
 
-    uint32_t stage_vertex(const VertexStream& stream) {
+    struct VertexBinding {
+        SDL_GPUBuffer* buffer{}; // null selects the transient batch buffer
+        uint32_t offset{};
+        ResidentGeometryCache<std::shared_ptr<SDL_GPUBuffer>>::EntryPtr owner;
+    };
+    VertexBinding stage_vertex(const VertexStream& stream) {
+        if (resident_reuse_ && gpu_batch_mode() == 2 && stream.view &&
+            !stream.view->empty() && stream.view->size() % 4 == 0) {
+            auto entry = resident_vertices_.get(stream.view, [&] {
+                SDL_GPUBufferCreateInfo info{};
+                info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+                info.size = static_cast<uint32_t>(stream.view->size());
+                auto* raw = SDL_CreateGPUBuffer(device_, &info);
+                if (!raw) return std::shared_ptr<SDL_GPUBuffer>{};
+                auto resource = std::shared_ptr<SDL_GPUBuffer>(raw,
+                    [device = device_](SDL_GPUBuffer* buffer) {
+                        SDL_ReleaseGPUBuffer(device, buffer);
+                    });
+                const auto offset = stage(stream.bytes());
+                resident_uploads_.push_back({resource, offset, info.size});
+                return resource;
+            });
+            if (entry) return {entry->resource.get(), 0, std::move(entry)};
+        }
         const auto copy = [&] { return stage(stream.bytes()); };
-        if (!(stage_reuse_ || stage_trace_) || !stream.view) return copy();
-        return vertex_stage_cache_.stage(stream.view, stage_reuse_, copy);
+        if (!(stage_reuse_ || stage_trace_) || !stream.view) return {nullptr, copy(), {}};
+        return {nullptr, vertex_stage_cache_.stage(stream.view, stage_reuse_, copy), {}};
     }
     uint32_t stage(std::span<const uint8_t> bytes) {
         const size_t offset = arena_.alloc(bytes.size());
@@ -1891,13 +1963,23 @@ private:
     stream::Stream stream_;
     uint64_t stat_passes_{}, stat_submits_{}, stat_draws_{};
     std::vector<Sub> subs_;
-    std::vector<uint32_t> vb_pool_;
+    std::vector<VertexBinding> vb_pool_;
     std::vector<SDL_GPUTexture*> tex_pool_;
     std::vector<UniformSlot> uniforms_;
     std::vector<uint32_t> uniform_words_;
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;
+    struct ResidentUpload {
+        std::shared_ptr<SDL_GPUBuffer> buffer;
+        uint32_t offset{}, bytes{};
+    };
+    // A fountain frame uses ~3,800 stream bindings; 2,048 entries thrashed
+    // below 10 MiB. Keep two frames' identities while retaining the byte bound.
+    ResidentGeometryCache<std::shared_ptr<SDL_GPUBuffer>> resident_vertices_{64u << 20, 8192};
+    std::vector<ResidentUpload> resident_uploads_;
+    bool resident_reuse_{};
+    struct FlushCost { double plan{}, upload{}, encode{}, submit{}; } flush_cost_;
     bool stage_reuse_{},stage_trace_{};
     uint32_t stage_swap_{},stage_batch_in_frame_{},stage_report_frames_{},stage_trace_batches_{};
     uint64_t stage_batches_{},stage_draws_{},stage_passes_{},stage_uploaded_{};
@@ -2226,6 +2308,13 @@ private:
             folded_fs = msl::fold_alpha_test(*fs_spirv, !off, kLatteAlphaFoldSpecId);
             fs_spirv = &folded_fs;
         }
+        // Preserve the existing injected-depth and alpha-test specialization
+        // before optimization. Vertex position math remains untouched.
+        std::vector<uint32_t> optimized_fs;
+        if (optimize_fragments_) {
+            optimized_fs = spirvopt::optimize_fragment(*fs_spirv);
+            fs_spirv = &optimized_fs;
+        }
         std::string vertex_msl, fragment_msl;
         if (metal) {
             std::filesystem::path dir;
@@ -2471,6 +2560,9 @@ private:
         return result;
     }
 
+    // Immutable per device: prewarm/render workers use the same variant and
+    // cannot alias optimized and original entries in this device's PSO map.
+    const bool optimize_fragments_;
     msl::Backend backend_{msl::Backend::vulkan};
     SDL_GPUDevice* device_{};
     void* metal_device_{};

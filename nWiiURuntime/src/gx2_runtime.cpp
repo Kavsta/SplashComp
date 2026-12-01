@@ -33,6 +33,7 @@
 #include <set>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cmath>
 #include <chrono>
@@ -229,21 +230,19 @@ void clear_color_surface(GuestMemory& memory, uint32_t descriptor,
     }
 }
 template <std::size_t Count>
-void set_uniform_registers(GuestMemory& memory, const CPUContext& cpu,
+void set_uniform_registers(GuestMemory& memory, uint32_t offset, uint32_t count,
+                           uint32_t data, uint32_t pc,
                            std::array<uint32_t, Count>& registers,
                            bool& valid) {
-    const uint32_t offset = cpu.gpr[3];
-    const uint32_t count = cpu.gpr[4];
-    const uint32_t data = cpu.gpr[5];
     if ((offset >> 16) != 0 || offset > registers.size() ||
         count > registers.size() - offset ||
         count > std::numeric_limits<uint32_t>::max() / 4) {
         throw GuestFault("invalid GX2 uniform register range", data,
-                         count * 4, cpu.pc, MemoryAccess::read);
+                         count * 4, pc, MemoryAccess::read);
     }
-    memory.validate_range(data, count * 4, cpu.pc, MemoryAccess::read);
+    memory.validate_range(data, count * 4, pc, MemoryAccess::read);
     if (const auto* source = memory.checked_span(
-            data, count * 4, cpu.pc, MemoryAccess::read)) {
+            data, count * 4, pc, MemoryAccess::read)) {
         // The whole source range is already validated. Decode consecutive
         // words directly so each uniform need not repeat memory dispatch.
         for (uint32_t index = 0; index < count; ++index) {
@@ -254,51 +253,50 @@ void set_uniform_registers(GuestMemory& memory, const CPUContext& cpu,
     } else {
         for (uint32_t index = 0; index < count; ++index)
             registers[offset + index] =
-                read_be32(memory, data + index * 4, cpu.pc);
+                read_be32(memory, data + index * 4, pc);
     }
     valid = true;
 }
 void bind_uniform_block(
-    GuestMemory& memory, const CPUContext& cpu,
+    GuestMemory& memory, uint32_t index, uint32_t size, uint32_t address,
+    uint32_t pc,
     std::array<Gx2UniformBlockState, 16>& blocks) {
-    const uint32_t index = cpu.gpr[3];
-    const uint32_t size = cpu.gpr[4];
-    const uint32_t address = cpu.gpr[5];
     if (index >= blocks.size() || size == 0) {
-        throw GuestFault("invalid GX2 uniform block", address, size, cpu.pc,
+        throw GuestFault("invalid GX2 uniform block", address, size, pc,
                          MemoryAccess::read);
     }
-    memory.validate_range(address, size, cpu.pc, MemoryAccess::read);
+    memory.validate_range(address, size, pc, MemoryAccess::read);
     blocks[index] = {true, address, size};
 }
 
 template <std::size_t Count>
-void bind_texture(GuestMemory& memory, const CPUContext& cpu,
+void bind_texture(GuestMemory& memory, uint32_t descriptor, uint32_t unit,
+                  uint32_t pc,
                   std::array<uint32_t, Count>& addresses) {
-    const uint32_t descriptor = cpu.gpr[3];
-    const uint32_t unit = cpu.gpr[4];
     if (unit >= addresses.size()) {
-        throw GuestFault("invalid GX2 texture unit", unit, 4, cpu.pc,
+        throw GuestFault("invalid GX2 texture unit", unit, 4, pc,
                          MemoryAccess::read);
     }
     if (descriptor != 0) {
-        memory.validate_range(descriptor, kTextureSize, cpu.pc,
+        memory.validate_range(descriptor, kTextureSize, pc,
                               MemoryAccess::read);
     }
     addresses[unit] = descriptor;
 }
-void bind_attrib_buffer(GuestMemory& memory, const CPUContext& cpu,
+void bind_attrib_buffer(GuestMemory& memory, uint32_t index, uint32_t size,
+                        uint32_t stride, uint32_t address, uint32_t pc,
                         std::array<Gx2AttribBufferState, 16>& buffers) {
-    const uint32_t index = cpu.gpr[3];
-    const uint32_t size = cpu.gpr[4];
-    const uint32_t stride = cpu.gpr[5];
-    const uint32_t address = cpu.gpr[6];
     if (index >= buffers.size() || size == 0) {
-        throw GuestFault("invalid GX2 attribute buffer", address, size, cpu.pc,
+        throw GuestFault("invalid GX2 attribute buffer", address, size, pc,
                          MemoryAccess::read);
     }
-    memory.validate_range(address, size, cpu.pc, MemoryAccess::read);
+    memory.validate_range(address, size, pc, MemoryAccess::read);
     buffers[index] = {true, address, size, stride};
+}
+void bind_shader(GuestMemory& memory, uint32_t address, uint32_t bytes,
+                  uint32_t pc, uint32_t& binding) {
+    memory.validate_range(address, bytes, pc, MemoryAccess::read);
+    binding = address;
 }
 void write_be16(GuestMemory& memory, uint32_t address, uint16_t value,
                 uint32_t pc) {
@@ -1553,6 +1551,18 @@ Gx2State parse_init(GuestMemory& memory, uint32_t attributes, uint32_t pc) {
 } // namespace
 
 Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
+    const char* prepared = NWII_CACHED_GETENV("NWIIU_PREPARED_DL");
+    prepared_replay_ = prepared != nullptr && prepared[0] == '1';
+    prepared_replay_trace_ = NWII_CACHED_GETENV("NWIIU_PREPARED_DL_STATS") != nullptr;
+    if (const char* control = NWII_CACHED_GETENV("NWIIU_PREPARED_DL_CONTROL_FILE"))
+        prepared_replay_control_ = control;
+    // Preserve the original handlers' optional diagnostics, including reads
+    // performed by uniform tracing. No per-command environment lookup.
+    prepared_replay_diagnostics_ =
+        NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_SHADER_SET_TRACE") != nullptr ||
+        NWII_CACHED_GETENV("NWIIU_ALPHA_LOG_FROM") != nullptr;
     const char* scratch = NWII_CACHED_GETENV("NWIIU_DL_INDEX_SCRATCH");
     transient_indices_ = scratch != nullptr && scratch[0] == '1';
     // Reuse part of the existing mapping; retain the stack-argument page.
@@ -1814,6 +1824,20 @@ bool pace_vsync_sleep() {
 
 uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                                                    HleHandler handler) {
+    const auto prepared =
+        !registering_builtin_handlers_ ? PreparedCommand::generic
+        : name == "GX2SetVertexShader" ? PreparedCommand::vertex_shader
+        : name == "GX2SetPixelShader" ? PreparedCommand::pixel_shader
+        : name == "GX2SetFetchShader" ? PreparedCommand::fetch_shader
+        : name == "GX2SetVertexUniformReg" ? PreparedCommand::vertex_uniforms
+        : name == "GX2SetPixelUniformReg" ? PreparedCommand::pixel_uniforms
+        : name == "GX2SetVertexUniformBlock" ? PreparedCommand::vertex_block
+        : name == "GX2SetPixelUniformBlock" ? PreparedCommand::pixel_block
+        : name == "GX2SetVertexTexture" ? PreparedCommand::vertex_texture
+        : name == "GX2SetPixelTexture" ? PreparedCommand::pixel_texture
+        : name == "GX2SetAttribBuffer" ? PreparedCommand::attrib_buffer
+        : PreparedCommand::generic;
+    display_list_prepared_commands_.push_back(prepared);
     display_list_stack_words_.push_back(
         name == "GX2SetDepthStencilControl" ? 5
         : name == "GX2SetPolygonControl"    ? 1
@@ -1926,9 +1950,47 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
     return true;
 }
 
+bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) const {
+    const auto contains = [=](uint32_t pointer) {
+        return capacity != 0 && pointer != 0 &&
+               uint64_t{pointer} < uint64_t{address} + capacity &&
+               uint64_t{address} < uint64_t{pointer} + kTextureSize;
+    };
+    // Texture and colour setters retain descriptor addresses, not their bytes.
+    // A list's last replay can be old while draws still consume these bindings.
+    for (const auto pointer : state_.pixel_texture_addresses)
+        if (contains(pointer)) return true;
+    for (const auto pointer : state_.vertex_texture_addresses)
+        if (contains(pointer)) return true;
+    for (const auto& buffer : state_.color_buffers)
+        if (buffer.valid && contains(buffer.args[0])) return true;
+    return false;
+}
+
+void Gx2Runtime::release_replay_block(uint32_t address, uint32_t capacity) {
+    if (capacity == 0) return;
+    if (replay_block_is_bound(address, capacity)) {
+        retained_replay_blocks_.emplace_back(address, capacity);
+    } else {
+        replay_free_blocks_.emplace(capacity, address);
+    }
+}
+
+void Gx2Runtime::release_unbound_replay_blocks() {
+    for (auto it = retained_replay_blocks_.begin(); it != retained_replay_blocks_.end();) {
+        if (!replay_block_is_bound(it->first, it->second)) {
+            replay_free_blocks_.emplace(it->second, it->first);
+            it = retained_replay_blocks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void Gx2Runtime::retire_stale_display_lists() {
     if (state_.swap_count - last_display_list_gc_swap_ < 120) return;
     last_display_list_gc_swap_ = state_.swap_count;
+    release_unbound_replay_blocks();
     // Idle lists give back their arena block but stay callable; host copies
     // are dropped only over budget (display_list_retire.h).
     std::vector<std::map<uint32_t, RecordedDisplayList>::iterator> lists;
@@ -1937,6 +1999,9 @@ void Gx2Runtime::retire_stale_display_lists() {
     entries.reserve(recorded_display_lists_.size());
     for (auto it = recorded_display_lists_.begin();
          it != recorded_display_lists_.end(); ++it) {
+        if (replay_block_is_bound(it->second.replay_address, it->second.replay_capacity) ||
+            std::find(active_replay_lists_.begin(), active_replay_lists_.end(), it->first) !=
+                active_replay_lists_.end()) continue;
         lists.push_back(it);
         entries.push_back({it->second.last_used,
                            uint64_t{it->second.payload_size} +
@@ -1961,6 +2026,9 @@ void Gx2Runtime::retire_stale_display_lists() {
 }
 
 size_t Gx2Runtime::release_display_list_blocks_under_pressure(uint32_t skip_list) {
+    const size_t retained_before = retained_replay_blocks_.size();
+    release_unbound_replay_blocks();
+    const size_t retained_released = retained_before - retained_replay_blocks_.size();
     std::vector<std::map<uint32_t, RecordedDisplayList>::iterator> lists;
     std::vector<dlretire::Entry> entries;
     lists.reserve(recorded_display_lists_.size());
@@ -1969,7 +2037,10 @@ size_t Gx2Runtime::release_display_list_blocks_under_pressure(uint32_t skip_list
          it != recorded_display_lists_.end(); ++it) {
         // The list being recorded already returned its old block; its map
         // entry still names it until the new recording is stored.
-        if (it->first == skip_list) continue;
+        if (it->first == skip_list ||
+            replay_block_is_bound(it->second.replay_address, it->second.replay_capacity) ||
+            std::find(active_replay_lists_.begin(), active_replay_lists_.end(), it->first) !=
+                active_replay_lists_.end()) continue;
         lists.push_back(it);
         entries.push_back({it->second.last_used, 0,
                            it->second.replay_capacity != 0});
@@ -1985,7 +2056,7 @@ size_t Gx2Runtime::release_display_list_blocks_under_pressure(uint32_t skip_list
         std::fprintf(stderr, "DL-ARENA pressure: released=%zu swap=%u\n",
                      release.size(), state_.swap_count);
     }
-    return release.size();
+    return release.size() + retained_released;
 }
 
 void Gx2Runtime::report_replay_arena(bool failure, uint32_t failed_list) {
@@ -2000,6 +2071,13 @@ void Gx2Runtime::report_replay_arena(bool failure, uint32_t failed_list) {
              state_.swap_count - last_arena_class_report_swap_ < 300)) return;
         ++arena_class_reports_;
         last_arena_class_report_swap_ = state_.swap_count;
+    }
+    uint64_t retained_bytes = 0;
+    for (const auto& block : retained_replay_blocks_) retained_bytes += block.second;
+    if (retained_bytes != 0) {
+        std::fprintf(stderr, "DL-ARENA retained_bound_blocks=%zu retained_bound_bytes=%llu\n",
+                     retained_replay_blocks_.size(),
+                     static_cast<unsigned long long>(retained_bytes));
     }
     constexpr std::array<const char*, 5> names{
         "indices", "uniforms", "descriptors", "registers", "other"};
@@ -2132,8 +2210,7 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
         // Guest list addresses are recycled across frames and scenes.
         // A smaller re-recording must not keep its old peak payload
         // reservation alive; no command in the new list uses this tail.
-        replay_free_blocks_.emplace(replay_capacity - required,
-                                    replay_address + required);
+        release_replay_block(replay_address + required, replay_capacity - required);
         replay_capacity = required;
         if (required == 0) replay_address = 0;
     }
@@ -2141,7 +2218,7 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
         // A list that outgrew its replay block gives the old block
         // back so re-recorded lists do not leak the bump arena.
         if (replay_capacity != 0) {
-            replay_free_blocks_.emplace(replay_capacity, replay_address);
+            release_replay_block(replay_address, replay_capacity);
             replay_address = 0;
             replay_capacity = 0;
         }
@@ -2268,12 +2345,87 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
     report_replay_arena(false);
 }
 
+void Gx2Runtime::refresh_prepared_replay() {
+    if (prepared_replay_swap_ == state_.swap_count) return;
+    if (prepared_replay_trace_ && prepared_replay_swap_ != ~uint64_t{0} &&
+        state_.swap_count % 100 == 0) {
+        std::fprintf(stderr,
+            "PREPARED-DL swap=%u enabled=%u typed=%llu generic=%llu\n",
+            state_.swap_count, prepared_replay_ ? 1u : 0u,
+            static_cast<unsigned long long>(prepared_replay_commands_),
+            static_cast<unsigned long long>(generic_replay_commands_));
+        prepared_replay_commands_ = generic_replay_commands_ = 0;
+    }
+    prepared_replay_swap_ = state_.swap_count;
+    if (prepared_replay_control_.empty()) return;
+    if (auto* file = std::fopen(prepared_replay_control_.c_str(), "r")) {
+        char mode[16]{};
+        const bool valid = std::fscanf(file, "%15s", mode) == 1;
+        std::fclose(file);
+        // Missing/incomplete controller writes keep the preceding mode.
+        const std::string_view value = mode;
+        if (!valid || (value != "baseline" && value != "prepared")) return;
+        const bool next = value == "prepared";
+        if (next != prepared_replay_) {
+            std::fprintf(stderr, "PREPARED-DL-MODE swap=%u enabled=%u\n",
+                         state_.swap_count, next ? 1u : 0u);
+            prepared_replay_ = next;
+        }
+    }
+}
+
+void Gx2Runtime::apply_prepared_command(
+    PreparedCommand kind, const RecordedDisplayListCommand& recorded,
+    uint32_t data_address, uint32_t pc) {
+    const auto& a = recorded.gpr;
+    switch (kind) {
+    case PreparedCommand::vertex_shader:
+        bind_shader(memory_, a[0], 0x134, pc, state_.vertex_shader_address);
+        break;
+    case PreparedCommand::pixel_shader:
+        bind_shader(memory_, a[0], 0xE8, pc, state_.pixel_shader_address);
+        break;
+    case PreparedCommand::fetch_shader:
+        bind_shader(memory_, a[0], 0x20, pc, state_.fetch_shader_address);
+        break;
+    case PreparedCommand::vertex_uniforms:
+    case PreparedCommand::pixel_uniforms: {
+        const bool vertex = kind == PreparedCommand::vertex_uniforms;
+        set_uniform_registers(memory_, a[0], a[1],
+            recorded.data.empty() ? a[2] : data_address, pc,
+            vertex ? state_.vertex_uniform_registers : state_.pixel_uniform_registers,
+            vertex ? state_.vertex_uniforms_valid : state_.pixel_uniforms_valid);
+        break;
+    }
+    case PreparedCommand::vertex_block:
+    case PreparedCommand::pixel_block:
+        bind_uniform_block(memory_, a[0], a[1], a[2], pc,
+            kind == PreparedCommand::vertex_block ? state_.vertex_uniform_blocks
+                                                  : state_.pixel_uniform_blocks);
+        break;
+    case PreparedCommand::vertex_texture:
+        bind_texture(memory_, a[0], a[1], pc, state_.vertex_texture_addresses);
+        break;
+    case PreparedCommand::pixel_texture:
+        bind_texture(memory_, recorded.data.empty() ? a[0] : data_address,
+                     a[1], pc, state_.pixel_texture_addresses);
+        break;
+    case PreparedCommand::attrib_buffer:
+        bind_attrib_buffer(memory_, a[0], a[1], a[2], a[3], pc,
+                           state_.attribute_buffers);
+        break;
+    case PreparedCommand::generic:
+        throw std::logic_error("generic GX2 command has no prepared operation");
+    }
+}
+
 void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                                      uint32_t pc) {
     const auto found = recorded_display_lists_.find(address);
     if (found == recorded_display_lists_.end()) {
         return;
     }
+    refresh_prepared_replay();
     // Each active replay owns a disjoint scratch range. A nested call cannot
     // overwrite its caller's indices; capacity pressure uses the original path.
     constexpr uint32_t kIndexScratchBytes = 16u << 20;
@@ -2289,6 +2441,14 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         ~RestoreScratch() { cursor = saved; }
     } restore_scratch{index_scratch_cursor_, scratch_start};
     if (transient_indices) index_scratch_cursor_ += scratch_size;
+    // Sync event dispatch waits until the renderer has consumed live memory;
+    // async_record captures immutable bytes before returning. Nested replays
+    // additionally keep their callers resident, even if they advance swaps.
+    active_replay_lists_.push_back(address);
+    struct ActiveReplay {
+        std::vector<uint32_t>& lists;
+        ~ActiveReplay() { lists.pop_back(); }
+    } active_replay{active_replay_lists_};
     reserve_display_list_replay(address, pc, transient_indices);
     found->second.last_used = state_.swap_count;
     ++stat_lists_replayed_;
@@ -2343,12 +2503,6 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             }
             size -= command_size;
         }
-        CPUContext replay;
-        replay.pc = pc;
-        for (uint32_t index = 0; index < 8; ++index) {
-            replay.gpr[3 + index] = recorded.gpr[index];
-            replay.fpr[1 + index][0] = recorded.fpr[index];
-        }
         const uint32_t stack_words =
             display_list_stack_words_[command - 1];
         if (stack_words != 0) {
@@ -2356,15 +2510,15 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                 memory_.write32(kDisplayListReplayScratch + index * 4,
                                 recorded.stack[index], pc);
             }
-            replay.gpr[1] = kDisplayListReplayScratch - 40;
         }
+        uint32_t data_address = 0;
         if (!recorded.data.empty()) {
             const auto& name = display_list_handler_names_[command - 1];
             const bool scratch_index =
                 transient_indices && name == "GX2DrawIndexedEx";
             replay_data_offset =
                 (replay_data_offset + 15) & ~uint32_t{15};
-            const uint32_t data_address =
+            data_address =
                 scratch_index ? kDisplayListReplayScratch + 0x1000 + scratch_start
                               : display_list.replay_address + replay_data_offset;
             if (!scratch_index && recorded.data.size() >
@@ -2376,21 +2530,40 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             memory_.write_bytes(data_address, recorded.data, pc);
             if (!scratch_index)
                 replay_data_offset += static_cast<uint32_t>(recorded.data.size());
-            if (name == "GX2DrawIndexedEx") {
-                replay.gpr[6] = data_address;
-            } else if (name == "GX2SetVertexUniformReg" ||
-                       name == "GX2SetPixelUniformReg") {
-                replay.gpr[5] = data_address;
-            } else {
-                replay.gpr[3] = data_address;
-            }
         }
         try {
-            const auto action =
-                display_list_handlers_[command - 1](replay, memory_);
-            if (action != HleAction::return_to_lr) {
-                throw std::runtime_error(
-                    "GX2 display list command requested control transfer");
+            const auto kind = display_list_prepared_commands_[command - 1];
+            if (prepared_replay_ && !prepared_replay_diagnostics_ &&
+                kind != PreparedCommand::generic) {
+                apply_prepared_command(kind, recorded, data_address, pc);
+                if (prepared_replay_trace_) ++prepared_replay_commands_;
+            } else {
+                CPUContext replay;
+                replay.pc = pc;
+                for (uint32_t index = 0; index < 8; ++index) {
+                    replay.gpr[3 + index] = recorded.gpr[index];
+                    replay.fpr[1 + index][0] = recorded.fpr[index];
+                }
+                if (stack_words != 0)
+                    replay.gpr[1] = kDisplayListReplayScratch - 40;
+                if (!recorded.data.empty()) {
+                    const auto& name = display_list_handler_names_[command - 1];
+                    if (name == "GX2DrawIndexedEx") {
+                        replay.gpr[6] = data_address;
+                    }
+                    else if (name == "GX2SetVertexUniformReg" ||
+                             name == "GX2SetPixelUniformReg") {
+                        replay.gpr[5] = data_address;
+                    } else {
+                        replay.gpr[3] = data_address;
+                    }
+                }
+                const auto action = display_list_handlers_[command - 1](replay, memory_);
+                if (action != HleAction::return_to_lr) {
+                    throw std::runtime_error(
+                        "GX2 display list command requested control transfer");
+                }
+                if (prepared_replay_trace_) ++generic_replay_commands_;
             }
         } catch (const GuestFault& fault) {
             throw GuestFault(
@@ -2454,6 +2627,12 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
 static std::map<uint32_t, std::pair<uint32_t, uint32_t>> g_patched_shader_lists;
 
 void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
+    // A later user-supplied override with the same symbol must remain generic.
+    registering_builtin_handlers_ = true;
+    struct RegistrationEnd {
+        bool& active;
+        ~RegistrationEnd() { active = false; }
+    } registration_end{registering_builtin_handlers_};
     // minimal dmae / h264 stubs.
     runtime.register_handler(
         "dmae", "DMAECopyMem", [this](CPUContext& cpu, GuestMemory&) {
@@ -3564,18 +3743,16 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetVertexShader",
         [this](CPUContext& cpu, GuestMemory&) {
-            memory_.validate_range(cpu.gpr[3], 0x134, cpu.pc,
-                                   MemoryAccess::read);
-            state_.vertex_shader_address = cpu.gpr[3];
+            bind_shader(memory_, cpu.gpr[3], 0x134, cpu.pc,
+                        state_.vertex_shader_address);
             if (NWII_CACHED_GETENV("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET VS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2SetPixelShader",
         [this](CPUContext& cpu, GuestMemory&) {
-            memory_.validate_range(cpu.gpr[3], 0xE8, cpu.pc,
-                                   MemoryAccess::read);
-            state_.pixel_shader_address = cpu.gpr[3];
+            bind_shader(memory_, cpu.gpr[3], 0xE8, cpu.pc,
+                        state_.pixel_shader_address);
             if (alpha_log_window(state_.draw_count))
                 std::fprintf(stderr, "ALPHA-PS PS=%08X at_valid=%d en=%u func=%u draws=%llu\n", cpu.gpr[3],
                              state_.alpha_test.valid ? 1 : 0, state_.alpha_test.args[0],
@@ -3586,9 +3763,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetFetchShader",
         [this](CPUContext& cpu, GuestMemory&) {
-            memory_.validate_range(cpu.gpr[3], 0x20, cpu.pc,
-                                   MemoryAccess::read);
-            state_.fetch_shader_address = cpu.gpr[3];
+            bind_shader(memory_, cpu.gpr[3], 0x20, cpu.pc,
+                        state_.fetch_shader_address);
             if (NWII_CACHED_GETENV("NWIIU_SHADER_SET_TRACE") != nullptr) std::fprintf(stderr, "SHSET FS=%08X draws=%llu pc=%08X lr=%08X\n", cpu.gpr[3], static_cast<unsigned long long>(state_.draw_count), cpu.pc, cpu.lr);
             return HleAction::return_to_lr;
         });
@@ -4141,7 +4317,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetVertexUniformReg",
         [this](CPUContext& cpu, GuestMemory&) {
-            set_uniform_registers(memory_, cpu, state_.vertex_uniform_registers,
+            set_uniform_registers(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                                  cpu.pc, state_.vertex_uniform_registers,
                                   state_.vertex_uniforms_valid);
             if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
                 cpu.gpr[3] < 20 && cpu.gpr[3] + cpu.gpr[4] > 12) {
@@ -4165,7 +4342,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetPixelUniformReg",
         [this](CPUContext& cpu, GuestMemory&) {
-            set_uniform_registers(memory_, cpu, state_.pixel_uniform_registers,
+            set_uniform_registers(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                                  cpu.pc, state_.pixel_uniform_registers,
                                   state_.pixel_uniforms_valid);
             static uint32_t trace_count = 0;
             if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
@@ -4182,7 +4360,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetVertexUniformBlock",
         [this](CPUContext& cpu, GuestMemory&) {
-            bind_uniform_block(memory_, cpu, state_.vertex_uniform_blocks);
+            bind_uniform_block(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                               cpu.pc, state_.vertex_uniform_blocks);
             if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "VS-BLOCK draw#%llu index=%u size=%u address=%08X",
@@ -4201,7 +4380,8 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetPixelUniformBlock",
         [this](CPUContext& cpu, GuestMemory&) {
-            bind_uniform_block(memory_, cpu, state_.pixel_uniform_blocks);
+            bind_uniform_block(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                               cpu.pc, state_.pixel_uniform_blocks);
             if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "PS-BLOCK draw#%llu index=%u size=%u address=%08X\n",
@@ -4218,13 +4398,15 @@ runtime.register_handler(
     runtime.register_handler(
         "gx2", "GX2SetPixelTexture",
         [this](CPUContext& cpu, GuestMemory&) {
-            bind_texture(memory_, cpu, state_.pixel_texture_addresses);
+            bind_texture(memory_, cpu.gpr[3], cpu.gpr[4], cpu.pc,
+                         state_.pixel_texture_addresses);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "gx2", "GX2SetVertexTexture",
         [this](CPUContext& cpu, GuestMemory&) {
-            bind_texture(memory_, cpu, state_.vertex_texture_addresses);
+            bind_texture(memory_, cpu.gpr[3], cpu.gpr[4], cpu.pc,
+                         state_.vertex_texture_addresses);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -4238,7 +4420,8 @@ runtime.register_handler(
                              cpu.lr, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
                              cpu.gpr[6]);
             }
-            bind_attrib_buffer(memory_, cpu, state_.attribute_buffers);
+            bind_attrib_buffer(memory_, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5],
+                               cpu.gpr[6], cpu.pc, state_.attribute_buffers);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(

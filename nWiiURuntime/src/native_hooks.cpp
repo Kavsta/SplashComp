@@ -98,9 +98,6 @@ struct Lz11Params {
     int mode = 0;  // NWIIU_HLE_LZ11 at registration: 1 = native, 2 = verify
 };
 
-std::mutex g_lz11_params_mutex;
-std::map<uint32_t, Lz11Params> g_lz11_params;  // hook address -> parameters
-std::map<uint32_t, uint32_t> g_lz11_exit_of;   // exit address -> hook address
 
 struct Lz11Counters {
     std::atomic<uint64_t> calls{}, native{}, declined{}, verified{},
@@ -116,8 +113,25 @@ struct Lz11Pending {
     std::vector<uint8_t> expected;
     std::vector<uint8_t> guard;  // bytes after the output before the guest ran
 };
-std::mutex g_lz11_pending_mutex;
-std::map<uint64_t, Lz11Pending> g_lz11_pending;  // (stack pointer, exit) -> pending
+struct Lz11Job;
+struct HookState {
+    std::mutex mutex;
+    std::map<uint32_t, Lz11Params> params;
+    std::map<uint32_t, uint32_t> exit_of;
+    std::map<uint64_t, Lz11Pending> pending;
+    std::map<uint64_t, std::shared_ptr<Lz11Job>> jobs;
+};
+std::mutex g_hook_states_mutex;
+std::map<GuestMemory*, std::weak_ptr<HookState>> g_hook_states;
+
+std::shared_ptr<HookState> hook_state_for(GuestMemory& memory) {
+    std::lock_guard lock(g_hook_states_mutex);
+    const auto it = g_hook_states.find(&memory);
+    if (it == g_hook_states.end()) throw std::runtime_error("native hook has no owning session");
+    auto state = it->second.lock();
+    if (!state) throw std::runtime_error("native hook session has expired");
+    return state;
+}
 
 int lz11_mode() {
     // Read at hook registration (not a hot path), uncached so tests can vary it.
@@ -128,10 +142,10 @@ int lz11_mode() {
     return std::strcmp(raw, "verify") == 0 ? 2 : 1;
 }
 
-Lz11Params lz11_params_at(uint32_t address) {
-    std::lock_guard lock(g_lz11_params_mutex);
-    const auto found = g_lz11_params.find(address);
-    if (found == g_lz11_params.end()) {
+Lz11Params lz11_params_at(HookState& state, uint32_t address) {
+    std::lock_guard lock(state.mutex);
+    const auto found = state.params.find(address);
+    if (found == state.params.end()) {
         throw std::runtime_error("Lz11Loop: no parameters for hook address");
     }
     return found->second;
@@ -232,9 +246,9 @@ struct Lz11Job {
     std::atomic<bool> done{false};
     Lz11Decode decode;
     uint32_t written = 0;
+    std::thread worker;
+    ~Lz11Job() { if (worker.joinable()) worker.join(); }
 };
-std::mutex g_lz11_jobs_mutex;
-std::map<uint64_t, std::shared_ptr<Lz11Job>> g_lz11_jobs;  // (r1, hook) -> job
 
 size_t lz11_async_min() {
     const char* raw = std::getenv("NWIIU_HLE_LZ11_ASYNC_MIN");  // once per decode
@@ -270,7 +284,8 @@ void lz11_finish(CPUContext& cpu, const Lz11Params& p, uint32_t src, uint32_t ds
 
 void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
     const uint32_t hook = cpu.pc;
-    const Lz11Params p = lz11_params_at(hook);
+    const auto state = hook_state_for(memory);
+    const Lz11Params p = lz11_params_at(*state, hook);
     const int mode = p.mode;
     const uint32_t src = cpu.gpr[p.src] + p.skip;
     const uint32_t dst = cpu.gpr[p.dst];
@@ -280,9 +295,9 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
     if (mode == 1) {  // a running job for this guest thread?
         std::shared_ptr<Lz11Job> job;
         {
-            std::lock_guard lock(g_lz11_jobs_mutex);
-            const auto found = g_lz11_jobs.find(key);
-            if (found != g_lz11_jobs.end()) {
+            std::lock_guard lock(state->mutex);
+            const auto found = state->jobs.find(key);
+            if (found != state->jobs.end()) {
                 job = found->second;
             }
         }
@@ -299,8 +314,8 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
             }
             const auto& r = job->decode.result;
             if (!r.ok) {
-                std::lock_guard lock(g_lz11_jobs_mutex);
-                g_lz11_jobs.erase(key);
+                std::lock_guard lock(state->mutex);
+                state->jobs.erase(key);
             }
             if (!r.ok) {
                 lz11_decline(cpu,
@@ -320,8 +335,8 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
                 return;
             }
             {
-                std::lock_guard lock(g_lz11_jobs_mutex);
-                g_lz11_jobs.erase(key);
+                std::lock_guard lock(state->mutex);
+                state->jobs.erase(key);
             }
             lz11_finish(cpu, p, src, dst, len, r.consumed);
             return;
@@ -347,19 +362,29 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
         job->dst = dst;
         job->len = len;
         {
-            std::lock_guard lock(g_lz11_jobs_mutex);
-            g_lz11_jobs[key] = job;
+            std::lock_guard lock(state->mutex);
+            state->jobs[key] = job;
         }
         GuestMemory* mem = &memory;
-        std::thread([job, mem, hook] {
-            lz11_decode(*mem, job->src, job->dst, job->len, hook, job->decode);
+        // The owning session keeps the job and joins it at teardown. Capture a
+        // raw job pointer so the worker cannot become the last owner and join
+        // itself when it finishes.
+        job->worker = std::thread([work = job.get(), mem, hook] {
+            auto* job = work;
+            try {
+                lz11_decode(*mem, job->src, job->dst, job->len, hook, job->decode);
+            } catch (...) {
+                // Do not terminate the process on a worker exception. A failed
+                // native decode falls back to the checked guest path.
+                job->decode.result = {};
+            }
             if (job->len >= (1u << 20)) {
                 std::fprintf(stderr, "LZ11-HLE async dst=%08X len=%u decode_ms=%.1f ok=%d\n",
                              job->dst, job->len, job->decode.ms,
                              job->decode.result.ok ? 1 : 0);
             }
             job->done.store(true, std::memory_order_release);
-        }).detach();
+        });
         lz11_yield(cpu);
         return;
     }
@@ -385,8 +410,8 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
         pending.guard.resize(lz11_read_prefix(memory, dst + len, kLz11Guard,
                                               pending.guard.data(), hook));
         {
-            std::lock_guard lock(g_lz11_pending_mutex);
-            g_lz11_pending[(uint64_t{cpu.gpr[1]} << 32) | p.exit] =
+            std::lock_guard lock(state->mutex);
+            state->pending[(uint64_t{cpu.gpr[1]} << 32) | p.exit] =
                 std::move(pending);
         }
         request_patch_bypass(cpu, hook);  // now run the guest loop
@@ -401,26 +426,27 @@ void lz11_loop(CPUContext& cpu, GuestMemory& memory) {
 // verify checkpoint at the loop exit: compare, then run the guest exit code.
 void lz11_exit_check(CPUContext& cpu, GuestMemory& memory) {
     const uint32_t exit = cpu.pc;
+    const auto state = hook_state_for(memory);
     uint32_t hook = 0;
     {
-        std::lock_guard lock(g_lz11_params_mutex);
-        const auto found = g_lz11_exit_of.find(exit);
-        hook = found == g_lz11_exit_of.end() ? 0 : found->second;
+        std::lock_guard lock(state->mutex);
+        const auto found = state->exit_of.find(exit);
+        hook = found == state->exit_of.end() ? 0 : found->second;
     }
     Lz11Pending pending;
     bool have = false;
     {
-        std::lock_guard lock(g_lz11_pending_mutex);
+        std::lock_guard lock(state->mutex);
         const auto found =
-            g_lz11_pending.find((uint64_t{cpu.gpr[1]} << 32) | exit);
-        if (found != g_lz11_pending.end()) {
+            state->pending.find((uint64_t{cpu.gpr[1]} << 32) | exit);
+        if (found != state->pending.end()) {
             pending = std::move(found->second);
-            g_lz11_pending.erase(found);
+            state->pending.erase(found);
             have = true;
         }
     }
     if (have && hook != 0) {
-        const Lz11Params p = lz11_params_at(hook);
+        const Lz11Params p = lz11_params_at(*state, hook);
         std::vector<uint8_t> actual(pending.len);
         const size_t got =
             lz11_read_prefix(memory, pending.dst, pending.len, actual.data(), exit);
@@ -571,8 +597,41 @@ std::span<const std::string_view> native_hook_names() {
     return names;
 }
 
-std::vector<std::pair<uint32_t, NativeThunk>> native_hook_patches(
+struct NativeHookSession::Impl {
+    GuestMemory& memory;
+    std::shared_ptr<HookState> state = std::make_shared<HookState>();
+    explicit Impl(GuestMemory& m) : memory(m) {}
+};
+
+NativeHookSession::NativeHookSession(GuestMemory& memory)
+    : impl_(std::make_unique<Impl>(memory)) {
+    std::lock_guard lock(g_hook_states_mutex);
+    if (const auto it = g_hook_states.find(&memory);
+        it != g_hook_states.end() && !it->second.expired()) {
+        throw std::runtime_error("guest memory already has a native hook session");
+    }
+    g_hook_states[&memory] = impl_->state;
+}
+
+NativeHookSession::~NativeHookSession() {
+    {
+        std::lock_guard lock(g_hook_states_mutex);
+        g_hook_states.erase(&impl_->memory);
+    }
+    // Machine workers have stopped before member destruction. Destroying jobs
+    // joins all native workers while guest memory is still alive.
+    impl_->state->jobs.clear();
+    impl_->state->pending.clear();
+}
+
+size_t NativeHookSession::pending_jobs() const {
+    std::lock_guard lock(impl_->state->mutex);
+    return impl_->state->jobs.size();
+}
+
+std::vector<std::pair<uint32_t, NativeThunk>> NativeHookSession::patches(
     uint32_t address, std::string_view spec) {
+    const auto& state = impl_->state;
     const NativeThunk thunk = find_native_hook(spec);
     if (thunk == nullptr) {
         throw std::runtime_error("unknown HLE hook '" + std::string(spec) + "'");
@@ -586,9 +645,9 @@ std::vector<std::pair<uint32_t, NativeThunk>> native_hook_patches(
             return patches;
         }
         {
-            std::lock_guard lock(g_lz11_params_mutex);
-            g_lz11_params[address] = p;
-            g_lz11_exit_of[p.exit] = address;
+            std::lock_guard lock(state->mutex);
+            state->params[address] = p;
+            state->exit_of[p.exit] = address;
         }
         patches.emplace_back(address, thunk);
         if (mode == 2) {
@@ -635,8 +694,6 @@ void reset_lz11_hook_stats() {
     g_lz11.verified = 0;
     g_lz11.mismatches = 0;
     g_lz11.bytes = 0;
-    std::lock_guard lock(g_lz11_pending_mutex);
-    g_lz11_pending.clear();
 }
 
 const std::map<uint32_t, std::string>& default_hle_hooks() {

@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -158,17 +159,66 @@ inline std::string take_census() {
     return out;
 }
 
-// NWIIU_PC_SAMPLE=<us> (diagnostic; cooperative scheduler): a host thread
-// samples the guest pc of the running guest thread every <us> microseconds
-// and the frame's cost line gets " pcs=THREAD:PC<LR:n,..." (top 8). The pc is
-// the start of the block being run (generated dispatchers keep cpu.pc there),
-// read racily: good enough for a histogram, never used for anything else.
-struct PcSampler {
-    std::atomic<const volatile uint32_t*> pc{nullptr};
-    std::atomic<const volatile uint32_t*> lr{nullptr};
-    std::atomic<uint32_t> thread{0};
+// NWIIU_PC_SAMPLE=<us>: sample owned snapshots published by the executor.
+// Never dereference a live CPU from another host thread. A snapshot identifies
+// the import/interpreter step or generated dispatcher entry currently running;
+// chained blocks within that dispatcher are not individually sampled.
+class PcSampler {
+public:
+    struct Target { uint32_t pc, lr, thread; };
     std::mutex mutex;
-    std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> hist;  // (thread, pc) -> (n, lr)
+    std::map<std::pair<uint32_t, uint32_t>, std::pair<uint32_t, uint32_t>> hist;
+    PcSampler() = default;
+    PcSampler(const PcSampler&) = delete;
+    PcSampler& operator=(const PcSampler&) = delete;
+    ~PcSampler() {
+        {
+            std::lock_guard lock(mutex);
+            stopping_ = true;
+        }
+        wake_.notify_all();
+        if (worker_.joinable()) worker_.join();
+    }
+    void start(uint32_t us) {
+        std::lock_guard lock(mutex);
+        if (worker_.joinable() || us == 0) return;
+        worker_ = std::thread([this, us] {
+            std::unique_lock lock(mutex);
+            while (!wake_.wait_for(lock, std::chrono::microseconds(us),
+                                    [this] { return stopping_; })) {
+                sample_locked();
+            }
+        });
+    }
+    void publish(uint32_t pc, uint32_t lr, uint32_t thread) {
+        std::lock_guard lock(mutex);
+        targets_[std::this_thread::get_id()] = {pc, lr, thread};
+    }
+    void clear() {
+        std::lock_guard lock(mutex);
+        targets_.erase(std::this_thread::get_id());
+    }
+    void sample_once() {
+        std::lock_guard lock(mutex);
+        sample_locked();
+    }
+    size_t target_count() {
+        std::lock_guard lock(mutex);
+        return targets_.size();
+    }
+private:
+    void sample_locked() {
+        for (const auto& [host, t] : targets_) {
+            static_cast<void>(host);
+            auto& slot = hist[{t.thread, t.pc}];
+            ++slot.first;
+            slot.second = t.lr;
+        }
+    }
+    std::map<std::thread::id, Target> targets_;
+    std::condition_variable wake_;
+    std::thread worker_;
+    bool stopping_{};
 };
 inline PcSampler& pc_sampler() {
     static PcSampler s;
@@ -181,41 +231,20 @@ inline uint32_t pc_sample_us() {
     }();
     return v;
 }
-// One sample of the current target (tests call this directly).
-inline void pc_sample_once() {
-    PcSampler& s = pc_sampler();
-    const volatile uint32_t* pc = s.pc.load(std::memory_order_acquire);
-    const volatile uint32_t* lr = s.lr.load(std::memory_order_acquire);
-    if (pc == nullptr || lr == nullptr) return;
-    const uint32_t thread = s.thread.load(std::memory_order_relaxed);
-    const uint32_t at = *pc, link = *lr;
-    std::lock_guard lock(s.mutex);
-    auto& slot = s.hist[{thread, at}];
-    slot.first++;
-    slot.second = link;
-}
-// The scheduler names the guest thread it is about to run (null pc: none).
-// Starts the sampler thread on first use when NWIIU_PC_SAMPLE is set.
-inline void pc_sample_target(const uint32_t* pc, const uint32_t* lr, uint32_t thread) {
+inline void pc_sample_once() { pc_sampler().sample_once(); }
+inline void pc_sample_target(uint32_t pc, uint32_t lr, uint32_t thread) {
     const uint32_t us = pc_sample_us();
     if (us == 0) return;
-    static const bool started = [us] {
-        std::thread([us] {
-            for (;;) {
-                std::this_thread::sleep_for(std::chrono::microseconds(us));
-                pc_sample_once();
-            }
-        }).detach();
-        return true;
-    }();
-    static_cast<void>(started);
-    PcSampler& s = pc_sampler();
-    s.pc.store(nullptr, std::memory_order_release);
-    s.lr.store(nullptr, std::memory_order_release);
-    s.thread.store(thread, std::memory_order_relaxed);
-    s.lr.store(lr, std::memory_order_release);
-    s.pc.store(pc, std::memory_order_release);
+    auto& sampler = pc_sampler();
+    sampler.start(us);
+    sampler.publish(pc, lr, thread);
 }
+// A scope clears this host thread's target on every return or exception before
+// the CPU can be destroyed. Sampling only owned values makes clear race-free.
+struct PcSampleScope {
+    bool enabled = pc_sample_us() != 0;
+    ~PcSampleScope() { if (enabled) pc_sampler().clear(); }
+};
 // NWIIU_PC_SAMPLE_TOP=<n> (1..512, default 8): rows on each pcs= list.
 inline size_t pc_sample_top() {
     static const size_t v = [] {

@@ -13,6 +13,19 @@
 #include <string>
 #include <type_traits>
 
+namespace nwii::runtime {
+struct Gx2RuntimeTestAccess {
+    static size_t pressure(Gx2Runtime& gx2, uint32_t swap) {
+        gx2.state_.swap_count = swap;
+        return gx2.release_display_list_blocks_under_pressure(0);
+    }
+    static void retire(Gx2Runtime& gx2, uint32_t swap) {
+        gx2.state_.swap_count = swap;
+        gx2.retire_stale_display_lists();
+    }
+};
+}
+
 namespace {
 using nwii::runtime::CPUContext;
 using nwii::runtime::CafeRuntime;
@@ -2440,6 +2453,67 @@ void test_display_list_rerecord_reuses_transient_storage() {
                   "re-recording a display list retires its old payload");
 }
 
+// The renderer dereferences bound descriptors on later draws, without replaying
+// the list that bound them. Age alone must never make those addresses reusable.
+void test_replay_retirement_preserves_bound_descriptors() {
+    auto image = make_image();
+    image.memory.map(kDisplayList, 0x400, {true, true, false});
+    image.memory.map(kBoundTexture, 0x9C, {true, true, false});
+    map_rgba8_color_buffer(image);
+    const std::pair<uint32_t, const char*> imports[]{
+        {kBeginDisplayListImport, "GX2BeginDisplayListEx"},
+        {kEndDisplayListImport, "GX2EndDisplayList"},
+        {kCallDisplayListImport, "GX2CallDisplayList"},
+        {kSetPixelTextureImport, "GX2SetPixelTexture"},
+        {kSetColorBufferImport, "GX2SetColorBuffer"},
+    };
+    for (const auto& [at, name] : imports)
+        image.imports.emplace(at, nwii::runtime::ImportTarget{"gx2", name});
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    const auto call = [&](uint32_t pc, uint32_t a = 0, uint32_t b = 0) {
+        CPUContext cpu;
+        cpu.pc = pc; cpu.lr = kReturn; cpu.gpr[3] = a; cpu.gpr[4] = b;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "descriptor retirement fixture imports succeed");
+        return cpu.gpr[3];
+    };
+    const auto record = [&](uint32_t list, bool texture) {
+        call(kBeginDisplayListImport, list, 0x100);
+        call(texture ? kSetPixelTextureImport : kSetColorBufferImport,
+             texture ? kBoundTexture : kColorBuffer, 0);
+        return call(kEndDisplayListImport);
+    };
+    image.memory.write32(kBoundTexture + 4, 0x12345678, 0);
+    const auto a_size = record(kDisplayList, true);
+    call(kCallDisplayListImport, kDisplayList, a_size);
+    const auto descriptor = runtime.gx2().state().pixel_texture_addresses[0];
+    nwii::runtime::RenderSnapshot pending;
+    pending.add(descriptor, 0x9C);
+    pending.finalize(image.memory);
+    test::require(nwii::runtime::Gx2RuntimeTestAccess::pressure(runtime.gx2(), 4) == 0,
+                  "pressure keeps an old list while its texture descriptor remains bound");
+    nwii::runtime::Gx2RuntimeTestAccess::retire(runtime.gx2(), 300);
+    const auto b_size = record(kDisplayList + 0x100, false);
+    call(kCallDisplayListImport, kDisplayList + 0x100, b_size);
+    test::require(image.memory.read32(descriptor + 4, 0) == 0x12345678,
+                  "idle retirement and a new replay do not overwrite a bound descriptor");
+    call(kSetPixelTextureImport, kBoundTexture, 0);  // release the old texture binding
+    test::require(nwii::runtime::Gx2RuntimeTestAccess::pressure(runtime.gx2(), 304) == 1,
+                  "pressure can reclaim the texture list after rebinding, but keeps the colour list");
+    image.memory.write32(kBoundTexture + 4, 0x87654321, 0);
+    const auto c_size = record(kDisplayList + 0x200, true);
+    call(kCallDisplayListImport, kDisplayList + 0x200, c_size);
+    test::require(runtime.gx2().state().pixel_texture_addresses[0] == descriptor &&
+                      image.memory.read32(descriptor + 4, 0) == 0x87654321,
+                  "an unbound block is reusable rather than permanently pinned");
+    const auto* captured = pending.flat_span(descriptor + 4, 4);
+    test::require(captured != nullptr && captured[0] == 0x12 && captured[1] == 0x34 &&
+                      captured[2] == 0x56 && captured[3] == 0x78,
+                  "a pending async snapshot retains descriptor bytes after arena reuse");
+}
+
 void test_uncalled_display_lists_do_not_reserve_replay_arena() {
     auto image = make_image();
     image.memory.map(kDisplayList, 257 * 0x200, {true, true, false});
@@ -4478,6 +4552,7 @@ int main() {
     test_end_display_list_returns_size_and_clears_active_buffer();
     test_display_list_counts_hle_commands();
     test_display_list_rerecord_reuses_transient_storage();
+    test_replay_retirement_preserves_bound_descriptors();
     test_uncalled_display_lists_do_not_reserve_replay_arena();
     test_idle_uncalled_display_list_stays_callable();
     // This fixture asserts persistent index addresses after later draws. The

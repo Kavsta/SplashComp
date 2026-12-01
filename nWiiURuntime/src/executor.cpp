@@ -1291,7 +1291,9 @@ ExecutionSlice Executor::run_slice(
                                                   std::memory_order_relaxed);
         }
     } counts{*this};
+    framecost::PcSampleScope sample_scope;
     while (true) {
+        framecost::pc_sample_target(cpu.pc, cpu.lr, active_thread);
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
                                       "guest requested exit", cpu));

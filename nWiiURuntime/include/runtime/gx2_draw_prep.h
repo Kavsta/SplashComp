@@ -1269,13 +1269,28 @@ inline std::vector<uint8_t> repeat_stream(std::span<const uint8_t> bytes,
     return out;
 }
 
+// SEL_W increments every instance; SEL_Y/Z select custom divisors in the
+// GX2FetchShader descriptor. Unsupported or zero divisors must not silently
+// become divisor 1.
+inline std::optional<uint32_t> instance_divisor(uint32_t src_sel, uint32_t count,
+                                               const std::array<uint32_t, 2>& values) {
+    if (src_sel == 3) return 1;
+    if (src_sel < 1 || src_sel > 2 || src_sel > count || values[src_sel - 1] == 0)
+        return std::nullopt;
+    return values[src_sel - 1];
+}
+
 // `instances` elements of `pitch` bytes -> element k repeated vertex_count times.
 inline std::vector<uint8_t> spread_instance_stream(std::span<const uint8_t> elements,
                                                    uint32_t pitch, uint32_t instances,
-                                                   uint32_t vertex_count) {
+                                                   uint32_t vertex_count, uint32_t divisor = 1) {
+    if (divisor == 0 || (instances != 0 &&
+        size_t{1u + (instances - 1u) / divisor} * pitch > elements.size())) {
+        throw std::invalid_argument("instance stream has invalid divisor or extent");
+    }
     std::vector<uint8_t> out(size_t{pitch} * instances * vertex_count);
     for (uint32_t k = 0; k < instances; ++k) {
-        const uint8_t* e = elements.data() + size_t{k} * pitch;
+        const uint8_t* e = elements.data() + size_t{k / divisor} * pitch;
         for (uint32_t v = 0; v < vertex_count; ++v)
             std::copy(e, e + pitch, out.data() + (size_t{k} * vertex_count + v) * pitch);
     }

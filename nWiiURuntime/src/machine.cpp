@@ -48,7 +48,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                  const std::map<uint32_t, std::string>& hle_hooks)
     : image_(image), coreinit_(image, std::move(shared_font)),
       filesystem_(image, std::move(title_root), std::move(save_root)),
-      olv_(image), cafe_runtime_(image), executor_(image) {
+      olv_(image), cafe_runtime_(image), executor_(image), native_hooks_(image.memory) {
     current_ = nullptr;
     slice_start_instruction_count_ = 0;
     current_core_ = 0;
@@ -69,7 +69,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     for (const auto& [address, name] : hle_hooks) {
         // Throws "unknown HLE hook" for a name the runtime does not know; an
         // opt-in hook whose gate is off installs nothing.
-        for (const auto& [at, thunk] : native_hook_patches(address, name)) {
+        for (const auto& [at, thunk] : native_hooks_.patches(address, name)) {
             executor_.register_patch(at, thunk);
         }
     }
@@ -918,11 +918,8 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
             ? startup_trace::Clock::now() : startup_trace::Clock::time_point{};
         const uint32_t profile_pc = current_->cpu.pc;
         const uint64_t cost_t0 = framecost::on() ? framecost::now_ns() : 0;
-        framecost::pc_sample_target(&current_->cpu.pc, &current_->cpu.lr,
-                                    current_->address);  // NWIIU_PC_SAMPLE
         auto slice = executor_.run_slice(current_->cpu, endpoint,
                                          current_->address);
-        framecost::pc_sample_target(nullptr, nullptr, 0);
         if (cost_t0 != 0) {  // pmspike NWIIU_FRAME_COST: per-core / per-thread slice time
             framecost::add_slice(current_core_, current_->address,
                                  framecost::now_ns() - cost_t0);

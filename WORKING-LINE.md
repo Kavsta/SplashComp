@@ -1,10 +1,25 @@
 # Color Splash working line
 
-Updated 2026-11-30. The canonical publication repository is
+Updated 2026-12-02. The canonical publication repository is
 [Kavsta/Paper-Mario-Color-Splash-Recomp](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp),
 with `main` as its publication branch.
 
 ## Source history
+
+The current local integration is branch `codex/color-splash-safety-2026-12-01`,
+HEAD/base `eef5231f8d09b2492cd0fa22ae2b92357ae75a88`, from the friend's
+`wiiu/main`. It includes 38 commits since reviewed revision `6a4d9c1` and 42
+since earlier public snapshot `5db9363`, which is an ancestor. Later local
+safety/performance work is included with this handoff revision. See the
+[publication handoff](docs/handoffs/2026-12-02-publication.md) for its full scope.
+
+In this checkout `origin` points to the friend repository; **`upstream` points
+to Kavsta's publication repository**. Do not use a bare push. On authorized
+publication, the fetched public `main` was still `5db9363`, an ancestor of this
+work. No conflict merge or history rewrite was needed. Future publications must
+check their destination again; never force-push over collaborators' changes.
+
+Earlier lineage:
 
 This working line was based on the friend repository
 `computerguy526/Paper-Mario-Color-Splash-Recomp`, branch

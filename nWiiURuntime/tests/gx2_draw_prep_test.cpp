@@ -1039,6 +1039,20 @@ void test_deinstance_helpers() {
     const auto spread = spread_instance_stream(inst, 2, 2, 3);
     test::require(spread == std::vector<uint8_t>({7, 7, 7, 7, 7, 7, 9, 9, 9, 9, 9, 9}),
                   "instance element k fills instance k's vertices");
+    test::require(spread_instance_stream(inst, 2, 4, 1, 2) ==
+                      std::vector<uint8_t>({7, 7, 7, 7, 9, 9, 9, 9}),
+                  "divisor two repeats each source element for two instances");
+    test::require(spread_instance_stream(inst, 2, 5, 1, 3) ==
+                      std::vector<uint8_t>({7, 7, 7, 7, 7, 7, 9, 9, 9, 9}),
+                  "partial final divisor group uses the correct source element");
+    const std::array<uint32_t, 2> custom{2, 3};
+    test::require(instance_divisor(3, 0, custom) == 1 &&
+                      instance_divisor(1, 2, custom) == 2 &&
+                      instance_divisor(2, 2, custom) == 3,
+                  "fetch selector chooses unit or custom divisor");
+    test::require(!instance_divisor(0, 2, custom) && !instance_divisor(2, 1, custom) &&
+                      !instance_divisor(1, 1, {0, 3}),
+                  "unsupported selectors, missing and zero divisors are declined");
     std::vector<uint32_t> idx{0, 1, 2};
     repeat_indices(idx, 3, 2);
     test::require(idx == std::vector<uint32_t>({0, 1, 2, 3, 4, 5}),

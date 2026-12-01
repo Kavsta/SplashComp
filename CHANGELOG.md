@@ -1,5 +1,32 @@
 # Changelog
 
+## 2026-12-02 (safety integration and performance handoff)
+
+Full scope, provenance,
+validation and remaining work: [integration-to-publication handoff](docs/handoffs/2026-12-02-publication.md).
+
+- Based on friend `wiiu/main` revision `eef5231`: 38 commits / 58 changed files
+  since review base `6a4d9c1`; 42 commits after the earlier public snapshot
+  `5db9363`. History is preserved. These are verified local revision counts.
+- Protect live replay descriptors and nested lists during arena reclamation;
+  scope LZ11 workers/jobs to their machine and join them at teardown; correct
+  custom divisors in optional CPU instancing; replace unsafe live-PC sampling
+  with owned snapshots and a joined sampler worker.
+- Add bounded synchronous staging/GPU residency and direct/function-region
+  experiments with correctness coverage. Reduced traffic and region coverage
+  did not establish gameplay FPS gains; none changes performance defaults.
+- Add optional validated fragment SPIR-V optimization with original-shader
+  fallback when tooling/optimization is unavailable. Matched full rendering
+  improved about 14.7 to 17.1 FPS; later canonical route/profile runs held about
+  20 FPS at the confirmed left fountain entrance. Different runs are not a new
+  A/B percentage. Shader startup and broader acceptance remain outstanding.
+- Capture the optimized CPU/GPU critical path and implement a first opt-in
+  typed command replay proof. Differential and related checks pass, but five
+  matched windows remain about 19.99 FPS. Keep prepared replay disabled.
+- Record route/next-area success, remaining introduction/audio/visual issues,
+  measurement exclusions and substantial next targets. Stable 30 FPS, first
+  battle, painting and full-game compatibility remain unverified.
+
 ## 2026-11-30 (renderer handoff and documentation organization)
 
 - Added an opt-in GPU-batch cache for repeated immutable vertex staging and
@@ -9,6 +36,10 @@
   repeated immutable vertex data within 38.04 MB/frame of total staging. Baseline
   mode saved no bytes. A Metal trace found heavy GPU activity, but its channel
   intervals overlap and the expensive passes are not mapped to game shader IDs.
+- Earlier opening-scene observations are now explicit in the handoff: initial
+  dialogue about 22–25 FPS, Mario/Peach introductions about 17–18 FPS (with
+  lower windows in logs), and a black, misshapen silhouette-like Plaza artifact. The
+  first intro sample showed no shader compilation; the exact causes remain open.
 - Stable 30 FPS and long-run transition stability remain unverified. Current
   measurements and next steps are in docs/handoffs/current.md.
 - Added a documentation index and archive index, moved setup and investigation

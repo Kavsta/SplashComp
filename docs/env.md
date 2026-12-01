@@ -83,6 +83,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 
 | Gate | What it does |
 | --- | --- |
+| `NWIIU_SHADER_OPTIMIZE=1` | Optional SPIRV-Tools fragment optimization after existing depth/alpha specialization; vertex shaders unchanged. Requires optional optimizer libraries found at configure time (`NWIIU_ENABLE_SHADER_OPTIMIZER=OFF` disables discovery); otherwise the original shader is retained. Fixed per GPU instance for prewarm safety. Stationary Metal fountain comparison improved ~14.7 to ~17.1 FPS, with variation between repeats. Movement, transitions, startup cost and broader correctness are unverified; no profile enables it. See the [investigation](investigations/2026-12-01-major-bottlenecks.md). |
 | `NWIIU_LOAD_OVERLAY=1` | Loading card instead of a frame the game could not draw (software-fallback draws, unpatched display-list shader binds, shaders still building, no TV scan-out for 3+ swaps, a swap stall of 1500 ms+). Tunable: `NWIIU_LOAD_OVERLAY_{FALLBACK,SKIPPED,NOSCAN,STALL_MS,HOLD_MS,GOOD,FADE_MS}` (0 disables a class); `NWIIU_LOAD_TITLE="..."` sets the heading. Own art, no game content. |
 | `NWIIU_RES_SCALE=2` | Native 2x scene targets (colour, G-buffer, depth); viewport/scissor scaled, guest readbacks reduced to 1x. `NWIIU_RES_SCALE_TARGETS` lists the guest sizes scaled (default `1280x720`); the GamePad target, shadow maps and half-res effect targets stay 1x. Heavy: use on Pro/Max-class chips. |
 | `NWIIU_UPSCALE=metalfx`, `NWIIU_UPSCALE_SCALE=2` | MetalFX spatial upscale of the presented TV frame (about 9 ms CPU round trip). Mutually exclusive with `NWIIU_RES_SCALE` (RES_SCALE wins). |
@@ -117,6 +118,9 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_TARGET_DUMP`, `NWIIU_DRAW_INPUT_DUMP`, `NWIIU_EXIT_SWAP`, `NWIIU_SWAP_LOG` | Render-target dumps, draw input dumps, exit after a swap count, per-swap log. |
 | `NWIIU_VTX_CACHE_VERIFY` | Verify every vertex-cache use (diagnostic). |
 | `NWIIU_DL_TIME_PROFILE=1` | Bounded display-list replay wall-time report: top eight commands by self time every two seconds, from swap 6,000, up to 64 reports per worker. Inclusive time also contains nested list calls. |
+| `NWIIU_PREPARED_DL=1` | Opt-in typed replay for ten builtin shader/uniform/texture/attribute bindings. Uses the same checked state helpers as HLE; keeps payload writes, draw handling and all other commands on their existing paths. Off by default; not a claimed FPS gain. |
+| `NWIIU_PREPARED_DL_STATS=1` | Count typed and generic replay commands; report every 100 swaps. Tracing these counters does not enable typed replay. |
+| `NWIIU_PREPARED_DL_CONTROL_FILE=<path>` | Local comparison controller, read at most once per swap when a list replays. Exact tokens `baseline` / `prepared`; missing, empty or invalid content retains the previous mode. Both modes render complete frames. Optional uniform/render/shader/alpha tracing forces generic handlers to preserve diagnostic behavior. |
 | `NWIIU_CAPTURE_TIME_PROFILE=1` | Bounded draw-capture stage timings from swap 6,000: preparation, range/texture collection, nested signature checks, snapshot finalization and enqueue. Up to 64 two-second reports. |
 | `NWIIU_DEPTH_COPY_VIEW=1` | Experimental contiguous source view for CPU depth-to-texture copies; avoids source staging, retains destination staging and falls back for fragmented/callback memory. Default off. |
 | `NWIIU_TEX_GUEST_MIPS=1` | With `NWIIU_TEX_MIPS`: static 2D textures upload the guest's own (authored) mip levels 1..n instead of a GPU-generated chain (per-level 2D -> 1D tile-mode degrade from the addrlib layout). Any level that cannot be laid out or decoded keeps the generated chain (`TEX-GUEST-MIPS fallback` line). Default off. |
@@ -230,3 +234,42 @@ duplication opportunities while retaining baseline copies. `GPU-STAGE` reports
 30-frame staged/uploaded byte totals and repeated/saved immutable vertex bytes.
 `GPU-BATCH`/`GPU-PASS` and Metal debug groups cover at most 256 batches per trace
 activation. Baseline bypasses reuse and tracing; timing runs are not FPS results.
+
+## PC sampling safety update (2026-12-01)
+
+`NWIIU_PC_SAMPLE` now samples owned PC/LR/thread snapshots published at executor
+boundaries. It does not read live CPU fields from the sampler thread. A sample
+identifies an import/interpreter step or generated dispatcher entry; chained
+blocks inside that dispatcher are not individually identified. The sampler joins
+at shutdown, and slice scopes remove targets on returns and exceptions. Historical
+live-PC histograms have different resolution and must not be compared directly.
+
+### Synchronous upload-cache experiment (2026-12-01)
+
+`NWIIU_CAPTURE_EXPERIMENT_FILE=<local file>` also accepts `stage-profile` and
+`stage-reuse` during synchronous rendering. `stage-profile` measures duplicate
+immutable vertex uploads; `stage-reuse` reuses their batch-local upload offsets.
+Both enable renderer timing/traffic diagnostics. Write `baseline` to restore
+the ordinary path. With no control file, reuse is off. No launcher default
+changed. The fountain test saved ~2.2 MB/frame but did not improve FPS; keep
+this opt-in for investigation, not as a demonstrated speed setting.
+
+`resident-geometry` uses the same controller to retain immutable decoded vertex
+vectors in GPU buffers across batches and frames (`GPU_BATCH=2`). It is off by
+default, bounded to 64 MiB / 8,192 entries, and declines admission when queued
+draws pin all eviction candidates. Pending bindings retain their resources until
+submission; SDL then defers buffer destruction until GPU consumers are safe.
+Transient data, empty/unaligned vectors and failed admissions keep ordinary
+staging. Switching to `baseline` clears cache ownership without invalidating
+queued draws. This changes neither uniforms nor render-pass order.
+
+`GPU-RESIDENT` reports reuse, admissions/evictions and retained bytes/entries.
+During stage profiling, `GPU-FLUSH-COST` separates plan, upload, command encoding
+and submit wall time over 30 frames. These are nested inside the renderer's
+backend/draw costs, not additional frame time or GPU execution durations.
+
+The fountain test reduced staging from ~29.7 to ~5.3 MB/frame and draw handling
+by roughly 2–3 ms, but remained ~15 FPS. It stays experimental. Actual GPU output
+can be checked with `NWIIU_GPU_RENDER_TEST=1` and the opt-in
+`resident_geometry_render_test` target; without the variable CTest reports it
+as skipped. Set `NWIIU_GPU_BACKEND=metal` for that test on macOS.

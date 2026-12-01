@@ -68,14 +68,13 @@ int main() {
     // NWIIU_PC_SAMPLE histogram: samples of the named target, top first.
     {
         uint32_t pc = 0x02119F20, lr = 0x02437CC0;
-        fc::pc_sampler().thread = 0x4D89B1A0;
-        fc::pc_sampler().lr = &lr;
-        fc::pc_sampler().pc = &pc;
+        fc::pc_sampler().publish(pc, lr, 0x4D89B1A0);
         fc::pc_sample_once();
         pc = 0x0211736C;
+        fc::pc_sampler().publish(pc, lr, 0x4D89B1A0);
         fc::pc_sample_once();
         fc::pc_sample_once();
-        fc::pc_sampler().pc = nullptr;
+        fc::pc_sampler().clear();
         fc::pc_sample_once();  // no target: ignored
         const std::string g = fc::take_and_reset();
         test::require(g.find(" pcs=4D89B1A0:0211736C<02437CC0:2,4D89B1A0:02119F20<02437CC0:1") !=
@@ -84,17 +83,62 @@ int main() {
         test::require(fc::take_and_reset().find("pcs=") == std::string::npos,
                       "pc histogram resets per frame");
         test::require(fc::pc_sample_top() == 8, "pcs= keeps the top 8 without NWIIU_PC_SAMPLE_TOP");
-        fc::pc_sampler().pc = &pc;
         for (uint32_t i = 0; i < 12; ++i) {
             pc = 0x02000000u + 4u * i;
+            fc::pc_sampler().publish(pc, lr, 0x4D89B1A0);
             fc::pc_sample_once();
         }
-        fc::pc_sampler().pc = nullptr;
+        fc::pc_sampler().clear();
         const std::string h = fc::take_pc_samples(10);
         test::require(std::count(h.begin(), h.end(), '<') == 10, "explicit top bounds the rows");
-        fc::pc_sample_target(&pc, &lr, 1);  // NWIIU_PC_SAMPLE unset: no-op
-        test::require(fc::pc_sampler().pc.load() == nullptr, "sampler stays off without the gate");
+        fc::pc_sample_target(pc, lr, 1);  // NWIIU_PC_SAMPLE unset: no-op
+        test::require(fc::pc_sampler().target_count() == 0, "sampler stays off without the gate");
     }
+    // Owned targets survive destruction of their publishing CPU variables.
+    // A live worker also joins promptly even with a very long sample interval.
+    {
+        fc::PcSampler local;
+        { uint32_t temporary = 0x12345678; local.publish(temporary, 7, 9); }
+        local.sample_once();
+        test::require(local.hist[{9, 0x12345678}].first == 1,
+                      "sampler owns values rather than CPU pointers");
+        local.clear();
+        local.sample_once();
+        test::require(local.hist[{9, 0x12345678}].first == 1,
+                      "cleared targets receive no later samples");
+        local.start(60000000);
+    }
+    {
+        fc::PcSampler local;
+        local.start(100);
+        std::atomic<bool> ready{}, done{};
+        std::thread publisher([&] {
+            local.publish(0x11110000, 3, 11);
+            ready.store(true);
+            while (!done.load()) std::this_thread::yield();
+            local.clear();
+        });
+        while (!ready.load()) std::this_thread::yield();
+        local.publish(0x22220000, 4, 22);
+        local.sample_once();
+        {
+            std::lock_guard lock(local.mutex);
+            test::require(local.hist[{11, 0x11110000}].first != 0 &&
+                              local.hist[{22, 0x22220000}].first != 0,
+                          "concurrent host threads retain independent sample targets");
+        }
+        done.store(true);
+        publisher.join();
+        local.clear();
+        test::require(local.target_count() == 0, "all publishing threads clear their targets");
+    }
+    try {
+        fc::PcSampleScope scope{true};
+        fc::pc_sampler().publish(123, 456, 789);
+        throw 1;
+    } catch (int) {}
+    test::require(fc::pc_sampler().target_count() == 0,
+                  "sample scope clears the target on exception unwind");
     const uint8_t x[4] = {1, 2, 3, 4}, y[4] = {1, 9, 3, 8}, z[6] = {1, 2, 3, 4, 5, 6};
     test::require(fc::count_byte_diffs(x, 4, x, 4) == 0, "identical buffers differ by 0");
     test::require(fc::count_byte_diffs(x, 4, y, 4) == 2, "two changed bytes counted");

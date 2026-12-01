@@ -176,6 +176,7 @@ private:
     GuestClockTie* clock_tie_{};
     CafeRuntime cafe_runtime_;
     Executor executor_;
+    NativeHookSession native_hooks_;
     std::deque<Thread> threads_;
     // Per host thread: in host-thread mode each host core thread runs its
     // own current Cafe thread. Cooperative mode only uses the main thread's.

@@ -17,7 +17,17 @@ files; keep dumps, keys, generated code and build output out of version control.
 
 ## Status
 
-Measured on Apple M5-class test machines (a 16 GB base M5 shared with other
+Local checkpoint, 2026-12-02: the pinned friend integration and four safety
+fixes are present. Save → fountain → adjacent-area traversal has succeeded.
+The optional fragment optimizer has a measured matched-scene benefit; later
+canonical optimized entrance runs hold about **20 FPS**, with lower rates at
+other angles. Stable 30 FPS is unresolved. Typed replay and staging/region
+experiments did not establish additional gameplay FPS gains and remain disabled.
+See the [complete local publication handoff](docs/handoffs/2026-12-02-publication.md)
+for implemented changes, tests and remaining bugs included in this revision.
+
+The table below records **earlier upstream benchmarks**, not current local
+acceptance. Those figures were measured on Apple M5-class test machines (a 16 GB base M5 shared with other
 jobs, so about +-20 % noise, and a second M5 machine). Frame-rate figures are
 swaps (presented frames) per second.
 
@@ -29,11 +39,16 @@ swaps (presented frames) per second.
 Movie diagnostic run (2026-11-26): a controlled native run decoded 2,500
 1280x720 frames through timestamp 83.416 s; H264DECEnd and H264DECClose returned
 success. That run stopped in coreinit.OSLockMutex with a null mutex argument
-before a post-movie scene appeared. A later manual run reached the fountain.
-Its latest stationary baseline measured about 15.3 swaps/s; stable 30 FPS remains
-unverified, and the GPU staging candidate has not had a gameplay A/B test.
-These runs use different scenes and are not comparable. See the
-[current handoff](docs/handoffs/current.md) for current findings and next steps.
+before a post-movie scene appeared. Later manual/save-based runs reached the
+fountain and the adjacent area; the historical stop is not the latest run state.
+Unoptimized fountain comparisons were around 15 FPS; staging/reuse tests saved
+traffic without increasing FPS. Optional shader optimization and later profiling
+are summarized above. These different scenes/configurations are not interchangeable.
+Separate opening-scene
+observations include about 22–25 FPS in the initial dialogue view, 17–18 FPS in
+the Mario/Peach introductions, and a black, misshapen silhouette-like artifact
+near Mario in a Plaza capture. Its cause remains under investigation. See the
+[current handoff](docs/handoffs/current.md) for measurement details and next steps.
 
 Not verified: the first battle, painting mechanics, leaving the harbour, later
 gameplay, other titles, non-macOS hosts and Intel Macs. A passing build does not

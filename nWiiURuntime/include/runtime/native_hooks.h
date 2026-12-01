@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <span>
 #include <string>
 #include <string_view>
@@ -31,18 +32,32 @@ namespace nwii::runtime {
 // find_native_hook looks up the bare name (parameters are ignored there).
 NativeThunk find_native_hook(std::string_view name);
 
+// Owns hook parameters and asynchronous jobs for one guest address space. The
+// destructor waits for workers before the Machine's image can be destroyed.
+class NativeHookSession {
+public:
+    explicit NativeHookSession(GuestMemory& memory);
+    ~NativeHookSession();
+    NativeHookSession(const NativeHookSession&) = delete;
+    NativeHookSession& operator=(const NativeHookSession&) = delete;
+    std::vector<std::pair<uint32_t, NativeThunk>> patches(uint32_t address,
+                                                         std::string_view spec);
+    size_t pending_jobs() const;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 // The patches a profile entry installs: the hook at `address` and any
 // companion patch it needs (a verify checkpoint at a loop exit). Empty when
 // the hook's environment gate is off, so an opt-in hook can sit in a profile
 // without changing a run that does not ask for it. Throws std::runtime_error
 // for an unknown name or malformed parameters (load-time error, as above).
-std::vector<std::pair<uint32_t, NativeThunk>> native_hook_patches(
-    uint32_t address, std::string_view spec);
 
 // Every guest address `spec` may patch at `address` in any gate setting (the
 // hook itself plus companion patches such as the LZ11 verify checkpoint). The
 // generator uses this to decide which recompiled blocks must test for a
-// patch; see Executor::declare_patch_coverage. Throws like native_hook_patches.
+// patch; see Executor::declare_patch_coverage. Throws like NativeHookSession::patches.
 std::vector<uint32_t> native_hook_addresses(uint32_t address,
                                             std::string_view spec);
 

@@ -1,4 +1,5 @@
 #include "runtime/gpu_submit.h"
+#include "runtime/resident_geometry.h"
 #include "test_support.h"
 
 namespace {
@@ -75,6 +76,68 @@ void test_ring_capacity() {
     test::require(ring_capacity(5u << 20, 4u << 20) == (8u << 20), "grows");
 }
 
+void test_resident_geometry_lifetime_and_bounds() {
+    using Resource = std::shared_ptr<const std::vector<uint8_t>>;
+    ResidentGeometryCache<Resource> cache(128, 2);
+    const auto owner = [](uint8_t value, size_t n = 64) {
+        return std::make_shared<const std::vector<uint8_t>>(n, value);
+    };
+    auto a = owner(11), b = owner(22), c = owner(33);
+    unsigned uploads = 0;
+    const auto get = [&](const auto& bytes) {
+        return cache.get(bytes, [&] {
+            ++uploads;
+            return std::make_shared<const std::vector<uint8_t>>(*bytes);
+        });
+    };
+    auto pending_a = get(a);
+    std::weak_ptr<const std::vector<uint8_t>> buffer_a = pending_a->resource;
+    test::require(get(a) == pending_a && uploads == 1 && cache.stats.saved == 64,
+                  "resident data is uploaded once across independent batches");
+    auto pending_b = get(b);
+    test::require(!get(c) && uploads == 2 && cache.bytes() == 128,
+                  "all pinned resident entries fall back without exceeding bounds");
+    pending_b.reset();
+    auto pending_c = get(c);
+    test::require(pending_c && uploads == 3 && cache.size() == 2 &&
+                      !buffer_a.expired() && (*pending_a->resource)[0] == 11,
+                  "LRU evicts unpinned buffers while keeping earlier queued draws intact");
+    cache.clear();
+    test::require(cache.size() == 0 && cache.bytes() == 0 && !buffer_a.expired(),
+                  "disabling residency preserves references held by pending commands");
+    pending_a.reset();
+    test::require(buffer_a.expired(), "last submission reference releases the resource");
+    auto new_a = get(a);
+    test::require(new_a && new_a->resource != a && uploads == 4,
+                  "reset does not reuse stale GPU bindings");
+    pending_c.reset();new_a.reset();cache.clear();
+    auto equal_a = owner(11);
+    test::require(get(a) != get(equal_a) && uploads == 6,
+                  "distinct immutable owners remain distinct even with matching contents");
+    const auto before = uploads;
+    test::require(!get(owner(0, 129)) && !get(owner(0, 0)) && uploads == before,
+                  "oversized and empty streams use fallback without a GPU allocation");
+    cache.clear();
+    test::require(!cache.get(a, [] { return Resource{}; }) && cache.size() == 0 &&
+                      cache.bytes() == 0 && get(a),
+                  "failed resource creation is not cached and can be retried");
+
+    ResidentGeometryCache<Resource> lru(192, 2);
+    const auto access = [&](const auto& bytes) { return lru.get(bytes, [&] { return bytes; }); };
+    access(a);access(b);access(a);access(c);
+    test::require(lru.stats.evictions == 1 && lru.stats.hits == 1 &&
+                      lru.stats.misses == 3 && lru.bytes() == 128,
+                  "resident entry count is bounded and hits update recency");
+    const auto misses = lru.stats.misses;
+    access(a);
+    test::require(lru.stats.misses == misses, "most recently reused owner survives eviction");
+    std::weak_ptr<const std::vector<uint8_t>> retained = a;
+    a.reset();cache.clear();
+    test::require(!retained.expired(), "resident cache retains immutable source identity");
+    lru.clear();
+    test::require(retained.expired(), "clearing both caches releases source identity");
+}
+
 void test_batch_full() {
     BatchLimits l{1000, 4};
     test::require(!batch_full(999, 3, l), "below limits");
@@ -115,6 +178,7 @@ void test_batch_flush_points() {
 int main() {
     test_arena_alignment_and_reset();
     test_immutable_vertex_staging();
+    test_resident_geometry_lifetime_and_bounds();
     test_ring_capacity();
     test_batch_full();
     test_pass_and_bind_rules();

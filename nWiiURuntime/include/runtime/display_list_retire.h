@@ -5,8 +5,8 @@
 // On hardware a display list is guest memory and stays callable for as long
 // as the guest keeps it, so dropping a recorded list loses its draws for good.
 // Replay payloads are re-staged into the replay arena on every call, so the
-// arena block of an idle list can be returned at any time; the next call
-// reserves a new one. Recorded host commands are erased only when the host
+// arena block of an idle list can be returned once no current binding or
+// active replay references it; the next call reserves a new one. Recorded host commands are erased only when the host
 // copy exceeds its budget, oldest idle lists first.
 
 #include <algorithm>
@@ -68,8 +68,9 @@ inline Plan plan(std::span<const Entry> entries, uint64_t swap,
 }
 
 // Arena pressure (pmroute 2026-11-30): when a recording cannot get a replay
-// block even after the idle pass and coalescing, every list not called in the
-// last `keep_swaps` swaps gives its block back. Payloads are re-staged on each
+// block even after the idle pass and coalescing, eligible lists not called in
+// the last `keep_swaps` swaps give their blocks back. The runtime excludes
+// bound descriptors and active replays before applying this age policy. Payloads are re-staged on each
 // call, so this only costs a re-reservation; lists stay recorded. Without it a
 // scene that records many short-lived lists (the Port Prisma fountain, ~40k
 // lists inside the 120-swap idle window) fragments the 256 MiB arena and the

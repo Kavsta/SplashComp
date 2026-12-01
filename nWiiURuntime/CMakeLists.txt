@@ -22,6 +22,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/native_hooks.cpp
                                   src/patch_guard.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
+                                  src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp)
@@ -42,6 +43,23 @@ target_include_directories(nwiiu_runtime PUBLIC include)
 target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR})
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC
                                            ${SPIRV_CROSS_LIBS})
+# Optional: shader optimization stays opt-in and has an identity fallback on
+# hosts without SPIRV-Tools. A source-local define avoids rebuilding the lifter.
+option(NWIIU_ENABLE_SHADER_OPTIMIZER "Build optional SPIRV-Tools optimization" ON)
+if(NWIIU_ENABLE_SHADER_OPTIMIZER)
+    find_path(NWIIU_SPIRV_OPT_INCLUDE_DIR spirv-tools/optimizer.hpp)
+    find_path(NWIIU_SPIRV_HEADERS_INCLUDE_DIR spirv/unified1/spirv.hpp)
+    find_library(NWIIU_SPIRV_OPT_LIBRARY NAMES SPIRV-Tools-opt)
+    find_library(NWIIU_SPIRV_TOOLS_LIBRARY NAMES SPIRV-Tools)
+    if(NWIIU_SPIRV_OPT_INCLUDE_DIR AND NWIIU_SPIRV_HEADERS_INCLUDE_DIR AND
+       NWIIU_SPIRV_OPT_LIBRARY AND NWIIU_SPIRV_TOOLS_LIBRARY)
+        set_source_files_properties(src/shader_optimizer.cpp PROPERTIES
+            COMPILE_DEFINITIONS NWIIU_HAVE_SPIRV_OPTIMIZER=1
+            INCLUDE_DIRECTORIES "${NWIIU_SPIRV_OPT_INCLUDE_DIR};${NWIIU_SPIRV_HEADERS_INCLUDE_DIR}")
+        target_link_libraries(nwiiu_runtime PUBLIC
+            ${NWIIU_SPIRV_OPT_LIBRARY} ${NWIIU_SPIRV_TOOLS_LIBRARY})
+    endif()
+endif()
 if(APPLE)
     target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"
                                                "-framework CoreText" "-framework CoreGraphics")
@@ -119,6 +137,11 @@ target_link_libraries(gx2_scan_lazy_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_scan_lazy_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_scan_lazy_test COMMAND gx2_scan_lazy_test)
 
+add_executable(gx2_prepared_replay_test tests/gx2_prepared_replay_test.cpp)
+target_link_libraries(gx2_prepared_replay_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_prepared_replay_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_prepared_replay_test COMMAND gx2_prepared_replay_test)
+
 add_executable(swap_pacer_test tests/swap_pacer_test.cpp)
 target_link_libraries(swap_pacer_test PRIVATE nwiiu_runtime)
 target_include_directories(swap_pacer_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -160,6 +183,11 @@ add_executable(latte_shader_test tests/latte_shader_test.cpp)
 target_link_libraries(latte_shader_test PRIVATE nwiiu_runtime)
 target_include_directories(latte_shader_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME latte_shader_test COMMAND latte_shader_test)
+
+add_executable(shader_optimizer_test tests/shader_optimizer_test.cpp)
+target_link_libraries(shader_optimizer_test PRIVATE nwiiu_runtime)
+target_include_directories(shader_optimizer_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shader_optimizer_test COMMAND shader_optimizer_test)
 
 add_executable(cafe_heap_mirror_test tests/cafe_heap_mirror_test.cpp)
 target_link_libraries(cafe_heap_mirror_test PRIVATE nwiiu_runtime)
@@ -359,6 +387,18 @@ add_test(NAME shader_scan_test COMMAND shader_scan_test $<TARGET_FILE:nwiiu_shad
 # Offline shader cache prepare (journal replay without the game).
 find_package(SDL3 CONFIG QUIET)
 if(TARGET SDL3::SDL3)
+    add_executable(shader_optimizer_render_test tests/shader_optimizer_render_test.cpp)
+    target_link_libraries(shader_optimizer_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(shader_optimizer_render_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME shader_optimizer_render_test COMMAND shader_optimizer_render_test)
+    set_tests_properties(shader_optimizer_render_test PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "NWIIU_GPU_BATCH=2;NWIIU_BATCH_FLUSH=8")
+    add_executable(resident_geometry_render_test tests/resident_geometry_render_test.cpp)
+    target_link_libraries(resident_geometry_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(resident_geometry_render_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME resident_geometry_render_test COMMAND resident_geometry_render_test)
+    set_tests_properties(resident_geometry_render_test PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "NWIIU_GPU_BATCH=2;NWIIU_BATCH_FLUSH=8")
     add_executable(nwiiu_shader_prepare tools/shader_prepare.cpp)
     target_link_libraries(nwiiu_shader_prepare PRIVATE nwiiu_runtime SDL3::SDL3)
     # pm-mfx: tools/sdl-patched smoke test (skips cleanly on stock SDL)

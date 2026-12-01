@@ -4008,6 +4008,19 @@ private:
             for (const auto& input : translated.vertex_inputs)
                 any |= instance_rate_input(rates, input.semantic);
             if (any && drawprep::deinstance_fits(n, vcount, indices.size())) {
+                const uint32_t count = mem_.read32(state.fetch_shader_address + 0x14, 0);
+                const std::array<uint32_t, 2> custom{
+                    mem_.read32(state.fetch_shader_address + 0x18, 0),
+                    mem_.read32(state.fetch_shader_address + 0x1C, 0)};
+                std::vector<uint32_t> divisors(streams.size(), 1);
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    for (const auto& rate : rates) {
+                        if (!rate.instance || rate.semantic != translated.vertex_inputs[i].semantic) continue;
+                        const auto divisor = drawprep::instance_divisor(rate.src_sel, count, custom);
+                        if (!divisor) return fallback("unsupported-instance-divisor", rate.src_sel);
+                        divisors[i] = *divisor;
+                    }
+                }
                 for (size_t i = 0; i < streams.size(); ++i) {
                     const auto& input = translated.vertex_inputs[i];
                     auto& stream = streams[i];
@@ -4019,11 +4032,12 @@ private:
                             vtx_int_on_ && vertex_attr_is_int(true, input.num_format)};
                         const uint32_t available =
                             src.stride == 0 ? 0u : src.size / src.stride;
-                        std::vector<uint8_t> elements(size_t{n} * stream.pitch, 0);
+                        const uint32_t element_count = 1u + (n - 1u) / divisors[i];
+                        std::vector<uint8_t> elements(size_t{element_count} * stream.pitch, 0);
                         drawprep::decode_vertices(mem_, fmt, src.address, src.stride,
-                                                  available, 0, n, elements.data());
+                                                  available, 0, element_count, elements.data());
                         stream.data = drawprep::spread_instance_stream(
-                            elements, stream.pitch, n, vcount);
+                            elements, stream.pitch, n, vcount, divisors[i]);
                     } else {
                         stream.data = drawprep::repeat_stream(stream.bytes(), n);
                     }
@@ -6795,10 +6809,20 @@ private:
     void execute(Gx2Event event, const Gx2State& state,
                  const AsyncCommand* async) {
         current_async_ = async;
-        render_timing_ = async != nullptr && async->timing;
+        // Keep synchronous geometry experiments independent of snapshots and
+        // renderer scheduling; the same immutable owners exist in both modes.
+        const auto sync_experiment = async == nullptr
+            ? capture_experiment_mode(state.swap_count) : CaptureExperiment::baseline;
+        const bool sync_stage_profile = sync_experiment == CaptureExperiment::stage_profile ||
+                                        sync_experiment == CaptureExperiment::stage_reuse ||
+                                        sync_experiment == CaptureExperiment::resident_geometry;
+        render_timing_ = async != nullptr ? async->timing : sync_stage_profile;
         uniform_reserve_ = async != nullptr && async->uniform_reserve;
-        if (gpu_) gpu_->stage_settings(async != nullptr && async->stage_reuse,
-                                      render_timing_,state.swap_count);
+        if (gpu_) gpu_->stage_settings(async != nullptr ? async->stage_reuse
+                                          : sync_experiment == CaptureExperiment::stage_reuse,
+                                      render_timing_,state.swap_count,
+                                      async != nullptr ? async->resident_geometry
+                                          : sync_experiment == CaptureExperiment::resident_geometry);
         CostScope event_cost(render_timing_ && event != Gx2Event::swap_scan_buffers
             ? &render_cost_.events[static_cast<size_t>(event)] : nullptr);
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
@@ -6922,7 +6946,7 @@ private:
         Gx2Event event{};
         Gx2State state;
         RenderSnapshot snapshot;
-        bool timing{}, uniform_reserve{}, stage_reuse{};
+        bool timing{}, uniform_reserve{}, stage_reuse{}, resident_geometry{};
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
         std::set<TextureKey> refresh;  // cached GPU textures to re-upload
         std::vector<int16_t> audio;
@@ -7021,7 +7045,7 @@ private:
 
     SharedBufferCaptures shared_vertex_captures_{512, 64u << 20, 4u << 20};
 
-    enum class CaptureExperiment { baseline, measure, shader_reuse, vertex_reuse, profile, uniform_reserve, stage_reuse, stage_profile };
+    enum class CaptureExperiment { baseline, measure, shader_reuse, vertex_reuse, profile, uniform_reserve, stage_reuse, stage_profile, resident_geometry };
     CaptureExperiment capture_experiment_{CaptureExperiment::baseline};
     int capture_focus_last_{-1};
     uint64_t capture_experiment_swap_{~uint64_t{0}}, traffic_draws_{}, capture_mode_start_{};
@@ -7034,7 +7058,8 @@ private:
         capture_experiment_swap_ = swap;
         std::string text;
         std::ifstream(path) >> text;
-        const auto next = text == "stage-profile" ? CaptureExperiment::stage_profile
+        const auto next = text == "resident-geometry" ? CaptureExperiment::resident_geometry
+            : text == "stage-profile" ? CaptureExperiment::stage_profile
             : text == "stage-reuse" ? CaptureExperiment::stage_reuse
             : text == "uniform-reserve" ? CaptureExperiment::uniform_reserve
             : text == "profile" ? CaptureExperiment::profile
@@ -7054,6 +7079,7 @@ private:
                 next == CaptureExperiment::profile ? "profile" :
                 next == CaptureExperiment::uniform_reserve ? "uniform-reserve" :
                 next == CaptureExperiment::stage_reuse ? "stage-reuse" :
+                next == CaptureExperiment::resident_geometry ? "resident-geometry" :
                 next == CaptureExperiment::stage_profile ? "stage-profile" : "baseline",
                 static_cast<unsigned long long>(stats.hits),
                 static_cast<unsigned long long>(stats.misses),
@@ -7255,7 +7281,8 @@ private:
             NWII_CACHED_GETENV("NWIIU_GRAPHICS_PROFILE_START_SWAP"), 0, 6000);
         const auto experiment = capture_experiment_mode(state.swap_count);
         const bool live_profile = (experiment == CaptureExperiment::profile ||
-            experiment == CaptureExperiment::stage_profile) &&
+            experiment == CaptureExperiment::stage_profile ||
+            experiment == CaptureExperiment::resident_geometry) &&
             state.swap_count - capture_mode_start_ < 120;
         const bool profile = (live_profile ||
             (profile_enabled && state.swap_count >= profile_start)) &&
@@ -7273,6 +7300,7 @@ private:
         auto command = std::make_unique<AsyncCommand>(event, state);
         command->timing = live_profile;
         command->uniform_reserve = experiment == CaptureExperiment::uniform_reserve;
+        command->resident_geometry = experiment == CaptureExperiment::resident_geometry;
         command->stage_reuse = experiment == CaptureExperiment::stage_reuse ||
             experiment == CaptureExperiment::stage_profile;
         const auto prepared = profile ? std::chrono::steady_clock::now() : start;

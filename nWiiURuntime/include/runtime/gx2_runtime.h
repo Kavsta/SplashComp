@@ -318,6 +318,11 @@ public:
     }
 
 private:
+    enum class PreparedCommand : uint8_t {
+        generic, vertex_shader, pixel_shader, fetch_shader,
+        vertex_uniforms, pixel_uniforms, vertex_block, pixel_block,
+        vertex_texture, pixel_texture, attrib_buffer,
+    };
     struct RecordedDisplayListCommand {
         uint32_t command{};
         std::array<uint32_t, 8> gpr{};
@@ -338,6 +343,10 @@ private:
         uint64_t recorded_swap{};  // pm-prepdraw stage 0: swap of GX2EndDisplayList
     };
     Gx2DisplayListContext& current_display_list();
+    friend struct Gx2RuntimeTestAccess;
+    bool replay_block_is_bound(uint32_t address, uint32_t capacity) const;
+    void release_replay_block(uint32_t address, uint32_t capacity);
+    void release_unbound_replay_blocks();
     void retire_stale_display_lists();
     // pmroute: give back the arena blocks of lists idle for > 2 swaps.
     size_t release_display_list_blocks_under_pressure(uint32_t skip_list);
@@ -353,6 +362,10 @@ private:
                                      bool transient_indices = false);
     void report_replay_arena(bool failure, uint32_t failed_list = 0);
     void replay_display_list(uint32_t address, uint32_t size, uint32_t pc);
+    void apply_prepared_command(PreparedCommand kind,
+                                const RecordedDisplayListCommand& recorded,
+                                uint32_t data_address, uint32_t pc);
+    void refresh_prepared_replay();
     void notify(Gx2Event event) const {
         if (event_callback_ != nullptr) {
             if (event_dispatch_ && !async_render_) {
@@ -423,6 +436,14 @@ private:
     uint64_t lazy_scan_deferred_{};
     uint64_t lazy_scan_flushes_{};
     std::vector<HleHandler> display_list_handlers_;
+    std::vector<PreparedCommand> display_list_prepared_commands_;
+    bool prepared_replay_{};
+    bool prepared_replay_trace_{};
+    bool prepared_replay_diagnostics_{};
+    bool registering_builtin_handlers_{};
+    std::string prepared_replay_control_;
+    uint64_t prepared_replay_swap_{~uint64_t{0}};
+    uint64_t prepared_replay_commands_{}, generic_replay_commands_{};
     std::vector<std::string> display_list_handler_names_;
     std::vector<uint8_t> display_list_stack_words_;
     std::vector<uint32_t> display_list_payload_bytes_;
@@ -436,6 +457,9 @@ private:
     uint32_t arena_class_reports_{};
     std::vector<std::pair<uint32_t, uint32_t>> pending_texture_invalidates_;
     bool pending_texture_recheck_{};
+    // Re-recorded lists may abandon a block while its descriptors remain bound.
+    std::vector<std::pair<uint32_t, uint32_t>> retained_replay_blocks_;
+    std::vector<uint32_t> active_replay_lists_;
     uint32_t replay_data_cursor_{0x1000};
     bool transient_indices_{};
     uint32_t index_scratch_cursor_{};
