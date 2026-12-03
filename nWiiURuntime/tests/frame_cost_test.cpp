@@ -9,6 +9,11 @@
 namespace fc = nwii::runtime::framecost;
 
 int main() {
+    test::require(fc::frame_times_mode(nullptr) == 0, "unset NWIIU_FRAME_TIMES is off");
+    test::require(fc::frame_times_mode("") == 0 && fc::frame_times_mode("0") == 0, "empty / 0 are off");
+    test::require(fc::frame_times_mode("1") == 1, "1 = spikes + summary");
+    test::require(fc::frame_times_mode("2") == 2, "2 = per-frame FT lines");
+    test::require(fc::frame_times_mode("22") == 0 && fc::frame_times_mode("x") == 0, "other values are off");
     setenv("NWIIU_FRAME_COST", "1", 1);
     test::require(fc::on(), "NWIIU_FRAME_COST=1 enables the scopes");
     fc::add(fc::Texture, 2'500'000);

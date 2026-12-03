@@ -7575,15 +7575,14 @@ private:
             return;
         }
         // pmasync: per-frame time spikes (NWIIU_FRAME_TIMES=1, logging only).
-        static const bool frame_times = [] {
-            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_TIMES");
-            return v != nullptr && v[0] == '1';
-        }();
-        if (frame_times) {
+        static const int frame_times =
+            framecost::frame_times_mode(NWII_CACHED_GETENV("NWIIU_FRAME_TIMES"));
+        if (frame_times != 0) {
             const uint64_t ns = SDL_GetTicksNS();
             if (frame_prev_ns_ != 0) {
                 const double ms = static_cast<double>(ns - frame_prev_ns_) / 1e6;
                 ++frame_n_;
+                if (frame_times == 2) std::fprintf(stderr, "FT swap=%u ms=%.2f\n", swap, ms);
                 frame_max_ms_ = std::max(frame_max_ms_, ms);
                 frame_gt50_ += ms > 50.0;
                 frame_gt100_ += ms > 100.0;
