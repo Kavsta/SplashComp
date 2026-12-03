@@ -128,6 +128,16 @@ inline Vars profile_vars(std::string_view name) {
         // of frames > 34 ms 65 % -> 41/43 %; walk/canal unchanged at 30.0;
         // GPU-RESIDENT 0 misses, ~52 MB; frame dumps within run noise.
         v.emplace_back("NWIIU_RESIDENT_GEOMETRY", "1");
+        // csperf 2026-12-03, USER-approved (accepts +1 frame of present latency):
+        // MetalFX scaler is committed and the previous slot presented, so the
+        // main thread no longer waits on the upscale every frame. Fountain mean
+        // 35.7 -> 34.2-34.4 ms, frames > 34 ms 42 % -> 24-27 %, approach p99
+        // 60 -> 48-51 ms. Env-overridable (NWIIU_UPSCALE_DEFER=0).
+        v.emplace_back("NWIIU_UPSCALE_DEFER", "1");
+        // csperf R3, USER-approved: a vsync wait arriving within 4 ms after a
+        // vblank counts that vblank (no extra whole-vblank wait). Fountain mean
+        // 35.7 -> 34.2-34.5 ms, p95 47 -> 36-37 ms. Env-overridable.
+        v.emplace_back("NWIIU_VSYNC_GRACE_US", "4000");
     }
     return v;
 }

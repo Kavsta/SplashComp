@@ -215,8 +215,6 @@ void test_spike_gates() {
     for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_MEMCPY_FAST", "no profile sets NWIIU_MEMCPY_FAST");
-            // csperf: UPSCALE_DEFER adds a frame of present latency: opt-in only.
-            test::require(key != "NWIIU_UPSCALE_DEFER", "no profile sets NWIIU_UPSCALE_DEFER");
         }
     }
     for (const char* k : {"NWIIU_TEX_FAST_DECODE", "NWIIU_SHADER_CONTENT_MEMO", "NWIIU_PREP_DRAW",
@@ -230,6 +228,28 @@ void test_spike_gates() {
             }
         }
     }
+}
+
+// csperf 12-03: USER-approved present-path rows, color-splash-fast only, env-overridable.
+void test_csperf_present_rows() {
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_UPSCALE_DEFER", "1"),
+                  "color-splash-fast sets NWIIU_UPSCALE_DEFER=1");
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_VSYNC_GRACE_US", "4000"),
+                  "color-splash-fast sets NWIIU_VSYNC_GRACE_US=4000");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_UPSCALE_DEFER" && key != "NWIIU_VSYNC_GRACE_US",
+                          "other profiles leave the present rows unset");
+        }
+    }
+    Env e;
+    e.set("NWIIU_UPSCALE_DEFER", "0");
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    test::require(std::string(e.get("NWIIU_UPSCALE_DEFER")) == "0",
+                  "explicit env value overrides the DEFER row");
+    test::require(std::string(e.get("NWIIU_VSYNC_GRACE_US")) == "4000",
+                  "grace row applied when unset");
 }
 
 // pmsblock: Latte SIN/COS in turns, in both color-splash profiles only.
@@ -248,6 +268,7 @@ void test_trig_turns() {
 int main() {
     test_trig_turns();
     test_spike_gates();
+    test_csperf_present_rows();
     test_unknown_and_empty();
     test_color_splash();
     test_wwhd();
