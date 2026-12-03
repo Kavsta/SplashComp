@@ -84,6 +84,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | Gate | What it does |
 | --- | --- |
 | `NWIIU_SHADER_OPTIMIZE=1` | Optional SPIRV-Tools fragment optimization after existing depth/alpha specialization; vertex shaders unchanged. Requires optional optimizer libraries found at configure time (`NWIIU_ENABLE_SHADER_OPTIMIZER=OFF` disables discovery); otherwise the original shader is retained. Fixed per GPU instance for prewarm safety. Stationary Metal fountain comparison improved ~14.7 to ~17.1 FPS, with variation between repeats. Movement, transitions, startup cost and broader correctness are unverified; no profile enables it. See the [investigation](investigations/2026-12-01-major-bottlenecks.md). |
+| `NWIIU_MSL_STATIC_VS_REGS=1` | Enabled by `color-splash-fast` on Metal. Specializes the three verified fountain vertex shader identities when the converted MSL matches the tested inputs. The rewrite initializes only referenced registers and preserves arithmetic and bindings. Set `0` to restore the original shader path. |
 | `NWIIU_LOAD_OVERLAY=1` | Loading card instead of a frame the game could not draw (software-fallback draws, unpatched display-list shader binds, shaders still building, no TV scan-out for 3+ swaps, a swap stall of 1500 ms+). Tunable: `NWIIU_LOAD_OVERLAY_{FALLBACK,SKIPPED,NOSCAN,STALL_MS,HOLD_MS,GOOD,FADE_MS}` (0 disables a class); `NWIIU_LOAD_TITLE="..."` sets the heading. Own art, no game content. |
 | `NWIIU_RES_SCALE=2` | Native 2x scene targets (colour, G-buffer, depth); viewport/scissor scaled, guest readbacks reduced to 1x. `NWIIU_RES_SCALE_TARGETS` lists the guest sizes scaled (default `1280x720`); the GamePad target, shadow maps and half-res effect targets stay 1x. Heavy: use on Pro/Max-class chips. |
 | `NWIIU_UPSCALE=metalfx`, `NWIIU_UPSCALE_SCALE=2` | MetalFX spatial upscale of the presented TV frame (about 9 ms CPU round trip). Mutually exclusive with `NWIIU_RES_SCALE` (RES_SCALE wins). |
@@ -273,3 +274,52 @@ by roughly 2–3 ms, but remained ~15 FPS. It stays experimental. Actual GPU out
 can be checked with `NWIIU_GPU_RENDER_TEST=1` and the opt-in
 `resident_geometry_render_test` target; without the variable CTest reports it
 as skipped. Set `NWIIU_GPU_BACKEND=metal` for that test on macOS.
+
+## Music routing diagnostics
+
+`NWIIU_AUDIO_CAPTURE_DIR=<local directory>` opts into bounded PCM diagnostics.
+Create `capture.start` inside it to begin one capture: at most 4,000 quanta
+(nominally 12 seconds), 64 MiB and 128 files. Streams contain consumed voice
+PCM, SRC/gain, TV main/Aux C, pre/post callbacks and host output, before mute.
+Samples are signed 32-bit little-endian; names specify rate/channels.
+`frames.tsv` records monotonic time/voice state; up to 4,096 address-update
+events include arguments and guest LR. Keep PCM/logs outside Git. Normal
+launches do no capture I/O; diagnostic FPS is not clean performance evidence.
+See [the title stream fix](investigations/2026-12-02-title-music-stream-handoff.md).
+
+`NWIIU_MUSIC_TRACE=1` reports bounded pre-routing `MUSIC-SOURCE` decoded peaks
+and `MUSIC-CALL` auxiliary/final callback registration and return-volume calls.
+With `NWIIU_AUDIO_TRACE=1`, it also prints `MUSIC-ROUTE` raw mix-table words
+(first three channels, four volume/delta bus pairs per channel). Source reports
+are limited to 128 lines (first eight voice observations, then every 1000);
+callback setup is limited to 128 lines, routes to the existing first 64 mix calls.
+It changes no playback or callback behavior and writes no audio assets.
+See [the missing-music diagnosis](investigations/2026-12-02-missing-music.md).
+
+`NWIIU_AUDIO_WALL_CLOCK=1` opts the native renderer into elapsed-host-time audio
+supply. Default off; `0` disables it. It primes one swap interval, retains
+fractional samples and caps catch-up after pauses at 100 ms per service call.
+It does not change guest timing/render pacing or introduce an audio thread.
+The saved-game test supplied ~11.88 audio seconds in 12.001 host seconds versus
+7.56 seconds using swap-based supply; user hears correct gameplay music speed,
+but glitches/deep notes remain. Movie and long-play acceptance is pending.
+See [the music implementation report](investigations/2026-12-02-auxiliary-music-fix.md).
+
+The native window now has a top-right **Mute / Unmute** button. It controls SDL
+stream gain only, leaves guest processing active, and starts unmuted each launch.
+
+`NWIIU_AUDIO_EXPERIMENT_FILE=<path>` enables live cost comparisons. First word
+`audio` uses restored audio; `no-aux` suppresses auxiliary callbacks/returns as a
+diagnostic; `swap-clock` keeps auxiliary work but overrides host-clock supply.
+`host-bulk` keeps full configured audio and uses checked bulk audio-plane memory
+access; it is off by default and has not established a repeatable FPS gain.
+Both scalar and bulk modes share staged planes and hoisted capture metadata.
+`profile` keeps full audio and enables cumulative `AUDIO-CALL-COST` guest
+callback instruction/latency reports (up to 64 functions and 32 two-second
+reports, collection stops at the report limit). Timings include scheduling and
+waits; they are not exclusive CPU costs. The temporary investigation app also
+enables native-batch/PC/LR timers in this mode; these are not in the normal
+generated build. Never use instrumented windows as clean FPS evidence.
+Unknown/missing mode falls back to `audio`. Transitions reset the host-clock
+origin and log `AUDIO-EXPERIMENT`; focus changes log `CAPTURE-FOCUS`. Discard
+transition warmup. These modes are not a shipping performance fix.

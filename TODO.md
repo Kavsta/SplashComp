@@ -1,12 +1,12 @@
 # Project backlog
 
-Updated 2026-12-02. Read the [current handoff](docs/handoffs/current.md) for
+Updated 2026-12-03. Read the [current handoff](docs/handoffs/current.md) for
 measurement details and limitations.
 
-Local publication scope: [integration-to-publication handoff](docs/handoffs/2026-12-02-publication.md).
-Publication was authorized on 2026-12-02. The fetched public main is an ancestor;
-the integration and local work are included in this handoff revision. Preserve
-other contributors' work during subsequent synchronization.
+The current overnight baseline and measurement procedure are in the
+[fountain FPS report](docs/investigations/2026-12-03-fountain-fps-baseline.md).
+The [December 2 publication handoff](docs/handoffs/2026-12-02-publication.md)
+covers the earlier integration.
 
 ## Safety integration checkpoint, 2026-12-01
 
@@ -33,6 +33,39 @@ Details: [safety handoff](docs/handoffs/2026-12-01-safety.md).
 - [ ] Confirm complete fountain-sequence audio/visual outcome; intro/first dialogue feedback is recorded.
 - [x] Request graceful shutdown after observing an unfinished LZ11 job during loading: exit 0, no hang/fault (SIGTERM path; window-close event is not separately covered).
 - [ ] Recheck longer transition stability. Stable 30 FPS at the fountain remains unresolved (user: ~15 focused, ~13 tabbed out).
+
+## Latest larger FPS investigation, 2026-12-03
+
+The user's current priority is larger gameplay FPS gains with repaired music
+retained. Read [the renderer-path investigation](docs/investigations/2026-12-02-larger-fps-renderer-path.md).
+
+- [x] Retain the verified Metal vertex-register specialization in `color-splash-fast`. Record the kept-shader route baseline and short dips. Keep the neutral executor, dispatch and guest routine prototypes outside production.
+- [ ] Test one exact texture or uniform setup reuse candidate at the focused fountain entrance and on the walk. Record time saved in the chosen scope, output checks, FPS distributions and 20-flip route segments. Stable 30 FPS at the fountain remains the goal.
+- [x] Split normal-renderer preparation costs and test synchronous texture-signature reuse. Existing direct reads save ~0.47 ms/frame in the signature scope; the new sample-cache layer loses ~0.15 FPS against adjacent direct controls and stays private. Fresh signature/memory suite + 8,064 bounded cases and 1,152 live cached/direct comparisons pass. Unchanged original executable with `NWIIU_TEX_SIG_FAST=1` reaches the fountain at 19.965 FPS; no default change. See [December 3 preparation work](docs/investigations/2026-12-03-render-preparation.md).
+- [ ] Attribute ~2.1 ms/frame of staging to vertex versus index data before extending reuse. Prove immutable identity and batch/resource lifetime; previous vertex-only reuse/residency and geometry lookup were FPS-neutral. Pipeline lookup (~0.095 ms) alone is a small target.
+- [x] Complete the [normal-renderer follow-up](docs/investigations/2026-12-02-normal-fountain-followup.md): exact-index lookup passes checks/live geometry comparisons but no repeatable FPS gain; current-audio function regions show only a small ~0.16–0.19 FPS signal. Keep both private.
+- [x] Prepare a link-only smaller executable: 28.6 MB less machine code with every dispatcher/registration symbol preserved; control code section matches the working app. No production flag change.
+- [x] Complete fresh normal/smaller/normal focused fountain controls with repaired full audio: **19.950 / 19.685 / 19.975 FPS**. Smaller app boots and reaches the scene; no FPS improvement. Keep dead-strip private, no production linker flag. See the [December 3 comparison](docs/investigations/2026-12-03-dead-strip-fountain.md); all runs stopped normally.
+- [x] Measure exclusive repeated draw/replay/flush costs outside FPS windows; backend recording, geometry, replay and textures remain substantial.
+- [x] Verify GPU-only MetalFX input with synthetic cases and four same-source real frames (zero differing bytes); five interleaved fountain windows show no FPS gain. Keep private.
+- [x] Isolate async rendering with cooperative execution: roughly 10 FPS versus normal ~18. Existing smaller snapshots cut traffic substantially; focus-changing attempts are excluded from FPS evidence.
+- [x] Identify async GPU-hook rejection and tiled CPU surface work; prototype an ordered GPU-owner request path outside production. Routing/GX2 tests pass; GPU-on/off/on = 16.380/10.805/16.760 FPS, still below normal 17.810 before / 17.980 after. Do not promote.
+- [ ] Prototype bounded reusable draw preparation against the normal renderer, using measured structural costs and complete shader/uniform/resource/raster dependencies. Prove output, dynamic invalidation and fault behavior; require a focused full-audio fountain gain.
+- [ ] If resuming async overlap, reduce producer capture cost and prove FIFO/error/shutdown/resource lifetimes before movement/transition/cache-pressure acceptance. Recovery against the regressed async control is insufficient.
+
+## Audio/FPS comparison, 2026-12-02
+
+- [x] Test DRC `0x025BD28C` outside production: checked-memory optimization has no repeatable FPS gain; exact zero-input state cycles pass 204,812 synthetic cases plus 64 live whole-loop states across six buffers/four coefficient sets. Focused cycle baseline/candidate/baseline/candidate/baseline = 17.260/17.500/17.320/17.655/17.400 FPS; preliminary ~0.2–0.3 FPS signal, not full regression recovery. See [filter experiment](docs/investigations/2026-12-02-audio-filter-cycles.md).
+- [ ] Strengthen cycle performance/longer-state coverage before production integration; retain cooperative-execution, fault/patch/memory guards and exact history/instruction accounting. Trace remaining suspected codec shards 2735/2736 with bounded PC/LR/callback evidence; sampled `0x02680128` does not prove decoder identity.
+- [x] Take the original pre-audio optimized app into the confirmed fountain and compare the repaired build, rather than title: 19.970 FPS pre-audio; live repaired audio/swap/audio/no-aux/audio = 18.635/19.970/18.700/19.340/18.680. Correct real-time supply has a repeatable ~1.3 FPS cost; not every historical 17.5/13 FPS dip is explained. See [fountain regression](docs/investigations/2026-12-02-fountain-audio-regression.md).
+- [x] Check the latest independent-stream-base fix separately: matched map 24.695 before / 25.440 fixed, fountain 17.650 / 18.080. No observed additional regression; single ordered comparison is not proof of an optimization gain.
+- [ ] Recover the measured audio cost without underfeeding or omitting music: prioritize proven guest DRC-filter/decoder/callback hot paths, preserve exact state/cadence, and recheck full audio at the same fountain camera. Short CPU samples attribute scope, not recoverable frame milliseconds; current no-aux gain needs broader confirmation.
+- [x] Fix title stream handoff: preserve independent current/loop/end bases. User reports perfect sound, backed by 12-second stereo/reference/output checks and sub-unit source PCM RMS error. PCM16/PCM8/ADPCM regressions pass. See [title result](docs/investigations/2026-12-02-title-music-stream-handoff.md).
+- [ ] Revalidate map/gameplay music with the stream fix. Treat earlier distortion as potentially outdated; title success does not close other scenes or FPS-related output gaps.
+- [x] Complete the focused fountain comparison: full real-time audio ~18.3–18.4 FPS, no-aux 18.645, swap-clock 19.920. The earlier 13 FPS is not reproduced. See [measured result](docs/investigations/2026-12-02-audio-fps-comparison.md); retain proper music and keep wall clock opt-in.
+- [x] Attribute guest final callbacks and local codec-path callers: DRC filter ~103,666 guest instructions/call vs TV ~2,805; bounded callback/native-batch probes map PC/LR evidence. See [audio-work result](docs/investigations/2026-12-02-audio-work-costs.md); elapsed callback latency is not exclusive CPU time.
+- [x] Test checked host bulk audio buffers: scalar/bulk output and guest buffers identical across 20 pipeline scenarios; focused tests pass. Five clean full-audio FPS windows overlap (17.16–17.61 medians); no repeatable gain, keep bulk off by default. This camera is not established as identical to the prior comparison.
+- [ ] Prove exact codec algorithm/thread/asset lineage and any guest filter/codec optimization before changing guest arithmetic. Preserve filter history, callback cadence and full audio; underfeeding or silence is not an FPS fix.
 
 ## Current larger-target priority
 
@@ -86,7 +119,10 @@ Read the [profile-switch handoff](docs/handoffs/2026-12-01-business-profile.md).
   beside Mario in a Plaza capture. Establish whether it is a character render,
   shadow, or alpha/depth issue; check the older Metal workaround against it.
 - [ ] Recheck reported title/A-transition FPS regression with matching save, warm cache and launch settings. Current GPU probes use a copied save; startup/title log comparisons alone do not identify the exact visible animation.
-- [ ] Restore missing title-screen background music. User hears the A-button sound effect but not the title music. Confirm the expected track/timing and trace playback/mixing. This is the title screen; map/gameplay music remains unverified.
+- [x] Recheck missing music on rebuilt `ed6b645` with optimized shaders: title, world map and saved Blue Area gameplay all reach nonzero decoded music samples, but Aux C-only routing is discarded. See [music investigation](docs/investigations/2026-12-02-missing-music.md).
+- [x] Implement AX auxiliary buses, real **three-argument** guest callbacks, return mixing and 32/48 kHz renderer selection. Music reaches output; title improved audibly. See [implementation and limits](docs/investigations/2026-12-02-auxiliary-music-fix.md).
+- [x] Add top-right host Mute/Unmute control; user confirms both actions work.
+- [ ] Finish broader music quality validation: title streaming is repaired and the user reports perfect sound, supported by PCM comparisons. Map/gameplay reports predate this fix and need rechecking. Earlier gameplay clock controls supplied 7.56 vs 11.88 audio seconds over 12.001 host seconds; keep wall clock opt-in pending movie/long-session checks. Do not mark whole-game audio fixed from the title result.
 - [ ] Trace the small first-A and introduction audio glitches; their cause is
   still unknown.
 - [ ] Diagnose choppy audio in the fountain area (user report, 2026-12-01). Correlation with low FPS is suspected but causation is unverified; inspect stream underruns, scheduling and mixer output against frame timing.

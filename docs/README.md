@@ -16,6 +16,30 @@ investigation records.
 
 ## Investigations
 
+- [Current fountain and walk baseline, short FPS dips and overnight test](investigations/2026-12-03-fountain-fps-baseline.md)
+
+- [Renderer preparation: measured costs, direct texture reads and rejected sample cache](investigations/2026-12-03-render-preparation.md)
+
+- [Link-only fountain comparison: smaller executable, no FPS gain](investigations/2026-12-03-dead-strip-fountain.md)
+
+- [Normal fountain follow-up: geometry, CPU regions and link-only preparation](investigations/2026-12-02-normal-fountain-followup.md)
+
+- [Larger FPS targets: draw costs, GPU presentation and asynchronous surfaces](investigations/2026-12-02-larger-fps-renderer-path.md)
+
+- [DRC filter correctness proofs and focused zero-cycle FPS experiment](investigations/2026-12-02-audio-filter-cycles.md)
+
+- [Original fountain audio regression: pre-audio build and live clock controls](investigations/2026-12-02-fountain-audio-regression.md)
+
+- [Title music stream-handoff fix and PCM cross-validation](investigations/2026-12-02-title-music-stream-handoff.md)
+
+- [Guest audio costs and checked bulk-buffer experiment](investigations/2026-12-02-audio-work-costs.md)
+
+- [Focused fountain audio-mode FPS comparison](investigations/2026-12-02-audio-fps-comparison.md)
+
+- [Auxiliary music implementation, renderer rate and mute button](investigations/2026-12-02-auxiliary-music-fix.md)
+
+- [Missing title/gameplay music: auxiliary routing diagnosis](investigations/2026-12-02-missing-music.md)
+
 - [Prepared display-list commands: first proof and unchanged FPS](investigations/2026-12-02-prepared-command-replay.md)
 
 - [Optimized fountain CPU/GPU profile and next major target](investigations/2026-12-01-optimized-critical-path.md)
