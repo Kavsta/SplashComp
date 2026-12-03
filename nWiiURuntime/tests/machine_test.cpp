@@ -691,6 +691,184 @@ void test_audio_callback_runs_without_consuming_guest_thread() {
         "AX callback repeats on a serviced audio frame");
 }
 
+// Exercise the real scheduler boundary, including multiple frames queued before
+// any guest callback gets to run. Aux C has no direct/main send, like the music.
+void test_aux_audio_frame_pipeline() {
+    std::array<std::vector<std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples>>, 20> reference;
+    std::array<std::vector<uint8_t>, 20> reference_guest;
+    for (bool bulk : {false, true}) {
+    for (uint32_t scenario = 0; scenario < 20; ++scenario) {
+        const uint32_t expected_frames = scenario == 18 ? 38 : scenario == 15 ? 22 :
+                                         scenario == 16 || scenario == 19 ? 5 : 11;
+        const bool renderer32 = scenario == 11 || scenario == 12;
+        const uint32_t renderer_samples = renderer32 ? 96 : 144;
+        const uint32_t device = scenario == 3 || scenario == 8 ? 1 : 0;
+        const uint32_t id = scenario == 8 ? 1 : 0;
+        const uint32_t channel_index = scenario == 7 ? 1 : 0;
+        const int32_t factor = scenario == 9 ? 40 : 2;
+        const bool main_send = scenario == 10;
+        const bool reset = scenario == 4;
+        const bool unregister = scenario == 5;
+        const bool no_final = scenario == 6;
+        const bool no_aux = scenario == 17;
+        const uint16_t return_gain = scenario == 0 ? 0 :
+                                     scenario == 1 ? 0x4000 : 0x8000;
+        auto image = make_image();
+        constexpr uint32_t loop = 0x02000800;
+        constexpr uint32_t aux_callback = kCallback;
+        constexpr uint32_t final_callback = kCallback + 0x40;
+        constexpr uint32_t api = 0xC0003000;
+        constexpr uint32_t data = kCallbackMarker;
+        constexpr uint32_t offsets = data + 0x100;
+        constexpr uint32_t mix = data + 0x120;
+        constexpr uint32_t samples = data + 0x1000;
+        map_words(image, loop, {0x48000000, 0, 0, 0, 0, 0, 0, 0});
+        map_words(image, aux_callback, {0x4E800020, 0, 0, 0, 0, 0, 0, 0});
+        map_words(image, final_callback, {0x4E800020, 0, 0, 0, 0, 0, 0, 0});
+        image.memory.map(data, 0x4000, {true, true, false});
+        image.memory.map(0x4FFE0000, 0x10000, {true, true, false});
+        const std::array<const char*, 10> functions{
+            "AXAcquireVoiceEx", "AXSetVoiceOffsets", "AXSetVoiceDeviceMix",
+            "AXSetVoiceState", "AXRegisterAuxCallback", "AXSetAuxReturnVolume",
+            "AXInit", "AXInitWithParams", "AXSetDeviceUpsampleStage", "AXSetVoiceSrc"};
+        for (uint32_t i = 0; i < functions.size(); ++i) {
+            image.imports.emplace(api + i * 4,
+                nwii::runtime::ImportTarget{"sndcore2", functions[i]});
+        }
+        image.imports.emplace(kAudioRegister, nwii::runtime::ImportTarget{
+            "sndcore2", "AXRegisterDeviceFinalMixCallback"});
+        image.imports.emplace(aux_callback, nwii::runtime::ImportTarget{"test", "Aux"});
+        image.imports.emplace(final_callback, nwii::runtime::ImportTarget{"test", "Final"});
+        Machine machine(image);
+        auto& cafe = machine.cafe_runtime();
+        cafe.set_audio_bulk(bulk);
+        cafe.set_audio_profile(bulk);
+        CPUContext cpu;
+        cpu.lr = loop;
+        const auto call = [&](uint32_t address,
+                              std::initializer_list<uint32_t> args) {
+            std::fill(cpu.gpr.begin() + 3, cpu.gpr.end(), 0);
+            std::copy(args.begin(), args.end(), cpu.gpr.begin() + 3);
+            cpu.pc = address;
+            machine.executor().run(cpu, cpu.instruction_count + 1);
+            return cpu.gpr[3];
+        };
+        uint32_t aux_count = 0, final_count = 0;
+        machine.executor().register_hle(aux_callback,
+            [&](CPUContext& callback, GuestMemory& memory) {
+                test::require(callback.gpr[4] == 0x1234 &&
+                    memory.read32(callback.gpr[5], 0) == (device == 0 ? 6u : 4u) &&
+                    memory.read32(callback.gpr[5] + 4, 0) == renderer_samples,
+                    "aux callback receives buffer table, user argument and shape in r3/r4/r5");
+                const uint32_t channel = memory.read32(callback.gpr[3] + channel_index * 4, 0);
+                const int32_t expected = aux_count % 2 == 0 ? 1000 : 2000;
+                test::require(static_cast<int32_t>(memory.read32(channel, 0)) == expected,
+                    "queued audio frames are decoded once and not overwritten before their callbacks");
+                for (uint32_t i = 0; i < renderer_samples; ++i) {
+                    const int32_t value = static_cast<int32_t>(memory.read32(channel + i * 4, 0));
+                    memory.write32(channel + i * 4, static_cast<uint32_t>(value * factor), 0);
+                }
+                ++aux_count;
+                return HleAction::return_to_lr;
+            });
+        machine.executor().register_hle(final_callback,
+            [&](CPUContext& callback, GuestMemory& memory) {
+                test::require(unregister || no_aux || aux_count == final_count + 1,
+                    "aux callback completes before the final mix callback");
+                const int32_t source = final_count % 2 == 0 ? 1000 : 2000;
+                const int32_t expected = unregister || no_aux ? 0 : std::clamp<int64_t>(
+                    static_cast<int64_t>(source) * factor * return_gain / 0x8000 + (main_send ? source / 2 : 0),
+                    INT16_MIN, INT16_MAX);
+                const uint32_t final_samples = callback.gpr[3] + 0x100 +
+                    (id * (device == 0 ? 6 : 4) + channel_index) * 144 * 4;
+                test::require(static_cast<int32_t>(memory.read32(final_samples, 0)) == expected,
+                    "final callback sees processed Aux C return with the requested gain, including mute");
+                // Capture must observe guest final-mix writes, too.
+                memory.write32(final_samples, 123, 0);
+                ++final_count;
+                return HleAction::return_to_lr;
+            });
+        if (scenario >= 11) {
+            image.memory.write32(data + 0x300, renderer32 ? 0 : 1, 0);
+            call(api + 28, {data + 0x300});
+            call(api + 32, {device, scenario == 12 ? 1u : 0u});
+        }
+        for (uint32_t i = 0; i < 288; ++i) {
+            image.memory.write16(samples + i * 2, i < 144 ? 1000 : 2000, 0);
+        }
+        image.memory.write16(offsets, 0x0A, 0);
+        image.memory.write16(offsets + 2, 1, 0);
+        image.memory.write32(offsets + 8, 287, 0);
+        image.memory.write32(offsets + 0x10, samples, 0);
+        image.memory.write16(mix + channel_index * 16 + 12, 0x8000, 0); // Aux C only.
+        if (main_send) image.memory.write16(mix, 0x4000, 0);
+        const uint32_t voice = call(api, {31, 0, 0});
+        if (renderer32) {
+            image.memory.write32(data + 0x320, 0x18000, 0);
+            call(api + 36, {voice, data + 0x320});
+        }
+        call(api + 4, {voice, offsets});
+        call(api + 8, {voice, device, id, mix});
+        call(api + 12, {voice, 1});
+        call(api + 16, {device, id, 2, aux_callback, 0x1234});
+        call(api + 20, {device, id, 2, return_gain});
+        if (!no_final) call(kAudioRegister, {device, final_callback});
+        machine.clear_active_callback(); // Discard the initial registration notification.
+        auto& main = machine.main_context();
+        main.pc = loop;
+        main.gpr[1] = 0x4FFF0000;
+        main.gpr[3] = 0xAB;
+        main.gpr[4] = 0xCD;
+        main.gpr[5] = 0xEF;
+        if (no_aux) cafe.set_audio_aux_enabled(false);
+        if (scenario >= 14) {
+            cafe.service_audio_clock(1'000'000'000);
+            cafe.service_audio_clock(scenario == 18 ? 11'000'000'000 :
+                                     scenario == 19 ? 500'000'000 :
+                                     scenario == 15 ? 1'050'000'000 :
+                                     scenario == 16 ? 1'000'000'000 : 1'016'666'667);
+        } else {
+            cafe.service_audio_frame();
+            cafe.service_audio_frame(); // 11 x 144 samples, with carried phase.
+        }
+        if (reset) call(api + 24, {});
+        if (unregister) call(api + 16, {device, id, 2, 0, 0});
+        const auto stop = machine.run(1000, 1);
+        test::require(stop.category == StopCategory::instruction_budget &&
+            main.gpr[3] == 0xAB && main.gpr[4] == 0xCD && main.gpr[5] == 0xEF,
+            "audio callbacks restore borrowed registers and return to normal scheduling");
+        if (!reset) test::require(image.memory.read32(voice + 0x40, 0) == (expected_frames % 2) * 144,
+            "32/48 kHz frames consume the same 3 ms of 48 kHz source at the configured SRC ratio");
+        test::require(aux_count == (reset || unregister || no_aux ? 0u : expected_frames) &&
+                      final_count == (reset || no_final ? 0u : expected_frames),
+            "audio reset/unregistration skips stale callbacks without losing other frames");
+        std::array<int16_t, nwii::runtime::CafeRuntime::kAudioFrameSamples> output{};
+        uint32_t frames = 0;
+        while (cafe.pop_audio_frame(output)) {
+            const int16_t expected = device == 1 ? 0 : no_final ?
+                static_cast<int16_t>(frames % 2 == 0 ? 2000 : 4000) : 123;
+            test::require(output[channel_index] == expected && output[1 - channel_index] == 0,
+                "post-final capture keeps stereo/device isolation, including no final callback");
+            if (!bulk) reference[scenario].push_back(output);
+            else test::require(frames < reference[scenario].size() &&
+                               output == reference[scenario][frames],
+                "bulk audio capture is sample-for-sample identical to scalar processing");
+            ++frames;
+        }
+        // DRC has eight planes, extending beyond the first 0x1000 bytes.
+        constexpr size_t final_bytes = 0x3000;
+        std::vector<uint8_t> guest(final_bytes + 9 * 0x1000);
+        image.memory.read_bytes(0x0101D000, std::span<uint8_t>(guest).first(final_bytes), 0);
+        image.memory.read_bytes(0x01020000, std::span<uint8_t>(guest).subspan(final_bytes), 0);
+        if (!bulk) reference_guest[scenario] = guest;
+        else test::require(guest == reference_guest[scenario],
+            "bulk audio preserves every final/auxiliary buffer and callback metadata byte");
+        test::require(frames == (reset ? 0u : expected_frames),
+            "each queued frame is captured exactly once and reset cancels old output");
+    }
+    }
+}
+
 void test_synchronous_callbacks_preserve_caller_and_complete_batch() {
     auto image = make_image();
     constexpr uint32_t invoke = 0xC0002040;
@@ -1291,6 +1469,7 @@ int main(int argc, char** argv) {
     test_message_wake_runs_lower_priority_thread_on_other_core();
     test_time_observes_current_slice_progress();
     test_audio_callback_runs_without_consuming_guest_thread();
+    test_aux_audio_frame_pipeline();
     test_multiple_app_audio_callbacks_survive_movie_registration();
     test_synchronous_callbacks_preserve_caller_and_complete_batch();
     test_vsync_wait_advances_one_sixtieth_second();

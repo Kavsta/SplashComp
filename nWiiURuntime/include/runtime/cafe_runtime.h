@@ -7,13 +7,16 @@
 #include "runtime/gx2_runtime.h"
 
 #include <array>
+#include <atomic>
 #include <map>
+#include <memory>
 #include <string>
 #include <tuple>
 #include <utility>
 
 namespace nwii::runtime {
 class Machine;
+struct AxCapture;
 class CafeRuntime {
 public:
     explicit CafeRuntime(ExecutionImage& image);
@@ -25,11 +28,23 @@ public:
                           HleHandler handler);
     void register_imports(Executor& executor) const;
     void service_audio_frame();
+    void service_audio_clock(uint64_t monotonic_ns);
+    void set_audio_profile(bool enabled) { audio_profile_.store(enabled, std::memory_order_relaxed); }
+    bool audio_profile() const { return audio_profile_.load(std::memory_order_relaxed); }
+    void set_audio_bulk(bool enabled) { audio_bulk_ = enabled; }
+    void set_audio_aux_enabled(bool enabled) { audio_aux_enabled_ = enabled; }
+    void reset_audio_host_clock() { audio_host_ns_ = audio_host_fraction_ = 0; }
     static constexpr size_t kAudioFrameSamples = 144 * 2;
     void capture_audio_frame(uint32_t data);
     void prepare_audio_frame(uint32_t data);
     bool pop_audio_frame(
         std::array<int16_t, kAudioFrameSamples>& samples);
+    enum class AudioCallbackStage { none, begin, aux, final };
+    uint64_t audio_generation() const { return audio_generation_; }
+    bool audio_callback_current(AudioCallbackStage stage, uint32_t data,
+                                uint32_t function, uint32_t user_data) const;
+    void begin_audio_callback(AudioCallbackStage stage, uint32_t data);
+    void end_audio_callback(AudioCallbackStage stage, uint32_t data);
     void set_vpad_buttons(uint32_t buttons) {
         vpad_connected_ = true;
         vpad_buttons_ = buttons;
@@ -55,6 +70,11 @@ private:
         uint16_t volume{0x8000};
         int16_t volume_delta{};
         uint32_t data{};
+        // Current, loop and end addresses can refer to different stream blocks.
+        // data remains the API's reference base for non-Ex offsets.
+        uint32_t sample_data{};
+        uint32_t loop_data{};
+        uint32_t end_data{};
         uint32_t loop_offset{};
         uint32_t end_offset{};
         uint32_t current_offset{};
@@ -66,25 +86,43 @@ private:
         std::array<int16_t, 2> previous{};
         uint16_t loop_pred_scale{};
         std::array<int16_t, 2> loop_previous{};
-        std::array<uint16_t, 2> mix{};
+        struct ChannelMix {
+            std::array<uint16_t, 4> volume{};
+            std::array<int16_t, 4> delta{};
+        };
+        // Device, device instance, channel, then main/Aux A/B/C.
+        std::array<std::array<std::array<ChannelMix, 6>, 2>, 2> mix{};
     };
     AxVoice& ax_voice(uint32_t address);
+    void trace_audio_voice(const char* operation, const CPUContext& cpu, const AxVoice& voice);
     int16_t decode_audio_sample(AxVoice& voice);
     bool advance_audio_voice(AxVoice& voice);
     void mix_audio_frame();
+    void finish_audio_device(size_t device);
+    void queue_audio_samples(uint32_t samples);
     ExecutionImage& image_;
     Machine* machine_{};
     std::array<uint32_t, 2> final_mix_callbacks_{};
     std::map<uint32_t, uint32_t> device_upsample_stages_;
     std::map<std::tuple<uint32_t, uint32_t, uint32_t>,
              std::pair<uint32_t, uint32_t>> aux_callbacks_;
+    std::array<std::array<uint16_t, 3>, 3> aux_return_volume_{};
+    std::array<std::array<bool, 3>, 3> aux_processed_{};
+    uint64_t audio_generation_{};
     std::array<uint32_t, 64> app_frame_callbacks_{};
     uint32_t frame_callback_{};
     uint32_t drcvs_mode_{};
     int32_t audio_protect_depth_{};
     uint32_t audio_sample_phase_{};
+    uint16_t audio_renderer_samples_{144};
+    uint64_t audio_host_ns_{};
+    uint64_t audio_host_fraction_{};
+    bool audio_aux_enabled_{true};
+    bool audio_bulk_{};
+    std::atomic<bool> audio_profile_{};
+    std::shared_ptr<AxCapture> audio_capture_;
     std::array<AxVoice, 96> ax_voices_{};
-    std::array<std::array<int16_t, kAudioFrameSamples>, 16> audio_frames_{};
+    std::array<std::array<int16_t, kAudioFrameSamples>, 64> audio_frames_{};
     size_t audio_read_{};
     size_t audio_write_{};
     size_t audio_count_{};

@@ -77,6 +77,9 @@ public:
     void advance_idle_to(uint64_t target);
     void queue_callback(uint32_t function, uint32_t argument,
                         bool external = false);
+    void queue_audio_callback(uint32_t function,
+                              std::array<uint32_t, 3> arguments,
+                              CafeRuntime::AudioCallbackStage stage);
     uint64_t cancel_pending_callbacks(uint32_t function);
     // Suspend the HLE return while callbacks run on its calling guest thread.
     bool call_guest_callbacks(CPUContext& cpu,
@@ -128,7 +131,20 @@ private:
         uint32_t argument;
         uint32_t owner_thread;
         uint64_t queued_ns{};
+        std::array<uint32_t, 2> extra_arguments{};
+        CafeRuntime::AudioCallbackStage audio_stage{CafeRuntime::AudioCallbackStage::none};
+        uint64_t audio_generation{};
+        bool audio_callback_valid{true};
+        uint64_t profile_start_instruction{};
+        uint64_t profile_start_ns{};
     };
+    struct CallbackCost {
+        uint64_t calls{}, instructions{}, wall_ns{};
+    };
+    std::map<uint32_t, CallbackCost> callback_costs_;
+    uint64_t callback_cost_report_ns_{};
+    uint32_t callback_cost_reports_{};
+    bool callback_cost_enabled_{};
     struct SynchronousCallbacks {
         CPUContext saved;
         std::deque<std::pair<uint32_t, uint32_t>> calls;

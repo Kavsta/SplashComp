@@ -457,6 +457,7 @@ void test_final_mix_capture_interleaves_guest_stereo() {
 }
 
 void test_ax_voice_mixes_pcm16_into_final_output() {
+    for (bool bulk : {false, true}) {
     constexpr uint32_t acquire = 0xC0001040;
     constexpr uint32_t set_offsets = 0xC0001044;
     constexpr uint32_t set_mix = 0xC0001048;
@@ -479,6 +480,7 @@ void test_ax_voice_mixes_pcm16_into_final_output() {
         set_state,
         nwii::runtime::ImportTarget{"snd_core", "AXSetVoiceState"});
     CafeRuntime cafe(image);
+    cafe.set_audio_bulk(bulk);
     Executor executor(image);
     cafe.register_imports(executor);
     CPUContext cpu;
@@ -522,6 +524,97 @@ void test_ax_voice_mixes_pcm16_into_final_output() {
                       samples[1] == 1000 && samples[2] == -1000 &&
                       samples[3] == -1000,
                   "AX PCM16 voice is mixed to host stereo");
+    }
+}
+
+
+// Queue another allocation while the current stream block is still playing,
+// then update its end/next-loop addresses after the handoff, as Color Splash
+// does. Covers PCM16 sample, PCM8 byte and ADPCM nibble address units.
+void test_ax_streaming_loop_preserves_current_buffer() {
+    for (uint16_t format : {uint16_t{10}, uint16_t{25}, uint16_t{0}}) {
+        auto image = make_image();
+        image.memory.map(0x01000000, 0x20000, {true, true, false});
+        constexpr uint32_t a = kData + 0x1000, b = kData + 0x2000;
+        image.memory.map(a, 0x2000, {true, true, false});
+        constexpr uint32_t api = 0xC0001100;
+        const char* names[] = {"AXAcquireVoiceEx", "AXSetVoiceOffsets",
+            "AXSetVoiceDeviceMix", "AXSetVoiceVe", "AXSetVoiceState",
+            "AXSetVoiceLoopOffsetEx", "AXSetVoiceEndOffsetEx",
+            "AXGetVoiceCurrentOffsetEx", "AXGetVoiceLoopCount", "AXSetVoiceSamplesAddr",
+            "AXGetVoiceOffsets", "AXSetVoiceEndOffset", "AXSetVoiceLoopOffset"};
+        for (uint32_t i = 0; i < std::size(names); ++i)
+            image.imports.emplace(api + i * 4, nwii::runtime::ImportTarget{"snd_core", names[i]});
+        CafeRuntime cafe(image); Executor executor(image); cafe.register_imports(executor);
+        CPUContext cpu; cpu.lr = kReturn;
+        const auto call = [&](uint32_t index, std::initializer_list<uint32_t> arguments) {
+            std::fill(cpu.gpr.begin() + 3, cpu.gpr.end(), 0);
+            std::copy(arguments.begin(), arguments.end(), cpu.gpr.begin() + 3);
+            cpu.pc = api + index * 4;
+            const auto stop = executor.run(cpu, cpu.instruction_count + 1);
+            if (stop.category != StopCategory::instruction_budget)
+                std::fprintf(stderr, "stream API index=%u format=%u reason=%s\n", index, format, stop.reason.c_str());
+            test::require(stop.category == StopCategory::instruction_budget,
+                "streaming AX API returns");
+            return cpu.gpr[3];
+        };
+        const uint32_t start = format == 0 ? 2 : 0, end = format == 0 ? 447 : 391;
+        const int16_t av = format == 10 ? 1000 : format == 25 ? 256 : 1;
+        const int16_t bv = av * 2;
+        for (uint32_t i = 0; i < 392; ++i) {
+            if (format == 10) {
+                image.memory.write16(a + i * 2, av, 0); image.memory.write16(b + i * 2, bv, 0);
+            } else if (format == 25) {
+                image.memory.write8(a + i, 1, 0); image.memory.write8(b + i, 2, 0);
+            }
+        }
+        if (format == 0) for (uint32_t i = 0; i < 28 * 8; ++i) {
+            image.memory.write8(a + i, i % 8 == 0 ? 0 : 0x11, 0);
+            image.memory.write8(b + i, i % 8 == 0 ? 0 : 0x22, 0);
+        }
+        constexpr uint32_t offsets = kData, mix = kData + 0x40, ve = kData + 0xB0;
+        image.memory.write16(offsets, format, 0); image.memory.write16(offsets + 2, 1, 0);
+        image.memory.write32(offsets + 4, start, 0); image.memory.write32(offsets + 8, end, 0);
+        image.memory.write32(offsets + 12, start, 0); image.memory.write32(offsets + 16, a, 0);
+        image.memory.write16(mix, 0x8000, 0); image.memory.write16(ve, 0x8000, 0);
+        const uint32_t voice = call(0, {31, 0, 0});
+        call(1, {voice, offsets}); call(2, {voice, 0, 0, mix}); call(3, {voice, ve}); call(4, {voice, 1});
+        const auto frame = [&] {
+            cafe.prepare_audio_frame(0x0101D000); cafe.capture_audio_frame(0x0101D000);
+            std::array<int16_t, CafeRuntime::kAudioFrameSamples> out{};
+            test::require(cafe.pop_audio_frame(out), "stream frame captured"); return out;
+        };
+        const auto check = [&](const auto& out, uint32_t boundary, int16_t first, int16_t second) {
+            for (uint32_t i = 0; i < 144; ++i)
+                test::require(out[i * 2] == (i < boundary ? first : second) && out[i * 2 + 1] == 0,
+                    "queued loop starts exactly at the old buffer end, without early switching or stale prefix");
+        };
+        check(frame(), 144, av, av);
+        call(5, {voice, start, b});
+        const uint32_t delta = format == 0 ? (b - a) * 2 : format == 10 ? (b - a) / 2 : b - a;
+        const uint32_t position = format == 0 ? 166 : 144;
+        test::require(call(7, {voice, b}) == position - delta,
+            "current-offset Ex supports a supplied base ahead of the current block");
+        // Same physical endpoint expressed using another allocation as reference.
+        call(6, {voice, end - delta, b});
+        call(10, {voice, kData + 0xC0});
+        test::require(image.memory.read32(kData + 0xD0, 0) == a &&
+            image.memory.read32(kData + 0xC4, 0) == start + delta &&
+            image.memory.read32(kData + 0xC8, 0) == end &&
+            image.memory.read32(kData + 0xCC, 0) == position &&
+            image.memory.read32(voice + 0x44, 0) == a,
+            "Ex setters preserve the API base and report independently addressed offsets");
+        check(frame(), 144, av, av);
+        check(frame(), 104, av, bv);
+        test::require(call(7, {voice, b}) == (format == 0 ? 46u : 40u),
+            "current-offset Ex reports position relative to supplied sample base");
+        test::require(call(8, {voice}) == 1, "only one actual loop occurred");
+        call(6, {voice, end, b}); call(12, {voice, start});
+        call(9, {voice, b}); // A metadata base update must preserve playback addresses.
+        check(frame(), 144, bv, bv); check(frame(), 144, bv, bv);
+        check(frame(), 64, bv, av);
+        test::require(call(8, {voice}) == 2, "stream can loop back to a lower allocation");
+    }
 }
 
 } // namespace
@@ -604,4 +697,5 @@ int main(int argc, char** argv) {
     test_vpad_touch_calibration_matches_drc_resolution();
     test_final_mix_capture_interleaves_guest_stereo();
     test_ax_voice_mixes_pcm16_into_final_output();
+    test_ax_streaming_loop_preserves_current_buffer();
 }
