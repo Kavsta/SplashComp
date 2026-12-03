@@ -378,6 +378,43 @@ void test_swap_wait_ns_matches_host_sleep_path() {
 }
 } // namespace
 
+// NWIIU_VSYNC_GRACE_US: a 34 ms frame (misses the 2nd vblank by ~0.6 ms)
+// quantizes to 50 ms without grace and holds ~34 ms with a 2 ms grace;
+// fast frames still hold 29.97/s (grace never lets a frame skip the swap
+// spacing) and the parser is strict.
+void test_vsync_grace() {
+    auto run = [](int64_t grace, int64_t work, uint64_t* hits) {
+        Fake a;
+        auto p = a.make();
+        p->set_vsync_grace_ns(grace);
+        std::vector<int64_t> flips;
+        for (int i = 0; i < 300; ++i) {
+            a.now += work;
+            p->wait_vsync();
+            a.now += 300000;
+            p->swap(2);
+            flips.push_back(a.now);
+        }
+        if (hits != nullptr) *hits = p->grace_hits();
+        return rate(flips);
+    };
+    uint64_t hits = 0;
+    const double off = run(0, 34000000, &hits);
+    test::require(off < 21.0 && hits == 0, "no grace: 34 ms frame -> 20 fps (50 ms)");
+    const double on = run(2000000, 34000000, &hits);
+    test::require(on > 28.5 && on < 29.97 && hits > 250, "grace 2 ms: 34 ms frame holds ~29 fps");
+    test::require(run(2000000, 5000000, nullptr) > 29.5 && run(2000000, 5000000, nullptr) < 30.2,
+                  "grace: fast frames still 29.97/s");
+    test::require(run(2000000, 40000000, nullptr) < 21.0, "grace: a 6 ms miss still waits");
+    test::require(nwii::runtime::parse_vsync_grace_ns("2000") == 2000000 &&
+                      nwii::runtime::parse_vsync_grace_ns(nullptr) == 0 &&
+                      nwii::runtime::parse_vsync_grace_ns("0") == 0 &&
+                      nwii::runtime::parse_vsync_grace_ns("-5") == 0 &&
+                      nwii::runtime::parse_vsync_grace_ns("12x") == 0 &&
+                      nwii::runtime::parse_vsync_grace_ns("9000") == 0,
+                  "grace parser strict 1..8000 us");
+}
+
 int main() {
     test_interval_rates();
     test_fast_host_40fps_is_capped_to_30();
@@ -396,5 +433,6 @@ int main() {
     test_pace_deferred_for_skip();
     test_ns_to_next_vblank_and_tie_ticks();
     test_swap_wait_ns_matches_host_sleep_path();
+    test_vsync_grace();
     return 0;
 }

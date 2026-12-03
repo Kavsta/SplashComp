@@ -98,10 +98,20 @@ public:
         return when > now ? when - now : 0;
     }
 
+    // NWIIU_VSYNC_GRACE_US (csperf, default 0 = off): a vsync wait that
+    // arrives at most `ns` after the latest vblank counts that vblank as
+    // reached and moves the grid so it falls on `now` (variable-refresh
+    // style). A frame that misses its vblank by 1 ms then waits 0 ms instead
+    // of a whole extra vblank (34 ms frame -> 34 ms, not 50 ms).
+    void set_vsync_grace_ns(int64_t ns) { grace_ns_ = ns > 0 ? ns : 0; }
+    int64_t vsync_grace_ns() const { return grace_ns_; }
+    uint64_t grace_hits() const { return grace_hits_; }
+
     // GX2WaitForVsync: sleep to the next vblank, return its index.
     uint64_t wait_vsync() {
         const int64_t now = now_();
         start(now);
+        if (take_grace(now)) return vblank_at(now);
         const uint64_t target = vblank_at(now) + 1;
         sleep_until_(vblank_time(target));
         return target;
@@ -112,6 +122,7 @@ public:
     int64_t ns_to_next_vblank() {
         const int64_t now = now_();
         start(now);
+        if (take_grace(now)) return 1;
         return vblank_time(vblank_at(now) + 1) - now;
     }
     uint64_t flips() const { return flips_; }
@@ -133,6 +144,14 @@ private:
             when = last_present_ns_ + cap_period_ns_;
         return when;
     }
+    bool take_grace(int64_t now) {
+        if (grace_ns_ <= 0 || now <= t0_) return false;
+        const int64_t since = (now - t0_) % period_ns_;
+        if (since == 0 || since > grace_ns_) return false;
+        t0_ += since;
+        ++grace_hits_;
+        return true;
+    }
     void start(int64_t now) {
         if (!started_) {
             started_ = true;
@@ -150,7 +169,18 @@ private:
     uint64_t last_flip_vblank_{};
     int64_t last_flip_ns_{};
     int64_t last_present_ns_{};
+    int64_t grace_ns_{};
+    uint64_t grace_hits_{};
 };
+
+// NWIIU_VSYNC_GRACE_US: 1..8000 us, anything else = off (0).
+inline int64_t parse_vsync_grace_ns(const char* text) {
+    if (text == nullptr || text[0] < '1' || text[0] > '9') return 0;
+    char* end = nullptr;
+    const unsigned long v = std::strtoul(text, &end, 10);
+    if (end == text || *end != '\0' || v > 8000) return 0;
+    return static_cast<int64_t>(v) * 1000;
+}
 
 // NWIIU_SKIP_UNPACED=1 with NWIIU_GPU_SKIP_TO_SWAP=<n> (test tooling): the
 // skipped region (no draws) runs unpaced so a run reaches swap n in seconds
