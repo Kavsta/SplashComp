@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace nwii::runtime::msl {
@@ -85,6 +86,10 @@ bool keep_frag_depth(bool has_depth_target, bool injected_only, bool depth_test,
 // writes depth when it has no depth attachment (MoltenVK strips it itself).
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                          uint32_t sampler_count, bool frag_depth = true);
+
+// Scalarize the two validated Color Splash vertex sources. An unrecognized
+// source keeps the normal Metal compiler path.
+std::optional<std::string> specialize_vertex_registers(std::string_view source);
 
 // Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
 // backend tag and the converter stamp (bump kConverterVersion on any change

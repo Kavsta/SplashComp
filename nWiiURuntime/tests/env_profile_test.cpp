@@ -54,6 +54,9 @@ void test_color_splash() {
         test::require(!has(profile_vars(name), "NWIIU_HLE_LZ11", "1"),
                       "WWHD profiles do not set the LZ11 gate");
     }
+    test::require(has(f, "NWIIU_MSL_STATIC_VS_REGS", "1") &&
+                      !has(v, "NWIIU_MSL_STATIC_VS_REGS", "1"),
+                  "only fast Color Splash specializes the validated Metal vertex shaders");
     // no duplicates
     for (size_t i = 0; i < f.size(); ++i) {
         for (size_t j = i + 1; j < f.size(); ++j) {

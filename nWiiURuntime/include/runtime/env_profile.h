@@ -95,6 +95,7 @@ inline Vars profile_vars(std::string_view name) {
         v.emplace_back("NWIIU_GPU_BATCH", "2");
         v.emplace_back("NWIIU_TRANSLATION_CAP", "8192");
         v.emplace_back("NWIIU_BATCH_FLUSH", "128");
+        v.emplace_back("NWIIU_MSL_STATIC_VS_REGS", "1");
         // pmspike 2026-11-30 (b2 cut.sh, 2 runs/arm): scene-load spikes.
         // TEX_FAST_DECODE: texdec -30 % at the worst spikes, verify 0 bytes diff.
         // SHADER_CONTENT_MEMO: same shader bytes at new addresses reuse the
