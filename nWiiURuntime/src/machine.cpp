@@ -1,5 +1,6 @@
 #include "runtime/machine.h"
 #include "runtime/frame_cost.h"
+#include "runtime/idle_census.h"
 #include "runtime/env_cache.h"
 #include "runtime/startup_trace.h"
 #include <map>
@@ -1134,7 +1135,62 @@ void Machine::advance_idle_to(uint64_t target) {
         return;
     }
     if (clock_tie_ != nullptr) {
+        static const bool census_on =
+            idlecensus::enabled(NWII_CACHED_GETENV("NWIIU_IDLE_WAIT_CENSUS"));
+        const auto t0 = census_on ? std::chrono::steady_clock::now()
+                                  : std::chrono::steady_clock::time_point{};
+        const uint64_t want_us = (target - now) * 4 / (abi::kBusClockSpeed / 1'000'000);
         target = clock_tie_->idle_to(now, target);
+        if (census_on) {
+            static idlecensus::Census census;
+            static auto last = std::chrono::steady_clock::now();
+            const auto t1 = std::chrono::steady_clock::now();
+            const uint64_t ns = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t1 - t0).count());
+            census.jump(ns);
+            const Thread* earliest = nullptr;
+            for (const auto& t : threads_) {
+                if (t.state != ThreadState::waiting) continue;
+                if (t.sleeping) {
+                    if (earliest == nullptr || t.wake_tick < earliest->wake_tick) earliest = &t;
+                } else {
+                    census.add('b', t.address, t.wait_object, ns);
+                }
+            }
+            if (earliest != nullptr) {
+                census.add('s', earliest->address, earliest->cpu.lr, ns);
+                // w:THREAD@BUCKET, bucket = log2 of the remaining guest sleep in us.
+                uint32_t bucket = 0;
+                while (bucket < 31 && (uint64_t{1} << (bucket + 1)) <= want_us) ++bucket;
+                census.add('w', earliest->address, bucket, ns);
+            }
+            if (t1 - last >= std::chrono::seconds(2)) {
+                // One name line per guest thread (OSSetThreadName pointer).
+                static std::map<uint32_t, bool> named;
+                for (const auto& t : threads_) {
+                    if (named[t.address]) continue;
+                    named[t.address] = true;
+                    char name[48] = {};
+                    try {
+                        const uint32_t p = image_.memory.read32(
+                            t.address + abi::kOsThreadNameOffset, 0);
+                        for (uint32_t i = 0; p != 0 && i + 1 < sizeof name; ++i) {
+                            const auto c = static_cast<char>(image_.memory.read8(p + i, 0));
+                            if (c == '\0') break;
+                            name[i] = (c >= 32 && c < 127) ? c : '?';
+                        }
+                    } catch (...) {
+                    }
+                    std::fprintf(stderr, "IDLE-WAIT-THREAD %08X prio=%d entry=%08X name=%s\n",
+                                 t.address, t.priority,
+                                 image_.memory.read32(t.address + abi::kOsThreadEntryOffset, 0),
+                                 name[0] != '\0' ? name : "-");
+                }
+                std::fprintf(stderr, "%s\n", census.report(12).c_str());
+                census.clear();
+                last = t1;
+            }
+        }
         // Wall time is the guest clock while pacing is active. Sleeping until
         // the deadline advances it; adding the delta to instruction-count
         // ticks would reintroduce multicore time drift.

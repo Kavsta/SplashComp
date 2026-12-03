@@ -142,6 +142,10 @@ target_link_libraries(gx2_prepared_replay_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_prepared_replay_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_prepared_replay_test COMMAND gx2_prepared_replay_test)
 
+add_executable(idle_census_test tests/idle_census_test.cpp)
+target_include_directories(idle_census_test PRIVATE include ../nWiiUAnalyzer/tests)
+add_test(NAME idle_census_test COMMAND idle_census_test)
+
 add_executable(swap_pacer_test tests/swap_pacer_test.cpp)
 target_link_libraries(swap_pacer_test PRIVATE nwiiu_runtime)
 target_include_directories(swap_pacer_test PRIVATE ../nWiiUAnalyzer/tests)
