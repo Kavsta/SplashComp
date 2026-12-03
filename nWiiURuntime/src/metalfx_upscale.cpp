@@ -71,7 +71,26 @@ double ms_since(std::chrono::steady_clock::time_point t0) {
 }  // namespace
 
 struct Spatial::Impl {
-    ~Impl() { release_ring(); }
+    ~Impl() {
+        drain();
+        release_ring();
+    }
+    // csperf NWIIU_UPSCALE_DEFER: the in-flight upscale (its ring slot is shown
+    // next call). Anything that reuses in_tex/out_tex/the ring waits first.
+    id<MTLCommandBuffer> pending = nil;
+    int pending_slot = -1;
+    int shown_slot = -1;
+    // Returns the pending slot when it completed, else -1; clears it.
+    int drain() {
+        int done = -1;
+        if (pending != nil) {
+            [pending waitUntilCompleted];
+            done = pending.status == MTLCommandBufferStatusCompleted ? pending_slot : -1;
+            pending = nil;
+            pending_slot = -1;
+        }
+        return done;
+    }
     void release_ring() {
         for (uint32_t i = 0; i < kSurfaceRing; ++i) {
             ring_tex[i] = nil;
@@ -127,6 +146,8 @@ bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t o
                         const Options& options) {
     @autoreleasepool {
         auto& m = *impl_;
+        m.drain();
+        m.shown_slot = -1;
         m.scaler = nil;
         m.in_tex = nil;
         m.out_tex = nil;
@@ -278,6 +299,7 @@ bool Spatial::configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t o
 bool Spatial::upscale(const uint8_t* rgba_in, std::vector<uint8_t>& rgba_out) {
     @autoreleasepool {
         auto& m = *impl_;
+        m.drain();
         if (m.scaler == nil || rgba_in == nullptr) {
             return false;
         }
@@ -341,6 +363,10 @@ int Spatial::upscale_to_surface(const uint8_t* rgba_in) {
         if (m.scaler == nil || !m.ring_ok || rgba_in == nullptr) {
             return -1;
         }
+        // defer: the previous upscale must be done before in_tex/out_tex are reused
+        const auto tw = std::chrono::steady_clock::now();
+        int shown = m.drain();
+        const double wait_ms = ms_since(tw);
         const uint32_t slot = next_surface(m.ring_slot);
         auto t0 = std::chrono::steady_clock::now();
         [m.in_tex replaceRegion:MTLRegionMake2D(0, 0, m.in_w, m.in_h)
@@ -369,6 +395,18 @@ int Spatial::upscale_to_surface(const uint8_t* rgba_in) {
             [ce endEncoding];
         }
         [cb commit];
+        if (m.options.defer) {
+            if (shown < 0) shown = m.shown_slot;  // first deferred frame: repeat once
+            if (shown >= 0) {
+                m.pending = cb;
+                m.pending_slot = static_cast<int>(slot);
+                m.timing.gpu_ms = wait_ms + ms_since(t0);  // encode/commit + last frame's wait
+                m.timing.readback_ms = 0.0;
+                m.ring_slot = slot;
+                m.shown_slot = shown;
+                return shown;
+            }
+        }
         // The SDL renderer samples the IOSurface on its own queue next: the
         // write must be complete (same wait as the copy path, minus readback).
         [cb waitUntilCompleted];
@@ -378,6 +416,7 @@ int Spatial::upscale_to_surface(const uint8_t* rgba_in) {
             return -1;
         }
         m.ring_slot = slot;
+        m.shown_slot = static_cast<int>(slot);
         return static_cast<int>(slot);
     }
 }
@@ -444,6 +483,7 @@ bool Spatial::use_default_device_for_test() {
 int Spatial::upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode) {
     @autoreleasepool {
         auto& m = *impl_;
+        m.drain();
         if (m.scaler == nil || !m.ring_ok || !m.external || m.in_view == nil ||
             mtl_src_texture == nullptr) {
             return -1;

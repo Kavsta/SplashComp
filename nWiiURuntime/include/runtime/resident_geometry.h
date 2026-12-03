@@ -11,6 +11,13 @@
 
 namespace nwii::runtime {
 
+// csperf NWIIU_RESIDENT_GEOMETRY=1: synchronous renderer keeps immutable decoded
+// vertex vectors resident in GPU buffers (the "resident-geometry" capture
+// experiment) without that experiment's stage-profile timing. Exactly "1".
+inline bool resident_geometry_gate(const char* text) {
+    return text != nullptr && text[0] == '1' && text[1] == '\0';
+}
+
 // Keys are owned immutable decoded vectors, never live guest addresses. A
 // changed vector gets a different resource. Pending commands retain EntryPtr
 // until submission, so LRU eviction cannot destroy a buffer they still bind.

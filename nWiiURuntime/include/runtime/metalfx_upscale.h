@@ -30,6 +30,12 @@
 //                                    (SDL_PROP_TEXTURE_CREATE_METAL_PIXELBUFFER_POINTER):
 //                                    no N x readback and no N x SDL_UpdateTexture.
 //                                    Failure at configure = today's copy path.
+//   NWIIU_UPSCALE_DEFER=1            csperf (with ZEROCOPY=1): do not wait for the scaler
+//                                    on the main thread. Each frame commits its upscale
+//                                    and presents the PREVIOUS ring slot, whose command
+//                                    buffer has had a whole frame to finish (waited on,
+//                                    normally already complete). Costs one frame of
+//                                    present latency; the first frame repeats once.
 //   NWIIU_UPSCALE_GPU_INPUT=1        pm-mfx step 3 (with ZEROCOPY=1, Metal backend and
 //                                    the vendored tools/sdl-patched SDL): the scaler
 //                                    shares SDL_GPU's MTLDevice/queue and reads the
@@ -150,11 +156,13 @@ struct Options {
     ColorMode color{ColorMode::perceptual};
     float sharpen{};       // 0 = no sharpen pass
     bool surface_out{};    // zero-copy: output into the IOSurface ring
+    bool defer{};          // ring only: present the previous slot, no same-frame wait
 };
 
 inline bool parse_zerocopy(const char* text) {
     return text != nullptr && text[0] == '1' && text[1] == '\0';
 }
+inline bool parse_defer(const char* text) { return parse_zerocopy(text); }
 
 // pm-mfx step 3: the GPU-input path runs only when every precondition holds
 // (gate on, zero-copy ring live, scaler on the SDL_GPU device, a real upscale,
@@ -199,7 +207,9 @@ public:
     // Zero-copy (Options::surface_out): true when configure() built the ring.
     bool surface_mode() const;
     // Uploads rgba_in, scales into the next ring slot and waits for the GPU;
-    // returns that slot (0..kSurfaceRing-1) or -1 on failure.
+    // returns that slot (0..kSurfaceRing-1) or -1 on failure. With
+    // Options::defer: commits without waiting and returns the slot of the
+    // previous call (completed; the very first call waits and returns its own).
     int upscale_to_surface(const uint8_t* rgba_in);
     // CVPixelBufferRef of ring slot i (owned by this object; nullptr if none).
     void* surface(uint32_t i) const;

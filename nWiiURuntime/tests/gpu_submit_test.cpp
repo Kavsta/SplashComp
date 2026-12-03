@@ -176,6 +176,11 @@ void test_batch_flush_points() {
 }  // namespace
 
 int main() {
+    test::require(nwii::runtime::resident_geometry_gate("1") &&
+                      !nwii::runtime::resident_geometry_gate(nullptr) &&
+                      !nwii::runtime::resident_geometry_gate("0") &&
+                      !nwii::runtime::resident_geometry_gate("11"),
+                  "NWIIU_RESIDENT_GEOMETRY is exactly 1");
     test_arena_alignment_and_reset();
     test_immutable_vertex_staging();
     test_resident_geometry_lifetime_and_bounds();

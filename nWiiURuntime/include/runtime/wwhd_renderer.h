@@ -6818,11 +6818,15 @@ private:
                                         sync_experiment == CaptureExperiment::resident_geometry;
         render_timing_ = async != nullptr ? async->timing : sync_stage_profile;
         uniform_reserve_ = async != nullptr && async->uniform_reserve;
+        static const bool resident_gate =
+            resident_geometry_gate(NWII_CACHED_GETENV("NWIIU_RESIDENT_GEOMETRY"));
         if (gpu_) gpu_->stage_settings(async != nullptr ? async->stage_reuse
                                           : sync_experiment == CaptureExperiment::stage_reuse,
                                       render_timing_,state.swap_count,
                                       async != nullptr ? async->resident_geometry
-                                          : sync_experiment == CaptureExperiment::resident_geometry);
+                                          : (sync_experiment == CaptureExperiment::resident_geometry ||
+                                             (resident_gate &&
+                                              sync_experiment == CaptureExperiment::baseline)));
         CostScope event_cost(render_timing_ && event != Gx2Event::swap_scan_buffers
             ? &render_cost_.events[static_cast<size_t>(event)] : nullptr);
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
@@ -7772,7 +7776,8 @@ private:
     metalfx::Options mfx_options_{
         metalfx::parse_color_mode(std::getenv("NWIIU_UPSCALE_COLOR")),
         metalfx::parse_sharpen(std::getenv("NWIIU_UPSCALE_SHARPEN")),
-        metalfx::parse_zerocopy(std::getenv("NWIIU_UPSCALE_ZEROCOPY"))};
+        metalfx::parse_zerocopy(std::getenv("NWIIU_UPSCALE_ZEROCOPY")),
+        metalfx::parse_defer(std::getenv("NWIIU_UPSCALE_DEFER"))};
     bool mfx_stats_{std::getenv("NWIIU_UPSCALE_STATS") != nullptr &&
                     std::getenv("NWIIU_UPSCALE_STATS")[0] == '1'};
     metalfx::Timing mfx_sum_{};
