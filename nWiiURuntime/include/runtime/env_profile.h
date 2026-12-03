@@ -122,6 +122,12 @@ inline Vars profile_vars(std::string_view name) {
         // (frame 86/81 -> 59/56 ms); headroom neutral; byte-identical (unit test),
         // frame dumps within off/off run noise.
         v.emplace_back("NWIIU_TEX_COMP_FAST", "1");
+        // csperf 2026-12-03 (b2 Port Prisma pad6 fountain, 2 runs/arm, FT
+        // per-frame): resident vertex buffers (Kavsta ed6b645 experiment, own
+        // gate without stage timing). Fountain mean 38.5 -> 35.5/35.6 ms, share
+        // of frames > 34 ms 65 % -> 41/43 %; walk/canal unchanged at 30.0;
+        // GPU-RESIDENT 0 misses, ~52 MB; frame dumps within run noise.
+        v.emplace_back("NWIIU_RESIDENT_GEOMETRY", "1");
     }
     return v;
 }

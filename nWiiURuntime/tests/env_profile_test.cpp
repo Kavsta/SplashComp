@@ -215,10 +215,13 @@ void test_spike_gates() {
     for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_MEMCPY_FAST", "no profile sets NWIIU_MEMCPY_FAST");
+            // csperf: UPSCALE_DEFER adds a frame of present latency: opt-in only.
+            test::require(key != "NWIIU_UPSCALE_DEFER", "no profile sets NWIIU_UPSCALE_DEFER");
         }
     }
     for (const char* k : {"NWIIU_TEX_FAST_DECODE", "NWIIU_SHADER_CONTENT_MEMO", "NWIIU_PREP_DRAW",
-                          "NWIIU_H264_PREWARM", "NWIIU_TEX_COMP_FAST"}) {
+                          "NWIIU_H264_PREWARM", "NWIIU_TEX_COMP_FAST",
+                          "NWIIU_RESIDENT_GEOMETRY"}) {
         test::require(has(profile_vars("color-splash-fast"), k, "1"),
                       "color-splash-fast enables the pmspike gates");
         for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
