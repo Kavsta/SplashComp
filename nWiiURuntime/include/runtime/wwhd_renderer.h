@@ -7916,7 +7916,11 @@ private:
         const uint64_t ticket = live_ring_->commit();
         live_commands_.fetch_add(1, std::memory_order_relaxed);
         live_wait(ticket, rthread::kFenceSurface);
-        return live_surface_result_.load(std::memory_order_acquire);
+        const bool result = live_surface_result_.load(std::memory_order_acquire);
+        const size_t kind = static_cast<size_t>(op.kind) & 3;
+        live_surface_n_[kind].fetch_add(1, std::memory_order_relaxed);
+        if (result) live_surface_yes_[kind].fetch_add(1, std::memory_order_relaxed);
+        return result;
     }
 
     // Render (SDL main) thread: execute queued commands until interrupted
@@ -7980,6 +7984,18 @@ private:
                           rthread::fence_name(kind), n / 300.0, ns / 300.0 / 1e6);
             fences += text;
         }
+        // surface requests per frame by kind, and how many the GPU handled
+        // (stage 2b: a handled copy / clear needs no guest-RAM fallback).
+        static constexpr std::array<const char*, 4> kSurfaceNames{
+            "invalidate", "copy", "clear", "copy_depth"};
+        fences += " surface_kinds(n/handled per frame):";
+        for (size_t kind = 0; kind < kSurfaceNames.size(); ++kind) {
+            char text[96];
+            std::snprintf(text, sizeof text, " %s=%.1f/%.1f", kSurfaceNames[kind],
+                          live_surface_n_[kind].exchange(0) / 300.0,
+                          live_surface_yes_[kind].exchange(0) / 300.0);
+            fences += text;
+        }
         std::string verify;
         if (live_verify_) {
             char text[64];
@@ -8018,6 +8034,8 @@ private:
     std::atomic<bool> live_surface_result_{};
     std::atomic<uint64_t> live_commands_{};
     std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_n_{};
+    std::array<std::atomic<uint64_t>, 4> live_surface_n_{};
+    std::array<std::atomic<uint64_t>, 4> live_surface_yes_{};
     std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_ns_{};
     uint64_t live_busy_ns_{}, live_swaps_{};   // render thread only
     uint64_t live_verify_draws_{};             // render thread only
