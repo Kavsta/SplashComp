@@ -234,8 +234,41 @@ struct Gx2SurfaceOp {
     uint32_t b{};     // invalidate: size;   copy: destination descriptor (copy_depth: depth buffer -> texture surface)
     uint32_t mode{};  // invalidate: GX2InvalidateMode bits
     uint32_t sub_resource_args{};  // copy: r4|r5|r7|r8 (mip/slice args)
+    // csrender stage 2b: what the guest-RAM fallback needs when it runs on
+    // the render thread (clear colour words, the GX2 call's pc for faults).
+    std::array<uint32_t, 4> color{};
+    uint32_t pc{};
 };
 using Gx2SurfaceHook = std::function<bool(const Gx2SurfaceOp&)>;
+
+// csrender stage 2b: a GX2 descriptor (GX2Surface / colour / depth buffer)
+// copied by value when a surface request is queued, so a request executed
+// later does not read a guest stack temporary that has changed since.
+struct Gx2DescriptorCopy {
+    static constexpr uint32_t kMaxBytes = 0xB0;  // >= depth buffer (0xAC)
+    uint32_t address{};
+    uint32_t size{};  // 0 = none
+    std::array<uint8_t, kMaxBytes> bytes{};
+    bool covers(uint32_t at, uint32_t count) const {
+        return size != 0 && at >= address &&
+               uint64_t{at} + count <= uint64_t{address} + size;
+    }
+    uint32_t be32(uint32_t at) const {  // caller checked covers(at, 4)
+        const uint8_t* p = bytes.data() + (at - address);
+        return uint32_t{p[0]} << 24 | uint32_t{p[1]} << 16 |
+               uint32_t{p[2]} << 8 | p[3];
+    }
+};
+// Descriptor sizes a request reads (a, b) per kind; 0 = no descriptor.
+inline std::array<uint32_t, 2> gx2_surface_op_descriptor_sizes(const Gx2SurfaceOp& op) {
+    switch (op.kind) {
+    case Gx2SurfaceOp::Kind::copy: return {0x74, 0x74};        // GX2Surface x2
+    case Gx2SurfaceOp::Kind::copy_depth: return {0xAC, 0x74};  // depth buffer -> surface
+    case Gx2SurfaceOp::Kind::clear: return {0x9C, 0};          // colour buffer
+    case Gx2SurfaceOp::Kind::invalidate: return {0, 0};
+    }
+    return {0, 0};
+}
 
 class Gx2Runtime {
 public:
@@ -302,6 +335,15 @@ public:
                        static_cast<bool>(live_wait_);
     }
     bool render_live() const { return render_live_; }
+    // csrender stage 2b: the guest-RAM path of a surface request that was
+    // queued without a wait and that the renderer did not handle (a
+    // misprediction). Reads the descriptors from `descriptors` (by-value
+    // copies taken at request time), everything else from guest memory.
+    // Runs on the render thread; uses no guest-thread state (the lazy scan
+    // path is off in async-render mode). Returns false for kinds without a
+    // fallback (invalidate).
+    bool apply_surface_fallback(const Gx2SurfaceOp& op,
+                                const std::array<Gx2DescriptorCopy, 2>& descriptors);
     // csrender stage 3 (NWIIU_RENDER_THREAD_FRAMES, default 0): how many
     // frames of draws may still be queued when the frame fence (GX2DrawDone,
     // or GX2SwapScanBuffers in a frame without one) returns. 0 = drain (the

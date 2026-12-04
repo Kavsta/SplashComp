@@ -10,6 +10,8 @@
 #include "test_support.h"
 
 #include <array>
+#include <bit>
+#include <span>
 #include <initializer_list>
 #include <vector>
 
@@ -32,11 +34,12 @@ using namespace nwii::runtime;
 namespace rt = nwii::runtime::rthread;
 constexpr uint32_t kReturn = 0x02000000, kData = 0x10000000;
 constexpr uint32_t kListA = 0x30000000, kListB = kListA + 0x1000;
-enum : uint32_t { Begin, End, Call, PixelTexture, DrawEx, DrawDone, Swap, Invalidate, UniformReg };
-constexpr std::array<const char*, 9> kNames{
+enum : uint32_t { Begin, End, Call, PixelTexture, DrawEx, DrawDone, Swap, Invalidate, UniformReg,
+                  ClearColor, CopySurface };
+constexpr std::array<const char*, 11> kNames{
     "GX2BeginDisplayListEx", "GX2EndDisplayList", "GX2CallDisplayList",
     "GX2SetPixelTexture", "GX2DrawEx", "GX2DrawDone", "GX2SwapScanBuffers",
-    "GX2Invalidate", "GX2SetVertexUniformReg"};
+    "GX2Invalidate", "GX2SetVertexUniformReg", "GX2ClearColor", "GX2CopySurface"};
 
 struct Wait {
     uint64_t ticket;
@@ -90,12 +93,16 @@ struct Fixture {
                 [this] { return lag ? executed : submitted; });
         }
     }
-    uint32_t issue(uint32_t id, std::initializer_list<uint32_t> args) {
+    uint32_t issue(uint32_t id, std::initializer_list<uint32_t> args,
+                   std::initializer_list<float> floats = {}) {
         CPUContext cpu;
         cpu.pc = 0xC0000000 + id * 4;
         cpu.lr = kReturn;
         uint32_t i = 3;
         for (auto a : args) cpu.gpr[i++] = a;
+        uint32_t f = 1;
+        for (float v : floats)
+            cpu.fpr[f++][0] = std::bit_cast<uint64_t>(static_cast<double>(v));
         executor->run(cpu, 1);
         test::require(cpu.pc == kReturn, "fixture command returns");
         return cpu.gpr[3];
@@ -252,6 +259,78 @@ void test_surface_request() {
     test::require(f.requests.size() == 1, "mode 0 is still a no-op");
 }
 
+
+// A GX2Surface-style descriptor (format, size, image, mode, pitch) in guest
+// memory; returns its by-value copy.
+Gx2DescriptorCopy write_descriptor(Fixture& f, uint32_t at, uint32_t size, uint32_t width,
+                                   uint32_t height, uint32_t image, uint32_t image_size) {
+    for (uint32_t i = 0; i < size; i += 4) f.image.memory.write32(at + i, 0, 0);
+    f.image.memory.write32(at + 0x04, width, 0);
+    f.image.memory.write32(at + 0x08, height, 0);
+    f.image.memory.write32(at + 0x0C, 1, 0);       // depth
+    f.image.memory.write32(at + 0x14, 0x1A, 0);    // RGBA8 unorm
+    f.image.memory.write32(at + 0x20, image_size, 0);
+    f.image.memory.write32(at + 0x24, image, 0);
+    f.image.memory.write32(at + 0x30, 1, 0);       // linear aligned
+    f.image.memory.write32(at + 0x3C, width, 0);   // pitch
+    Gx2DescriptorCopy copy;
+    copy.address = at;
+    copy.size = size;
+    f.image.memory.read_bytes(at, std::span<uint8_t>(copy.bytes.data(), size), 0);
+    return copy;
+}
+
+// stage 2b: the handlers hand the clear colour and the call's pc to the
+// request, so the render thread can run the guest-RAM fallback later.
+void test_surface_request_carries_fallback_args() {
+    Fixture f(true);
+    write_descriptor(f, kData + 0x100, 0x9C, 4, 2, kData + 0x800, 0x20);
+    f.issue(ClearColor, {kData + 0x100}, {1.0f, 0.0f, 0.5f, 1.0f});
+    test::require(f.requests.size() == 1 && f.requests[0].kind == Gx2SurfaceOp::Kind::clear,
+                  "clear reaches the live request");
+    test::require(f.requests[0].color[0] == std::bit_cast<uint32_t>(1.0f) &&
+                      f.requests[0].color[2] == std::bit_cast<uint32_t>(0.5f),
+                  "clear colour travels with the request");
+    test::require(f.requests[0].pc == 0xC0000000 + ClearColor * 4, "pc travels with the request");
+    const auto sizes = gx2_surface_op_descriptor_sizes(f.requests[0]);
+    test::require(sizes[0] == 0x9C && sizes[1] == 0, "clear: one colour-buffer descriptor");
+}
+
+// stage 2b misprediction: the fallback reads the by-value descriptor copy,
+// not the guest bytes that changed after the request was queued.
+void test_surface_fallback_by_value() {
+    Fixture f(true);
+    const uint32_t desc = kData + 0x100, image = kData + 0x800, other = kData + 0xC00;
+    auto copy = write_descriptor(f, desc, 0x9C, 4, 2, image, 0x20);
+    // the guest reuses its stack temporary for another surface
+    f.image.memory.write32(desc + 0x24, other, 0);
+    Gx2SurfaceOp op{Gx2SurfaceOp::Kind::clear, desc, 0, 0, 0,
+                    {std::bit_cast<uint32_t>(1.0f), 0, 0, std::bit_cast<uint32_t>(1.0f)}, 0x1234};
+    test::require(f.runtime->gx2().apply_surface_fallback(op, {copy, {}}), "clear fallback runs");
+    for (uint32_t i = 0; i < 0x20; i += 4)
+        test::require(f.image.memory.read32(image + i, 0) == 0xFF0000FFu,
+                      "clear fills the image of the copied descriptor");
+    test::require(f.image.memory.read32(other, 0) == 0, "the changed guest descriptor is not used");
+
+    // GX2CopySurface fallback: 4x2 RGBA8 linear -> 4x2, descriptors by value
+    const uint32_t src = kData + 0x200, dst = kData + 0x300;
+    const uint32_t src_image = kData + 0x900, dst_image = kData + 0xA00;
+    auto src_copy = write_descriptor(f, src, 0x74, 4, 2, src_image, 0x20);
+    auto dst_copy = write_descriptor(f, dst, 0x74, 4, 2, dst_image, 0x20);
+    for (uint32_t i = 0; i < 0x20; i += 4) f.image.memory.write32(src_image + i, 0xA0B0C000u + i, 0);
+    f.image.memory.write32(src + 0x24, 0, 0);  // both guest descriptors are stale now
+    f.image.memory.write32(dst + 0x04, 0, 0);
+    Gx2SurfaceOp copy_op{Gx2SurfaceOp::Kind::copy, src, dst, 0, 0, {}, 0x1238};
+    test::require(f.runtime->gx2().apply_surface_fallback(copy_op, {src_copy, dst_copy}),
+                  "copy fallback runs");
+    for (uint32_t i = 0; i < 0x20; i += 4)
+        test::require(f.image.memory.read32(dst_image + i, 0) == 0xA0B0C000u + i,
+                      "copy uses the by-value descriptors");
+    Gx2SurfaceOp invalidate{Gx2SurfaceOp::Kind::invalidate, kData, 0x100, 1, 0};
+    test::require(!f.runtime->gx2().apply_surface_fallback(invalidate, {}),
+                  "invalidate has no fallback");
+}
+
 // Default off: no fence, no request, same events.
 void test_off_is_unchanged() {
     Fixture off(false), on(true);
@@ -285,5 +364,7 @@ int main() {
     test_rerecord_barrier();
     test_block_quarantine();
     test_surface_request();
+    test_surface_request_carries_fallback_args();
+    test_surface_fallback_by_value();
     test_off_is_unchanged();
 }

@@ -163,6 +163,57 @@ uint32_t read_be32(const GuestMemory& memory, uint32_t address, uint32_t pc) {
     }
 }
 
+// csrender stage 2b: guest memory with by-value descriptor copies on top. A
+// read entirely inside a copied descriptor is served from the copy; every
+// other access (images, writes) goes to guest memory.
+class DescriptorOverlayMemory {
+public:
+    DescriptorOverlayMemory(GuestMemory& live,
+                            const std::array<Gx2DescriptorCopy, 2>& copies)
+        : live_(live), copies_(copies) {}
+    const Gx2DescriptorCopy* find(uint32_t address, uint32_t size) const {
+        for (const auto& copy : copies_)
+            if (copy.covers(address, size)) return &copy;
+        return nullptr;
+    }
+    void validate_range(uint32_t address, uint32_t size, uint32_t pc,
+                        MemoryAccess access) const {
+        if (access == MemoryAccess::read && find(address, size) != nullptr) return;
+        live_.validate_range(address, size, pc, access);
+    }
+    uint8_t read8(uint32_t address, uint32_t pc) const {
+        if (const auto* copy = find(address, 1))
+            return copy->bytes[address - copy->address];
+        return live_.read8(address, pc);
+    }
+    uint32_t read32(uint32_t address, uint32_t pc) const {
+        if (const auto* copy = find(address, 4)) return copy->be32(address);
+        return live_.read32(address, pc);
+    }
+    void read_bytes(uint32_t address, std::span<uint8_t> output, uint32_t pc) const {
+        live_.read_bytes(address, output, pc);
+    }
+    void write_bytes(uint32_t address, std::span<const uint8_t> input, uint32_t pc) {
+        live_.write_bytes(address, input, pc);
+    }
+    void fill(uint32_t address, uint32_t size, std::span<const uint8_t> pattern,
+              uint32_t pc) {
+        live_.fill(address, size, pattern, pc);
+    }
+    template <class Fn>
+    bool visit_bytes(uint32_t address, uint64_t size, uint32_t pc, Fn&& fn) const {
+        return live_.visit_bytes(address, size, pc, static_cast<Fn&&>(fn));
+    }
+
+private:
+    GuestMemory& live_;
+    const std::array<Gx2DescriptorCopy, 2>& copies_;
+};
+uint32_t read_be32(const DescriptorOverlayMemory& memory, uint32_t address,
+                   uint32_t pc) {
+    return memory.read32(address, pc);
+}
+
 uint8_t unorm8(uint32_t bits) {
     const float value = std::bit_cast<float>(bits);
     if (!std::isfinite(value)) {
@@ -172,7 +223,8 @@ uint8_t unorm8(uint32_t bits) {
                                 0.5f);
 }
 
-void clear_color_surface(GuestMemory& memory, uint32_t descriptor,
+template <class Memory>
+void clear_color_surface(Memory& memory, uint32_t descriptor,
                          const std::array<uint32_t, 4>& color, uint32_t pc) {
     memory.validate_range(descriptor, kColorBufferSize, pc,
                           MemoryAccess::read);
@@ -917,13 +969,14 @@ bool copy_surface_from_table(const std::array<uint32_t, 13>& key,
     return true;
 }
 
-void copy_surface(GuestMemory& memory, CPUContext& cpu) {
+// args = r4, r5, r7, r8, r9 of the GX2CopySurface call (mip / slice args;
+// all must be 0, r9 is only traced).
+template <class Memory>
+void copy_surface_values(Memory& memory, uint32_t source, uint32_t destination,
+                         const std::array<uint32_t, 5>& args, uint32_t pc) {
     constexpr uint32_t surface_size = 0x74;
     constexpr uint32_t tiled_1d_thin1 = 2;
     constexpr uint32_t tiled_2d_thin1 = 4;
-    const uint32_t source = cpu.gpr[3];
-    const uint32_t destination = cpu.gpr[6];
-    const uint32_t pc = cpu.pc;
     memory.validate_range(source, surface_size, pc, MemoryAccess::read);
     memory.validate_range(destination, surface_size, pc, MemoryAccess::read);
 
@@ -974,8 +1027,8 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
                      "GX2_COPY_TRACE src=%08X dst=%08X args=%u/%u/%u/%u/%u\n"
                      " src=%ux%u fmt=%08X aa=%u image=%08X/%u mode=%u swz=%08X pitch=%u\n"
                      " dst=%ux%u fmt=%08X aa=%u image=%08X/%u mode=%u swz=%08X pitch=%u\n",
-                     source, destination, cpu.gpr[4], cpu.gpr[5],
-                     cpu.gpr[7], cpu.gpr[8], cpu.gpr[9], source_width,
+                     source, destination, args[0], args[1],
+                     args[2], args[3], args[4], source_width,
                      source_height, source_format, source_aa, source_image,
                      source_image_size, source_mode, source_swizzle,
                      source_pitch, destination_width, destination_height,
@@ -985,8 +1038,8 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
     }
 
     const auto supported_mode = supported_surface_mode;
-    if (cpu.gpr[4] != 0 || cpu.gpr[5] != 0 || cpu.gpr[7] != 0 ||
-        cpu.gpr[8] != 0 || bytes_per_element == 0 ||
+    if (args[0] != 0 || args[1] != 0 || args[2] != 0 ||
+        args[3] != 0 || bytes_per_element == 0 ||
         destination_format != source_format || source_aa != 0 ||
         destination_aa != 0 || source_width == 0 || source_height == 0 ||
         destination_width == 0 || destination_height == 0 ||
@@ -1068,17 +1121,20 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
     memory.write_bytes(destination_image, dst_bytes, pc);
 }
 
+void copy_surface(GuestMemory& memory, CPUContext& cpu) {
+    copy_surface_values(memory, cpu.gpr[3], cpu.gpr[6],
+                        {cpu.gpr[4], cpu.gpr[5], cpu.gpr[7], cpu.gpr[8], cpu.gpr[9]},
+                        cpu.pc);
+}
+
 // Cemu's GX2ConvertDepthBufferToTextureSurface copies the depth surface into a
 // texture surface with GX2CopySurface semantics. The title's reached call uses
 // one un-antialiased slice, so perform the same layout-aware pixel copy here.
-void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
-                                             CPUContext& cpu) {
+template <class Memory>
+void convert_depth_values(Memory& memory, uint32_t depth_buffer,
+                          uint32_t destination, uint32_t destination_mip,
+                          uint32_t destination_slice, uint32_t pc) {
     constexpr uint32_t kSurfaceSize = 0x74;
-    const uint32_t depth_buffer = cpu.gpr[3];
-    const uint32_t destination = cpu.gpr[4];
-    const uint32_t destination_mip = cpu.gpr[5];
-    const uint32_t destination_slice = cpu.gpr[6];
-    const uint32_t pc = cpu.pc;
     memory.validate_range(depth_buffer, kDepthBufferSize, pc,
                           MemoryAccess::read);
     memory.validate_range(destination, kSurfaceSize, pc, MemoryAccess::read);
@@ -1194,6 +1250,11 @@ void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
     memory.write_bytes(destination_image, dst_bytes, pc);
 }
 
+void convert_depth_buffer_to_texture_surface(GuestMemory& memory,
+                                             CPUContext& cpu) {
+    convert_depth_values(memory, cpu.gpr[3], cpu.gpr[4], cpu.gpr[5], cpu.gpr[6],
+                         cpu.pc);
+}
 
 // Source: Decaf gx2_texture.cpp GX2InitTextureRegs + latte_registers_sq.h
 // SQ_TEX_RESOURCE_WORD{0,1,4,5,6}_N bit layouts / latte_enum_sq.h enum values.
@@ -1965,6 +2026,31 @@ bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) cons
         if (contains(pointer)) return true;
     for (const auto& buffer : state_.color_buffers)
         if (buffer.valid && contains(buffer.args[0])) return true;
+    return false;
+}
+
+// csrender stage 2b: the guest-RAM half of GX2CopySurface /
+// GX2ConvertDepthBufferToTextureSurface / GX2ClearColor(BuffersEx) for a
+// request the render thread did not handle after the guest had moved on.
+// Descriptors come from the by-value copies; the sub-resource word is the
+// OR of the call's mip / slice arguments (the fallbacks require all 0).
+bool Gx2Runtime::apply_surface_fallback(
+    const Gx2SurfaceOp& op, const std::array<Gx2DescriptorCopy, 2>& descriptors) {
+    DescriptorOverlayMemory memory{memory_, descriptors};
+    switch (op.kind) {
+    case Gx2SurfaceOp::Kind::copy:
+        copy_surface_values(memory, op.a, op.b, {op.sub_resource_args, 0, 0, 0, 0},
+                            op.pc);
+        return true;
+    case Gx2SurfaceOp::Kind::copy_depth:
+        convert_depth_values(memory, op.a, op.b, op.sub_resource_args, 0, op.pc);
+        return true;
+    case Gx2SurfaceOp::Kind::clear:
+        clear_color_surface(memory, op.a, op.color, op.pc);
+        return true;
+    case Gx2SurfaceOp::Kind::invalidate:
+        return false;
+    }
     return false;
 }
 
@@ -3883,7 +3969,7 @@ runtime.register_handler(
             if (surface_op({Gx2SurfaceOp::Kind::copy, cpu.gpr[3], cpu.gpr[6],
                             0,
                             cpu.gpr[4] | cpu.gpr[5] | cpu.gpr[7] |
-                                cpu.gpr[8]})) {
+                                cpu.gpr[8], {}, cpu.pc})) {
                 return HleAction::return_to_lr;
             }
             flush_lazy_scan_all();
@@ -3896,7 +3982,7 @@ runtime.register_handler(
             // pmfix NWIIU_DEPTH_COPY: GPU-resident depth -> texture surface
             // copy (the post effects sample the copy), guest RAM copy skipped.
             if (surface_op({Gx2SurfaceOp::Kind::copy_depth, cpu.gpr[3],
-                            cpu.gpr[4], 0, cpu.gpr[5] | cpu.gpr[6]})) {
+                            cpu.gpr[4], 0, cpu.gpr[5] | cpu.gpr[6], {}, cpu.pc})) {
                 return HleAction::return_to_lr;
             }
             flush_lazy_scan_all();
@@ -4713,7 +4799,8 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], kColorBufferSize, cpu.pc,
                                    MemoryAccess::read);
             const auto color = float_arguments<4>(cpu);
-            if (!surface_op({Gx2SurfaceOp::Kind::clear, cpu.gpr[3], 0, 0, 0})) {
+            if (!surface_op({Gx2SurfaceOp::Kind::clear, cpu.gpr[3], 0, 0, 0,
+                             color, cpu.pc})) {
                 clear_color_surface(memory_, cpu.gpr[3], color, cpu.pc);
             }
             state_.last_color_clear =
@@ -4730,7 +4817,9 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[4], kDepthBufferSize, cpu.pc,
                                    MemoryAccess::read);
             const auto values = float_arguments<5>(cpu);
-            if (!surface_op({Gx2SurfaceOp::Kind::clear, cpu.gpr[3], 0, 0, 0})) {
+            if (!surface_op({Gx2SurfaceOp::Kind::clear, cpu.gpr[3], 0, 0, 0,
+                             {values[0], values[1], values[2], values[3]},
+                             cpu.pc})) {
                 clear_color_surface(
                     memory_, cpu.gpr[3],
                     {values[0], values[1], values[2], values[3]}, cpu.pc);
