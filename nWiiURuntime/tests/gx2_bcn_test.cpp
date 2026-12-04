@@ -86,7 +86,79 @@ static void test_bc1_narrow() {
     }
 }
 
+// cscemu NWIIU_TEX_BC_NATIVE: component maps the native BCn path may take
+// (CPU decode + map == native sampler), host format choice, block detile.
+static void test_bc_native() {
+    using nwii::runtime::HostFormat;
+    using nwii::runtime::bc_detile_blocks;
+    using nwii::runtime::bc_native_block_bytes;
+    using nwii::runtime::bc_native_host;
+    using nwii::runtime::bc_native_map_ok;
+    require(bc_native_block_bytes(0x31) == 8 && bc_native_block_bytes(0x431) == 8, "bc1 8 bytes");
+    require(bc_native_block_bytes(0x33) == 16 && bc_native_block_bytes(0x35) == 16, "bc3/bc5 16 bytes");
+    require(bc_native_block_bytes(0x34) == 8, "bc4 8 bytes");
+    require(bc_native_block_bytes(0x32) == 0 && bc_native_block_bytes(0x1A) == 0, "bc2/rgba8 not taken");
+    // BC1/BC3: identity only
+    require(bc_native_map_ok(0x31, 0x00010203u), "bc1 identity");
+    require(!bc_native_map_ok(0x31, 0x00010205u), "bc1 alpha-one map differs (punch-through alpha)");
+    require(!bc_native_map_ok(0x33, 0x03020100u), "bc3 swizzle differs");
+    require(!bc_native_map_ok(0x33, 0x00000000u), "bc3 replicate R differs");
+    // BC4 decodes (R,0,0,255): selectors 1/2/4 give 0 for G/B, 3/5 give 255 for A
+    require(bc_native_map_ok(0x34, 0x00010203u), "bc4 identity");
+    require(bc_native_map_ok(0x34, 0x00040405u), "bc4 (R,0,0,1)");
+    require(bc_native_map_ok(0x34, 0x00020103u), "bc4 G/B swapped zeros");
+    require(!bc_native_map_ok(0x34, 0x00000005u), "bc4 replicate R (COMP_REPLICATE) differs");
+    require(!bc_native_map_ok(0x34, 0x00010200u), "bc4 R into alpha differs");
+    require(!bc_native_map_ok(0x34, 0x05010203u), "bc4 one in red differs");
+    // BC5 decodes (R,G,0,255)
+    require(bc_native_map_ok(0x35, 0x00010203u), "bc5 identity");
+    require(bc_native_map_ok(0x35, 0x00010405u), "bc5 (R,G,0,1)");
+    require(!bc_native_map_ok(0x35, 0x01000405u), "bc5 R/G swap differs");
+    require(!bc_native_map_ok(0x35, 0x00010505u), "bc5 one in blue differs");
+    require(!bc_native_map_ok(0x1A, 0x00010203u), "rgba8 never native");
+    // host format
+    require(bc_native_host(0x31, 0x00010203u, 64, 32, false) == HostFormat::bc1, "bc1 unorm");
+    require(bc_native_host(0x431, 0x00010203u, 64, 32, false) == HostFormat::bc1, "bc1 srgb-typed w/o TEX_SRGB = unorm (as the RGBA8 path)");
+    require(bc_native_host(0x431, 0x00010203u, 64, 32, true) == HostFormat::bc1_srgb, "bc1 srgb");
+    require(bc_native_host(0x433, 0x00010203u, 64, 32, true) == HostFormat::bc3_srgb, "bc3 srgb");
+    require(bc_native_host(0x33, 0x00010203u, 64, 32, true) == HostFormat::bc3, "bc3 unorm");
+    require(bc_native_host(0x34, 0x00040405u, 8, 8, false) == HostFormat::bc4, "bc4 unorm");
+    require(bc_native_host(0x35, 0x00010203u, 8, 8, false) == HostFormat::bc5, "bc5 unorm");
+    require(!bc_native_host(0x235, 0x00010203u, 8, 8, false), "bc5 snorm stays CPU");
+    require(!bc_native_host(0x234, 0x00010203u, 8, 8, false), "bc4 snorm stays CPU");
+    require(!bc_native_host(0x434, 0x00010203u, 8, 8, true), "bc4 srgb not a thing");
+    require(!bc_native_host(0x131, 0x00010203u, 8, 8, false), "uint BC stays CPU");
+    require(!bc_native_host(0x31, 0x00010203u, 202, 320, false), "width not a block multiple");
+    require(!bc_native_host(0x31, 0x00010203u, 64, 30, false), "height not a block multiple");
+    require(!bc_native_host(0x31, 0x00010203u, 0, 0, false), "empty");
+    require(!bc_native_host(0x31, 0x00000000u, 64, 64, false), "map mismatch");
+    // detile: 3x2 blocks of 8 bytes stored in reverse block order
+    const uint32_t bw = 3, bh = 2, bb = 8;
+    std::vector<uint8_t> src(bw * bh * bb);
+    const auto off = [&](uint32_t bx, uint32_t by) -> size_t {
+        return static_cast<size_t>(bw * bh - 1 - (by * bw + bx)) * bb;
+    };
+    for (uint32_t by = 0; by < bh; ++by)
+        for (uint32_t bx = 0; bx < bw; ++bx)
+            for (uint32_t i = 0; i < bb; ++i)
+                src[off(bx, by) + i] = static_cast<uint8_t>(16 * (by * bw + bx) + i);
+    std::vector<uint8_t> out;
+    require(bc_detile_blocks(12, 8, bb, src.data(), src.size(), off, out), "detile ok");
+    require(out.size() == src.size(), "detile size");
+    bool linear = true;
+    for (uint32_t b = 0; b < bw * bh; ++b)
+        for (uint32_t i = 0; i < bb; ++i) linear &= out[b * bb + i] == 16 * b + i;
+    require(linear, "detile row-major block order");
+    // partial edge blocks: 10x6 texels = 3x2 blocks
+    require(bc_detile_blocks(10, 6, bb, src.data(), src.size(), off, out) && out.size() == src.size(),
+            "detile rounds up to whole blocks");
+    // out-of-range block offset -> false
+    const auto bad = [&](uint32_t bx, uint32_t by) -> size_t { return bx == 2 && by == 1 ? src.size() - 4 : 0; };
+    require(!bc_detile_blocks(12, 8, bb, src.data(), src.size(), bad, out), "detile rejects block past surface");
+}
+
 int main() {
+    test_bc_native();
     test_bcn_bands();
     test_bc1_narrow();
     // unsigned 8-step: e0=255 e1=0, index p -> palette entry p&7

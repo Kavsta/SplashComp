@@ -1939,6 +1939,20 @@ private:
             return found->second;
         }
         framecost::Scope tex_cost(framecost::Texture);
+        // cscemu NWIIU_TEX_BC_NATIVE: BCn as native GPU BC (detile only).
+        if (tex_bc_native_mode() != 0 && !movie_tag(value)) {
+            if (auto native = create_bc_native(key, value, descriptor)) {
+                if (texture_revalidate_ && !async_) {
+                    validate_texture_signature(
+                        gpu_texture_sigs_[key], swap_count_,
+                        [&] { return content_signature(mem_, value); });
+                }
+                flightrec::rec(flightrec::EvTexture, value.image,
+                               uint64_t{value.width} << 32 | value.height,
+                               value.format, 1);
+                return gpu_textures_.emplace(key, *native).first->second;
+            }
+        }
         auto pixels = decoded_pixels(value);
         if (pixels.empty()) {  // movie frame no longer in the store
             pixels.assign(static_cast<size_t>(value.width) * value.height * 4, 0);
@@ -2172,6 +2186,102 @@ private:
         }
         return out;
     }
+    // cscemu NWIIU_TEX_BC_NATIVE (default off): sampled BC1/BC3/BC4/BC5
+    // textures go to the GPU as native BC blocks, detiled on the CPU (Cemu:
+    // LatteToMtl BC pixel formats + TextureDecoder_BC* block detile), instead
+    // of a CPU decode to RGBA8 (4-8x the bytes). Only where the RGBA8 path's
+    // component map is a no-op for that format (gx2_bcn.h bc_native_map_ok),
+    // whole-block sizes, unorm (or sRGB like the RGBA8 path) and a supported
+    // GPU format; anything else keeps the CPU decode. 1 = mipped textures get
+    // the guest's own BC mip levels (Cemu, the console) instead of a GPU
+    // generated chain; 2 = single-level textures only.
+    static uint32_t tex_bc_native_mode() {
+        static const uint32_t mode = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_BC_NATIVE");
+            if (v == nullptr || v[1] != '\0') return 0u;
+            return v[0] == '1' ? 1u : v[0] == '2' ? 2u : 0u;
+        }();
+        return mode;
+    }
+    struct BcNative {
+        GuestMips mips;  // levels <= 1: single level
+    };
+    // Level 0 (+ guest mips 1..levels-1) as packed BC blocks.
+    bool bc_native_levels(const Surface& value, const BcNative& bc, uint32_t levels,
+                          std::vector<std::vector<uint8_t>>& out) {
+        framecost::Scope dec_cost(framecost::TexDecode);
+        const uint32_t bb = bc_native_block_bytes(value.format);
+        if (bb == 0) return false;
+        out.assign(std::max<uint32_t>(1u, levels), {});
+        std::vector<uint8_t> bulk;
+        const auto level = [&](const Surface& s, std::vector<uint8_t>& dst) {
+            if (s.image_size == 0 || s.image_size > (64u << 20)) return false;
+            bulk.resize(s.image_size);
+            mem_.read_bytes(s.image, bulk, 0);
+            return bc_detile_blocks(
+                s.width, s.height, bb, bulk.data(), bulk.size(),
+                [&](uint32_t bx, uint32_t by) -> size_t {
+                    return tiled_offset(bx, by, s.pitch, s.mode, s.swizzle, bb);
+                },
+                dst);
+        };
+        if (!level(value, out[0])) return false;
+        for (uint32_t i = 1; i < out.size(); ++i) {
+            if (bc.mips.levels <= i) return false;
+            const auto lay = latte_mip_level_layout(value.mode, value.format, value.width,
+                                                    value.height, i);
+            if (!lay) return false;
+            Surface s = value;
+            s.width = std::max<uint32_t>(1u, value.width >> i);
+            s.height = std::max<uint32_t>(1u, value.height >> i);
+            s.mode = lay->tile_mode;
+            s.pitch = lay->pitch;
+            s.image = bc.mips.base1 + (i == 1 ? 0u : bc.mips.offsets[i - 1]);
+            s.image_size = lay->size;
+            if (!level(s, out[i])) return false;
+        }
+        return true;
+    }
+    std::optional<WwhdGpu::Texture> create_bc_native(const TextureKey& key, const Surface& value,
+                                                     uint32_t descriptor) {
+        static const bool tex_mips = NWII_CACHED_GETENV("NWIIU_TEX_MIPS") != nullptr;
+        static const bool tex_srgb = NWII_CACHED_GETENV("NWIIU_TEX_SRGB") != nullptr;
+        const uint32_t hw = value.format & 0x3Fu;
+        const uint32_t map = comp_replicate_on()
+                                 ? comp_map_replicate(hw, value.component_map, comp_replicate_mask())
+                                 : value.component_map;
+        const auto host = bc_native_host(value.format, map, value.width, value.height,
+                                         tex_srgb && rt_formats_on_);
+        if (!host || !gpu_->bc_supported(*host)) return std::nullopt;
+        BcNative bc;
+        uint32_t levels = 1;
+        const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+        if (tex_mips && guest_mips > 1) {
+            // the RGBA8 path would build a mip chain: take the guest's levels
+            if (tex_bc_native_mode() == 2) return std::nullopt;
+            levels = std::min<uint32_t>(guest_mips,
+                                        WwhdGpu::mip_levels_for(value.width, value.height));
+            bc.mips = guest_mips_of(descriptor, value, levels);
+            if (bc.mips.levels <= 1) return std::nullopt;  // not a plain 2D texture
+        }
+        std::vector<std::vector<uint8_t>> data;
+        try {
+            if (!bc_native_levels(value, bc, levels, data)) return std::nullopt;
+        } catch (const std::exception&) {
+            return std::nullopt;
+        }
+        auto texture = gpu_->create_bc_texture(value.width, value.height, *host, data);
+        if (texture.handle == nullptr) return std::nullopt;
+        bc_native_[key] = bc;
+        ++bc_native_count_;
+        if ((bc_native_count_ & (bc_native_count_ - 1)) == 0) {
+            std::fprintf(stderr, "TEX-BC-NATIVE textures=%llu last image=%08X %ux%u fmt=%X levels=%u\n",
+                         static_cast<unsigned long long>(bc_native_count_), value.image,
+                         value.width, value.height, value.format, texture.levels);
+        }
+        return texture;
+    }
+
     void refresh_gpu_texture(const TextureKey& key, const Surface& value,
                              WwhdGpu::Texture& texture) {
         if (const auto tag = movie_tag(value)) {
@@ -2214,6 +2324,15 @@ private:
                        uint64_t{value.width} << 32 | value.height,
                        value.format, 2);
         try {
+            if (const auto bc = bc_native_.find(key); bc != bc_native_.end()) {
+                std::vector<std::vector<uint8_t>> levels;
+                if (bc_native_levels(value, bc->second, texture.levels, levels)) {
+                    gpu_->upload_bc_levels(texture, levels);
+                } else {
+                    std::fprintf(stderr, "TEX-BC-NATIVE refresh failed image=%08X\n", value.image);
+                }
+                return;
+            }
             const auto guest = guest_mips_.find(key);
             if (guest != guest_mips_.end() && texture.levels > 1) {
                 const auto level0 = decoded_pixels(value);
@@ -7663,6 +7782,8 @@ private:
     std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
     std::map<TextureKey, WwhdGpu::Texture> gpu_textures_;
     std::map<TextureKey, GuestMips> guest_mips_;
+    std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
+    uint64_t bc_native_count_{};
     std::map<TextureKey, WwhdGpu::Texture> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.

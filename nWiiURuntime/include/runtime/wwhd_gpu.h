@@ -561,6 +561,90 @@ public:
         return bits;
     }
 
+    // cscemu NWIIU_TEX_BC_NATIVE: native BCn sampled textures (Cemu-style:
+    // the GPU decodes the blocks; the CPU only detiles). sdl_format() keeps
+    // its RGBA8 fallback for BC host formats (other paths rely on it), so
+    // the BC mapping lives here and is used by these functions only.
+    static SDL_GPUTextureFormat sdl_bc_format(HostFormat f) {
+        switch (f) {
+        case HostFormat::bc1: return SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM;
+        case HostFormat::bc1_srgb: return SDL_GPU_TEXTUREFORMAT_BC1_RGBA_UNORM_SRGB;
+        case HostFormat::bc3: return SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM;
+        case HostFormat::bc3_srgb: return SDL_GPU_TEXTUREFORMAT_BC3_RGBA_UNORM_SRGB;
+        case HostFormat::bc4: return SDL_GPU_TEXTUREFORMAT_BC4_R_UNORM;
+        case HostFormat::bc5: return SDL_GPU_TEXTUREFORMAT_BC5_RG_UNORM;
+        default: return SDL_GPU_TEXTUREFORMAT_INVALID;
+        }
+    }
+    bool bc_supported(HostFormat f) {
+        const SDL_GPUTextureFormat fmt = sdl_bc_format(f);
+        if (fmt == SDL_GPU_TEXTUREFORMAT_INVALID) return false;
+        const auto at = static_cast<size_t>(f);
+        if (at >= bc_support_.size()) return false;
+        if (bc_support_[at] == 0) {
+            bc_support_[at] = SDL_GPUTextureSupportsFormat(device_, fmt, SDL_GPU_TEXTURETYPE_2D,
+                                                           SDL_GPU_TEXTUREUSAGE_SAMPLER)
+                                  ? 1
+                                  : 2;
+        }
+        return bc_support_[at] == 1;
+    }
+    // levels[i] = level i as tightly packed row-major 4x4 blocks
+    // (ceil(w_i/4) x ceil(h_i/4) blocks). Empty handle on failure.
+    Texture create_bc_texture(uint32_t width, uint32_t height, HostFormat format,
+                              const std::vector<std::vector<uint8_t>>& levels) {
+        if (levels.empty() || !bc_supported(format)) return {};
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D;
+        info.format = sdl_bc_format(format);
+        info.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width;
+        info.height = height;
+        info.layer_count_or_depth = 1;
+        info.num_levels = static_cast<uint32_t>(
+            std::min<size_t>(levels.size(), mip_levels_for(width, height)));
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        auto* texture = SDL_CreateGPUTexture(device_, &info);
+        if (texture == nullptr) return {};
+        Texture result{texture, width, height, format, static_cast<uint8_t>(info.num_levels)};
+        upload_bc_levels(result, levels);
+        return result;
+    }
+    void upload_bc_levels(Texture texture, const std::vector<std::vector<uint8_t>>& levels) {
+        flush_if_used(texture.handle);
+        const uint32_t count =
+            std::min<uint32_t>(static_cast<uint32_t>(levels.size()), texture.levels);
+        size_t total = 0;
+        for (uint32_t i = 0; i < count; ++i) total += levels[i].size();
+        if (total == 0) return;
+        auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, total);
+        auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, transfer, false));
+        if (mapped == nullptr) {
+            SDL_ReleaseGPUTransferBuffer(device_, transfer);
+            fail("SDL_MapGPUTransferBuffer bc");
+        }
+        size_t at = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            std::memcpy(mapped + at, levels[i].data(), levels[i].size());
+            at += levels[i].size();
+        }
+        SDL_UnmapGPUTransferBuffer(device_, transfer);
+        auto* command = command_buffer();
+        auto* copy = SDL_BeginGPUCopyPass(command);
+        at = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            const uint32_t lw = std::max<uint32_t>(1u, texture.width >> i);
+            const uint32_t lh = std::max<uint32_t>(1u, texture.height >> i);
+            const SDL_GPUTextureTransferInfo src{transfer, static_cast<uint32_t>(at), lw, lh};
+            const SDL_GPUTextureRegion dst{texture.handle, i, 0, 0, 0, 0, lw, lh, 1};
+            SDL_UploadToGPUTexture(copy, &src, &dst, false);
+            at += levels[i].size();
+        }
+        SDL_EndGPUCopyPass(copy);
+        submit(command);
+        SDL_ReleaseGPUTransferBuffer(device_, transfer);
+    }
+
     // pmgrain NWIIU_TEX_GUEST_MIPS: level 0 plus the guest's own (authored)
     // mip levels 1..n, RGBA8 each, uploaded as they are (no generated mips).
     // Levels the texture has beyond the given ones are generated from the
@@ -2575,6 +2659,7 @@ private:
                    std::array<uint32_t, 7>>;
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
     std::mutex sampler_mutex_;
+    std::array<uint8_t, 32> bc_support_{};  // cscemu: 0 unknown, 1 yes, 2 no
     std::map<uint64_t, SDL_GPUSampler*> samplers_;
     SDL_GPUTextureFormat depth_format_{SDL_GPU_TEXTUREFORMAT_INVALID};
 };

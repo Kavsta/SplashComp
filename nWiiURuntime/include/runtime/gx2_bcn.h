@@ -7,6 +7,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <optional>
+#include <vector>
+
+#include "runtime/gx2_format.h"
 
 namespace nwii::runtime {
 
@@ -166,6 +170,108 @@ inline void bcn_store_block(const std::array<std::array<uint8_t, 4>, 16>& texels
             std::copy(c.begin(), c.end(), pixels + (static_cast<size_t>(py) * width + px) * 4);
         }
     }
+}
+
+// cscemu NWIIU_TEX_BC_NATIVE (2026-12-04, default off): sample BC1/BC3/BC4/BC5
+// textures as native GPU BCn instead of decoding them to RGBA8 on the CPU.
+// Cemu does this on Metal (LatteToMtl maps GX2 BC formats to MTL BC pixel
+// formats; its TextureDecoder_BC* only detile 8/16-byte blocks).
+//
+// Bytes per 4x4 block for the formats the native path takes (0 = not taken).
+inline uint32_t bc_native_block_bytes(uint32_t hw_format) {
+    switch (hw_format & 0x3Fu) {
+    case 0x31: case 0x34: return 8;
+    case 0x33: case 0x35: return 16;
+    default: return 0;
+    }
+}
+
+// True when the CPU path (decode to RGBA8, then the GX2 component map) gives
+// exactly what a native BCn sampler returns for every texel: BC1/BC3 decode
+// all four channels (map must be the identity), BC4 decodes (R, 0, 0, 255)
+// and BC5 (R, G, 0, 255), so selectors that pick an equal constant are fine.
+inline bool bc_native_map_ok(uint32_t hw_format, uint32_t component_map) {
+    // decoded channel c: kVar = varies per texel, else that constant byte
+    constexpr int kVar = -1;
+    std::array<int, 4> decoded{};
+    switch (hw_format & 0x3Fu) {
+    case 0x31: case 0x33: decoded = {kVar, kVar, kVar, kVar}; break;
+    case 0x34: decoded = {kVar, 0, 0, 255}; break;
+    case 0x35: decoded = {kVar, kVar, 0, 255}; break;
+    default: return false;
+    }
+    for (uint32_t c = 0; c < 4; ++c) {
+        const uint32_t sel = (component_map >> (24 - 8 * c)) & 0xFFu;
+        // what the CPU path stores in channel c: (variable channel index, or
+        // a constant)
+        int var = -2, constant = 0;
+        if (sel < 4) {
+            if (decoded[sel] == kVar) var = static_cast<int>(sel);
+            else constant = decoded[sel];
+        } else {
+            constant = sel == 5 ? 255 : 0;
+        }
+        // what the native sampler returns in channel c
+        if (decoded[c] == kVar) {
+            if (var != static_cast<int>(c)) return false;
+        } else if (var != -2 || constant != decoded[c]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Host format for a native BCn upload, or nullopt (keep the CPU decode).
+// `effective_map` = the component map the CPU path would apply. sRGB-typed
+// BC1/BC3 (number format 0x400) become sRGB textures only when the renderer
+// would upload them as sRGB anyway (`srgb_textures` = NWIIU_TEX_SRGB with
+// RT_FORMATS); snorm/uint/sint BCn and sizes that are not a whole number of
+// blocks stay on the CPU path.
+inline std::optional<HostFormat> bc_native_host(uint32_t format, uint32_t effective_map,
+                                                uint32_t width, uint32_t height,
+                                                bool srgb_textures) {
+    const uint32_t hw = format & 0x3Fu;
+    const uint32_t number = format & 0xF00u;
+    if (bc_native_block_bytes(hw) == 0 || width == 0 || height == 0 ||
+        (width & 3u) != 0 || (height & 3u) != 0 ||
+        !bc_native_map_ok(hw, effective_map)) {
+        return std::nullopt;
+    }
+    if (number == 0x000u) {
+        switch (hw) {
+        case 0x31: return HostFormat::bc1;
+        case 0x33: return HostFormat::bc3;
+        case 0x34: return HostFormat::bc4;
+        case 0x35: return HostFormat::bc5;
+        default: return std::nullopt;
+        }
+    }
+    if (number == 0x400u && (hw == 0x31 || hw == 0x33)) {
+        if (hw == 0x31) return srgb_textures ? HostFormat::bc1_srgb : HostFormat::bc1;
+        return srgb_textures ? HostFormat::bc3_srgb : HostFormat::bc3;
+    }
+    return std::nullopt;
+}
+
+// Detile a tiled BCn surface into a tightly packed row-major block array
+// (what a GPU BC upload expects). `offset(bx, by)` = byte offset of block
+// (bx, by) inside `src` (the renderer's addrlib tiled_offset). False when a
+// block lies outside the surface bytes (caller falls back to the CPU decode).
+template <class OffsetFn>
+inline bool bc_detile_blocks(uint32_t width, uint32_t height, uint32_t block_bytes,
+                             const uint8_t* src, size_t src_size, OffsetFn&& offset,
+                             std::vector<uint8_t>& out) {
+    const uint32_t bw = (width + 3) / 4, bh = (height + 3) / 4;
+    out.resize(static_cast<size_t>(bw) * bh * block_bytes);
+    for (uint32_t by = 0; by < bh; ++by) {
+        uint8_t* row = out.data() + static_cast<size_t>(by) * bw * block_bytes;
+        for (uint32_t bx = 0; bx < bw; ++bx) {
+            const size_t at = offset(bx, by);
+            if (at + block_bytes > src_size) return false;
+            std::memcpy(row + static_cast<size_t>(bx) * block_bytes, src + at, block_bytes);
+        }
+    }
+    return true;
 }
 
 }  // namespace nwii::runtime
