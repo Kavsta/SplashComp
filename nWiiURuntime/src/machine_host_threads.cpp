@@ -26,6 +26,10 @@
 //   cores, as in cooperative mode). When no core has work, time jumps to the
 //   earliest sleeper; nothing runnable and no sleeper is a deadlock stop.
 
+#if defined(__APPLE__)
+#include <pthread.h>
+#include <pthread/qos.h>
+#endif
 #include "runtime/machine.h"
 #include "runtime/env_cache.h"
 #include "runtime/hle_time_profile.h"
@@ -254,6 +258,13 @@ ExecutionStop Machine::run_coop_async(uint64_t global_instruction_budget,
         auto* coop = coop_async_.get();
         coop->thread = std::thread([this, coop] {
             coop_guest_thread_ = true;
+#if defined(__APPLE__)
+            // csrender: with a live-read render thread the guest thread is
+            // the frame's critical path; keep it on the performance cores.
+            if (cafe_runtime_.gx2().render_live()) {
+                pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+            }
+#endif
             std::unique_lock lock(coop->m);
             for (;;) {
                 coop->cv.wait(lock,

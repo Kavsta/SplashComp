@@ -37,6 +37,7 @@
 #include "runtime/gx2_raster_state.h"
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
+#include "runtime/render_thread.h"
 
 #include <thread>
 #include <exception>
@@ -144,11 +145,45 @@ public:
                          "ASYNC-RENDER on: ring, <= %u frames in flight\n",
                          async_frames_);
         }
+        // csrender NWIIU_RENDER_THREAD=1|serial (default off): live-read
+        // render thread (render_thread.h). The guest thread queues events
+        // without snapshots; this (SDL main) thread reads guest memory when
+        // it executes them, ordered by the ticket fences in Gx2Runtime.
+        if (const auto mode = rthread::parse_mode(
+                NWII_CACHED_GETENV("NWIIU_RENDER_THREAD"));
+            mode != rthread::Mode::off) {
+            const char* host = NWII_CACHED_GETENV("NWIIU_HOST_THREADS");
+            if (async_) {
+                std::fprintf(stderr, "RENDER-THREAD ignored: NWIIU_ASYNC_RENDER is set\n");
+            } else if (host != nullptr && std::atoi(host) != 0) {
+                std::fprintf(stderr, "RENDER-THREAD ignored: needs NWIIU_HOST_THREADS=0\n");
+            } else {
+                async_ = true;
+                live_ = true;
+                live_serial_ = mode == rthread::Mode::serial;
+                const char* verify = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_VERIFY");
+                live_verify_ = verify != nullptr && verify[0] == '1';
+                // 256 slots of ~12.6 KB stay inside the L2 cache; a full ring
+                // only makes the guest wait for one slot (back pressure).
+                live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(256);
+                gx2_.set_async_render(
+                    [this](int timeout_us) { live_service(timeout_us); },
+                    [this] { live_ring_->interrupt(); });
+                gx2_.set_render_live(
+                    [this] { return live_ring_->submitted(); },
+                    [this](uint64_t ticket, int kind) { live_wait(ticket, kind); },
+                    [this](const Gx2SurfaceOp& op) { return live_surface_request(op); });
+                std::fprintf(stderr,
+                             "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d\n",
+                             live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0);
+            }
+        }
     }
 
     ~WwhdRenderer() {
         shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
+            gx2_.set_render_live({}, {}, {});
             gx2_.set_async_render({}, {});
             std::lock_guard lock(async_mutex_);
             async_queue_.clear();
@@ -1090,7 +1125,7 @@ private:
             fail("SDL GX2 texture upload");
         }
         textures_.emplace(key, texture);
-        if (async_) {
+        if (snapshot_async()) {
             // this key is re-decoded after a GX2Invalidate, so the
             // guest must copy its image again (see async_record).
             std::lock_guard lock(async_mutex_);
@@ -1987,7 +2022,7 @@ private:
         // cscemu NWIIU_TEX_BC_NATIVE: BCn as native GPU BC (detile only).
         if (tex_bc_native_mode() != 0 && !movie_tag(value)) {
             if (auto native = create_bc_native(key, value, descriptor)) {
-                if (texture_revalidate_ && !async_) {
+                if (texture_revalidate_ && !snapshot_async()) {
                     validate_texture_signature(
                         gpu_texture_sigs_[key], swap_count_,
                         [&] { return content_signature(mem_, value); });
@@ -2035,7 +2070,7 @@ private:
                 std::fclose(f);
             }
         }
-        if (texture_revalidate_ && !async_) {
+        if (texture_revalidate_ && !snapshot_async()) {
             validate_texture_signature(
                 gpu_texture_sigs_[key], swap_count_,
                 [&] { return content_signature(mem_, value); });
@@ -2353,7 +2388,7 @@ private:
             return;
         }
         bool changed = false;
-        if (async_) {
+        if (snapshot_async()) {
             changed = current_async_ != nullptr &&
                       current_async_->refresh.count(key) != 0;
         } else {
@@ -3406,7 +3441,7 @@ private:
     bool prep_reuse_allowed() {
         static const bool ok = [this] {
             const char* why = nullptr;
-            if (async_) why = "async render";
+            if (snapshot_async()) why = "async render";
             else if (!vtx_range_on_ || !vtx_cache_on_ || !vtx_cache_fast_on_ || !shader_memo_on_)
                 why = "needs VTX_RANGE + VTX_CACHE + VTX_CACHE_FAST + SHADER_MEMO";
             else if (instancing_on())
@@ -6923,7 +6958,7 @@ private:
     void evict_invalidated_textures(
         const std::vector<std::pair<uint32_t, uint32_t>>& ranges,
         bool recheck_all = false) {
-        if (!async_) {
+        if (!snapshot_async()) {
             invalidate_signatures(gpu_texture_sigs_, ranges, recheck_all);
         }
         if (ranges.empty()) {
@@ -6992,6 +7027,10 @@ private:
     static void render_event(void* context, Gx2Event event,
                              const Gx2State& state) {
         auto& self = *static_cast<WwhdRenderer*>(context);
+        if (self.live_) {
+            self.live_record(event, state);
+            return;
+        }
         if (self.async_) {
             self.async_record(event, state);
             return;
@@ -7090,7 +7129,18 @@ private:
                     std::fflush(stdout);
                     std::_Exit(0);
                 }
-                if (async == nullptr) {
+                if (current_live_ != nullptr) {
+                    // csrender: taken on the guest thread at record time.
+                    evict_invalidated_textures(current_live_->invalidates,
+                                               current_live_->recheck);
+                    if (!current_live_->audio.empty() &&
+                        !SDL_PutAudioStreamData(
+                            audio_, current_live_->audio.data(),
+                            static_cast<int>(current_live_->audio.size() *
+                                             sizeof(int16_t)))) {
+                        fail("SDL_PutAudioStreamData");
+                    }
+                } else if (async == nullptr) {
                     {
                         auto invalidates = gx2_.take_texture_invalidates();
                         evict_invalidated_textures(
@@ -7739,6 +7789,232 @@ private:
         }
     }
 
+    // ---- csrender: live-read render thread (NWIIU_RENDER_THREAD) --------
+    // Snapshot mode (NWIIU_ASYNC_RENDER) keeps guest-side texture validation
+    // and its reduced feature set; live mode reads guest memory like the
+    // synchronous path, only on the render thread.
+    bool snapshot_async() const { return async_ && !live_; }
+
+    struct LiveCommand {
+        Gx2Event event{};
+        bool surface{};   // ordered surface request (op), not a GX2 event
+        bool verified{};
+        bool recheck{};
+        Gx2SurfaceOp op{};
+        Gx2State state;
+        std::array<uint64_t, 5> verify{};
+        std::vector<std::pair<uint32_t, uint32_t>> invalidates;
+        std::vector<int16_t> audio;
+    };
+
+    // NWIIU_RENDER_THREAD_VERIFY=1: content hash of the by-reference ranges
+    // of a draw, per class (texture descriptors, samplers, uniform blocks,
+    // indices, vertex buffers). Taken at record and again at execute; a
+    // difference is a guest write that overtook the queued draw. Bindings
+    // the shader does not use are included, so the count is an upper bound.
+    static constexpr std::array<const char*, 5> kLiveVerifyNames{
+        "texdesc", "sampler", "ublock", "index", "vertex"};
+    std::array<uint64_t, 5> live_ranges_hash(const Gx2State& state) const {
+        const auto& memory = image_.memory;
+        std::array<rthread::RangeHash, 5> hash{};
+        const auto add = [&](size_t kind, uint32_t address, uint64_t size) {
+            if (address == 0 || size == 0) return;
+            try {
+                memory.visit_bytes(address, size, 0,
+                    [&](const uint8_t* data, size_t count) {
+                        hash[kind].add(data, count);
+                    });
+            } catch (...) {
+            }
+        };
+        for (const uint32_t a : state.vertex_texture_addresses) add(0, a, 0x9C);
+        for (const uint32_t a : state.pixel_texture_addresses) add(0, a, 0x9C);
+        for (const uint32_t a : state.pixel_sampler_addresses) add(1, a, 0x0C);
+        for (const auto& b : state.vertex_uniform_blocks)
+            if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
+        for (const auto& b : state.pixel_uniform_blocks)
+            if (b.valid) add(2, b.address, std::min<uint32_t>(b.size, 1u << 16));
+        const auto& draw = state.last_draw;
+        if (draw.indexed && draw.indices != 0) {
+            const uint64_t width = draw.index_type == 0 || draw.index_type == 4 ? 2 : 4;
+            add(3, draw.indices, std::min<uint64_t>(draw.count * width, 1u << 20));
+        }
+        for (const auto& b : state.attribute_buffers)
+            if (b.valid) add(4, b.address, std::min<uint32_t>(b.size, 1u << 16));
+        std::array<uint64_t, 5> out{};
+        for (size_t i = 0; i < out.size(); ++i) out[i] = hash[i].value;
+        return out;
+    }
+
+    void live_rethrow() {
+        std::lock_guard lock(async_mutex_);
+        if (async_error_) std::rethrow_exception(async_error_);
+    }
+
+    // Guest thread: block until `ticket` commands are executed.
+    void live_wait(uint64_t ticket, int kind) {
+        if (live_ring_->completed() >= ticket) return;
+        const auto start = std::chrono::steady_clock::now();
+        const bool ok = live_ring_->wait(ticket);
+        live_fence_n_[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
+        live_fence_ns_[static_cast<size_t>(kind)].fetch_add(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count(),
+            std::memory_order_relaxed);
+        if (!ok) live_rethrow();
+    }
+
+    // Guest thread: queue one GX2 event. The state is by value (what the
+    // console's command buffer carries); memory it points at is read live.
+    void live_record(Gx2Event event, const Gx2State& state) {
+        if (live_ring_->failed()) live_rethrow();
+        LiveCommand& command = live_ring_->begin();
+        command.surface = false;
+        command.event = event;
+        command.state = state;
+        command.recheck = false;
+        command.invalidates.clear();
+        command.audio.clear();
+        command.verified = live_verify_ && event == Gx2Event::draw;
+        if (command.verified) command.verify = live_ranges_hash(state);
+        if (event == Gx2Event::swap_scan_buffers) {
+            command.invalidates = gx2_.take_texture_invalidates();
+            command.recheck = gx2_.take_texture_recheck();
+            std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
+            while (cafe_.pop_audio_frame(samples)) {
+                command.audio.insert(command.audio.end(), samples.begin(),
+                                     samples.end());
+            }
+            service_audio();
+        }
+        const uint64_t ticket = live_ring_->commit();
+        live_commands_.fetch_add(1, std::memory_order_relaxed);
+        if (live_serial_) live_wait(ticket, rthread::kFenceSerial);
+    }
+
+    // Guest thread: a surface operation that needs its result (or may write
+    // guest memory). Runs on the render thread behind every queued event,
+    // the guest waits (Cemu: finished when the GX2 call returns).
+    bool live_surface_request(const Gx2SurfaceOp& op) {
+        if (op.kind == Gx2SurfaceOp::Kind::invalidate &&
+            readback_policy_ == ReadbackPolicy::never) {
+            return false;  // the hook would do nothing: no fence
+        }
+        if (live_ring_->failed()) live_rethrow();
+        LiveCommand& command = live_ring_->begin();
+        command.surface = true;
+        command.verified = false;
+        command.op = op;
+        const uint64_t ticket = live_ring_->commit();
+        live_commands_.fetch_add(1, std::memory_order_relaxed);
+        live_wait(ticket, rthread::kFenceSurface);
+        return live_surface_result_.load(std::memory_order_acquire);
+    }
+
+    // Render (SDL main) thread: execute queued commands until interrupted
+    // (the machine's main-thread wait predicate may have changed) or the
+    // timeout passes with nothing queued.
+    void live_service(int timeout_us) {
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::microseconds(timeout_us);
+        for (;;) {
+            LiveCommand* command = live_ring_->peek();
+            if (command == nullptr) {
+                if (live_ring_->wait_work(deadline) !=
+                    rthread::Ring<LiveCommand>::Wake::work) {
+                    return;
+                }
+                continue;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            bool swap = false;
+            if (!live_ring_->failed()) {
+                try {
+                    if (command->surface) {
+                        live_surface_result_.store(surface_hook(command->op),
+                                                   std::memory_order_release);
+                    } else {
+                        if (command->verified) {
+                            const auto now_hash = live_ranges_hash(command->state);
+                            ++live_verify_draws_;
+                            for (size_t i = 0; i < now_hash.size(); ++i)
+                                live_verify_bad_[i] += now_hash[i] != command->verify[i];
+                        }
+                        swap = command->event == Gx2Event::swap_scan_buffers;
+                        current_live_ = command;
+                        execute(command->event, command->state, nullptr);
+                        current_live_ = nullptr;
+                    }
+                } catch (...) {
+                    current_live_ = nullptr;
+                    {
+                        std::lock_guard lock(async_mutex_);
+                        async_error_ = std::current_exception();
+                    }
+                    live_ring_->fail();
+                }
+            }
+            live_busy_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - start).count();
+            live_ring_->complete();
+            if (swap && ++live_swaps_ % 300 == 0) live_stats();
+        }
+    }
+
+    void live_stats() {
+        const auto ring = live_ring_->stats();
+        std::string fences;
+        for (int kind = 0; kind < rthread::kFenceKinds; ++kind) {
+            const uint64_t n = live_fence_n_[static_cast<size_t>(kind)].exchange(0);
+            const uint64_t ns = live_fence_ns_[static_cast<size_t>(kind)].exchange(0);
+            char text[96];
+            std::snprintf(text, sizeof text, " %s=%.1f/%.2fms",
+                          rthread::fence_name(kind), n / 300.0, ns / 300.0 / 1e6);
+            fences += text;
+        }
+        std::string verify;
+        if (live_verify_) {
+            char text[64];
+            std::snprintf(text, sizeof text, " verify_draws=%llu bad:",
+                          static_cast<unsigned long long>(live_verify_draws_));
+            verify = text;
+            for (size_t i = 0; i < live_verify_bad_.size(); ++i) {
+                std::snprintf(text, sizeof text, " %s=%llu", kLiveVerifyNames[i],
+                              static_cast<unsigned long long>(live_verify_bad_[i]));
+                verify += text;
+            }
+            live_verify_draws_ = 0;
+            live_verify_bad_ = {};
+        }
+        // per frame over the last 300 swaps: commands, render-thread busy
+        // time, fence waits as count/ms; ring totals since start.
+        std::fprintf(stderr,
+                     "RT-STATS swap=%llu cmds=%.0f busy_ms=%.2f fences(n/ms per frame):%s "
+                     "depth_max=%llu full=%llu parks_guest=%llu parks_render=%llu%s\n",
+                     static_cast<unsigned long long>(swap_count_),
+                     live_commands_.exchange(0) / 300.0, live_busy_ns_ / 300.0 / 1e6,
+                     fences.c_str(), static_cast<unsigned long long>(ring.max_depth),
+                     static_cast<unsigned long long>(ring.full_waits),
+                     static_cast<unsigned long long>(ring.producer_parks),
+                     static_cast<unsigned long long>(ring.consumer_parks),
+                     verify.c_str());
+        live_busy_ns_ = 0;
+        live_ring_->reset_max_depth();
+    }
+
+    bool live_{};
+    bool live_serial_{};
+    bool live_verify_{};
+    std::unique_ptr<rthread::Ring<LiveCommand>> live_ring_;
+    const LiveCommand* current_live_{};        // render thread only
+    std::atomic<bool> live_surface_result_{};
+    std::atomic<uint64_t> live_commands_{};
+    std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_n_{};
+    std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_ns_{};
+    uint64_t live_busy_ns_{}, live_swaps_{};   // render thread only
+    uint64_t live_verify_draws_{};             // render thread only
+    std::array<uint64_t, 5> live_verify_bad_{};
+
     ExecutionImage& image_;
     CafeRuntime& cafe_;
     Gx2Runtime& gx2_;
@@ -7832,7 +8108,7 @@ private:
                              static_cast<unsigned long long>(frame_gt100_),
                              frame_max_ms_);
             }
-            if (async_) {
+            if (snapshot_async()) {
                 const double window = (now - fps_log_) / 1000.0;
                 std::fprintf(
                     stderr,
