@@ -202,8 +202,10 @@ public:
             if (event.type == SDL_EVENT_QUIT) {
                 return false;
             }
+            handle_audio_button(event);
         }
-        if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr) {
+        if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
+            NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
             const int focused = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
             if (focused != capture_focus_last_) {
                 capture_focus_last_ = focused;
@@ -259,6 +261,48 @@ public:
     }
 
 private:
+    SDL_FRect audio_button_rect() const {
+        int width = 0, height = 0;
+        SDL_GetWindowSize(window_, &width, &height);
+        return {std::max(8.0f, static_cast<float>(width) - 104.0f), 8.0f, 96.0f, 30.0f};
+    }
+
+    void handle_audio_button(const SDL_Event& event) {
+        if (event.type != SDL_EVENT_MOUSE_BUTTON_UP || event.button.button != SDL_BUTTON_LEFT ||
+            event.button.windowID != SDL_GetWindowID(window_)) return;
+        const SDL_FRect rect = audio_button_rect();
+        const SDL_FPoint point{event.button.x, event.button.y};
+        if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+            std::fprintf(stderr, "AUDIO-BUTTON x=%.1f y=%.1f hit=%u\n", point.x, point.y,
+                         SDL_PointInRectFloat(&point, &rect));
+        }
+        if (SDL_PointInRectFloat(&point, &rect)) {
+            const bool next = !audio_muted_;
+            if (!SDL_SetAudioStreamGain(audio_, next ? 0.0f : 1.0f)) fail("SDL audio mute");
+            audio_muted_ = next;
+        }
+    }
+
+    bool draw_audio_button() {
+        int width = 0, height = 0, output_width = 0, output_height = 0;
+        if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||
+            !SDL_GetCurrentRenderOutputSize(renderer_, &output_width, &output_height)) return false;
+        float old_x = 1, old_y = 1;
+        SDL_GetRenderScale(renderer_, &old_x, &old_y);
+        Uint8 r = 0, g = 0, b = 0, a = 0;
+        SDL_GetRenderDrawColor(renderer_, &r, &g, &b, &a);
+        const SDL_FRect rect = audio_button_rect();
+        const bool ok = SDL_SetRenderScale(renderer_, float(output_width) / width, float(output_height) / height) &&
+            SDL_SetRenderDrawColor(renderer_, 32, 35, 42, 255) &&
+            SDL_RenderFillRect(renderer_, &rect) &&
+            SDL_SetRenderDrawColor(renderer_, 235, 237, 240, 255) &&
+            SDL_RenderRect(renderer_, &rect) &&
+            SDL_RenderDebugText(renderer_, rect.x + 10, rect.y + 11, audio_muted_ ? "Unmute" : "Mute");
+        SDL_SetRenderScale(renderer_, old_x, old_y);
+        SDL_SetRenderDrawColor(renderer_, r, g, b, a);
+        return ok;
+    }
+
     struct Target {
         SDL_Texture* texture{};
         uint32_t width{};
@@ -2512,6 +2556,7 @@ private:
             while (!prewarm_job_->done()) {
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
+                    handle_audio_button(event);
                     if (event.type == SDL_EVENT_QUIT) {
                         SDL_PushEvent(&event);  // pump_events() sees it later
                         prewarm_job_->wait();
@@ -2528,6 +2573,7 @@ private:
                 if (progress::card_enabled()) {
                     progress::draw_card(renderer_, view, progress::now_ms());
                 }
+                if (!draw_audio_button()) fail("SDL audio button");
                 SDL_RenderPresent(renderer_);
                 SDL_Delay(16);
             }
@@ -6400,6 +6446,7 @@ private:
             !SDL_RenderClear(renderer_) ||
             !SDL_RenderTexture(renderer_, movie_texture_, nullptr,
                                &destination) ||
+            !draw_audio_button() ||
             !SDL_RenderPresent(renderer_)) {
             fail("SDL native movie present");
         }
@@ -6597,6 +6644,7 @@ private:
         if (!draw_progress_overlay()) {
             fail("SDL GX2 present");
         }
+        if (!draw_audio_button()) fail("SDL audio button");
         present_dump();
         if (!SDL_RenderPresent(renderer_)) {
             fail("SDL GX2 present");
@@ -6900,6 +6948,30 @@ private:
         }
     }
 
+    void service_audio() {
+        std::string mode = "audio";
+        if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE")) {
+            std::ifstream file(path);
+            std::string value;
+            if (file >> value && (value == "no-aux" || value == "swap-clock" || value == "host-bulk" || value == "profile")) mode = value;
+            if (mode != audio_experiment_mode_) {
+                std::fprintf(stderr, "AUDIO-EXPERIMENT swap=%llu mode=%s\n",
+                    static_cast<unsigned long long>(swap_count_), mode.c_str());
+                cafe_.reset_audio_host_clock();
+                audio_experiment_mode_ = mode;
+            }
+        }
+        cafe_.set_audio_profile(mode == "profile");
+        cafe_.set_audio_bulk(mode == "host-bulk");
+        cafe_.set_audio_aux_enabled(mode != "no-aux");
+        const char* clock = NWII_CACHED_GETENV("NWIIU_AUDIO_WALL_CLOCK");
+        if (clock != nullptr && clock[0] == '1' && mode != "swap-clock") {
+            cafe_.service_audio_clock(SDL_GetTicksNS());
+        } else {
+            cafe_.service_audio_frame();
+        }
+    }
+
     void queue_audio() {
         std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
         while (cafe_.pop_audio_frame(samples)) {
@@ -7017,7 +7089,7 @@ private:
                             invalidates, gx2_.take_texture_recheck());
                     }
                     queue_audio();
-                    cafe_.service_audio_frame();
+                    service_audio();
                 } else {
                     evict_invalidated_textures(async->invalidates);
                     if (!async->audio.empty() &&
@@ -7535,7 +7607,7 @@ private:
                 command->audio.insert(command->audio.end(), samples.begin(),
                                       samples.end());
             }
-            cafe_.service_audio_frame();
+            service_audio();
         }
         async_snapshot_bytes_ += command->snapshot.size_bytes();
         {
@@ -7780,6 +7852,8 @@ private:
     SDL_Window* window_{};
     SDL_Renderer* renderer_{};
     SDL_AudioStream* audio_{};
+    bool audio_muted_{};
+    std::string audio_experiment_mode_;
     std::unique_ptr<WwhdGpu> gpu_;
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
     progress::Overlay progress_overlay_;

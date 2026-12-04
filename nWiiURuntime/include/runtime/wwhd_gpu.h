@@ -2437,7 +2437,20 @@ private:
             SDL_GPU_SHADERSTAGE_FRAGMENT,
             static_cast<uint32_t>(translated.ps_sampler_slots.size()),
             0, 0, 1, 0};
-        auto* vertex = SDL_CreateGPUShader(device_, &vertex_info);
+        SDL_GPUShader* vertex = nullptr;
+        static const bool specialize_vertex =
+            envparse::flag(std::getenv("NWIIU_MSL_STATIC_VS_REGS"));
+        const auto vs_hash = std::get<0>(key);
+        if (metal && specialize_vertex &&
+            (vs_hash == 0xe88edb54 || vs_hash == 0xca1e7d00 || vs_hash == 0xd43292a4)) {
+            if (const auto source = msl::specialize_vertex_registers(vertex_msl)) {
+                auto specialized_info = vertex_info;
+                specialized_info.code = reinterpret_cast<const uint8_t*>(source->data());
+                specialized_info.code_size = source->size();
+                vertex = SDL_CreateGPUShader(device_, &specialized_info);
+            }
+        }
+        if (vertex == nullptr) vertex = SDL_CreateGPUShader(device_, &vertex_info);
         auto* fragment = SDL_CreateGPUShader(device_, &fragment_info);
         if (vertex == nullptr || fragment == nullptr) {
             SDL_ReleaseGPUShader(device_, vertex);

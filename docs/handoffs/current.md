@@ -1,13 +1,443 @@
 # Current Color Splash handoff
 
-Updated 2026-12-02. This is the current engineering snapshot; archived reports
+Updated 2026-12-03. This is the current engineering snapshot; archived reports
 are listed in [the documentation index](../README.md).
 
-For the complete integration-to-current change scope, provenance, verification
-ledger and safe publishing destination, read the
-[2026-12-02 publication handoff](2026-12-02-publication.md).
-The integration, local work and documentation are included in this handoff
-revision for Kavsta's main branch. See its Git commit for publication identity.
+For the previous integration scope and verification ledger, read the
+[December 2 publication handoff](2026-12-02-publication.md).
+
+## Start here: fountain FPS baseline and overnight work
+
+Read the [matched fountain and waterfront results](../investigations/2026-12-03-fountain-fps-baseline.md).
+The baseline retains real-time audio, independent stream bases, Mute/Unmute
+and the verified Metal vertex specialization. The confirmed focused control
+measured **19.48 FPS at the entrance and 17.43 FPS on the walk**. That leaves
+roughly 17 ms per frame to recover at the fountain to hold 30 FPS.
+
+Choose one texture or uniform reuse candidate from the measured preparation
+costs. The next comparison must use the same focused fountain camera and
+walk, with rolling short-window observations and per-flip stalls. No such
+candidate has been built yet. Use the prepared kept-shader app as the current
+control. Movie and existing rendering artifact work remain deferred.
+
+## Earlier: renderer preparation and direct texture reads
+
+Read [the preparation investigation](../investigations/2026-12-03-render-preparation.md).
+New exclusive scopes identify ~2.1 ms/frame staging, ~1.05 ms uniform packing
+and ~1.67 ms texture-signature work. Pipeline cache lookup is only ~0.095 ms.
+The existing `NWIIU_TEX_SIG_FAST=1` path lowers signature cost to ~1.19 ms;
+the extra private sample-cache layer adds almost nothing and loses ~0.15 FPS
+against neighboring direct-read controls. Keep that new cache private.
+
+Fresh signature/memory tests plus 8,064 bounded-table comparisons pass. A live
+cached/direct check matches 1,152 signatures with direct reads enabled; the
+earlier inactive-gate setup is excluded. Ten focused full-audio windows show a
+modest direct-read signal with variable controls, not stable 30 FPS or a precise
+whole-game percentage. The unchanged original executable also passes startup,
+map/save/fountain route acceptance with the existing flag on: **19.965 FPS**.
+No new probe/cache code is in that original executable. Defaults remain intact.
+
+**No game is running.** All five games stop normally, exit zero; last PID 90753.
+No logged guest fault/arena exhaustion/input error or missing HLE imports.
+All 21 existing authored files and the protected working-app hash matched before
+docs edits. No production source/export/profile change or full generated build.
+No GitHub/fetch/merge/commit/push. Keep repaired music, stream bases, Mute/Unmute,
+Metal, fast profile, optimized shaders, host threads zero and normal rendering.
+
+Next split staging bytes/cost into vertex versus index data and select reuse
+only with immutable input and batch/resource lifetime proofs. Prior vertex-only
+reuse/residency and exact-index geometry lookup were neutral; do not repeat
+unchanged. Broader binding/uniform/draw recipes remain unimplemented. Stable
+30 FPS is unresolved; movie work deferred. Persistent scripts/apps/results and
+checkpoint: `~/Library/Application Support/nWiiURecomp/playtests/render-preparation-2026-12-03/`.
+Read `CONTINUE.md`; game-derived artifacts and raw logs stay outside Git.
+
+## Earlier: smaller executable tested; no fountain FPS gain
+
+Read [the link-only comparison](../investigations/2026-12-03-dead-strip-fountain.md).
+Fresh normal / smaller / normal focused fountain windows with full repaired
+audio measured **19.950 / 19.685 / 19.975 FPS**. All passed on the first attempt
+with the same fixed settings and visually confirmed left-entrance camera.
+The smaller executable boots and reaches the fountain but shows no FPS gain.
+Keep it private; no production linker flag/source change or rebuild today.
+Its 28.6 MB machine-code reduction is not a performance improvement.
+
+**No game is running.** All three runs stopped normally, exit zero; last PID
+89075. No guest fault, arena exhaustion or missing HLE imports were logged.
+Preserved authored files and protected working-app hashes matched before docs
+updates. No GitHub/fetch/merge/commit/push. Keep real-time music, independent
+stream bases and Mute/Unmute, Metal, `color-splash-fast`, optimized shaders,
+host threads zero and normal rendering. Stable 30 FPS remains unresolved.
+
+Next investigate reusable normal-renderer binding/uniform/target preparation
+with complete dynamic dependencies and bounded output/invalidation/fault proofs,
+or true per-register CPU promotion. Neither is implemented yet. Do not repeat
+the neutral code-size/geometry tests or promote small private region signals.
+Today's unchanged normal app near 20 FPS is not an optimization gain over a
+separate day's ~18 FPS session. Movie work remains deferred.
+
+Persistent evidence is under
+`~/Library/Application Support/nWiiURecomp/playtests/normal-fountain-2026-12-02/`;
+read its updated `CONTINUE.md` and `link/comparison-2026-12-03/results.json`.
+
+## Earlier: normal fountain follow-up stopped for usage limit
+
+Read [the normal-renderer follow-up](../investigations/2026-12-02-normal-fountain-followup.md).
+**No game is running.** All test runs exited normally, zero; last PID 84024.
+No production source/export change or substantial new FPS gain was promoted.
+Keep repaired real-time audio and mute control, Metal, `color-splash-fast`,
+`NWIIU_SHADER_OPTIMIZE=1`, host threads zero and normal rendering. No GitHub,
+fetch, merge, commit or push. Stable 30 FPS remains unresolved.
+
+Two bounded experiments are complete. An exact-index geometry lookup passes
+72 checks plus 512 live same-draw comparisons, but five fountain windows are
+18.250/18.130/18.250/18.310/18.095 FPS: no repeatable gain. Current-audio function
+regions pass both 160,704-case matrices and 1,154 real-state checks; five windows
+are 18.120/18.210/17.930/18.105/17.960 FPS, only a small ~0.16–0.19 FPS signal
+against adjacent controls. Keep both private rather than expanding coverage.
+
+At the December 2 checkpoint, a link-only candidate was ready (now tested above):
+`-Wl,-dead_strip` removes 28.6 MB of machine
+code and preserves every dispatcher/registration symbol (3,081 each). The
+normal control's machine-code section matches the working app exactly. At that
+checkpoint, no fountain FPS comparison had been completed and the smaller
+executable had not been booted. The launched control's last scene was not
+visually confirmed before the stop. Do not label its log rates as fountain FPS.
+
+The pending next step at that checkpoint was fresh normal / smaller / normal
+fountain controls (completed above), keeping full
+audio and fixed settings, if investigating this candidate. Require actual FPS
+and route/output/fault acceptance; size alone is not a win. Longer-term binding/
+uniform/target recipes and true per-register CPU promotion remain unimplemented.
+
+Persistent scripts, apps, checked inputs and results:
+`~/Library/Application Support/nWiiURecomp/playtests/normal-fountain-2026-12-02/`.
+Read `CONTINUE.md`; use its rebased launchers and new run names. Historical
+manifests keep temporary paths. Pre-existing source and protected app hashes
+were checked before these documentation edits. Movie work stays deferred.
+
+## Earlier: larger FPS targets; normal renderer retained
+
+The user prioritized larger gameplay FPS gains over recovering the small audio
+cost. Read [the larger renderer investigation](../investigations/2026-12-02-larger-fps-renderer-path.md).
+Keep repaired real-time music and Mute/Unmute, Metal, `color-splash-fast` and
+`NWIIU_SHADER_OPTIMIZE=1`. Stable 30 FPS remains unresolved.
+
+New exclusive scopes identify repeated backend recording (~3.74 ms/frame),
+geometry (~3.01), replay (~3.00), textures (~2.62), flush encoding (~2.05) and
+other preparation costs. Instrumented scopes are not guaranteed recoverable
+time. A GPU-only MetalFX input experiment matches four real frames byte for
+byte but has no FPS gain in five interleaved windows; leave private.
+
+An isolated async-render control with host threads zero falls to ~10 FPS.
+Existing smaller snapshots reduce reported traffic from ~2.4 GB/s to ~450 MB/s,
+but copying alone does not explain the slowdown. Async mode rejects GPU surface
+shortcuts and performs tiled guest-RAM copy/clear work. A private ordered
+GPU-owner request prototype passes 25 routing cases plus GX2 regressions and
+recovers **16.380 / 10.805 / 16.760 FPS** for GPU-on / original fallback / GPU-on
+in the same focused fountain view. It still loses to normal rendering:
+**17.810 FPS before and 17.980 after**. All five windows are clean. No candidate
+is promoted and no production source/export change was made in this block.
+
+Next prioritize bounded reusable draw preparation on the normal renderer,
+with complete dynamic-state/content validation and output/fault proofs.
+Async work needs cheaper producer capture plus dedicated FIFO/error/lifetime
+tests and a gain against normal rendering before integration. Do not claim
+async-control recovery as a gain over the working build or enable it by default.
+
+**Normal rendering is running at this snapshot**, PID 82128, confirmed fountain
+left entrance, full audio, no future scripted input/heavy capture/profile.
+It is the unchanged working executable in a separate control bundle. Earlier
+prototype PID 81892 stopped normally, exit 0; no guest fault, arena exhaustion
+or owner-thread failure observed. Check process identity before acting: PIDs
+and live paths may expire. Persistent scripts, private apps/headers, hashes,
+logs and checkpoint:
+`~/Library/Application Support/nWiiURecomp/playtests/larger-fps-2026-12-02/`.
+Read `CONTINUE.md`; historical run manifests retain temporary paths. Existing
+source changes and protected app hashes are preserved. No GitHub/fetch/merge/
+commit/push. Movie work stays deferred.
+
+## Earlier: DRC filter proofs and a small FPS improvement signal
+
+Read [the filter experiment](../investigations/2026-12-02-audio-filter-cycles.md).
+Two isolated prototypes preserve the repaired music/clock/mute path. Validating
+sample/scratch spans once is faster in a kernel benchmark, but does not establish
+a fountain FPS gain. A second prototype detects exact repeating filter states
+on verified zero input, preserving signed zeros, history, output and guest
+instruction accounting. It passes 204,812 synthetic differential cases across
+four rounding modes and 64 live whole-loop states across six buffers/four
+coefficient sets. This is bounded equivalence evidence, not whole-game proof.
+
+Five clean focused fountain windows, original/cycle/original/cycle/original:
+**17.260 / 17.500 / 17.320 / 17.655 / 17.400 FPS**. The candidate beats neighboring
+baseline averages by 0.210 / 0.295 FPS; overlapping ranges and few repetitions
+limit confidence. Separate selected filter CPU sample shares fall from
+3.58 / 4.49% to 0.80%, including the candidate. Do not call this recovery of
+the full ~1.3 FPS cost or compare absolute rates across separate sessions.
+
+Keep the prototype outside production pending stronger performance/longer-state
+coverage. It requires cooperative execution, enforced by its launcher only.
+Next trace remaining suspected codec shards 2735/2736 with bounded PC/LR and
+callback evidence; `0x02680128` is a sampled site, not a proven decoder identity.
+No production source/export changes; pre-existing files and working music app
+hashes were verified unchanged before these documentation updates. Repaired
+music and the mute button remain intact. Stable 30 FPS is unresolved.
+
+**No game is running.** Both isolated tests stopped normally, exit 0; latest
+PID 69364, confirmed fountain left entrance, full audio/controller baseline.
+No guest fault, arena exhaustion or live proof failure logged. Persistent
+scripts/results/private app/checkpoint:
+`~/Library/Application Support/nWiiURecomp/playtests/audio-filter-2026-12-02/`.
+Read its `CONTINUE.md`; historical manifests retain original temporary paths.
+No GitHub/fetch/merge/commit/push. Movie work stays deferred.
+
+## Earlier: original fountain audio regression reproduced and isolated
+
+Read [the fountain regression result](../investigations/2026-12-02-fountain-audio-regression.md).
+The original pre-audio optimized app was taken all the way into the visually
+confirmed fountain entrance: **19.97 FPS**. On the repaired app, the same-camera
+live sequence is **audio 18.635 / swap-clock 19.970 / audio 18.700 / no-aux
+19.340 / audio 18.680 FPS**. Each accepted window has eight seconds settling and
+twenty seconds measurement; focus-changing attempts are retained but excluded.
+The unfinished earlier pre-audio run was still at title and supplies no gameplay
+evidence. Map before/after the latest stream fix was 24.695 / 25.440 FPS;
+fountain 17.650 / 18.080, not the original pre-audio comparison.
+
+The corrected real-time clock adds a repeatable **~1.3 FPS** cost in this view.
+The old clock nominally supplied only 66.6% of required samples at ~20 FPS;
+full audio schedules ~333 rather than ~222 quanta/second, including guest
+filter/decoder/callback work on the cooperative execution path. This does not
+close every historical 20 → 17.5 or 13 FPS observation. Separate CPU samples
+show more DRC filter/decoder-related generated work, while host mixing remains
+a small scope. A no-aux control improves this time, unlike the earlier nearly
+neutral control; do not claim an invariant precise auxiliary cost or drop music.
+Next target measured guest filter/decoder/callback cost with correctness proofs;
+retain proper cadence, routing, independent stream bases and filter history.
+
+**Stopped at the user’s request. No game is running.** Repaired game PID 41820
+exited normally (0) after SIGTERM; last scene was the confirmed fountain entrance,
+keyboard control, mode `audio`, no future scripted input/heavy capture/profile.
+Title PID 39949 and pre-audio PID 41327 are also stopped. The preserved working app
+is still `build/color-splash/Color Splash Music Stream Fix.app`. Persistent
+scripts/results/source checkpoint are under
+`~/Library/Application Support/nWiiURecomp/playtests/map-gameplay-regression-2026-12-02/`.
+No new runtime code/build or implementation-test rerun in this block; source
+changes preserved, documentation only. Whitespace/link checks pass. No guest
+fault/arena exhaustion logged through verification. No GitHub/fetch/merge/commit/
+push. Stable 30 FPS and broader map/gameplay sound quality remain unresolved.
+
+## Earlier: title music stream handoff fixed and cross-validated
+
+Read [the title music result](../investigations/2026-12-02-title-music-stream-handoff.md).
+The user prioritized audio quality and selected the title. They report its
+corrected music sounds **perfect**; requested sample cross-checks are complete.
+
+Cause: queuing a future allocation with `AXSetVoiceLoopOffsetEx` immediately
+changed the live decode base. Independent current/loop/end bases now switch
+at the actual loop point, with proper reference-base conversions. No decoder
+math, filter, gain, scheduler or render change was made.
+
+Both 576,000-sample source channels match their aligned original track with
+RMS error **0.845 / 0.795 PCM units** and correlation **0.999999926 / 0.999999944**.
+Stale runs of eight or more samples fall to zero. Auxiliary/final callback
+buffers and host capture preserve output exactly in this passage; no clipping.
+Tiny codec residuals remain; this is not bit-identical AAC decoding. A shared
+1.062-second passage also confirms the before/after improvement.
+
+The regression fails before the fix and passes afterward for PCM16/PCM8/ADPCM,
+independent bases, mid-frame boundaries and backward transitions. Final
+CafeRuntime/Machine tests and whitespace check pass. Bounded opt-in
+`NWIIU_AUDIO_CAPTURE_DIR` is documented in the report/environment guide.
+
+At that checkpoint **title PID 39949** was running, audible, keyboard control,
+no scripted A presses, mode `audio`, bounded capture complete. It has since
+stopped normally for the fountain regression comparison above. Prior PIDs 37798,
+39065 and 39438 stopped for these tests. No fault/arena exhaustion is logged
+through verification. Preserved working app:
+`build/color-splash/Color Splash Music Stream Fix.app`. Persistent evidence and
+a normal title launcher are in
+`~/Library/Application Support/nWiiURecomp/playtests/title-audio-2026-12-02/`.
+All edits remain local/uncommitted; no GitHub, fetch, merge or push.
+
+Next audio step: recheck map/gameplay with this shared stream repair. Their
+earlier distortion reports may be outdated but are not yet revalidated. Title
+success does not close movie audio, whole-game quality or stable 30 FPS.
+
+## Earlier: three audio-cost investigation steps completed
+
+Read [guest attribution and the host-buffer experiment](../investigations/2026-12-02-audio-work-costs.md).
+The confirmed fountain entrance route is startup A at swaps 450/600/750/900,
+four-swap holds; verify the colored save-block start, hold S 1.33 seconds then
+D two seconds **once**, release and wait. The route succeeded and the fountain
+entrance view was visually verified before the idle comparisons.
+
+DRC final callback `0x025BD190` executes about 103,666 guest instructions/call,
+versus 2,805 for TV `0x025BD464`. Auxiliary callback `0x026DB378` averages
+11,094 and frame callback `0x026E96E0` 9,480. Timings are inclusive callback
+latency, not exclusive CPU time. Temporary native-batch probes identify matching
+PC/LR callers for the table/transform path around `0x0267FB10`, `0x0267FE4C`
+and `0x0268079C`. Exact codec symbol/algorithm remains unproven; no guest filter,
+decoder, scheduler or pacing shortcut was made.
+
+The host candidate stages audio planes and offers opt-in checked bulk access.
+Twenty pipeline scenarios compare all samples and guest-visible audio buffers
+byte-for-byte between scalar/bulk paths. Focused CafeRuntime and Machine tests
+pass after the final diagnostic-bound change; whitespace check passes.
+Five clean full-audio windows: **scalar 17.160 / bulk 17.420 / scalar 17.370 /
+bulk 17.430 / scalar 17.610 FPS**. No repeatable FPS gain; bulk stays off by
+default. CPU samples show host mix/finalize/capture about 1.54% / 0.63% / 1.18%
+in scalar/bulk/scalar order, a small scope. Different camera from the earlier
+comparison is possible: do not treat historical cross-run rates as an A/B.
+Stable 30 FPS and low-note/glitch quality defects remain unresolved.
+
+At that checkpoint PID 37798 remained running; it has since stopped for the
+title investigation above. Mute changes host gain only. Old PID 36769 stopped
+normally, exit 0. The preserved final app is
+`build/color-splash/Color Splash Audio Work.app`; it adds only profiler collection
+limits over the measured app and has not had a separate gameplay relaunch.
+Persistent scripts/evidence/checkpoint are in
+`~/Library/Application Support/nWiiURecomp/playtests/audio-work-2026-12-02/`.
+No guest fault/arena exhaustion is logged through this block. All source edits
+remain uncommitted; no GitHub, fetch, merge or push. Keep the music/mute work.
+
+Next: prove any guest numerical optimization bit-for-bit before a live comparison;
+do not repeat neutral region experiments or bypass silent-channel filter state.
+Further decoder work needs algorithm/thread/asset lineage rather than a guessed
+symbol. Rendering remains the larger overall 30 FPS task. The audio clock stays
+opt-in, and missing music quality is not marked fixed.
+
+## Earlier: focused fountain clock comparison completed
+
+Read [the audio/FPS result](../investigations/2026-12-02-audio-fps-comparison.md).
+The preserved app hash was verified, launched with the checkpoint's exact lean
+flags, and the user confirmed the stationary focused fountain camera. Five clean
+20-second windows: **audio 18.430 / no-aux 18.645 / audio 18.295 / swap-clock
+19.920 / audio 18.385 FPS**. No focus loss, input, cold compile, fault or mode
+change in those measurement windows. The reported 13 FPS was not reproduced;
+do not dismiss that earlier observation or claim a full regression fix.
+
+Real-time supply costs about 1.5 FPS in this view compared with the swap-clock
+control, which previously underproduced sound. Disabling auxiliary callbacks
+alone does not recover 20 FPS. Keep proper music routing; do not describe silent
+or underfed audio as a playable optimization. Clock option remains opt-in.
+Separate audio/swap/audio CPU samples show host mix/finalize/capture only
+~1.1% / 0.4% / 1.3% of main observations. Suspected codec shards 2735/2736 and
+the file containing final callbacks `0x025BD190` / `0x025BD464` plus numerical
+loop `0x025BD28C` rise with real-time supply. Semantic/exclusive attribution is
+the next step; avoid a blind decoder or scheduler rewrite. Sample percentages
+are not unprofiled frame milliseconds.
+
+At this earlier checkpoint PID 36769 remained running; it has since been
+stopped normally for the latest test above. Controller restored to `audio`; mute changes
+host gain only. No missing-import/fault completion claim is made for the ongoing
+process; no guest fault/arena exhaustion is logged. Artifacts and helper scripts
+are in the persistent audio-fps-2026-12-02 playtest directory. No runtime/source
+behavior edits, builds, implementation tests, commits or remote operations were
+performed in this continuation. Preserve all earlier dirty source changes.
+
+## Historical sleep checkpoint (comparison now completed)
+
+
+User requested stopping for the night on 2026-12-02. **No game is running.**
+The clock test PID 33665 stopped normally by requested SIGTERM, exit 0.
+The next build is finished and preserved outside temporary storage:
+`build/color-splash/Color Splash Audio Comparison.app` in this checkout.
+It has not yet had a gameplay comparison. Source edits remain uncommitted.
+
+The user reports the previously ~20 FPS fountain now reaches only ~13 FPS.
+Treat this as a material regression report. A 3-second CPU sample assigns about
+35 / 1571 main-thread samples to Machine::begin_callback, with mixer/finalization
+inside that branch. This is ~2.2% for host stages, **not** total audio cost or
+proof that audio cannot explain the regression; guest callback work runs through
+normal generated-code dispatch. Do not claim recovered FPS or dismiss the report.
+
+The new build supports `NWIIU_AUDIO_EXPERIMENT_FILE` modes `audio`, `no-aux`
+and `swap-clock`. `audio` keeps the new restored path and configured clock;
+`no-aux` omits auxiliary guest callbacks/returns (diagnostic silence, not a fix);
+`swap-clock` keeps auxiliary processing but uses the older swap-based supply.
+Modes switch during service with a log marker and reset the host-clock origin.
+Queued earlier callbacks drain normally; discard warmup after switching.
+
+A persistent launcher/checkpoint is at
+`~/Library/Application Support/nWiiURecomp/playtests/audio-fps-2026-12-02/`.
+Run its `run.py` with Python, keeping that process alive while testing. It uses
+the preserved app, a copy of the supplied save, real audio, Metal,
+color-splash-fast and shader optimization. Host threads/async rendering/shader
+async are explicitly off to match the earlier canonical controls. Heavy audio/FS
+traces and frame dumps are off. Keyboard only, **no scripted buttons**, no timeout.
+`checkpoint.json` records the app hash; a local source patch and CPU/supply
+measurements are preserved there, outside Git. Original apps/saves remain intact.
+
+The user agreed to return to the same fountain camera after this restart.
+Tomorrow: launch, let the user navigate, wait for **Ready**, then compare
+`audio / no-aux / audio / swap-clock / audio` in that stationary focused scene.
+Use clean 15–20-second windows after warmup; reject input/focus loss/cold compile
+windows. The controller logs focus changes via `CAPTURE-FOCUS`, mode changes via
+`AUDIO-EXPERIMENT`, and presented rate via `PACE-STATS`. The mute button only
+changes host gain, so mute is not a control for audio CPU work. Preserve all
+existing edits and diagnose the regression before promoting timing or making
+broad scheduler/audio changes. Twenty scheduler scenarios pass in Machine test;
+the latest focused CafeRuntime/Machine checks pass. Previous eight related
+CTest checks also passed before the small comparison-controller addition.
+No commit, fetch, merge, push or GitHub operation was done.
+
+## Latest music fix and mute control
+
+Read [the implementation and validation report](../investigations/2026-12-02-auxiliary-music-fix.md).
+Auxiliary sends/callbacks/returns now reach output, and the selected AX renderer
+rate is honored. The real auxiliary ABI has **three** arguments: channel-pointer
+table, user data and `{u32 channels, u32 samples}`. Game code confirms this; the
+older two-argument header/report was incomplete. Color Splash selects 32 kHz,
+96 input samples per 3 ms, then host output is converted to 48 kHz.
+
+The user confirms the top-right Mute/Unmute button works in both directions.
+It only changes host stream gain; decoding/callbacks continue. The user also
+reports substantially better intro music after the renderer-rate correction.
+**Music quality is not fully fixed:** intro has unwanted low notes, map is
+recognisable but has tuba-like notes/minor glitches, and gameplay retains
+short low notes/glitches.
+
+A saved-game control supplied 7.56 audio seconds over 12.001 host seconds.
+The opt-in `NWIIU_AUDIO_WALL_CLOCK=1` run supplied 11.88 / 12.001 seconds
+(rounded trace counters). The user reports gameplay music now at correct speed
+and map music more recognisable. This option supplies audio by elapsed host time
+at existing service points; it changes no game/render clock. It stays off by
+default pending movie/long-session checks. The host ring now holds 64 blocks.
+This identifies/corrects an undersupply mechanism, not the cause of every deep
+note or glitch. Next isolate per-voice samples and auxiliary processing against
+the original track to locate remaining distortion; do not guess at effects or
+change scheduler/guest speed.
+
+Runtime/native builds, 17 new scheduler scenarios inside Machine test and eight
+targeted CTests pass. No full shard rebuild, commit, fetch, merge or push.
+All edits remain local. Original apps/saves are preserved. The test build and
+manifests are under `/private/tmp/colorsplash-music-clock-20261202/`, using
+shader optimization, Metal and color-splash-fast. Final process status follows.
+
+## Earlier music diagnosis checkpoint
+
+
+Read [the missing-music diagnosis](../investigations/2026-12-02-missing-music.md).
+Reviewed the local changes since Monday 2026-11-30 09:00 Sydney; none repairs
+AX music mixing. Rebuilt current `ed6b645` runtime/canonical main and repeated
+checks with `NWIIU_SHADER_OPTIMIZE=1`, Metal and `color-splash-fast`. Renderer
+frames confirm title, world map and saved Blue Area gameplay.
+
+Music assets load, play requests start and decoded PCM is nonzero. Music uses
+Aux C-only sends (`+0x0C` / `+0x1C`), while the runtime only retains main L/R.
+The game registers callback `0x026DB378` and full Aux C return gain. Auxiliary
+callbacks are stored but never processed; return volume is stubbed. This drops
+the sampled music before final output. Main-routed sound effects still mix.
+This is separate from choppy audio/FPS; no audio pacing conclusion follows.
+
+Added bounded `NWIIU_MUSIC_TRACE=1` diagnostics and updated TODO; **no playback
+fix is implemented**. Next map the actual auxiliary callback buffer ABI/order
+and implement bus accumulation, two callback arguments and returned mixing.
+Do not force Aux C onto main or bypass the callback. Runtime/canonical diagnostic
+builds, CafeRuntime test and whitespace check pass. Normal stop: PIDs 30729,
+30932 and 31109 exit 0; no missing imports or logged guest faults. No game is
+running. Original saves and usual app preserved; all evidence stays in
+`/private/tmp/colorsplash-music*-20261202/`. No GitHub operation or commit.
 
 ## First prepared-command proof: correct, no measured FPS gain
 

@@ -515,6 +515,20 @@ void Machine::queue_callback(uint32_t function, uint32_t argument,
     }
 }
 
+void Machine::queue_audio_callback(uint32_t function,
+                                    std::array<uint32_t, 3> arguments,
+                                    CafeRuntime::AudioCallbackStage stage) {
+    ensure_callback_return_address();
+    // The return thunk also supplies a scheduler boundary when no guest callback
+    // is registered. Preparation/capture still have to run for that frame.
+    queue_callback(function != 0 ? function : callback_return_address_,
+                   arguments[0], true);
+    auto& callback = pending_callbacks_.back();
+    callback.extra_arguments = {arguments[1], arguments[2]};
+    callback.audio_stage = stage;
+    callback.audio_generation = cafe_runtime_.audio_generation();
+}
+
 void Machine::begin_synchronous_callback(CPUContext& cpu,
                                         const SynchronousCallbacks& batch) {
     const uint64_t instructions = cpu.instruction_count;
@@ -570,9 +584,22 @@ uint64_t Machine::cancel_pending_callbacks(uint32_t function) {
 }
 
 void Machine::begin_callback(Thread& candidate) {
-    const auto callback = pending_callbacks_.front();
+    auto callback = pending_callbacks_.front();
     pending_callbacks_.pop_front();
-    cafe_runtime_.prepare_audio_frame(callback.argument);
+    if (callback.audio_stage != CafeRuntime::AudioCallbackStage::none) {
+        if (callback.audio_generation != cafe_runtime_.audio_generation()) {
+            return;
+        }
+        if (!cafe_runtime_.audio_callback_current(
+                callback.audio_stage, callback.argument, callback.function,
+                callback.extra_arguments[0])) {
+            callback.function = callback_return_address_;
+            callback.audio_callback_valid = false;
+        }
+        cafe_runtime_.begin_audio_callback(callback.audio_stage, callback.argument);
+    } else {
+        cafe_runtime_.prepare_audio_frame(callback.argument);
+    }
     if (callback_trace_enabled(callback.function)) {
         std::fprintf(stderr,
                      "CALLBACK begin function=%08X thread=%08X saved_pc=%08X "
@@ -586,6 +613,24 @@ void Machine::begin_callback(Thread& candidate) {
     borrowed_sync_depth_ = synchronous == synchronous_callbacks_.end()
         ? 0 : synchronous->second.size();
     active_callback_ = callback;
+    const bool profile = cafe_runtime_.audio_profile();
+    if (profile && !callback_cost_enabled_) {
+        callback_costs_.clear();
+        callback_cost_reports_ = 0;
+        callback_cost_report_ns_ = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
+    callback_cost_enabled_ = profile;
+    // Bound both reporting and collection if an experiment is left enabled.
+    // The elapsed interval includes guest scheduling; it is callback latency,
+    // not exclusive CPU time.
+    if (profile && callback_cost_reports_ < 32 &&
+        callback.function < 0xC0000000 &&
+        (callback_costs_.size() < 64 || callback_costs_.contains(callback.function))) {
+        active_callback_->profile_start_instruction = candidate.cpu.instruction_count;
+        active_callback_->profile_start_ns = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+    }
     callback_thread_address_ = candidate.address;
     // a callback borrows a guest thread at an arbitrary instruction,
     // possibly inside a function prologue (LR already stored in the caller
@@ -602,6 +647,10 @@ void Machine::begin_callback(Thread& candidate) {
     candidate.cpu.pc = callback.function;
     candidate.cpu.lr = callback_return_address_;
     candidate.cpu.gpr[3] = callback.argument;
+    if (callback.audio_stage != CafeRuntime::AudioCallbackStage::none) {
+        candidate.cpu.gpr[4] = callback.extra_arguments[0];
+        candidate.cpu.gpr[5] = callback.extra_arguments[1];
+    }
 }
 
 bool Machine::return_from_callback() {
@@ -643,7 +692,34 @@ bool Machine::return_from_callback() {
                      callback_saved_context_->gpr[1],
                      callback_saved_context_->gpr[3]);
     }
-    cafe_runtime_.capture_audio_frame(active_callback_->argument);
+    if (active_callback_->profile_start_ns != 0) {
+        const uint64_t now = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()).count());
+        auto& cost = callback_costs_[active_callback_->function];
+        ++cost.calls;
+        cost.instructions += current_->cpu.instruction_count - active_callback_->profile_start_instruction;
+        cost.wall_ns += now - active_callback_->profile_start_ns;
+        if (callback_cost_reports_ < 32 && now - callback_cost_report_ns_ >= 2'000'000'000) {
+            for (const auto& [function, totals] : callback_costs_) {
+                std::fprintf(stderr,
+                    "AUDIO-CALL-COST function=%08X calls=%llu guest_insns=%llu wall_ms=%.3f\n",
+                    function, static_cast<unsigned long long>(totals.calls),
+                    static_cast<unsigned long long>(totals.instructions), totals.wall_ns / 1e6);
+            }
+            ++callback_cost_reports_;
+            callback_cost_report_ns_ = now;
+        }
+    }
+    if (active_callback_->audio_stage != CafeRuntime::AudioCallbackStage::none) {
+        if (active_callback_->audio_generation == cafe_runtime_.audio_generation() &&
+            (active_callback_->audio_stage != CafeRuntime::AudioCallbackStage::aux ||
+             active_callback_->audio_callback_valid)) {
+            cafe_runtime_.end_audio_callback(active_callback_->audio_stage,
+                                              active_callback_->argument);
+        }
+    } else {
+        cafe_runtime_.capture_audio_frame(active_callback_->argument);
+    }
     const uint64_t instruction_count = current_->cpu.instruction_count;
     current_->cpu = std::move(*callback_saved_context_);
     current_->cpu.instruction_count = instruction_count;

@@ -1,8 +1,11 @@
 #include "runtime/msl_convert.h"
 
+#include "nwiiu/analyzer/hash.h"
+
 #include <spirv_cross_c.h>
 
 #include <array>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -229,6 +232,54 @@ bool keep_frag_depth(bool has_depth_target, bool injected_only, bool depth_test,
 std::string with_safe_math(std::string msl, bool enabled) {
     if (!enabled) return msl;
     return std::string(kSafeMathPrologue) + msl;
+}
+
+std::optional<std::string> specialize_vertex_registers(std::string_view source) {
+    // Exact converted MSL fingerprints from the validated depth and material
+    // vertex stages. Recheck when the translator or its math options change.
+    if (source.size() != 11853 && source.size() != 27622) return std::nullopt;
+    const auto digest = nwiiu::analyzer::sha256(
+        {reinterpret_cast<const uint8_t*>(source.data()), source.size()});
+    if (digest != "ff0d08e42f56fdc760b46eee0ee994985c9116d62e8d360035eebd1e17c77caa" &&
+        digest != "17862b346bcb7ec9383e03641d16a9467bff810898c69ce8f68876f561a0820b") {
+        return std::nullopt;
+    }
+
+    constexpr std::string_view initialization =
+        "    spvUnsafeArray<float4, 128> R;\n"
+        "    for (int i = 0; i < 128; i++)\n"
+        "    {\n"
+        "        R[i] = float4(0.0);\n"
+        "    }\n";
+    const size_t initialization_at = source.find(initialization);
+    if (initialization_at == std::string_view::npos) return std::nullopt;
+    auto tail = source.substr(initialization_at + initialization.size());
+    std::array<bool, 128> referenced{};
+    std::string rewritten;
+    rewritten.reserve(tail.size());
+    for (size_t at; (at = tail.find("R[")) != std::string_view::npos;) {
+        const auto end = tail.find(']', at + 2);
+        if (end == std::string_view::npos) return std::nullopt;
+        unsigned index = 0;
+        const auto digits = tail.substr(at + 2, end - at - 2);
+        const auto parsed = std::from_chars(digits.data(), digits.data() + digits.size(), index);
+        if (parsed.ec != std::errc{} || parsed.ptr != digits.data() + digits.size() ||
+            index >= referenced.size()) return std::nullopt;
+        referenced[index] = true;
+        rewritten.append(tail.substr(0, at));
+        rewritten += "guest_r" + std::to_string(index);
+        tail.remove_prefix(end + 1);
+    }
+    rewritten.append(tail);
+
+    std::string result(source.substr(0, initialization_at));
+    result.reserve(source.size());
+    for (size_t index = 0; index < referenced.size(); ++index) {
+        if (referenced[index])
+            result += "    float4 guest_r" + std::to_string(index) + " = float4(0.0);\n";
+    }
+    result += rewritten;
+    return result;
 }
 
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
