@@ -7,6 +7,7 @@ investigation records.
 
 - [macOS build guide](building/macos.md)
 - [Current Color Splash handoff](handoffs/current.md)
+- [Performance prompt for a collaborator's agent](handoffs/2026-12-05-performance-agent.md)
 - [Complete integration-to-publication handoff and change inventory](handoffs/2026-12-02-publication.md)
 - [Profile-switch continuation checkpoint](handoffs/2026-12-01-business-profile.md)
 - [2026-12-01 safety integration and verification](handoffs/2026-12-01-safety.md)
@@ -16,7 +17,21 @@ investigation records.
 
 ## Investigations
 
-- [Current fountain and walk baseline, short FPS dips and overnight test](investigations/2026-12-03-fountain-fps-baseline.md)
+- [Renderer, replay retirement and world-map trials](investigations/2026-12-04-demanding-route-trials.md)
+
+- [Fountain and plaza route CPU, Metal and GX2 attribution](investigations/2026-12-04-fountain-route-attribution.md)
+
+- [Demanding gameplay routes, steady frame times and first-visit stalls](investigations/2026-12-04-demanding-area-baselines.md)
+
+- [Renderer cache trials and faster index hashing](investigations/2026-12-04-renderer-cache-trials.md)
+
+- [Renderer preparation and GX2 replay: fresh fountain costs, cache validation, hashing and primary-source research](investigations/2026-12-04-renderer-replay-research.md)
+
+- [Remaining fountain frame budget: repeated draw work, broad guest CPU costs and concurrency limits](investigations/2026-12-04-fountain-frame-budget.md)
+
+- [Fountain followthrough: remaining pairs, friend build audit, integrated route and fresh profile](investigations/2026-12-04-fountain-performance-followthrough.md)
+
+- [December 3 fountain baseline from PR #25](investigations/2026-12-03-fountain-fps-baseline.md)
 
 - [Renderer preparation: measured costs, direct texture reads and rejected sample cache](investigations/2026-12-03-render-preparation.md)
 

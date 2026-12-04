@@ -1,26 +1,216 @@
 # Current Color Splash handoff
 
-Updated 2026-12-03. This is the current engineering snapshot; archived reports
+Updated 2026-12-05. This is the current engineering snapshot; archived reports
 are listed in [the documentation index](../README.md).
 
-For the previous integration scope and verification ledger, read the
-[December 2 publication handoff](2026-12-02-publication.md).
+For the complete integration-to-current change scope, provenance, verification
+ledger and safe publishing destination, read the
+[2026-12-02 publication handoff](2026-12-02-publication.md).
+The integration, local work and documentation are included in this handoff
+revision for Kavsta's main branch. See its Git commit for publication identity.
 
-## Start here: fountain FPS baseline and overnight work
+## Latest performance work
 
-Read the [matched fountain and waterfront results](../investigations/2026-12-03-fountain-fps-baseline.md).
-The baseline retains real-time audio, independent stream bases, Mute/Unmute
-and the verified Metal vertex specialization. The confirmed focused control
-measured **19.48 FPS at the entrance and 17.43 FPS on the walk**. That leaves
-roughly 17 ms per frame to recover at the fountain to hold 30 FPS.
+The [collaborator prompt](2026-12-05-performance-agent.md) covers the three
+remaining performance tracks and the controlled playtest procedure. The
+December 3 draft at `eebaf8f` records the earlier repaired-audio and vertex
+shader baseline. The review candidate adds the integrated pacing defaults,
+resident geometry, frame-time diagnostics and Apple silicon XXH3 index
+hashing. The fork's [`wiiu/main` checkpoint](https://github.com/computerguy526/Paper-Mario-Color-Splash-Recomp/commit/a659cdb08dd9f7b621f907fa9a2f90b7cf4e0908)
+contains the original pacing changes and a separate idle-wait diagnostic.
+The review candidate includes the synchronous residency control fix.
 
-Choose one texture or uniform reuse candidate from the measured preparation
-costs. The next comparison must use the same focused fountain camera and
-walk, with rolling short-window observations and per-flip stalls. No such
-candidate has been built yet. Use the prepared kept-shader app as the current
-control. Movie and existing rendering artifact work remain deferred.
+## Demanding-route optimization trials
 
-## Earlier: renderer preparation and direct texture reads
+See [live trial results](../investigations/2026-12-04-demanding-route-trials.md).
+Paused at the user's usage limit. The test games exited normally and the
+pending runs were canceled. The protected XXH3 app is still the reference.
+The two renderer candidates remain private after essentially flat
+throughput across the valid windows of the partial reversed comparison.
+The corrected guest shard build awaits live confirmation. The shorter
+crowded GX2 interval cut the maximum retirement sweep from 36.41 to
+14.09 ms. Its route progressed farther in the same swap count and needs
+the same-binary returning control and repeat.
+
+The clean protected build reached 27.88 FPS on the fixed world map and
+28.28 FPS navigating. The 115-record title/map shader journal reduced
+estimated startup to swap 750 by 4.13 s versus empty replay in one sequence.
+The distinct 1.45 s load frame persists, with guest samples concentrated
+near `0x0243D100`. The completed save added the restored rainbow fountain
+at 15.86–16.41 FPS, with 17.48 ms average on-GPU work in a separate trace.
+Black Bowser's Castle reached 29.99 FPS inside the warmed entrance hall
+after an entry frame of 1.26 s. The evidence directory's `CONTINUE.md`
+records the remaining tests and exact builds.
+
+## Fountain-to-plaza attribution
+
+Use the fountain entrance as the primary clean A/B benchmark, then test the
+full moving plaza and warm Ruddy Road. The [comparative profile](../investigations/2026-12-04-fountain-route-attribution.md)
+shows 1,201 draws/frame at the entrance and 1,483 on the plaza walk. On-GPU
+work rises from 12.73 to 14.84 ms while displayed intervals rise from 41.10
+to 48.80 ms and drawable wait stays below 0.01 ms on average. Texture
+validation, shader preparation and GX2/guest CPU work are the sustained
+targets. The reproduced arena release and retirement took 9.06 ms before
+a 69.05 ms plaza frame. Retirement times of 17.54–20.74 ms on other frames
+make it a separate tail-latency target. The report contains clean benchmark
+windows, diagnostic provenance and promotion checks.
+
+Warm Ruddy Road averaged 38.52 ms between displayed frames and 10.05 ms
+of on-GPU work outside stack sampling. Its bridge CPU stack sample assigned
+59.8% to generated guest code and the executor. Screen confirmation at the
+entrance, scripted movement and comparable draw counts support the cross-check.
+
+Add the world map to clean comparisons. Focused warm measurements with the
+completed save were 27.23 and 27.52 FPS. The separate 1.44 s loading stall
+reproduced with negligible pipeline cost. The focus-interrupted map window
+is preserved and excluded from the comparison.
+
+## Demanding gameplay routes
+
+The [demanding-area baselines](../investigations/2026-12-04-demanding-area-baselines.md)
+establish the moving plaza as the primary sustained target. Its first 700
+walking frames average 20.62 FPS, with a worst 120-frame segment at 19.62 FPS.
+The waterfront is a regression control. The completed save is staged in the
+private playtest directory and loaded Ruddy Road and The Crimson Tower.
+The instrumented warm bridge view measured 25.66 FPS. First visits also
+showed pipeline stalls, including a 2.58 s map frame and a 646 ms bridge
+frame. Repeat crossings, clean gameplay timing and first-visit hitches need
+their own comparisons. Time arena pressure on the moving plaza. The completed
+save playtest exited normally.
+
+## Faster index hashing retained
+
+The [renderer cache trials](../investigations/2026-12-04-renderer-cache-trials.md)
+confirmed XXH3-128 index hashing. Mean fountain frame time improved by
+0.94–1.15 ms in two bracketed comparisons, with better p95 and p99 in both.
+The hash is enabled in the Apple silicon fast profile with an explicit
+`NWIIU_PREP_INDEX_HASH=0` override. The clean build reached 24.63 FPS at the
+fountain and 29.94 FPS after walking into the visually confirmed waterfront.
+The signed `Color Splash Index Hash.app` and exact measurements are in the
+renderer research playtests directory under `hash-release/`. The original
+winner bundle and normal native executable are preserved.
+
+The geometry-only key was flat on throughput. The exact PM4 cache passed
+163,840 decode comparisons and showed a small performance signal with noisy
+controls, so it stays private. Reuse of shader preparation, redundant
+descriptor reads and retained uniforms remain open. Both test games exited
+normally.
+
+## Previous: renderer preparation and GX2 replay investigation
+
+The user redirected work to renderer preparation/GX2 replay and requested broad
+Internet research and in-game investigation before harder guest CPU work.
+Read [the fresh measurements and implementation order](../investigations/2026-12-04-renderer-replay-research.md).
+This priority supersedes the old three-track resume instructions. **No game,
+build or test is running.** Production source, the protected winner app and the
+default native executable are unchanged. No commit, push or Git synchronization;
+public GitHub and vendor documentation reads were research only.
+
+Two private synchronous diagnostic runs reach the visually confirmed fountain
+with normal residency, deferred MetalFX, 4 ms grace, full audio and validated
+shaders. Fresh costs: geometry key/probe/validation 2.09 ms/frame (including
+0.85 ms index hashing), sampler resolution 1.57 ms, uniform construction about
+1 ms. Pure PM4 decode is only 0.37 ms despite 99.96% exact repeated list inputs.
+Nine batch flushes/frame hit record capacity, none byte capacity. Repeated
+fragment uniforms are common, but naive byte comparisons cost more than the
+measured push calls. Scopes overlap as documented; do not add parent/child costs.
+
+The strongest first trial is faster 128-bit index content hashing. On this M4,
+the standalone synthetic mechanism benchmark is 0.80–0.86 ms/current versus
+about 0.061 ms/XXH3-128 NEON over 1,200 index-sized spans. **No in-game FPS gain
+is established.** Then investigate narrower geometry-cache dependencies,
+retained PM4/shader recipes, packed uniform identities and repeated descriptor
+resolution. Do not repeat unchanged copy-removal, typed-replay or larger-batch
+trials. Stable fountain 30 FPS and demanding-scene coverage remain unresolved.
+
+Artifacts, exact builds, sources, scripts, logs and preservation receipts:
+`~/Library/Application Support/nWiiURecomp/playtests/renderer-replay-research-2026-12-04/`.
+Both new games exit normally, status zero. All 43 starting fingerprints match
+before the three existing documentation updates. Fresh protected winner from
+the earlier control: 23.897 FPS, 41.847 ms mean, 45.392 ms p95.
+
+The resumed three-track work did test actual async gameplay: parity-corrected
+async gives about 21.73–21.92 FPS against returning synchronous controls around
+23.13–23.44 and is rejected. Exact shared input caching reduced copy traffic
+but also lost FPS. Later dedup experiments are private/incomplete and unpromoted.
+Dense dispatch and lean integer regions retain only small provisional signals;
+both are deferred with guest CPU work. No new candidate was promoted.
+Older private experiments remain under
+`~/Library/Application Support/nWiiURecomp/playtests/three-tracks-2026-12-04/`.
+
+The checkpoints below are historical context, not the active resume sequence.
+
+## Previous checkpoint: investigation only; gameplay stopped
+
+Read [the remaining frame-budget investigation](../investigations/2026-12-04-fountain-frame-budget.md).
+The user stopped gameplay and implementation experiments to investigate the
+approximately **8.96 ms** needed to move the retained fountain winner from
+42.29 ms to 33.33 ms. No game is running; the last comparison game stopped
+normally, exit zero. Do not automatically resume playtests from this handoff.
+
+Fresh main-thread samples allocate about 54% to guest/executor and 41% to
+graphics-related CPU work. These are sample shares, not additive wall-time
+scopes or guaranteed savings. Source review finds repeated index copying/
+hashing, shader synthesis work before cache hits, full uniform construction
+and restaging, and display-list payload/state reconstruction. Prioritize broad
+draw preparation and guest dispatch work. Async needs a structural redesign:
+it loses normal residency/prepared-draw reuse, and GX2/capture still consume
+the guest worker's frame budget. Keep the validated shaders; future heavier
+areas need their own CPU/GPU critical-path evidence.
+
+Earlier completed numerical-kernel and 48-shard higher-inlining comparisons
+show no useful sustained FPS/tail improvement and stay private. Integer-only
+cached regions pass bounded correctness checks, but their reversed FPS test
+is incomplete; no gain established. Mixed floating regions failed FP exception
+equivalence and were excluded before live use. Dense PC lookup passes bounded
+correctness checks but has never been launched. None changes the winner.
+
+Private evidence, exact trials, proposed measurements and preservation receipts
+are in `~/Library/Application Support/nWiiURecomp/playtests/guest-cpu-2026-12-04/`.
+All 39 preserved starting fingerprints remain unchanged outside the three
+updated existing documents, including production source, the named winner and default
+native executable. No new game/build/source change, remote fetch, commit, push
+or power change after the investigation-only request.
+
+## Retained fountain performance winner and current profile
+
+Read [the December 4 followthrough](../investigations/2026-12-04-fountain-performance-followthrough.md)
+for the remaining pairwise checks, friend-source audit, integration, route,
+fresh CPU/GPU evidence and retained executor change.
+
+Keep residency + deferred MetalFX + 4 ms vsync grace. Three residency/grace
+windows without defer give 20.70–21.30 FPS; the full bundle gives 23.50–23.72
+FPS across four windows; defer/grace without residency gives 22.97–23.12 FPS.
+Full audio and the validated vertex specialization remain active. The
+production profile now enables the three winning settings, with explicit
+user overrides. The live capture `baseline` also correctly disables a
+profile-enabled resident cache.
+
+The integrated build reaches the matching waterfront camera: a clean window
+is 29.865 FPS, mean 33.484 ms, p95 34.072 ms. The fixed fountain remains around
+23–24 FPS; stable 30 is unresolved. Do not confuse short highs or waterfront
+results with sustained fountain performance.
+
+Fresh CPU samples show generated guest code/executor about 54%, renderer/GX2
+work about 40%, direct host audio under 1.1%; guest audio is in the generated
+code category. A small retained executor guard avoids calls
+to the PC-sampling helper when sampling is disabled. Three same-process reverse
+checks improve by 0.11–0.35 FPS against neighboring controls. Focused tests,
+actual resident/fragment GPU comparisons and the enabled sampler check pass.
+
+A named `build/color-splash/Color Splash Fountain Winner.app` preserves the
+combined winner, with a normal launcher and separate copied save. The usual
+native executable is updated; its predecessor is backed up outside the tree.
+The older music-fix app and earlier good comparison app hashes remain unchanged.
+All source changes remain uncommitted. The labeled GPU review identifies the
+heaviest five-target pass group containing d43292a4/300f0bc1; its vertex shader
+already uses the validated specialization. Final normal-launch fountain
+acceptance gives 23.646 FPS, mean 42.290 ms, p95 45.128 ms, with focus/camera
+checked at endpoints. The named winner was subsequently stopped; **no game is
+running** during the current investigation. Earlier comparison games exit zero with no faults or
+missing imports. All 21 unrelated starting fingerprints remain unchanged.
+
+## Previous checkpoint: renderer preparation and direct texture reads
 
 Read [the preparation investigation](../investigations/2026-12-03-render-preparation.md).
 New exclusive scopes identify ~2.1 ms/frame staging, ~1.05 ms uniform packing

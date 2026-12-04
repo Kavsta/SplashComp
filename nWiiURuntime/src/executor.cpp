@@ -1293,7 +1293,11 @@ ExecutionSlice Executor::run_slice(
     } counts{*this};
     framecost::PcSampleScope sample_scope;
     while (true) {
-        framecost::pc_sample_target(cpu.pc, cpu.lr, active_thread);
+        // Enablement is process-cached; avoid the helper call and argument
+        // loads on every dispatched block when PC sampling is disabled.
+        if (sample_scope.enabled) {
+            framecost::pc_sample_target(cpu.pc, cpu.lr, active_thread);
+        }
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,
                                       "guest requested exit", cpu));

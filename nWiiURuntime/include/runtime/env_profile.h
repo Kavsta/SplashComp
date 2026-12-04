@@ -107,6 +107,9 @@ inline Vars profile_vars(std::string_view name) {
         // verify 0 mismatches over ~240k compares (fountain + cut route),
         // dip fps 25.7/25.8 -> 26.3/27.1; cut.sh frame dumps match off-runs.
         v.emplace_back("NWIIU_PREP_DRAW", "1");
+#if defined(__APPLE__) && defined(__aarch64__)
+        v.emplace_back("NWIIU_PREP_INDEX_HASH", "1");
+#endif
         // hookcov 2026-11-30 (b2 cut.sh, 2 runs/arm, per-block patch test
         // codegen): native LZ11 loop hook. Boot frame c1 501-507 vs 508 ms off,
         // headroom 18.66 vs 18.53 ms/flip, second scene load ~29 swaps earlier,

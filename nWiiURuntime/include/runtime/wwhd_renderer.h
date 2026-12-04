@@ -9,6 +9,7 @@
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_prep_draw.h"
+#include "runtime/gx2_prep_index_hash.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/frame_cost.h"
@@ -3352,7 +3353,12 @@ private:
         k.word((uint64_t{d.index_type} << 32) ^ d.offset);
         k.word(e.instances);
         if (index_bytes != nullptr) {
-            k.bytes(index_bytes, size_t{d.count} * index_size);
+            const size_t size = size_t{d.count} * index_size;
+            if (prepdraw::fast_index_hash_enabled()) {
+                prepdraw::add_index_hash(k, index_bytes, size);
+            } else {
+                k.bytes(index_bytes, size);
+            }
         }
         for (const auto& input : translated.vertex_inputs) {
             if (input.buffer >= state.attribute_buffers.size()) return false;
@@ -7011,13 +7017,15 @@ private:
         uniform_reserve_ = async != nullptr && async->uniform_reserve;
         static const bool resident_gate =
             resident_geometry_gate(NWII_CACHED_GETENV("NWIIU_RESIDENT_GEOMETRY"));
+        static const bool resident_control =
+            NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr;
         if (gpu_) gpu_->stage_settings(async != nullptr ? async->stage_reuse
                                           : sync_experiment == CaptureExperiment::stage_reuse,
                                       render_timing_,state.swap_count,
                                       async != nullptr ? async->resident_geometry
-                                          : (sync_experiment == CaptureExperiment::resident_geometry ||
-                                             (resident_gate &&
-                                              sync_experiment == CaptureExperiment::baseline)));
+                                          : resident_geometry_enabled(
+                                                resident_gate, resident_control,
+                                                sync_experiment == CaptureExperiment::resident_geometry));
         CostScope event_cost(render_timing_ && event != Gx2Event::swap_scan_buffers
             ? &render_cost_.events[static_cast<size_t>(event)] : nullptr);
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
