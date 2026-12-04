@@ -179,11 +179,15 @@ public:
                 if (const char* value = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_FRAMES"))
                     frames = value[0] == '1' && !live_serial_ ? 1 : 0;
                 gx2_.set_render_live_frames(frames);
+                // stage 2b: surface requests with a known "handled" answer
+                // are queued without a fence (default off).
+                const char* surf_async = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SURF_ASYNC");
+                live_surf_async_ = surf_async != nullptr && surf_async[0] == '1' && !live_serial_;
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
-                             "frames_in_flight=%u ring=%zu\n",
+                             "frames_in_flight=%u ring=%zu surf_async=%d\n",
                              live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames,
-                             live_ring_->capacity());
+                             live_ring_->capacity(), live_surf_async_ ? 1 : 0);
             }
         }
     }
@@ -380,18 +384,26 @@ private:
         return std::bit_cast<float>(value);
     }
 
+    // csrender stage 2b: a descriptor word, from the by-value copies of the
+    // surface request being executed when they cover it, else guest memory.
+    uint32_t desc_read32(uint32_t address) const {
+        if (desc_overlay_ != nullptr) [[unlikely]] {
+            for (const auto& copy : *desc_overlay_)
+                if (copy.covers(address, 4)) return copy.be32(address);
+        }
+        return mem_.read32(address, 0);
+    }
     Surface surface(uint32_t descriptor) const {
-        auto& memory = mem_;
         return {
-            memory.read32(descriptor + 0x04, 0),
-            memory.read32(descriptor + 0x08, 0),
-            memory.read32(descriptor + 0x14, 0),
-            memory.read32(descriptor + 0x20, 0),
-            memory.read32(descriptor + 0x24, 0),
-            memory.read32(descriptor + 0x30, 0),
-            memory.read32(descriptor + 0x34, 0),
-            memory.read32(descriptor + 0x3C, 0),
-            memory.read32(descriptor + 0x84, 0),
+            desc_read32(descriptor + 0x04),
+            desc_read32(descriptor + 0x08),
+            desc_read32(descriptor + 0x14),
+            desc_read32(descriptor + 0x20),
+            desc_read32(descriptor + 0x24),
+            desc_read32(descriptor + 0x30),
+            desc_read32(descriptor + 0x34),
+            desc_read32(descriptor + 0x3C),
+            desc_read32(descriptor + 0x84),
         };
     }
     // wwhd6 NWIIU_RT_MIP: the surface a descriptor describes at mip `level`
@@ -5302,8 +5314,8 @@ private:
         request.source_height = source.height;
         request.destination_width = destination.width;
         request.destination_height = destination.height;
-        request.source_aa = mem_.read32(op.a + 0x18, 0);
-        request.destination_aa = mem_.read32(op.b + 0x18, 0);
+        request.source_aa = desc_read32(op.a + 0x18);
+        request.destination_aa = desc_read32(op.b + 0x18);
         request.sub_resource_args = op.sub_resource_args;
         if (route_copy(request) != CopyRoute::gpu_copy) {
             return false;
@@ -7806,6 +7818,9 @@ private:
     struct LiveCommand {
         Gx2Event event{};
         bool surface{};   // ordered surface request (op), not a GX2 event
+        bool surface_async{};  // stage 2b: queued without a wait (predicted handled)
+        uint64_t surface_key{};
+        std::array<Gx2DescriptorCopy, 2> descriptors{};
         bool verified{};
         bool recheck{};
         Gx2SurfaceOp op{};
@@ -7903,24 +7918,109 @@ private:
     // Guest thread: a surface operation that needs its result (or may write
     // guest memory). Runs on the render thread behind every queued event,
     // the guest waits (Cemu: finished when the GX2 call returns).
+    // Stage 2b (NWIIU_RENDER_THREAD_SURF_ASYNC=1): copy / clear / depth copy
+    // requests whose last answer for the same key was "handled" are queued
+    // without the wait and answer "handled" at once; the descriptors travel
+    // by value. If the render thread then does not handle one (a
+    // misprediction) it runs the guest-RAM fallback itself, in queue order,
+    // and the next request of that key is synchronous again.
     bool live_surface_request(const Gx2SurfaceOp& op) {
         if (op.kind == Gx2SurfaceOp::Kind::invalidate &&
             readback_policy_ == ReadbackPolicy::never) {
             return false;  // the hook would do nothing: no fence
         }
         if (live_ring_->failed()) live_rethrow();
+        if (live_surf_async_ && live_predictor_.take_new_mispredicts()) {
+            // The render thread already ran the fallback in order; drain so
+            // the guest also sees its guest-RAM result from here on.
+            live_wait(live_ring_->submitted(), rthread::kFenceSurface);
+            static int logged = 0;
+            if (logged++ < 16) {
+                std::fprintf(stderr, "RT-SURF mispredict total=%llu: drained, key back to sync\n",
+                             static_cast<unsigned long long>(live_predictor_.mispredicts()));
+            }
+        }
+        std::array<Gx2DescriptorCopy, 2> descriptors{};
+        uint64_t key = 0;
+        if (op.kind != Gx2SurfaceOp::Kind::invalidate) {
+            const auto sizes = gx2_surface_op_descriptor_sizes(op);
+            const std::array<uint32_t, 2> addresses{op.a, op.b};
+            bool captured = true;
+            for (size_t i = 0; i < 2; ++i) {
+                if (sizes[i] == 0 || addresses[i] == 0) continue;
+                descriptors[i].address = addresses[i];
+                descriptors[i].size = sizes[i];
+                try {
+                    image_.memory.read_bytes(
+                        addresses[i], std::span<uint8_t>(descriptors[i].bytes.data(), sizes[i]), 0);
+                } catch (...) {
+                    descriptors[i] = {};
+                    captured = false;
+                }
+            }
+            if (captured) {
+                const std::array<uint32_t, 4> words{op.a, op.b, op.mode, op.sub_resource_args};
+                std::array<uint8_t, 2 * Gx2DescriptorCopy::kMaxBytes> bytes{};
+                std::memcpy(bytes.data(), descriptors[0].bytes.data(), descriptors[0].size);
+                std::memcpy(bytes.data() + descriptors[0].size, descriptors[1].bytes.data(),
+                            descriptors[1].size);
+                key = rthread::surface_request_key(static_cast<uint32_t>(op.kind), words.data(),
+                                                   words.size(), bytes.data(),
+                                                   descriptors[0].size + descriptors[1].size);
+            }
+        }
+        const bool queue_async = live_surf_async_ && key != 0 && live_predictor_.predict_handled(key);
         LiveCommand& command = live_ring_->begin();
         command.surface = true;
+        command.surface_async = queue_async;
+        command.surface_key = key;
+        command.descriptors = descriptors;
         command.verified = false;
         command.op = op;
         const uint64_t ticket = live_ring_->commit();
         live_commands_.fetch_add(1, std::memory_order_relaxed);
+        if (queue_async) {
+            live_surface_async_n_.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
         live_wait(ticket, rthread::kFenceSurface);
-        const bool result = live_surface_result_.load(std::memory_order_acquire);
-        const size_t kind = static_cast<size_t>(op.kind) & 3;
+        return live_surface_result_.load(std::memory_order_acquire);
+    }
+
+    // Render thread: one surface request from the ring.
+    void live_execute_surface(const LiveCommand& command) {
+        const bool has_copies = command.descriptors[0].size != 0 || command.descriptors[1].size != 0;
+        desc_overlay_ = has_copies ? &command.descriptors : nullptr;
+        bool handled = false;
+        try {
+            handled = surface_hook(command.op);
+        } catch (...) {
+            desc_overlay_ = nullptr;
+            throw;
+        }
+        desc_overlay_ = nullptr;
+        const size_t kind = static_cast<size_t>(command.op.kind) & 3;
         live_surface_n_[kind].fetch_add(1, std::memory_order_relaxed);
-        if (result) live_surface_yes_[kind].fetch_add(1, std::memory_order_relaxed);
-        return result;
+        if (handled) live_surface_yes_[kind].fetch_add(1, std::memory_order_relaxed);
+        const bool mispredict = command.surface_key != 0 &&
+            live_predictor_.resolve(command.surface_key, command.surface_async, handled);
+        if (!command.surface_async) {
+            live_surface_result_.store(handled, std::memory_order_release);
+            return;
+        }
+        if (mispredict) {
+            static int logged = 0;
+            if (logged++ < 32) {
+                std::fprintf(stderr,
+                             "RT-SURF mispredict kind=%u a=%08X b=%08X sub=%08X key=%016llX swap=%llu: "
+                             "guest-RAM fallback on the render thread\n",
+                             static_cast<unsigned>(command.op.kind), command.op.a, command.op.b,
+                             command.op.sub_resource_args,
+                             static_cast<unsigned long long>(command.surface_key),
+                             static_cast<unsigned long long>(swap_count_));
+            }
+            gx2_.apply_surface_fallback(command.op, command.descriptors);
+        }
     }
 
     // Render (SDL main) thread: execute queued commands until interrupted
@@ -7943,8 +8043,7 @@ private:
             if (!live_ring_->failed()) {
                 try {
                     if (command->surface) {
-                        live_surface_result_.store(surface_hook(command->op),
-                                                   std::memory_order_release);
+                        live_execute_surface(*command);
                     } else {
                         if (command->verified) {
                             const auto now_hash = live_ranges_hash(command->state);
@@ -7996,6 +8095,13 @@ private:
                           live_surface_yes_[kind].exchange(0) / 300.0);
             fences += text;
         }
+        {
+            char text[96];
+            std::snprintf(text, sizeof text, " surf_async=%.1f mispredict_total=%llu",
+                          live_surface_async_n_.exchange(0) / 300.0,
+                          static_cast<unsigned long long>(live_predictor_.mispredicts()));
+            fences += text;
+        }
         std::string verify;
         if (live_verify_) {
             char text[64];
@@ -8032,6 +8138,10 @@ private:
     std::unique_ptr<rthread::Ring<LiveCommand>> live_ring_;
     const LiveCommand* current_live_{};        // render thread only
     std::atomic<bool> live_surface_result_{};
+    bool live_surf_async_{};
+    rthread::SurfacePredictor live_predictor_;
+    std::atomic<uint64_t> live_surface_async_n_{};
+    const std::array<Gx2DescriptorCopy, 2>* desc_overlay_{};  // render thread only
     std::atomic<uint64_t> live_commands_{};
     std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_n_{};
     std::array<std::atomic<uint64_t>, 4> live_surface_n_{};
