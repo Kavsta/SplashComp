@@ -285,11 +285,65 @@ inline std::string take_pc_samples(size_t top = pc_sample_top()) {
 }
 
 // "draw=12.3ms/1500 tex=4.0ms/3 ..." for the frame so far; resets the totals.
+// cscemu NWIIU_FRAME_COST=2 (diagnostic): also average every bucket and
+// every guest thread's slice time over windows of 30 frames, one
+// "FRAME-COST-WIN swap=<n> frames=30 draw=<ms/f> ... thr=ADDR:<ms/f>,..."
+// line per window (steady-state per-thread census; spikes still print).
+inline bool window_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("NWIIU_FRAME_COST");
+        return e != nullptr && e[0] == '2' && e[1] == '\0';
+    }();
+    return v;
+}
+struct WindowAgg {
+    static constexpr uint32_t kFrames = 30;
+    uint32_t frames = 0;
+    std::array<uint64_t, kCount> ns{};
+    std::map<uint32_t, uint64_t> thread_ns;
+    void add_frame(const std::array<uint64_t, kCount>& cat_ns,
+                   const std::array<uint32_t, Totals::kThreads>& thread,
+                   const std::array<uint64_t, Totals::kThreads>& tns) {
+        ++frames;
+        for (uint32_t c = 0; c < kCount; ++c) ns[c] += cat_ns[c];
+        for (size_t i = 0; i < thread.size(); ++i)
+            if (tns[i] != 0) thread_ns[thread[i]] += tns[i];
+    }
+    bool full() const { return frames >= kFrames; }
+    // ms per frame; threads sorted by time, at most 12
+    std::string report(uint32_t swap) const {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "FRAME-COST-WIN swap=%u frames=%u", swap, frames);
+        std::string out = buf;
+        const double f = frames != 0 ? static_cast<double>(frames) : 1.0;
+        for (uint32_t c = 0; c < kCount; ++c) {
+            std::snprintf(buf, sizeof(buf), " %s=%.2f", kNames[c], static_cast<double>(ns[c]) / 1e6 / f);
+            out += buf;
+        }
+        std::vector<std::pair<uint64_t, uint32_t>> v;
+        for (const auto& [t, n] : thread_ns) v.emplace_back(n, t);
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+        for (size_t i = 0; i < v.size() && i < 12; ++i) {
+            std::snprintf(buf, sizeof(buf), "%s%08X:%.2f", i == 0 ? " thr=" : ",", v[i].second,
+                          static_cast<double>(v[i].first) / 1e6 / f);
+            out += buf;
+        }
+        return out;
+    }
+    void clear() { *this = WindowAgg{}; }
+};
+inline WindowAgg& window() {
+    static WindowAgg w;
+    return w;
+}
+
 inline std::string take_and_reset() {
     std::string out;
     char buf[64];
+    std::array<uint64_t, kCount> frame_ns{};
     for (uint32_t c = 0; c < kCount; ++c) {
         const uint64_t ns = totals().ns[c].exchange(0);
+        frame_ns[c] = ns;
         const uint32_t n = totals().n[c].exchange(0);
         std::snprintf(buf, sizeof(buf), "%s%s=%.1fms/%u", c ? " " : "", kNames[c],
                       static_cast<double>(ns) / 1e6, n);
@@ -310,6 +364,7 @@ inline std::string take_and_reset() {
         out += buf;
         first = false;
     }
+    if (window_on()) window().add_frame(frame_ns, t.thread, t.thread_ns);
     t.thread.fill(0);
     t.thread_ns.fill(0);
     out += take_census();

@@ -7720,6 +7720,11 @@ private:
                 } else if (framecost::on()) {
                     framecost::take_and_reset();
                 }
+                // cscemu NWIIU_FRAME_COST=2: steady-state window averages
+                if (framecost::window_on() && framecost::window().full()) {
+                    std::fprintf(stderr, "%s\n", framecost::window().report(swap).c_str());
+                    framecost::window().clear();
+                }
             }
             frame_prev_ns_ = ns;
         }

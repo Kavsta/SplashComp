@@ -8,7 +8,37 @@
 
 namespace fc = nwii::runtime::framecost;
 
+// cscemu NWIIU_FRAME_COST=2: window averages per bucket and per guest thread
+static void test_window() {
+    fc::WindowAgg w;
+    std::array<uint64_t, fc::kCount> ns{};
+    std::array<uint32_t, fc::Totals::kThreads> thr{};
+    std::array<uint64_t, fc::Totals::kThreads> tns{};
+    for (int f = 0; f < 30; ++f) {
+        ns.fill(0);
+        ns[fc::Draw] = 6'000'000;                       // 6 ms/frame
+        ns[fc::Core0] = f < 15 ? 2'000'000 : 0;         // 1 ms/frame average
+        thr.fill(0);
+        tns.fill(0);
+        thr[0] = 0x01000000; tns[0] = 20'000'000;       // main 20 ms/frame
+        thr[1] = 0x4DF9E6B0; tns[1] = f % 2 ? 3'000'000 : 0;  // 1.5 ms/frame
+        thr[2] = 0x4D953348; tns[2] = 500'000;          // 0.5 ms/frame
+        test::require(!w.full(), "window not full before 30 frames");
+        w.add_frame(ns, thr, tns);
+    }
+    test::require(w.full() && w.frames == 30, "window full at 30 frames");
+    const std::string r = w.report(3700);
+    test::require(r.rfind("FRAME-COST-WIN swap=3700 frames=30", 0) == 0, "window header");
+    test::require(r.find(" draw=6.00") != std::string::npos, "draw ms per frame");
+    test::require(r.find(" c0=1.00") != std::string::npos, "core 0 averaged over the window");
+    test::require(r.find(" thr=01000000:20.00,4DF9E6B0:1.50,4D953348:0.50") != std::string::npos,
+                  "threads sorted by time, ms per frame");
+    w.clear();
+    test::require(w.frames == 0 && w.thread_ns.empty(), "clear");
+}
+
 int main() {
+    test_window();
     test::require(fc::frame_times_mode(nullptr) == 0, "unset NWIIU_FRAME_TIMES is off");
     test::require(fc::frame_times_mode("") == 0 && fc::frame_times_mode("0") == 0, "empty / 0 are off");
     test::require(fc::frame_times_mode("1") == 1, "1 = spikes + summary");
