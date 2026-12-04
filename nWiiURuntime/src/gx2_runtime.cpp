@@ -1968,21 +1968,51 @@ bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) cons
     return false;
 }
 
-void Gx2Runtime::release_replay_block(uint32_t address, uint32_t capacity) {
-    live_note_release();  // csrender F5
-    if (capacity == 0) return;
-    if (replay_block_is_bound(address, capacity)) {
-        retained_replay_blocks_.emplace_back(address, capacity);
+// csrender F5: with a live-read render thread a released block may still be
+// read by queued draws. It is quarantined with the ticket of the commands
+// submitted so far and only becomes reusable once those are executed, so a
+// reused block never needs a fence on the hot path.
+void Gx2Runtime::free_replay_block(uint32_t capacity, uint32_t address) {
+    if (render_live_) {
+        replay_quarantine_.push_back({live_ticket_(), capacity, address});
     } else {
         replay_free_blocks_.emplace(capacity, address);
     }
 }
 
+// Moves quarantined blocks whose commands are executed to the free list.
+// wait = block until all of them are (arena pressure only).
+void Gx2Runtime::flush_replay_quarantine(bool wait) {
+    if (replay_quarantine_.empty()) return;
+    if (wait && render_live_) {
+        live_wait_(replay_quarantine_.back().ticket, rthread::kFenceBlockReuse);
+    }
+    const uint64_t done = render_live_ && !wait ? live_completed_()
+                                                : ~uint64_t{0};
+    size_t kept = 0;
+    for (const auto& block : replay_quarantine_) {
+        if (block.ticket <= done) {
+            replay_free_blocks_.emplace(block.capacity, block.address);
+        } else {
+            replay_quarantine_[kept++] = block;
+        }
+    }
+    replay_quarantine_.resize(kept);
+}
+
+void Gx2Runtime::release_replay_block(uint32_t address, uint32_t capacity) {
+    if (capacity == 0) return;
+    if (replay_block_is_bound(address, capacity)) {
+        retained_replay_blocks_.emplace_back(address, capacity);
+    } else {
+        free_replay_block(capacity, address);
+    }
+}
+
 void Gx2Runtime::release_unbound_replay_blocks() {
-    live_note_release();  // csrender F5
     for (auto it = retained_replay_blocks_.begin(); it != retained_replay_blocks_.end();) {
         if (!replay_block_is_bound(it->first, it->second)) {
-            replay_free_blocks_.emplace(it->second, it->first);
+            free_replay_block(it->second, it->first);
             it = retained_replay_blocks_.erase(it);
         } else {
             ++it;
@@ -1991,7 +2021,6 @@ void Gx2Runtime::release_unbound_replay_blocks() {
 }
 
 void Gx2Runtime::retire_stale_display_lists() {
-    live_note_release();  // csrender F5
     if (state_.swap_count - last_display_list_gc_swap_ < 120) return;
     last_display_list_gc_swap_ = state_.swap_count;
     release_unbound_replay_blocks();
@@ -2016,7 +2045,7 @@ void Gx2Runtime::retire_stale_display_lists() {
     const auto plan = dlretire::plan(entries, state_.swap_count);
     const auto give_back = [&](RecordedDisplayList& list) {
         if (list.replay_capacity != 0) {
-            replay_free_blocks_.emplace(list.replay_capacity,
+            free_replay_block(list.replay_capacity,
                                         list.replay_address);
         }
         list.replay_capacity = 0;
@@ -2030,7 +2059,6 @@ void Gx2Runtime::retire_stale_display_lists() {
 }
 
 size_t Gx2Runtime::release_display_list_blocks_under_pressure(uint32_t skip_list) {
-    live_note_release();  // csrender F5
     const size_t retained_before = retained_replay_blocks_.size();
     release_unbound_replay_blocks();
     const size_t retained_released = retained_before - retained_replay_blocks_.size();
@@ -2053,7 +2081,7 @@ size_t Gx2Runtime::release_display_list_blocks_under_pressure(uint32_t skip_list
     const auto release = dlretire::pressure_release(entries, state_.swap_count);
     for (const size_t i : release) {
         RecordedDisplayList& list = lists[i]->second;
-        replay_free_blocks_.emplace(list.replay_capacity, list.replay_address);
+        free_replay_block(list.replay_capacity, list.replay_address);
         list.replay_capacity = 0;
         list.replay_address = 0;
     }
@@ -2186,6 +2214,7 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                                             bool transient_indices) {
     auto& list = recorded_display_lists_.at(address);
     list.last_used = state_.swap_count;
+    flush_replay_quarantine(false);  // csrender F5
     const uint32_t payload_size = transient_indices
         ? list.indexless_payload_size : list.payload_size;
     uint32_t replay_address = 0;
@@ -2235,6 +2264,7 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                 kDisplayListReplayScratchSize - replay_data_cursor_) {
                 // Retire old host payloads as well as their optional replay
                 // blocks. Deferred reservations may not fill the arena soon.
+                flush_replay_quarantine(true);  // csrender F5: arena pressure
                 last_display_list_gc_swap_ = 0;
                 retire_stale_display_lists();
                 const auto coalesce = [&] {
@@ -2344,15 +2374,6 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                 replay_data_cursor_ += required;
             }
         }
-    }
-    // csrender F5: this list now owns bytes another list may have used.
-    // Queued events submitted before the latest release may still read the
-    // old payload there; let them finish before the replay overwrites it.
-    if (render_live_ && replay_capacity != 0 &&
-        (replay_address != list.replay_address ||
-         replay_capacity > list.replay_capacity) &&
-        replay_release_ticket_ != 0) {
-        live_wait_(replay_release_ticket_, rthread::kFenceBlockReuse);
     }
     list.replay_address = replay_address;
     list.replay_capacity = replay_capacity;

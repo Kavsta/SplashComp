@@ -286,10 +286,15 @@ public:
     // ticket() = commands submitted so far; wait(ticket, kind) blocks the
     // guest thread until that many are executed; request(op) runs a surface
     // hook on the render thread behind all queued events and returns its
-    // result. Only valid together with set_async_render.
+    // result; completed() = commands executed so far (default: ticket(), i.e.
+    // a renderer that is never behind). Only valid with set_async_render.
     void set_render_live(std::function<uint64_t()> ticket,
                          std::function<void(uint64_t, int)> wait,
-                         Gx2SurfaceHook request) {
+                         Gx2SurfaceHook request,
+                         std::function<uint64_t()> completed = {}) {
+        // Leaving live mode: nothing is in flight any more.
+        flush_replay_quarantine_all();
+        live_completed_ = completed ? std::move(completed) : ticket;
         live_ticket_ = std::move(ticket);
         live_wait_ = std::move(wait);
         live_surface_ = std::move(request);
@@ -419,13 +424,19 @@ private:
     std::function<uint64_t()> live_ticket_;
     std::function<void(uint64_t, int)> live_wait_;
     Gx2SurfaceHook live_surface_;
-    // csrender: commands submitted before the latest replay-block release.
-    uint64_t replay_release_ticket_{};
+    std::function<uint64_t()> live_completed_;
+    // csrender F5: released replay blocks not yet safe to reuse (ticket order).
+    struct QuarantinedBlock { uint64_t ticket; uint32_t capacity, address; };
+    std::vector<QuarantinedBlock> replay_quarantine_;
+    void free_replay_block(uint32_t capacity, uint32_t address);
+    void flush_replay_quarantine(bool wait);
+    void flush_replay_quarantine_all() {
+        for (const auto& block : replay_quarantine_)
+            replay_free_blocks_.emplace(block.capacity, block.address);
+        replay_quarantine_.clear();
+    }
     void live_fence(int kind) const {
         if (render_live_) live_wait_(live_ticket_(), kind);
-    }
-    void live_note_release() {
-        if (render_live_) replay_release_ticket_ = live_ticket_();
     }
     std::function<void(int)> main_service_;
     std::function<void()> main_wake_;

@@ -172,7 +172,8 @@ public:
                 gx2_.set_render_live(
                     [this] { return live_ring_->submitted(); },
                     [this](uint64_t ticket, int kind) { live_wait(ticket, kind); },
-                    [this](const Gx2SurfaceOp& op) { return live_surface_request(op); });
+                    [this](const Gx2SurfaceOp& op) { return live_surface_request(op); },
+                    [this] { return live_ring_->completed(); });
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d\n",
                              live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0);

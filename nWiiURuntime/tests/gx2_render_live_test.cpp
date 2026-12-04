@@ -53,6 +53,8 @@ struct Fixture {
     std::vector<Gx2Event> events;
     std::vector<Wait> waits;
     std::vector<Gx2SurfaceOp> requests;
+    bool lag{};             // true: the renderer has executed only `executed`
+    uint64_t executed{};
 
     explicit Fixture(bool live) {
         const std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
@@ -84,7 +86,8 @@ struct Fixture {
                 [this](const Gx2SurfaceOp& op) {
                     requests.push_back(op);
                     return false;
-                });
+                },
+                [this] { return lag ? executed : submitted; });
         }
     }
     uint32_t issue(uint32_t id, std::initializer_list<uint32_t> args) {
@@ -166,31 +169,38 @@ void test_rerecord_barrier() {
     test::require(f.count(rt::kFenceListRerecord) == 1, "barrier is consumed once");
 }
 
-// F5: a list that moves to another replay block after a release waits for
-// the commands submitted before that release.
-void test_block_reuse() {
-    Fixture f(true);
-    uint32_t a = f.record(kListA, 4);
-    uint32_t b = f.record(kListB, 4);
-    f.issue(Call, {kListA, a});
-    f.issue(Call, {kListB, b});
-    const uint32_t block_a = Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListA);
-    test::require(f.count(rt::kFenceBlockReuse) == 0, "fresh blocks need no fence");
-    a = f.record(kListA, 64);  // larger payload: old block released, new one taken
-    const uint64_t before = f.submitted;
-    f.issue(Call, {kListA, a});
-    test::require(Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListA) != block_a,
-                  "the grown list moved to another block");
-    test::require(f.count(rt::kFenceBlockReuse) == 1, "block change after a release fences");
-    for (const auto& w : f.waits)
-        if (w.kind == rt::kFenceBlockReuse)
-            test::require(w.ticket == before && w.submitted == before,
-                          "waits for everything submitted before the release, before the draw");
-    // B shrinks into... a new small list takes A's released block.
-    b = f.record(kListB, 4);
-    f.issue(Call, {kListB, b});
-    f.issue(Call, {kListB, b});
-    test::require(f.count(rt::kFenceBlockReuse) == 1, "a list that keeps its block does not fence");
+// F5: a released replay block is quarantined until the commands submitted
+// before the release are executed; only then may another list take it. No
+// fence on that path.
+void test_block_quarantine() {
+    for (const bool lag : {true, false}) {
+        Fixture f(true);
+        uint32_t a = f.record(kListA, 4);
+        f.issue(Call, {kListA, a});
+        const uint32_t block_a = Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListA);
+        f.lag = lag;
+        f.executed = 0;  // lagging renderer: the draw of A is still queued
+        a = f.record(kListA, 64);  // larger payload: A leaves its block
+        f.issue(Call, {kListA, a});
+        test::require(Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListA) != block_a,
+                      "the grown list moved to another block");
+        const uint32_t b = f.record(kListB, 4);  // fits A's old block exactly
+        f.issue(Call, {kListB, b});
+        const uint32_t block_b = Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListB);
+        if (lag) {
+            test::require(block_b != block_a,
+                          "a block released under queued draws is not handed out");
+            f.executed = f.submitted;  // the renderer caught up
+            const uint32_t c = f.record(kListA + 0x800, 4);
+            f.issue(Call, {kListA + 0x800, c});
+            test::require(Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListA + 0x800) == block_a,
+                          "the block is reusable once those draws are executed");
+        } else {
+            test::require(block_b == block_a,
+                          "renderer not behind: the released block is reused at once");
+        }
+        test::require(f.count(rt::kFenceBlockReuse) == 0, "no fence on the reuse path");
+    }
 }
 
 // Surface operations are routed to the render thread request in live mode.
@@ -235,7 +245,7 @@ void test_off_is_unchanged() {
 int main() {
     test_drawdone_and_swap();
     test_rerecord_barrier();
-    test_block_reuse();
+    test_block_quarantine();
     test_surface_request();
     test_off_is_unchanged();
 }
