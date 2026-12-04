@@ -126,6 +126,12 @@ int main() {
     const std::string c = fc::take_and_reset();
     test::require(c.find("fsread=") != std::string::npos && c.find("/1") != std::string::npos,
                   "a scope records one event");
+    fc::add(fc::XlateMiss, 3'000'000);
+    fc::add(fc::XlateDisk, 2'000'000);
+    const std::string xm = fc::take_and_reset();
+    test::require(xm.find("xmiss=3.0ms/1") != std::string::npos &&
+                      xm.find("xdisk=2.0ms/1") != std::string::npos,
+                  "xdisk is its own bucket next to xmiss");
     fc::add_slice(1, 0x10001000, 5'000'000);
     fc::add_slice(1, 0x10002000, 1'000'000);
     fc::add_slice(2, 0x10001000, 2'000'000);

@@ -22,9 +22,11 @@
 
 namespace nwii::runtime::framecost {
 
-enum Cat : uint32_t { Draw, Texture, TexDecode, Pipeline, Translate, FsRead, Core0, Core1, Core2, XlateMiss, kCount };
+// xdisk (cspar 12-04): the part of xmiss spent in the shader cache / translator
+// (disk load or a real translation); xmiss - xdisk = in-memory memo work.
+enum Cat : uint32_t { Draw, Texture, TexDecode, Pipeline, Translate, FsRead, Core0, Core1, Core2, XlateMiss, XlateDisk, kCount };
 inline constexpr std::array<const char*, kCount> kNames{
-    "draw", "tex", "texdec", "pipe", "xlate", "fsread", "c0", "c1", "c2", "xmiss"};
+    "draw", "tex", "texdec", "pipe", "xlate", "fsread", "c0", "c1", "c2", "xmiss", "xdisk"};
 
 struct Totals {
     std::array<std::atomic<uint64_t>, kCount> ns{};
