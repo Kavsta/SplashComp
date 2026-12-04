@@ -174,9 +174,14 @@ public:
                     [this](uint64_t ticket, int kind) { live_wait(ticket, kind); },
                     [this](const Gx2SurfaceOp& op) { return live_surface_request(op); },
                     [this] { return live_ring_->completed(); });
+                uint32_t frames = 0;
+                if (const char* value = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_FRAMES"))
+                    frames = value[0] == '1' && !live_serial_ ? 1 : 0;
+                gx2_.set_render_live_frames(frames);
                 std::fprintf(stderr,
-                             "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d\n",
-                             live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0);
+                             "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
+                             "frames_in_flight=%u\n",
+                             live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames);
             }
         }
     }

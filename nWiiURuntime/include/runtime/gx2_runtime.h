@@ -302,6 +302,14 @@ public:
                        static_cast<bool>(live_wait_);
     }
     bool render_live() const { return render_live_; }
+    // csrender stage 3 (NWIIU_RENDER_THREAD_FRAMES, default 0): how many
+    // frames of draws may still be queued when the frame fence (GX2DrawDone,
+    // or GX2SwapScanBuffers in a frame without one) returns. 0 = drain (the
+    // console's DrawDone). 1 = wait only for the frame before this one, so
+    // the render thread overlaps the guest's next frame; only correct for a
+    // title that does not rewrite draw inputs before they are executed
+    // (NWIIU_RENDER_THREAD_VERIFY counts those).
+    void set_render_live_frames(uint32_t frames) { live_frames_ = frames > 1 ? 1 : frames; }
     // Not installed in async-render mode (the guest thread must not touch
     // the GPU there); surface ops then always take the guest-memory path.
     void set_surface_hook(Gx2SurfaceHook hook) {
@@ -435,8 +443,21 @@ private:
             replay_free_blocks_.emplace(block.capacity, block.address);
         replay_quarantine_.clear();
     }
-    void live_fence(int kind) const {
-        if (render_live_) live_wait_(live_ticket_(), kind);
+    uint32_t live_frames_{};
+    uint64_t live_frame_ticket_{};   // commands submitted at the last frame fence
+    bool live_frame_fenced_{};       // a frame fence ran since the last swap
+    // Frame fence: GX2DrawDone, and GX2SwapScanBuffers when the frame had no
+    // DrawDone. frames 0: everything queued. frames 1: the previous frame.
+    void live_frame_fence(int kind, bool is_swap) {
+        if (!render_live_) return;
+        const uint64_t now = live_ticket_();
+        if (live_frames_ == 0) {
+            live_wait_(now, kind);
+        } else if (!is_swap || !live_frame_fenced_) {
+            live_wait_(live_frame_ticket_, kind);
+            live_frame_ticket_ = now;
+        }
+        live_frame_fenced_ = !is_swap;
     }
     std::function<void(int)> main_service_;
     std::function<void()> main_wake_;

@@ -140,6 +140,43 @@ void test_drawdone_and_swap() {
                   "swap event is queued after its fence");
 }
 
+// Stage 3, one frame in flight: the frame fence waits for the PREVIOUS
+// frame's commands only; a frame without DrawDone is fenced by its swap,
+// a frame with one is not fenced twice.
+void test_one_frame_in_flight() {
+    Fixture f(true);
+    f.runtime->gx2().set_render_live_frames(1);
+    const uint32_t size = f.record(kListA, 4);
+    // frame 1: 2 draws, DrawDone, swap
+    f.issue(Call, {kListA, size});
+    f.issue(Call, {kListA, size});
+    f.issue(DrawDone, {});
+    test::require(f.waits.size() == 1 && f.waits[0].ticket == 0,
+                  "first frame: nothing older to wait for");
+    f.issue(Swap, {});
+    test::require(f.waits.size() == 1, "swap after DrawDone adds no fence");
+    // frame 2: 1 draw, DrawDone waits for frame 1's two draws only
+    f.issue(Call, {kListA, size});
+    f.issue(DrawDone, {});
+    test::require(f.waits.size() == 2 && f.waits[1].ticket == 2 &&
+                      f.waits[1].kind == rt::kFenceDrawDone && f.waits[1].submitted == 4,
+                  "frame 2 waits for frame 1 (2 draws), not for its own draw or the swap");
+    f.issue(Swap, {});
+    // frame 3: no DrawDone, the swap is the frame fence (waits for frame 2's end)
+    f.issue(Call, {kListA, size});
+    f.issue(Swap, {});
+    test::require(f.waits.size() == 3 && f.waits[2].kind == rt::kFenceSwap &&
+                      f.waits[2].ticket == 4, "swap fences a frame without DrawDone");
+    // frame 4: again no DrawDone
+    f.issue(Swap, {});
+    test::require(f.waits.size() == 4 && f.waits[3].ticket == 6,
+                  "each frame waits for the ticket of the previous frame fence");
+    // back to draining
+    f.runtime->gx2().set_render_live_frames(0);
+    f.issue(DrawDone, {});
+    test::require(f.waits.back().ticket == f.submitted, "frames 0 drains");
+}
+
 // F4: a list re-recorded with different payload over its replay block waits
 // for the draws queued before the re-record, BEFORE the block is rewritten.
 void test_rerecord_barrier() {
@@ -244,6 +281,7 @@ void test_off_is_unchanged() {
 
 int main() {
     test_drawdone_and_swap();
+    test_one_frame_in_flight();
     test_rerecord_barrier();
     test_block_quarantine();
     test_surface_request();

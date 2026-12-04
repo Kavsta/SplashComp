@@ -2268,6 +2268,10 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                 last_display_list_gc_swap_ = 0;
                 retire_stale_display_lists();
                 const auto coalesce = [&] {
+                // csrender F5: blocks released under pressure are quarantined;
+                // the arena is about to fail, so wait for the render thread
+                // and make them mergeable.
+                flush_replay_quarantine(true);
                 std::vector<std::pair<uint32_t, uint32_t>> by_address;
                 by_address.reserve(replay_free_blocks_.size());
                 for (const auto& [capacity, address] : replay_free_blocks_) {
@@ -2974,7 +2978,7 @@ runtime.register_handler(
         "gx2", "GX2DrawDone", [this](CPUContext& cpu, GuestMemory&) {
             // csrender F1 (Cemu GX2DrawDone: wait for the last submitted
             // timestamp to retire): everything queued is executed on return.
-            live_fence(rthread::kFenceDrawDone);
+            live_frame_fence(rthread::kFenceDrawDone, false);
             ++state_.flush_count;
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
@@ -3033,7 +3037,7 @@ runtime.register_handler(
             // csrender F2: the frame's draws are finished before the flip
             // is paced, so no draw of this frame is in flight when the guest
             // starts the next one and the present stays on the vblank grid.
-            live_fence(rthread::kFenceSwap);
+            live_frame_fence(rthread::kFenceSwap, true);
             // Pace first: the flip happens on the vblank, so the present
             // (notify below) is evenly spaced.
             // NWIIU_PACE_VSYNC_SLEEP=1 (paced + clock tie): a swap that must
