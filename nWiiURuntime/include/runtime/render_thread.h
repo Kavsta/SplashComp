@@ -1,0 +1,259 @@
+#pragma once
+// csrender NWIIU_RENDER_THREAD (default off): live-read render thread.
+//
+// The guest host thread (single producer: all guest cores are cooperative)
+// hands each GX2 event to the render thread through a fixed ring of recycled
+// slots. Nothing the renderer reads from guest memory is copied; ordering
+// against guest writes is kept by ticket fences instead:
+//
+//   ticket = ring.commit()      number of commands submitted so far
+//   ring.wait(ticket)           producer blocks until that many are completed
+//   ring.drain()                wait(submitted())
+//
+// Pure C++ (no SDL, no GX2) so the queue / fence / ordering rules are unit
+// tested on synthetic command streams (tests/render_thread_test.cpp).
+
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string_view>
+#include <thread>
+
+namespace nwii::runtime::rthread {
+
+enum class Mode : uint8_t {
+    off,
+    on,      // producer and consumer overlap; fences only where required
+    serial,  // stress / ordering proof: every command is waited for
+};
+
+// NWIIU_RENDER_THREAD: unset / "" / 0 / off = off, 1 / on = on, 2 / serial =
+// serial. Anything else is off (an unknown value must not change rendering).
+inline Mode parse_mode(const char* value) {
+    if (value == nullptr) return Mode::off;
+    const std::string_view text{value};
+    if (text == "1" || text == "on") return Mode::on;
+    if (text == "2" || text == "serial") return Mode::serial;
+    return Mode::off;
+}
+
+inline void cpu_relax() {
+#if defined(__aarch64__)
+    __asm__ __volatile__("isb");
+#elif defined(__x86_64__) || defined(__i386__)
+    __builtin_ia32_pause();
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// 64-bit content hash of guest ranges (NWIIU_RENDER_THREAD_VERIFY). Not
+// cryptographic; equal bytes in equal order give equal values.
+struct RangeHash {
+    uint64_t value{0x9E3779B97F4A7C15ull};
+    void add(const uint8_t* data, size_t size) {
+        uint64_t h = value ^ (uint64_t{size} * 0xFF51AFD7ED558CCDull);
+        while (size >= 8) {
+            uint64_t word;
+            std::memcpy(&word, data, 8);
+            h = (h ^ word) * 0xC4CEB9FE1A85EC53ull;
+            h ^= h >> 29;
+            data += 8;
+            size -= 8;
+        }
+        uint64_t tail = 0;
+        if (size != 0) std::memcpy(&tail, data, size);
+        h = (h ^ tail) * 0xC4CEB9FE1A85EC53ull;
+        h ^= h >> 32;
+        value = h;
+    }
+};
+
+// Single-producer / single-consumer ring of reusable slots with a ticket
+// fence. Slots keep their storage between uses (no per-command allocation).
+template <class T> class Ring {
+public:
+    struct Stats {
+        uint64_t full_waits{};      // begin() found the ring full
+        uint64_t producer_parks{};  // producer slept on the condition variable
+        uint64_t consumer_parks{};  // consumer slept on the condition variable
+        uint64_t max_depth{};
+    };
+    enum class Wake : uint8_t { work, interrupted, timeout };
+
+    // capacity is rounded up to a power of two. spin = relax iterations
+    // before either side parks (0 = park at once, used by tests).
+    explicit Ring(size_t capacity = 1024, uint32_t spin = 2000)
+        : spin_(spin) {
+        size_t size = 2;
+        while (size < capacity) size <<= 1;
+        mask_ = size - 1;
+        slots_ = std::make_unique<T[]>(size);
+    }
+    Ring(const Ring&) = delete;
+    Ring& operator=(const Ring&) = delete;
+
+    size_t capacity() const { return mask_ + 1; }
+
+    // ---- producer ----
+    // Slot for the next command. Blocks while the ring is full (back
+    // pressure); after fail() it never blocks.
+    T& begin() {
+        const uint64_t head = head_.load(std::memory_order_relaxed);
+        if (head - tail_.load(std::memory_order_acquire) >= capacity()) {
+            ++full_waits_;
+            if (!wait(head - capacity() + 1)) {
+                // Failed and still full: the command is dropped, the caller
+                // gets a private slot so it never touches one in use.
+                if (overflow_ == nullptr) overflow_ = std::make_unique<T>();
+                dropping_ = true;
+                return *overflow_;
+            }
+        }
+        return slots_[head & mask_];
+    }
+    // Publishes the slot from begin(). Returns its ticket.
+    uint64_t commit() {
+        if (dropping_) {
+            dropping_ = false;
+            return head_.load(std::memory_order_relaxed);
+        }
+        const uint64_t ticket = head_.load(std::memory_order_relaxed) + 1;
+        head_.store(ticket, std::memory_order_seq_cst);
+        const uint64_t depth = ticket - tail_.load(std::memory_order_relaxed);
+        if (depth > max_depth_.load(std::memory_order_relaxed))
+            max_depth_.store(depth, std::memory_order_relaxed);
+        if (consumer_parked_.load(std::memory_order_seq_cst)) {
+            std::lock_guard lock(mutex_);
+            work_cv_.notify_one();
+        }
+        return ticket;
+    }
+    uint64_t submitted() const { return head_.load(std::memory_order_acquire); }
+    uint64_t completed() const { return tail_.load(std::memory_order_acquire); }
+    // Blocks until `ticket` commands are completed. False = the ring failed
+    // (the consumer reported an error); the caller must not rely on order.
+    bool wait(uint64_t ticket) {
+        for (uint32_t i = 0;; ++i) {
+            if (tail_.load(std::memory_order_seq_cst) >= ticket) return true;
+            if (failed_.load(std::memory_order_acquire)) return false;
+            if (i >= spin_) break;
+            cpu_relax();
+        }
+        std::unique_lock lock(mutex_);
+        ++producer_parks_;
+        producer_waiting_.store(true, std::memory_order_seq_cst);
+        done_cv_.wait(lock, [&] {
+            return tail_.load(std::memory_order_seq_cst) >= ticket ||
+                   failed_.load(std::memory_order_acquire);
+        });
+        producer_waiting_.store(false, std::memory_order_seq_cst);
+        return tail_.load(std::memory_order_seq_cst) >= ticket;
+    }
+    bool drain() { return wait(submitted()); }
+
+    // ---- consumer ----
+    // Oldest unfinished command, or nullptr when the ring is empty.
+    T* peek() {
+        const uint64_t tail = tail_.load(std::memory_order_relaxed);
+        if (tail == head_.load(std::memory_order_seq_cst)) return nullptr;
+        return &slots_[tail & mask_];
+    }
+    // Marks the command from peek() finished and releases its fence.
+    void complete() {
+        tail_.store(tail_.load(std::memory_order_relaxed) + 1,
+                    std::memory_order_seq_cst);
+        if (producer_waiting_.load(std::memory_order_seq_cst)) {
+            std::lock_guard lock(mutex_);
+            done_cv_.notify_all();
+        }
+    }
+    // Waits for a command, an interrupt() or the deadline.
+    Wake wait_work(std::chrono::steady_clock::time_point deadline) {
+        for (uint32_t i = 0;; ++i) {
+            if (interrupt_.exchange(false, std::memory_order_seq_cst))
+                return Wake::interrupted;
+            if (tail_.load(std::memory_order_relaxed) !=
+                head_.load(std::memory_order_seq_cst))
+                return Wake::work;
+            if (i >= spin_) break;
+            cpu_relax();
+        }
+        std::unique_lock lock(mutex_);
+        ++consumer_parks_;
+        consumer_parked_.store(true, std::memory_order_seq_cst);
+        const bool woke = work_cv_.wait_until(lock, deadline, [&] {
+            return interrupt_.load(std::memory_order_seq_cst) ||
+                   tail_.load(std::memory_order_relaxed) !=
+                       head_.load(std::memory_order_seq_cst);
+        });
+        consumer_parked_.store(false, std::memory_order_seq_cst);
+        if (interrupt_.exchange(false, std::memory_order_seq_cst))
+            return Wake::interrupted;
+        return woke ? Wake::work : Wake::timeout;
+    }
+
+    // ---- any thread ----
+    // Makes the consumer's wait_work() return Wake::interrupted once.
+    void interrupt() {
+        interrupt_.store(true, std::memory_order_seq_cst);
+        std::lock_guard lock(mutex_);
+        work_cv_.notify_one();
+    }
+    // Consumer error: every current and later wait() returns false at once.
+    void fail() {
+        failed_.store(true, std::memory_order_release);
+        std::lock_guard lock(mutex_);
+        done_cv_.notify_all();
+    }
+    bool failed() const { return failed_.load(std::memory_order_acquire); }
+
+    Stats stats() const {
+        return {full_waits_, producer_parks_.load(), consumer_parks_.load(),
+                max_depth_.load(std::memory_order_relaxed)};
+    }
+    void reset_max_depth() { max_depth_.store(0, std::memory_order_relaxed); }
+
+private:
+    std::unique_ptr<T[]> slots_;
+    size_t mask_{};
+    uint32_t spin_{};
+    alignas(64) std::atomic<uint64_t> head_{0};  // submitted (producer writes)
+    alignas(64) std::atomic<uint64_t> tail_{0};  // completed (consumer writes)
+    alignas(64) std::atomic<bool> consumer_parked_{false};
+    std::atomic<bool> producer_waiting_{false};
+    std::atomic<bool> interrupt_{false};
+    std::atomic<bool> failed_{false};
+    std::atomic<uint64_t> max_depth_{0};
+    uint64_t full_waits_{};  // producer only
+    std::unique_ptr<T> overflow_;  // producer only
+    bool dropping_{};              // producer only
+    std::atomic<uint64_t> producer_parks_{0};
+    std::atomic<uint64_t> consumer_parks_{0};
+    std::mutex mutex_;
+    std::condition_variable work_cv_;
+    std::condition_variable done_cv_;
+};
+
+// Fence kinds, for the RT-STATS line.
+enum FenceKind : int {
+    kFenceSerial = 0,
+    kFenceDrawDone,
+    kFenceSwap,
+    kFenceSurface,
+    kFenceListRerecord,
+    kFenceBlockReuse,
+    kFenceKinds,
+};
+inline const char* fence_name(int kind) {
+    static constexpr const char* names[kFenceKinds] = {
+        "serial", "drawdone", "swap", "surface", "rerecord", "blockreuse"};
+    return kind >= 0 && kind < kFenceKinds ? names[kind] : "?";
+}
+
+} // namespace nwii::runtime::rthread
