@@ -316,6 +316,15 @@ static void test_surface_predictor() {
     test::require(!p.predict_handled(100), "oldest key replaced (bounded table)");
 }
 
+static void test_parse_surf_async() {
+    test::require(rt::parse_surf_async(nullptr) == 0, "unset is off");
+    test::require(rt::parse_surf_async("0") == 0, "0 is off");
+    test::require(rt::parse_surf_async("1") == 1, "1 = clears only");
+    test::require(rt::parse_surf_async("2") == 2, "2 = all kinds");
+    test::require(rt::parse_surf_async("3") == 0 && rt::parse_surf_async("12") == 0 &&
+                      rt::parse_surf_async("on") == 0, "unknown values are off");
+}
+
 static void test_surface_request_key() {
     std::array<uint8_t, 0x74> a{}, b{};
     for (size_t i = 0; i < a.size(); ++i) a[i] = b[i] = static_cast<uint8_t>(i);
@@ -498,6 +507,7 @@ int main() {
     test_range_hash();
     test_surface_predictor();
     test_surface_request_key();
+    test_parse_surf_async();
     test_surface_async_stream(0, false);
     test_surface_async_stream(0, true);
     test_surface_async_stream(2000, true);

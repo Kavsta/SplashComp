@@ -182,12 +182,16 @@ public:
                 // stage 2b: surface requests with a known "handled" answer
                 // are queued without a fence (default off).
                 const char* surf_async = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SURF_ASYNC");
-                live_surf_async_ = surf_async != nullptr && surf_async[0] == '1' && !live_serial_;
+                // 1 = clears only (Cemu: GX2CopySurface / depth convert are
+                // finished when the call returns, i.e. a drain the title may
+                // rely on); 2 = clears, copies and depth copies.
+                live_surf_async_ = live_serial_ ? 0
+                                 : rthread::parse_surf_async(surf_async);
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
                              "frames_in_flight=%u ring=%zu surf_async=%d\n",
                              live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames,
-                             live_ring_->capacity(), live_surf_async_ ? 1 : 0);
+                             live_ring_->capacity(), live_surf_async_);
             }
         }
     }
@@ -7930,7 +7934,7 @@ private:
             return false;  // the hook would do nothing: no fence
         }
         if (live_ring_->failed()) live_rethrow();
-        if (live_surf_async_ && live_predictor_.take_new_mispredicts()) {
+        if (live_surf_async_ != 0 && live_predictor_.take_new_mispredicts()) {
             // The render thread already ran the fallback in order; drain so
             // the guest also sees its guest-RAM result from here on.
             live_wait(live_ring_->submitted(), rthread::kFenceSurface);
@@ -7969,7 +7973,9 @@ private:
                                                    descriptors[0].size + descriptors[1].size);
             }
         }
-        const bool queue_async = live_surf_async_ && key != 0 && live_predictor_.predict_handled(key);
+        const bool kind_async = live_surf_async_ >= 2 ||
+                                (live_surf_async_ == 1 && op.kind == Gx2SurfaceOp::Kind::clear);
+        const bool queue_async = kind_async && key != 0 && live_predictor_.predict_handled(key);
         LiveCommand& command = live_ring_->begin();
         command.surface = true;
         command.surface_async = queue_async;
@@ -8138,7 +8144,7 @@ private:
     std::unique_ptr<rthread::Ring<LiveCommand>> live_ring_;
     const LiveCommand* current_live_{};        // render thread only
     std::atomic<bool> live_surface_result_{};
-    bool live_surf_async_{};
+    uint32_t live_surf_async_{};
     rthread::SurfacePredictor live_predictor_;
     std::atomic<uint64_t> live_surface_async_n_{};
     const std::array<Gx2DescriptorCopy, 2>* desc_overlay_{};  // render thread only

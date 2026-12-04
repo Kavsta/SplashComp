@@ -323,6 +323,13 @@ private:
     uint64_t seen_{};  // guest thread only
 };
 
+// NWIIU_RENDER_THREAD_SURF_ASYNC: 0 off (default, anything unknown), 1 clears
+// only, 2 clears + copies + depth copies.
+inline uint32_t parse_surf_async(const char* value) {
+    if (value == nullptr || value[0] == 0 || value[1] != 0) return 0;
+    return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
+}
+
 // Key of a surface request: kind, argument words and the descriptor bytes.
 // Never 0 (0 = "no key": always synchronous).
 inline uint64_t surface_request_key(uint32_t kind, const uint32_t* words, size_t word_count,
