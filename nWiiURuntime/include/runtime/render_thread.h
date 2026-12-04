@@ -42,6 +42,21 @@ inline Mode parse_mode(const char* value) {
     return Mode::off;
 }
 
+// NWIIU_RENDER_THREAD_RING: slots in the command ring. Default 256; a value
+// is clamped to 64..4096 (each slot holds a GX2 state copy, ~12.5 KB). With
+// NWIIU_RENDER_THREAD_FRAMES=1 the ring bounds how far the render thread may
+// lag, so it must hold a whole frame of commands to overlap one.
+inline size_t parse_ring_slots(const char* value, size_t fallback = 256) {
+    if (value == nullptr || *value == 0) return fallback;
+    size_t slots = 0;
+    for (const char* c = value; *c != 0; ++c) {
+        if (*c < '0' || *c > '9') return fallback;
+        slots = slots * 10 + static_cast<size_t>(*c - '0');
+        if (slots > 1u << 20) return 4096;
+    }
+    return slots < 64 ? 64 : slots > 4096 ? 4096 : slots;
+}
+
 inline void cpu_relax() {
 #if defined(__aarch64__)
     __asm__ __volatile__("isb");

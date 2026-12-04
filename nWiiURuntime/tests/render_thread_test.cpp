@@ -292,8 +292,21 @@ static void test_range_hash() {
     test::require(o1.value != o2.value, "range order is part of the hash");
 }
 
+static void test_parse_ring_slots() {
+    test::require(rt::parse_ring_slots(nullptr) == 256, "unset keeps the default");
+    test::require(rt::parse_ring_slots("") == 256, "empty keeps the default");
+    test::require(rt::parse_ring_slots("2048") == 2048, "a plain number is taken");
+    test::require(rt::parse_ring_slots("8") == 64, "clamped up to 64");
+    test::require(rt::parse_ring_slots("99999999999999999999") == 4096, "clamped down to 4096");
+    test::require(rt::parse_ring_slots("2k") == 256, "junk keeps the default");
+    test::require(rt::parse_ring_slots("-1") == 256, "negative keeps the default");
+    rt::Ring<int> ring(rt::parse_ring_slots("1500"));
+    test::require(ring.capacity() == 2048, "ring rounds up to a power of two");
+}
+
 int main() {
     test_parse_mode();
+    test_parse_ring_slots();
     test_ring_single_thread();
     test_order_and_backpressure(0);     // park immediately on both sides
     test_order_and_backpressure(2000);  // spin first (the runtime setting)

@@ -165,7 +165,8 @@ public:
                 live_verify_ = verify != nullptr && verify[0] == '1';
                 // 256 slots of ~12.6 KB stay inside the L2 cache; a full ring
                 // only makes the guest wait for one slot (back pressure).
-                live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(256);
+                live_ring_ = std::make_unique<rthread::Ring<LiveCommand>>(
+                    rthread::parse_ring_slots(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_RING")));
                 gx2_.set_async_render(
                     [this](int timeout_us) { live_service(timeout_us); },
                     [this] { live_ring_->interrupt(); });
@@ -180,8 +181,9 @@ public:
                 gx2_.set_render_live_frames(frames);
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
-                             "frames_in_flight=%u\n",
-                             live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames);
+                             "frames_in_flight=%u ring=%zu\n",
+                             live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames,
+                             live_ring_->capacity());
             }
         }
     }
