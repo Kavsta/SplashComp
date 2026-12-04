@@ -43,6 +43,13 @@
 //                                    readback, CPU sRGB encode and upload go away.
 //                                    Stock SDL / Vulkan / unsupported scan transfer =
 //                                    the ZEROCOPY path above.
+//                                    cspresent: with DEFER=1 the GPU-input upscale is
+//                                    committed behind the frame's draws on the shared
+//                                    queue and the previous slot is presented, so the
+//                                    main thread never waits for the frame's GPU work
+//                                    (one frame of present latency, one fewer than the
+//                                    SCAN_ASYNC readback + DEFER path). Without DEFER
+//                                    it waits for the whole frame's GPU work each swap.
 //
 // Implementation: src/metalfx_upscale.cpp (Objective-C++ on Apple, a stub that
 // reports unavailable elsewhere). Pure parse helpers below are unit tested.
@@ -228,7 +235,9 @@ public:
     // encode_raw_to_srgb_rgba8 rule; else values and alpha as they are). The
     // command buffer goes on the shared queue after the SDL_GPU work that
     // rendered src, so no extra sync; waits for completion like
-    // upscale_to_surface(). Returns the ring slot or -1.
+    // upscale_to_surface() (with Options::defer: no wait, returns the previous
+    // call's slot, the first call waits and returns its own). Returns the ring
+    // slot or -1.
     int upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode);
     // Test helper (synthetic data): a shared-storage texture on the scaler's
     // device; format 0 = RGBA8Unorm, 1 = RG11B10Float. Raw 4-byte texels.

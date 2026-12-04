@@ -321,6 +321,57 @@ void test_gpu_input() {
         Spatial::release_test_texture(t8);
         Spatial::release_test_texture(tex);
     }
+
+    // cspresent: GPU input + NWIIU_UPSCALE_DEFER. Inputs A, B, C show frames
+    // A, A, B (each complete), equal to the waiting GPU-input path's frames.
+    for (const float k : {0.0f, 0.3f}) {
+        const auto ia = test_image(W, H);
+        std::vector<uint8_t> ib(ia.size()), ic(ia.size());
+        for (size_t i = 0; i < ia.size(); ++i) {
+            ib[i] = static_cast<uint8_t>(255 - ia[i]);
+            ic[i] = static_cast<uint8_t>(ia[i] / 2);
+        }
+        for (size_t i = 3; i < ia.size(); i += 4) ib[i] = ic[i] = 255;
+        Spatial ref, def;
+        test::require(ref.use_default_device_for_test() && def.use_default_device_for_test(),
+                      "defer: shared devices");
+        test::require(ref.configure(W, H, W * S, H * S, Options{ColorMode::perceptual, k, true}) &&
+                          def.configure(W, H, W * S, H * S,
+                                        Options{ColorMode::perceptual, k, true, true}),
+                      "defer: GPU-input configure");
+        void* ta = def.make_test_texture(W, H, 0, ia.data());
+        void* tb = def.make_test_texture(W, H, 0, ib.data());
+        void* tc = def.make_test_texture(W, H, 0, ic.data());
+        void* ra = ref.make_test_texture(W, H, 0, ia.data());
+        void* rb = ref.make_test_texture(W, H, 0, ib.data());
+        test::require(ta && tb && tc && ra && rb, "defer: test textures");
+        std::vector<uint8_t> wa, wb, got;
+        const int r1 = ref.upscale_texture_to_surface(ra, false);
+        test::require(r1 >= 0 && ref.read_surface(static_cast<uint32_t>(r1), wa), "ref A");
+        const int r2 = ref.upscale_texture_to_surface(rb, false);
+        test::require(r2 >= 0 && ref.read_surface(static_cast<uint32_t>(r2), wb), "ref B");
+        auto same = [&](int slot, const std::vector<uint8_t>& want) {
+            if (slot < 0 || !def.read_surface(static_cast<uint32_t>(slot), got) ||
+                got.size() != want.size()) return false;
+            for (size_t i = 0; i < want.size(); ++i)
+                if (std::abs(int(want[i]) - int(got[i])) > 1) return false;
+            return true;
+        };
+        const int s1 = def.upscale_texture_to_surface(ta, false);
+        test::require(same(s1, wa), "GPU-input defer: first call shows its own frame");
+        const int s2 = def.upscale_texture_to_surface(tb, false);
+        test::require(s2 == s1 && same(s2, wa), "GPU-input defer: second call repeats the first");
+        const int s3 = def.upscale_texture_to_surface(tc, false);
+        test::require(s3 == static_cast<int>(next_surface(static_cast<uint32_t>(s1))) &&
+                          same(s3, wb),
+                      "GPU-input defer: third call shows the second frame (complete)");
+        test::require(def.last_timing().upload_ms == 0.0 && def.last_timing().readback_ms == 0.0,
+                      "GPU-input defer: no upload, no readback");
+        // a CPU-input frame after a deferred GPU one drains it first
+        const int s4 = def.upscale_to_surface(ia.data());
+        test::require(s4 >= 0, "CPU input after a deferred GPU-input frame");
+        for (void* t : {ta, tb, tc, ra, rb}) Spatial::release_test_texture(t);
+    }
 }
 }  // namespace
 

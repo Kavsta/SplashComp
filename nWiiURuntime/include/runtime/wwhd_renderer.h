@@ -9022,9 +9022,10 @@ private:
             // pm-mfx step 3: borrow the SDL_GPU Metal device before the first configure
             if (mfx_gpu_in_gate_ && mfx_options_.surface_out) {
                 const bool ok = mfx_.use_device(gpu_->metal_device(), gpu_->metal_queue());
-                std::fprintf(stderr, "METALFX gpu-input %s\n",
+                std::fprintf(stderr, "METALFX gpu-input %s defer=%d\n",
                              ok ? "on (shared SDL_GPU MTLDevice, no 1x readback)"
-                                : "unavailable (stock SDL / not Metal): readback path");
+                                : "unavailable (stock SDL / not Metal): readback path",
+                             mfx_options_.defer ? 1 : 0);
             }
         }
         if (!mfx_failed_ &&

@@ -14,6 +14,10 @@
 # with MetalFX and reads the TV target directly (no 1x readback/encode/upload).
 # Check: NWIIU_EXPECT_SDL_PATCH=1 sdl_metal_handles_test (built against it).
 # Note: SDL_GPU needs SDL_INIT_VIDEO even for an offscreen device.
+# License: SDL is zlib-licensed; tools/sdl-patched/LICENSE.txt is SDL 3.4.20's
+# LICENSE.txt, unchanged. The patch is plainly marked in the source (zlib
+# clause 2) and changes only SDL_gpu_metal.m. cspresent 2026-12-04: the
+# GPU-input + DEFER present needs no further SDL change.
 #
 # usage: tools/sdl-patched/build.sh [prefix]   (default: third_party/sdl3-patched)
 # then:  cmake ... -DSDL3_DIR=<prefix>/lib/cmake/SDL3

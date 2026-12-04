@@ -483,7 +483,12 @@ bool Spatial::use_default_device_for_test() {
 int Spatial::upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode) {
     @autoreleasepool {
         auto& m = *impl_;
-        m.drain();
+        // cspresent: with Options::defer the previous frame's command buffer
+        // has had a whole frame to finish (normally done: no real wait); its
+        // slot is what this call presents.
+        const auto tw = std::chrono::steady_clock::now();
+        int shown = m.drain();
+        const double wait_ms = ms_since(tw);
         if (m.scaler == nil || !m.ring_ok || !m.external || m.in_view == nil ||
             mtl_src_texture == nullptr) {
             return -1;
@@ -541,16 +546,35 @@ int Spatial::upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode)
             [ce endEncoding];
         }
         [cb commit];
-        // Same queue as SDL_GPU: runs after the submitted frame; the SDL
-        // renderer samples the IOSurface next, so wait for completion.
-        [cb waitUntilCompleted];
         m.timing.upload_ms = 0.0;
-        m.timing.gpu_ms = ms_since(t0);
         m.timing.readback_ms = 0.0;
+        // cspresent NWIIU_UPSCALE_DEFER with GPU input: nothing waits here.
+        // The command buffer sits on SDL_GPU's queue behind the frame's draws
+        // (Metal orders it after them and tracks the hazards on src/in_tex),
+        // so the main thread never waits for the frame's GPU work. The slot
+        // written now is shown by the next call; the ring (3) keeps it apart
+        // from the slot the SDL renderer samples meanwhile.
+        if (m.options.defer) {
+            if (shown < 0) shown = m.shown_slot;  // first deferred frame: repeat once
+            if (shown >= 0) {
+                m.pending = cb;
+                m.pending_slot = static_cast<int>(slot);
+                m.timing.gpu_ms = wait_ms + ms_since(t0);
+                m.ring_slot = slot;
+                m.shown_slot = shown;
+                return shown;
+            }
+        }
+        // Same queue as SDL_GPU: runs after the submitted frame; the SDL
+        // renderer samples the IOSurface next, so wait for completion (this
+        // waits for the whole frame's GPU work, not only the scaler).
+        [cb waitUntilCompleted];
+        m.timing.gpu_ms = ms_since(t0);
         if (cb.status != MTLCommandBufferStatusCompleted) {
             return -1;
         }
         m.ring_slot = slot;
+        m.shown_slot = static_cast<int>(slot);
         return static_cast<int>(slot);
     }
 }
