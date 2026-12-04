@@ -255,6 +255,85 @@ private:
     std::condition_variable done_cv_;
 };
 
+// csrender stage 2b NWIIU_RENDER_THREAD_SURF_ASYNC=1 (default off): a surface
+// request (copy / clear / depth copy) whose answer the guest only needs to
+// pick between "done on the GPU" and "guest-RAM fallback" is queued without
+// a fence when the last answer for the same request key was "handled". The
+// key is a content hash of the request (kind, arguments, descriptor bytes).
+// The render thread publishes every answer; an answer of "not handled" for a
+// request that was queued without a wait is a misprediction: the render
+// thread runs the guest-RAM fallback itself (in queue order) and the guest
+// takes the synchronous path for that key from then on, until the GPU
+// handles it again.
+class SurfacePredictor {
+public:
+    // Guest thread: true = queue `key` without waiting for its answer.
+    bool predict_handled(uint64_t key) {
+        std::lock_guard lock(mutex_);
+        const auto it = find(key);
+        return it != nullptr && it->handled;
+    }
+    // Render thread: the answer for one executed request. Returns true when
+    // the request was queued without a wait and was not handled (the caller
+    // must run the fallback).
+    bool resolve(uint64_t key, bool queued_async, bool handled) {
+        {
+            std::lock_guard lock(mutex_);
+            Entry* entry = find(key);
+            if (entry == nullptr) {
+                entry = &entries_[next_];
+                next_ = (next_ + 1) % kEntries;
+                entry->key = key;
+            }
+            entry->handled = handled;
+        }
+        if (queued_async && !handled) {
+            mispredicts_.fetch_add(1, std::memory_order_release);
+            return true;
+        }
+        return false;
+    }
+    uint64_t mispredicts() const { return mispredicts_.load(std::memory_order_acquire); }
+    // Guest thread: true once for every new batch of mispredictions since
+    // the last call (the caller drains the ring and logs).
+    bool take_new_mispredicts() {
+        const uint64_t now = mispredicts();
+        if (now == seen_) return false;
+        seen_ = now;
+        return true;
+    }
+
+private:
+    struct Entry {
+        uint64_t key{};
+        bool handled{};
+    };
+    // Small fixed table (a title issues a handful of distinct requests per
+    // frame); round-robin replacement, so memory stays bounded.
+    static constexpr size_t kEntries = 256;
+    Entry* find(uint64_t key) {
+        for (auto& entry : entries_)
+            if (entry.key == key && key != 0) return &entry;
+        return nullptr;
+    }
+    std::mutex mutex_;
+    Entry entries_[kEntries]{};
+    size_t next_{};
+    std::atomic<uint64_t> mispredicts_{0};
+    uint64_t seen_{};  // guest thread only
+};
+
+// Key of a surface request: kind, argument words and the descriptor bytes.
+// Never 0 (0 = "no key": always synchronous).
+inline uint64_t surface_request_key(uint32_t kind, const uint32_t* words, size_t word_count,
+                                    const uint8_t* bytes, size_t byte_count) {
+    RangeHash hash;
+    hash.add(reinterpret_cast<const uint8_t*>(&kind), sizeof kind);
+    if (word_count != 0) hash.add(reinterpret_cast<const uint8_t*>(words), word_count * 4);
+    if (byte_count != 0) hash.add(bytes, byte_count);
+    return hash.value == 0 ? 1 : hash.value;
+}
+
 // Fence kinds, for the RT-STATS line.
 enum FenceKind : int {
     kFenceSerial = 0,

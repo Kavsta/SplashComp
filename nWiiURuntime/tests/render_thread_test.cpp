@@ -292,6 +292,186 @@ static void test_range_hash() {
     test::require(o1.value != o2.value, "range order is part of the hash");
 }
 
+// ---- stage 2b: surface requests without a wait (SurfacePredictor) ----
+
+static void test_surface_predictor() {
+    rt::SurfacePredictor p;
+    test::require(!p.predict_handled(7), "unknown key: synchronous");
+    test::require(!p.resolve(7, false, true), "a synchronous answer is never a misprediction");
+    test::require(p.predict_handled(7), "handled answer: queue without a wait next time");
+    test::require(!p.predict_handled(8), "other keys stay unknown");
+    test::require(!p.resolve(7, true, true), "async + handled: correct prediction");
+    test::require(!p.take_new_mispredicts(), "no mispredictions yet");
+    test::require(p.resolve(7, true, false), "async + not handled: misprediction");
+    test::require(p.mispredicts() == 1, "misprediction counted");
+    test::require(!p.predict_handled(7), "after a misprediction the key is synchronous");
+    test::require(p.take_new_mispredicts(), "new misprediction reported once");
+    test::require(!p.take_new_mispredicts(), "and only once");
+    test::require(!p.resolve(7, false, false), "sync + not handled is no misprediction");
+    test::require(p.mispredicts() == 1, "count unchanged");
+    test::require(!p.predict_handled(0), "key 0 never predicts");
+    // bounded table: many keys do not grow memory and old keys age out
+    for (uint64_t k = 100; k < 100 + 1000; ++k) p.resolve(k, false, true);
+    test::require(p.predict_handled(100 + 999), "recent key kept");
+    test::require(!p.predict_handled(100), "oldest key replaced (bounded table)");
+}
+
+static void test_surface_request_key() {
+    std::array<uint8_t, 0x74> a{}, b{};
+    for (size_t i = 0; i < a.size(); ++i) a[i] = b[i] = static_cast<uint8_t>(i);
+    const std::array<uint32_t, 2> w{0x1000, 0x2000};
+    const uint64_t k1 = rt::surface_request_key(1, w.data(), w.size(), a.data(), a.size());
+    const uint64_t k2 = rt::surface_request_key(1, w.data(), w.size(), b.data(), b.size());
+    test::require(k1 == k2 && k1 != 0, "same request, same non-zero key");
+    b[0x24] ^= 1;  // image address of the descriptor
+    test::require(rt::surface_request_key(1, w.data(), w.size(), b.data(), b.size()) != k1,
+                  "descriptor bytes are part of the key");
+    test::require(rt::surface_request_key(2, w.data(), w.size(), a.data(), a.size()) != k1,
+                  "kind is part of the key");
+    const std::array<uint32_t, 2> w2{0x1000, 0x2004};
+    test::require(rt::surface_request_key(1, w2.data(), w2.size(), a.data(), a.size()) != k1,
+                  "arguments are part of the key");
+}
+
+// Two threads, a synthetic GX2 stream: draws make a surface GPU-resident,
+// evictions make it not resident, copy requests are handled on the "GPU"
+// only when the surface is resident, else the guest-RAM fallback runs. The
+// async producer must give the same effect sequence as a fully synchronous
+// run, including the mispredictions the evictions cause.
+namespace {
+struct SurfCmd {
+    enum Kind : uint8_t { draw, evict, request, stop } kind{};
+    uint32_t id{};
+    uint32_t surface{};
+    bool async{};
+    uint64_t key{};
+};
+struct Effect {
+    uint32_t id;
+    bool gpu;  // true: handled on the GPU, false: guest-RAM fallback
+    bool operator==(const Effect&) const = default;
+};
+struct SurfStep {
+    SurfCmd::Kind kind;
+    uint32_t surface;
+};
+std::vector<SurfStep> surface_script() {
+    std::vector<SurfStep> script;
+    uint32_t seed = 12345;
+    const auto next = [&] { seed = seed * 1103515245u + 12345u; return (seed >> 16) & 0x7FFF; };
+    for (int frame = 0; frame < 400; ++frame) {
+        for (uint32_t s = 0; s < 3; ++s) {
+            script.push_back({SurfCmd::draw, s});
+            script.push_back({SurfCmd::request, s});
+        }
+        script.push_back({SurfCmd::request, 3});   // never resident: always fallback
+        if (next() % 37 == 0) script.push_back({SurfCmd::evict, next() % 3});
+        if (next() % 53 == 0) {
+            const uint32_t s = next() % 3;
+            script.push_back({SurfCmd::evict, s});
+            script.push_back({SurfCmd::request, s});  // mispredicted when async
+        }
+    }
+    return script;
+}
+std::vector<Effect> surface_reference(const std::vector<SurfStep>& script) {
+    std::array<bool, 4> resident{};
+    std::vector<Effect> effects;
+    for (uint32_t i = 0; i < script.size(); ++i) {
+        const auto& step = script[i];
+        if (step.kind == SurfCmd::draw) resident[step.surface] = true;
+        else if (step.kind == SurfCmd::evict) resident[step.surface] = false;
+        else effects.push_back({i, resident[step.surface]});
+    }
+    return effects;
+}
+}  // namespace
+
+static void test_surface_async_stream(uint32_t spin, bool async_enabled) {
+    using SRing = rt::Ring<SurfCmd>;
+    SRing ring(64, spin);
+    rt::SurfacePredictor predictor;
+    std::array<bool, 4> resident{};   // consumer only
+    std::vector<Effect> effects;      // consumer only
+    std::atomic<bool> answer{false};
+    std::thread consumer([&] {
+        for (;;) {
+            SurfCmd* c = ring.peek();
+            if (c == nullptr) {
+                ring.wait_work(Clock::now() + std::chrono::milliseconds(50));
+                continue;
+            }
+            const SurfCmd command = *c;
+            if (command.kind == SurfCmd::draw) resident[command.surface] = true;
+            else if (command.kind == SurfCmd::evict) resident[command.surface] = false;
+            else if (command.kind == SurfCmd::request) {
+                const bool handled = resident[command.surface];
+                const bool mispredict = predictor.resolve(command.key, command.async, handled);
+                if (command.async) {
+                    // fallback on the render thread when mispredicted
+                    test::require(mispredict == !handled, "mispredict iff async and not handled");
+                } else {
+                    answer.store(handled, std::memory_order_release);
+                }
+                effects.push_back({command.id, handled});
+            }
+            ring.complete();
+            if (command.kind == SurfCmd::stop) return;
+        }
+    });
+    const auto script = surface_script();
+    const auto reference = surface_reference(script);
+    uint64_t async_n = 0, drains = 0;
+    std::vector<bool> guest_answers;
+    for (uint32_t i = 0; i < script.size(); ++i) {
+        const auto& step = script[i];
+        if (step.kind == SurfCmd::request && predictor.take_new_mispredicts()) {
+            ring.drain();
+            ++drains;
+        }
+        const uint64_t key = step.surface + 1;
+        const bool async = async_enabled && step.kind == SurfCmd::request &&
+                           predictor.predict_handled(key);
+        auto& c = ring.begin();
+        c = {step.kind, i, step.surface, async, key};
+        const uint64_t ticket = ring.commit();
+        if (step.kind == SurfCmd::request) {
+            if (async) {
+                ++async_n;
+                guest_answers.push_back(true);
+            } else {
+                test::require(ring.wait(ticket), "sync request waits");
+                guest_answers.push_back(answer.load(std::memory_order_acquire));
+            }
+        }
+    }
+    auto& c = ring.begin();
+    c = {};
+    c.kind = SurfCmd::stop;
+    ring.commit();
+    consumer.join();
+    test::require(effects == reference,
+                  "async surface requests: same effects in the same order as sync");
+    if (!async_enabled) {
+        test::require(predictor.mispredicts() == 0 && async_n == 0, "off: nothing async");
+        for (size_t i = 0; i < reference.size(); ++i)
+            test::require(guest_answers[i] == reference[i].gpu, "off: guest gets the real answer");
+        return;
+    }
+    test::require(async_n > reference.size() / 2, "most requests are queued without a wait");
+    test::require(predictor.mispredicts() >= 1, "the evictions cause mispredictions");
+    test::require(drains >= 1 && drains <= predictor.mispredicts(),
+                  "each new misprediction batch drains once");
+    uint64_t wrong = 0;
+    for (size_t i = 0; i < reference.size(); ++i) wrong += guest_answers[i] != reference[i].gpu;
+    test::require(wrong == predictor.mispredicts(),
+                  "every wrong guest answer is a counted misprediction");
+    // surface 3 is never resident: never predicted, never mispredicted
+    for (size_t i = 0; i < reference.size(); ++i)
+        if (script[reference[i].id].surface == 3)
+            test::require(!guest_answers[i], "never-handled key stays synchronous");
+}
+
 static void test_parse_ring_slots() {
     test::require(rt::parse_ring_slots(nullptr) == 256, "unset keeps the default");
     test::require(rt::parse_ring_slots("") == 256, "empty keeps the default");
@@ -316,5 +496,10 @@ int main() {
     test_failure_wakes_producer();
     test_interrupt_keeps_work();
     test_range_hash();
+    test_surface_predictor();
+    test_surface_request_key();
+    test_surface_async_stream(0, false);
+    test_surface_async_stream(0, true);
+    test_surface_async_stream(2000, true);
     return 0;
 }
