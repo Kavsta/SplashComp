@@ -280,6 +280,23 @@ public:
         async_render_ = static_cast<bool>(main_service_);
     }
     bool async_render() const { return async_render_; }
+    // csrender NWIIU_RENDER_THREAD (live-read render thread, render_thread.h):
+    // the renderer reads guest memory when it executes a queued event, so the
+    // runtime fences the guest writes that could overtake queued events.
+    // ticket() = commands submitted so far; wait(ticket, kind) blocks the
+    // guest thread until that many are executed; request(op) runs a surface
+    // hook on the render thread behind all queued events and returns its
+    // result. Only valid together with set_async_render.
+    void set_render_live(std::function<uint64_t()> ticket,
+                         std::function<void(uint64_t, int)> wait,
+                         Gx2SurfaceHook request) {
+        live_ticket_ = std::move(ticket);
+        live_wait_ = std::move(wait);
+        live_surface_ = std::move(request);
+        render_live_ = static_cast<bool>(live_ticket_) &&
+                       static_cast<bool>(live_wait_);
+    }
+    bool render_live() const { return render_live_; }
     // Not installed in async-render mode (the guest thread must not touch
     // the GPU there); surface ops then always take the guest-memory path.
     void set_surface_hook(Gx2SurfaceHook hook) {
@@ -341,6 +358,9 @@ private:
         uint32_t indexless_payload_size{};
         uint32_t max_index_size{};
         uint64_t recorded_swap{};  // pm-prepdraw stage 0: swap of GX2EndDisplayList
+        // csrender: commands submitted before this list was re-recorded over
+        // its replay block; the first replay waits for them (0 = none).
+        uint64_t live_barrier{};
     };
     Gx2DisplayListContext& current_display_list();
     friend struct Gx2RuntimeTestAccess;
@@ -378,6 +398,9 @@ private:
         }
     }
     bool surface_op(const Gx2SurfaceOp& op) const {
+        if (render_live_) {
+            return live_surface_ ? live_surface_(op) : false;
+        }
         if (!surface_hook_ || async_render_) {
             return false;
         }
@@ -392,6 +415,18 @@ private:
     Gx2SurfaceHook surface_hook_;
     std::function<void(const std::function<void()>&)> event_dispatch_;
     bool async_render_{};
+    bool render_live_{};
+    std::function<uint64_t()> live_ticket_;
+    std::function<void(uint64_t, int)> live_wait_;
+    Gx2SurfaceHook live_surface_;
+    // csrender: commands submitted before the latest replay-block release.
+    uint64_t replay_release_ticket_{};
+    void live_fence(int kind) const {
+        if (render_live_) live_wait_(live_ticket_(), kind);
+    }
+    void live_note_release() {
+        if (render_live_) replay_release_ticket_ = live_ticket_();
+    }
     std::function<void(int)> main_service_;
     std::function<void()> main_wake_;
     Machine* machine_{};

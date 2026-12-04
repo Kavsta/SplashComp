@@ -1,0 +1,241 @@
+// csrender NWIIU_RENDER_THREAD: the fences Gx2Runtime issues for a live-read
+// render thread (set_render_live), on a synthetic GX2 command stream. The
+// "render thread" here is a counter: every notified event is one submitted
+// command, and each wait is recorded together with what guest memory held
+// at that moment.
+#include "runtime/cafe_runtime.h"
+#include "runtime/execution_image.h"
+#include "runtime/gx2_runtime.h"
+#include "runtime/render_thread.h"
+#include "test_support.h"
+
+#include <array>
+#include <initializer_list>
+#include <vector>
+
+namespace nwii::runtime {
+struct Gx2RuntimeTestAccess {
+    static std::vector<uint8_t> payload(Gx2Runtime& gx2, uint32_t list) {
+        const auto& rec = gx2.recorded_display_lists_.at(list);
+        std::vector<uint8_t> bytes(rec.replay_capacity);
+        if (!bytes.empty()) gx2.memory_.read_bytes(rec.replay_address, bytes, 0);
+        return bytes;
+    }
+    static uint32_t block(Gx2Runtime& gx2, uint32_t list) {
+        return gx2.recorded_display_lists_.at(list).replay_address;
+    }
+};
+}
+
+namespace {
+using namespace nwii::runtime;
+namespace rt = nwii::runtime::rthread;
+constexpr uint32_t kReturn = 0x02000000, kData = 0x10000000;
+constexpr uint32_t kListA = 0x30000000, kListB = kListA + 0x1000;
+enum : uint32_t { Begin, End, Call, PixelTexture, DrawEx, DrawDone, Swap, Invalidate, UniformReg };
+constexpr std::array<const char*, 9> kNames{
+    "GX2BeginDisplayListEx", "GX2EndDisplayList", "GX2CallDisplayList",
+    "GX2SetPixelTexture", "GX2DrawEx", "GX2DrawDone", "GX2SwapScanBuffers",
+    "GX2Invalidate", "GX2SetVertexUniformReg"};
+
+struct Wait {
+    uint64_t ticket;
+    int kind;
+    uint64_t submitted;            // events notified when the wait was issued
+    std::vector<uint8_t> payload;  // list A's replay block at that moment
+};
+
+struct Fixture {
+    ExecutionImage image;
+    std::unique_ptr<CafeRuntime> runtime;
+    std::unique_ptr<Executor> executor;
+    uint64_t submitted{};
+    std::vector<Gx2Event> events;
+    std::vector<Wait> waits;
+    std::vector<Gx2SurfaceOp> requests;
+
+    explicit Fixture(bool live) {
+        const std::array<uint8_t, 4> branch{0x48, 0, 0, 0};
+        image.memory.map(kReturn, 4, {true, false, true}, branch);
+        image.memory.map(kData, 0x2000, {true, true, false});
+        image.memory.map(kListA, 0x2000, {true, true, false});
+        for (uint32_t i = 0; i < kNames.size(); ++i)
+            image.imports.emplace(0xC0000000 + i * 4, ImportTarget{"gx2", kNames[i]});
+        runtime = std::make_unique<CafeRuntime>(image);
+        executor = std::make_unique<Executor>(image);
+        runtime->register_imports(*executor);
+        runtime->gx2().attach_event_callback(this,
+            [](void* context, Gx2Event event, const Gx2State&) {
+                auto& self = *static_cast<Fixture*>(context);
+                ++self.submitted;
+                self.events.push_back(event);
+            });
+        if (live) {
+            runtime->gx2().set_render_live(
+                [this] { return submitted; },
+                [this](uint64_t ticket, int kind) {
+                    std::vector<uint8_t> bytes;
+                    try {
+                        bytes = Gx2RuntimeTestAccess::payload(runtime->gx2(), kListA);
+                    } catch (...) {
+                    }
+                    waits.push_back({ticket, kind, submitted, std::move(bytes)});
+                },
+                [this](const Gx2SurfaceOp& op) {
+                    requests.push_back(op);
+                    return false;
+                });
+        }
+    }
+    uint32_t issue(uint32_t id, std::initializer_list<uint32_t> args) {
+        CPUContext cpu;
+        cpu.pc = 0xC0000000 + id * 4;
+        cpu.lr = kReturn;
+        uint32_t i = 3;
+        for (auto a : args) cpu.gpr[i++] = a;
+        executor->run(cpu, 1);
+        test::require(cpu.pc == kReturn, "fixture command returns");
+        return cpu.gpr[3];
+    }
+    void fill(uint32_t address, uint32_t bytes, uint32_t seed) {
+        for (uint32_t i = 0; i < bytes; i += 4)
+            image.memory.write32(address + i, seed + i, 0);
+    }
+    // A list with `registers` uniform words of payload (taken from kData
+    // + 0x400) and one draw.
+    uint32_t record(uint32_t list, uint32_t registers) {
+        issue(Begin, {list, 0x1000});
+        issue(UniformReg, {0, registers, kData + 0x400});
+        issue(DrawEx, {4, 3, 0, 1});
+        return issue(End, {list});
+    }
+    size_t count(int kind) const {
+        size_t n = 0;
+        for (const auto& w : waits) n += w.kind == kind;
+        return n;
+    }
+};
+
+// F1 / F2: GX2DrawDone and GX2SwapScanBuffers wait for everything submitted
+// so far; the swap's wait comes before the swap event itself is queued.
+void test_drawdone_and_swap() {
+    Fixture f(true);
+    const uint32_t size = f.record(kListA, 4);
+    f.issue(Call, {kListA, size});
+    f.issue(Call, {kListA, size});
+    test::require(f.submitted == 2 && f.waits.empty(), "two draws queued, no fence yet");
+    f.issue(DrawDone, {});
+    test::require(f.waits.size() == 1 && f.waits[0].kind == rt::kFenceDrawDone &&
+                      f.waits[0].ticket == 2, "DrawDone waits for both draws");
+    f.issue(Call, {kListA, size});
+    f.issue(Swap, {});
+    test::require(f.count(rt::kFenceSwap) == 1, "swap fences once");
+    const auto& swap = f.waits.back();
+    test::require(swap.kind == rt::kFenceSwap && swap.ticket == 3 && swap.submitted == 3,
+                  "swap waits for the frame's three draws before the swap event is queued");
+    test::require(f.events.back() == Gx2Event::swap_scan_buffers && f.submitted == 4,
+                  "swap event is queued after its fence");
+}
+
+// F4: a list re-recorded with different payload over its replay block waits
+// for the draws queued before the re-record, BEFORE the block is rewritten.
+void test_rerecord_barrier() {
+    Fixture f(true);
+    f.fill(kData + 0x400, 0x40, 0x11110000);
+    uint32_t size = f.record(kListA, 4);
+    f.issue(Call, {kListA, size});
+    f.issue(Call, {kListA, size});
+    const auto old_payload = Gx2RuntimeTestAccess::payload(f.runtime->gx2(), kListA);
+    test::require(!old_payload.empty(), "list has a replay block with payload");
+    test::require(f.count(rt::kFenceListRerecord) == 0,
+                  "replaying unchanged payload needs no fence");
+    f.fill(kData + 0x400, 0x40, 0x22220000);
+    size = f.record(kListA, 4);  // same size: same block, new bytes
+    test::require(f.count(rt::kFenceListRerecord) == 0, "recording alone does not wait");
+    f.issue(Call, {kListA, size});
+    test::require(f.count(rt::kFenceListRerecord) == 1, "first replay after re-record waits");
+    const Wait* wait = nullptr;
+    for (const auto& w : f.waits)
+        if (w.kind == rt::kFenceListRerecord) wait = &w;
+    test::require(wait->ticket == 2, "barrier = draws submitted before the re-record");
+    test::require(wait->payload == old_payload,
+                  "the block still holds the old payload while the fence waits");
+    test::require(Gx2RuntimeTestAccess::payload(f.runtime->gx2(), kListA) != old_payload,
+                  "the replay then writes the new payload");
+    f.issue(Call, {kListA, size});
+    test::require(f.count(rt::kFenceListRerecord) == 1, "barrier is consumed once");
+}
+
+// F5: a list that moves to another replay block after a release waits for
+// the commands submitted before that release.
+void test_block_reuse() {
+    Fixture f(true);
+    uint32_t a = f.record(kListA, 4);
+    uint32_t b = f.record(kListB, 4);
+    f.issue(Call, {kListA, a});
+    f.issue(Call, {kListB, b});
+    const uint32_t block_a = Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListA);
+    test::require(f.count(rt::kFenceBlockReuse) == 0, "fresh blocks need no fence");
+    a = f.record(kListA, 64);  // larger payload: old block released, new one taken
+    const uint64_t before = f.submitted;
+    f.issue(Call, {kListA, a});
+    test::require(Gx2RuntimeTestAccess::block(f.runtime->gx2(), kListA) != block_a,
+                  "the grown list moved to another block");
+    test::require(f.count(rt::kFenceBlockReuse) == 1, "block change after a release fences");
+    for (const auto& w : f.waits)
+        if (w.kind == rt::kFenceBlockReuse)
+            test::require(w.ticket == before && w.submitted == before,
+                          "waits for everything submitted before the release, before the draw");
+    // B shrinks into... a new small list takes A's released block.
+    b = f.record(kListB, 4);
+    f.issue(Call, {kListB, b});
+    f.issue(Call, {kListB, b});
+    test::require(f.count(rt::kFenceBlockReuse) == 1, "a list that keeps its block does not fence");
+}
+
+// Surface operations are routed to the render thread request in live mode.
+void test_surface_request() {
+    Fixture f(true);
+    f.issue(Invalidate, {0x1, kData, 0x100});
+    test::require(f.requests.size() == 1 &&
+                      f.requests[0].kind == Gx2SurfaceOp::Kind::invalidate &&
+                      f.requests[0].a == kData && f.requests[0].b == 0x100 &&
+                      f.requests[0].mode == 0x1, "invalidate reaches the live request");
+    f.issue(Invalidate, {0x0, kData, 0x100});
+    test::require(f.requests.size() == 1, "mode 0 is still a no-op");
+}
+
+// Default off: no fence, no request, same events.
+void test_off_is_unchanged() {
+    Fixture off(false), on(true);
+    for (Fixture* f : {&off, &on}) {
+        uint32_t size = f->record(kListA, 4);
+        f->issue(Call, {kListA, size});
+        f->fill(kData + 0x400, 0x40, 0x33330000);
+        size = f->record(kListA, 8);
+        f->issue(Call, {kListA, size});
+        f->issue(DrawDone, {});
+        f->issue(Invalidate, {0x1, kData, 0x100});
+        f->issue(Swap, {});
+    }
+    test::require(off.waits.empty() && off.requests.empty(), "off: no fences, no requests");
+    test::require(!off.runtime->gx2().render_live() && on.runtime->gx2().render_live(),
+                  "render_live flag");
+    test::require(off.events == on.events, "same event stream with and without live mode");
+    test::require(off.runtime->gx2().state() == on.runtime->gx2().state(),
+                  "same GX2 state with and without live mode");
+    test::require(Gx2RuntimeTestAccess::payload(off.runtime->gx2(), kListA) ==
+                      Gx2RuntimeTestAccess::payload(on.runtime->gx2(), kListA),
+                  "same replay payload with and without live mode");
+    on.runtime->gx2().set_render_live({}, {}, {});
+    test::require(!on.runtime->gx2().render_live(), "clearing the callbacks turns live mode off");
+}
+}
+
+int main() {
+    test_drawdone_and_swap();
+    test_rerecord_barrier();
+    test_block_reuse();
+    test_surface_request();
+    test_off_is_unchanged();
+}

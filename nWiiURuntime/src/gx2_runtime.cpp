@@ -5,6 +5,7 @@
 #include "runtime/gx2_scan_convert.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/render_thread.h"
 #include "runtime/display_list_retire.h"
 #include "runtime/env_profile.h"
 #include "runtime/load_overlay.h"
@@ -1968,6 +1969,7 @@ bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) cons
 }
 
 void Gx2Runtime::release_replay_block(uint32_t address, uint32_t capacity) {
+    live_note_release();  // csrender F5
     if (capacity == 0) return;
     if (replay_block_is_bound(address, capacity)) {
         retained_replay_blocks_.emplace_back(address, capacity);
@@ -1977,6 +1979,7 @@ void Gx2Runtime::release_replay_block(uint32_t address, uint32_t capacity) {
 }
 
 void Gx2Runtime::release_unbound_replay_blocks() {
+    live_note_release();  // csrender F5
     for (auto it = retained_replay_blocks_.begin(); it != retained_replay_blocks_.end();) {
         if (!replay_block_is_bound(it->first, it->second)) {
             replay_free_blocks_.emplace(it->second, it->first);
@@ -1988,6 +1991,7 @@ void Gx2Runtime::release_unbound_replay_blocks() {
 }
 
 void Gx2Runtime::retire_stale_display_lists() {
+    live_note_release();  // csrender F5
     if (state_.swap_count - last_display_list_gc_swap_ < 120) return;
     last_display_list_gc_swap_ = state_.swap_count;
     release_unbound_replay_blocks();
@@ -2026,6 +2030,7 @@ void Gx2Runtime::retire_stale_display_lists() {
 }
 
 size_t Gx2Runtime::release_display_list_blocks_under_pressure(uint32_t skip_list) {
+    live_note_release();  // csrender F5
     const size_t retained_before = retained_replay_blocks_.size();
     release_unbound_replay_blocks();
     const size_t retained_released = retained_before - retained_replay_blocks_.size();
@@ -2340,6 +2345,15 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
             }
         }
     }
+    // csrender F5: this list now owns bytes another list may have used.
+    // Queued events submitted before the latest release may still read the
+    // old payload there; let them finish before the replay overwrites it.
+    if (render_live_ && replay_capacity != 0 &&
+        (replay_address != list.replay_address ||
+         replay_capacity > list.replay_capacity) &&
+        replay_release_ticket_ != 0) {
+        live_wait_(replay_release_ticket_, rthread::kFenceBlockReuse);
+    }
     list.replay_address = replay_address;
     list.replay_capacity = replay_capacity;
     report_replay_arena(false);
@@ -2432,7 +2446,9 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     const uint32_t scratch_start = index_scratch_cursor_;
     const uint32_t scratch_size =
         (found->second.max_index_size + 15) & ~uint32_t{15};
-    const bool transient_indices = transient_indices_ &&
+    // csrender: the shared index scratch is rewritten by the next replay,
+    // which a live-read render thread could still be reading.
+    const bool transient_indices = transient_indices_ && !render_live_ &&
         (async_render_ || !event_dispatch_) && scratch_size != 0 &&
         scratch_size <= kIndexScratchBytes - index_scratch_cursor_;
     struct RestoreScratch {
@@ -2449,6 +2465,12 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         std::vector<uint32_t>& lists;
         ~ActiveReplay() { lists.pop_back(); }
     } active_replay{active_replay_lists_};
+    if (found->second.live_barrier != 0) {
+        // csrender F4: re-recorded over its own replay block.
+        if (render_live_)
+            live_wait_(found->second.live_barrier, rthread::kFenceListRerecord);
+        found->second.live_barrier = 0;
+    }
     reserve_display_list_replay(address, pc, transient_indices);
     found->second.last_used = state_.swap_count;
     ++stat_lists_replayed_;
@@ -2929,6 +2951,9 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2DrawDone", [this](CPUContext& cpu, GuestMemory&) {
+            // csrender F1 (Cemu GX2DrawDone: wait for the last submitted
+            // timestamp to retire): everything queued is executed on return.
+            live_fence(rthread::kFenceDrawDone);
             ++state_.flush_count;
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
@@ -2984,6 +3009,10 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2SwapScanBuffers", [this](CPUContext&, GuestMemory&) {
+            // csrender F2: the frame's draws are finished before the flip
+            // is paced, so no draw of this frame is in flight when the guest
+            // starts the next one and the present stays on the vblank grid.
+            live_fence(rthread::kFenceSwap);
             // Pace first: the flip happens on the vblank, so the present
             // (notify below) is evenly spaced.
             // NWIIU_PACE_VSYNC_SLEEP=1 (paced + clock tie): a swap that must
@@ -3678,6 +3707,10 @@ runtime.register_handler(
             recorded_display_lists_[display_list.address].indexless_payload_size =
                 static_cast<uint32_t>(indexless_payload_size);
             recorded_display_lists_[display_list.address].max_index_size = max_index_size;
+            if (render_live_ && replay_capacity != 0) {
+                recorded_display_lists_[display_list.address].live_barrier =
+                    live_ticket_();
+            }
             recorded_display_lists_[display_list.address].last_used =
                 state_.swap_count;
             recorded_display_lists_[display_list.address].recorded_swap =
