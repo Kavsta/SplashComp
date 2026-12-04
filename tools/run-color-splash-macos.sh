@@ -14,6 +14,11 @@ export NWIIU_PROFILE=${NWIIU_PROFILE:-color-splash-fast}
 # 38 ms (dips to 14-24 fps) vs 0.7 % with the profile alone. Export either
 # variable to opt back in.
 export NWIIU_GPU_BACKEND=${NWIIU_GPU_BACKEND:-metal}
+# Matched fountain/waterfront checks use the repaired real-time audio supply,
+# retained shader optimizer, and checked direct texture signatures.
+export NWIIU_AUDIO_WALL_CLOCK=${NWIIU_AUDIO_WALL_CLOCK:-1}
+export NWIIU_SHADER_OPTIMIZE=${NWIIU_SHADER_OPTIMIZE:-1}
+export NWIIU_TEX_SIG_FAST=${NWIIU_TEX_SIG_FAST:-1}
 export NWIIU_NATIVE_MOVIE=${NWIIU_NATIVE_MOVIE:-2}
 export NWIIU_NATIVE_MOVIE_MATRIX=${NWIIU_NATIVE_MOVIE_MATRIX:-bt601_full}
 export NWIIU_NATIVE_MOVIE_GAMMA=${NWIIU_NATIVE_MOVIE_GAMMA:-2.2}

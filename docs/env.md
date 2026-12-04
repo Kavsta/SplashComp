@@ -42,6 +42,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_TEX_COMP_FAST` | `1` | `color-splash-fast` | pmspike2: texture component map. The identity map returns at once and other maps remap whole texel words, byte-identical to the per-texel reference (gx2_bcn_test). b2 2026-11-30 (cut.sh, 2 runs/arm): texdec at the swap ~587 load 26 -> 10-11 ms (frame 79-85 -> 63-70 ms), at ~2713 36-37 -> 12 ms (frame 81-86 -> 56-59 ms); headroom neutral. `=0` opts out. |
 | `NWIIU_SHADER_CONTENT_MEMO` | `1` | `color-splash-fast` | Second translation memo keyed by shader content only, so shader objects reloaded at new addresses reuse their translation (`NWIIU_SHADER_CONTENT_MEMO_VERIFY=1` re-translates every hit and compares). b2 2026-11-30: swap ~614 91-98 -> 78-81 ms, ~2714 106-112 -> 81-84 ms. `=0` opts out. |
 | `NWIIU_PREP_DRAW` | `1` | `color-splash-fast` | Prepared draws: a draw whose content key (shader, index bytes, attribute buffers, texture descriptors) repeats and whose source spans are unchanged reuses its decoded streams and triangle list. `=verify` runs the legacy path and compares, `=profile` only counts. Needs VTX_RANGE + VTX_CACHE + VTX_CACHE_FAST + SHADER_MEMO; off under async render, traces, dumps and INSTANCING. Budget `NWIIU_PREP_DRAW_MB` (64). b2 2026-11-30: 98-99 % reuse, verify 0 mismatches, fountain dip about +1 fps. |
+| `NWIIU_PREP_INDEX_HASH` | `1` on Apple silicon | `color-splash-fast` | Hash the index bytes in prepared draw keys with XXH3-128. Set `0` to use the previous hash for comparison. |
 | `NWIIU_HLE_LZ11` | `1` | `color-splash-fast` | Installs the profile's `Lz11Loop(...)` hook (Color Splash: the resource loader's inlined LZ11 loop) as a native decoder. Large decodes (`NWIIU_HLE_LZ11_ASYNC_MIN`, 256 KB) run on a host worker while the guest thread yields; output is written `NWIIU_HLE_LZ11_CHUNK` (2 MB) per dispatch. In-place streams are exact unless the writer would overtake the reader (then the guest loop runs). `=verify` runs the guest loop too and compares bytes, registers and a guard band at the exit. Needs a module generated with the profile (per-block patch tests; the runtime refuses an uncovered hook). b2 2026-11-30 (hookcov, 2 runs/arm): verify 173.6 MB / 0 mismatches; on vs off boot frame c1 501-507 vs 508 ms, headroom 18.66 vs 18.53 ms/flip, second scene load ~29 swaps (~1 s) earlier, gt50 11-12 vs 12. `=0` opts out. |
 | `NWIIU_H264_PREWARM` | `1` | `color-splash-fast` | At boot a host thread creates and drops one VideoToolbox decompression session from a built-in 1280x720 parameter set (~43 ms off the guest threads). The first session of a process costs ~34 ms, later ones ~5 ms, and the game's first one was created inside its first `H264DECExecute`, the movie-start spike at swap ~1000. Decode output unchanged; `H264-PREWARM status=0` in the log. b2 2026-11-30 (cut.sh, 2 runs/arm): swap-1000 cluster 250/256 -> 198/199 ms (4 -> 3 spikes, c2 84 -> 42 ms), gt50 11 -> 10, boot c1 and headroom neutral. `=0` opts out. |
 | `NWIIU_DEPTH_COPY` | `1` | `color-splash`, `color-splash-fast` | GX2ConvertDepthBufferToTextureSurface / GX2CopySurface of a GPU-resident depth source copies depth on the GPU (needs `RASTER_STATE`). |
@@ -93,6 +94,10 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_SWAP_PACE_STATS=1` | Once per second: flips/s, vsync waits/s, swap interval, guest-time ratio, flip-interval histogram. |
 | `NWIIU_SWAP_PACE_CLOCK=0` | Debug: pace without the guest-clock tie. |
 | `NWIIU_PACE_VSYNC_SLEEP=1` | Paced + clock tie: `GX2WaitForVsync` and a `GX2SwapScanBuffers` that must wait for the previous flip block only the calling guest thread (the swap re-executes when due; residual waits < 1 ms still host-sleep) instead of sleeping the host thread, which with one host thread froze every guest core. Fixes the Color Splash boot stall (loader stops after `data_btl_map`, 2-3 draws/swap). `PACE-STATS ... swap_blocks=` counts guest-blocked swaps. In the `color-splash*` profiles. |
+| `NWIIU_RESIDENT_GEOMETRY=1` | Keep immutable decoded vertex buffers resident across batches/frames in synchronous `GPU_BATCH=2`. Enabled in `color-splash-fast`; `0` opts out. Bounded to 64 MiB / 8,192 entries, with ordinary staging on admission failure. A present `NWIIU_CAPTURE_EXPERIMENT_FILE` takes precedence: only `resident-geometry` enables residency, so `baseline` disables the profile default. |
+| `NWIIU_UPSCALE_DEFER=1` | Present the previous completed zero-copy MetalFX image, allowing the current upscale to finish asynchronously. Enabled in `color-splash-fast`; adds one frame of presentation latency. Set `0` to restore immediate upscale/presentation. |
+| `NWIIU_VSYNC_GRACE_US=<us>` | Accept a frame that finishes this many microseconds after its scheduled vsync without losing another interval. `color-splash-fast` uses `4000`; `0` restores strict deadlines. Guest clock rate remains unchanged. |
+| `NWIIU_FRAME_TIMES=1\|2` | Frame diagnostics: `1` reports spikes/aggregates; `2` also emits every swap interval as `FT swap=... ms=...`. Measurement only; these intervals do not establish physical display scanout or input latency. |
 | `NWIIU_SKIP_UNPACED=1` | Test tooling with `NWIIU_GPU_SKIP_TO_SWAP=<n>`: swaps before n run unpaced (reach n in seconds, not n/30 s); pacing and the clock tie start at swap n. |
 | `NWIIU_ASYNC_RENDER=1` | Async GX2 renderer. |
 | `NWIIU_SHADER_ASYNC=1` | Asynchronous shader builds (draws are skipped while pending; pairs with the loading card). |
@@ -256,8 +261,9 @@ changed. The fountain test saved ~2.2 MB/frame but did not improve FPS; keep
 this opt-in for investigation, not as a demonstrated speed setting.
 
 `resident-geometry` uses the same controller to retain immutable decoded vertex
-vectors in GPU buffers across batches and frames (`GPU_BATCH=2`). It is off by
-default, bounded to 64 MiB / 8,192 entries, and declines admission when queued
+vectors in GPU buffers across batches and frames (`GPU_BATCH=2`). The fast
+Color Splash profile now enables it without the controller; other profiles
+leave it off. It is bounded to 64 MiB / 8,192 entries and declines admission when queued
 draws pin all eviction candidates. Pending bindings retain their resources until
 submission; SDL then defers buffer destruction until GPU consumers are safe.
 Transient data, empty/unaligned vectors and failed admissions keep ordinary
@@ -270,7 +276,8 @@ and submit wall time over 30 frames. These are nested inside the renderer's
 backend/draw costs, not additional frame time or GPU execution durations.
 
 The fountain test reduced staging from ~29.7 to ~5.3 MB/frame and draw handling
-by roughly 2–3 ms, but remained ~15 FPS. It stays experimental. Actual GPU output
+by roughly 2–3 ms, but remained ~15 FPS in that historical configuration. The later combined
+residency/defer/grace comparison is recorded in the December 4 followthrough. Actual GPU output
 can be checked with `NWIIU_GPU_RENDER_TEST=1` and the opt-in
 `resident_geometry_render_test` target; without the variable CTest reports it
 as skipped. Set `NWIIU_GPU_BACKEND=metal` for that test on macOS.

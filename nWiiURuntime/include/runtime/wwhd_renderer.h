@@ -9,6 +9,7 @@
 #include "runtime/gx2_bcn.h"
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_prep_draw.h"
+#include "runtime/gx2_prep_index_hash.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/frame_cost.h"
@@ -3233,7 +3234,12 @@ private:
         k.word((uint64_t{d.index_type} << 32) ^ d.offset);
         k.word(e.instances);
         if (index_bytes != nullptr) {
-            k.bytes(index_bytes, size_t{d.count} * index_size);
+            const size_t size = size_t{d.count} * index_size;
+            if (prepdraw::fast_index_hash_enabled()) {
+                prepdraw::add_index_hash(k, index_bytes, size);
+            } else {
+                k.bytes(index_bytes, size);
+            }
         }
         for (const auto& input : translated.vertex_inputs) {
             if (input.buffer >= state.attribute_buffers.size()) return false;
@@ -6890,11 +6896,17 @@ private:
                                         sync_experiment == CaptureExperiment::resident_geometry;
         render_timing_ = async != nullptr ? async->timing : sync_stage_profile;
         uniform_reserve_ = async != nullptr && async->uniform_reserve;
+        static const bool resident_gate =
+            resident_geometry_gate(NWII_CACHED_GETENV("NWIIU_RESIDENT_GEOMETRY"));
+        static const bool resident_control =
+            NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr;
         if (gpu_) gpu_->stage_settings(async != nullptr ? async->stage_reuse
                                           : sync_experiment == CaptureExperiment::stage_reuse,
                                       render_timing_,state.swap_count,
                                       async != nullptr ? async->resident_geometry
-                                          : sync_experiment == CaptureExperiment::resident_geometry);
+                                          : resident_geometry_enabled(
+                                                resident_gate, resident_control,
+                                                sync_experiment == CaptureExperiment::resident_geometry));
         CostScope event_cost(render_timing_ && event != Gx2Event::swap_scan_buffers
             ? &render_cost_.events[static_cast<size_t>(event)] : nullptr);
         if (render_timing_ && event == Gx2Event::draw) ++render_cost_.draws;
@@ -7647,15 +7659,14 @@ private:
             return;
         }
         // pmasync: per-frame time spikes (NWIIU_FRAME_TIMES=1, logging only).
-        static const bool frame_times = [] {
-            const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_TIMES");
-            return v != nullptr && v[0] == '1';
-        }();
-        if (frame_times) {
+        static const int frame_times =
+            framecost::frame_times_mode(NWII_CACHED_GETENV("NWIIU_FRAME_TIMES"));
+        if (frame_times != 0) {
             const uint64_t ns = SDL_GetTicksNS();
             if (frame_prev_ns_ != 0) {
                 const double ms = static_cast<double>(ns - frame_prev_ns_) / 1e6;
                 ++frame_n_;
+                if (frame_times == 2) std::fprintf(stderr, "FT swap=%u ms=%.2f\n", swap, ms);
                 frame_max_ms_ = std::max(frame_max_ms_, ms);
                 frame_gt50_ += ms > 50.0;
                 frame_gt100_ += ms > 100.0;
@@ -7847,7 +7858,8 @@ private:
     metalfx::Options mfx_options_{
         metalfx::parse_color_mode(std::getenv("NWIIU_UPSCALE_COLOR")),
         metalfx::parse_sharpen(std::getenv("NWIIU_UPSCALE_SHARPEN")),
-        metalfx::parse_zerocopy(std::getenv("NWIIU_UPSCALE_ZEROCOPY"))};
+        metalfx::parse_zerocopy(std::getenv("NWIIU_UPSCALE_ZEROCOPY")),
+        metalfx::parse_defer(std::getenv("NWIIU_UPSCALE_DEFER"))};
     bool mfx_stats_{std::getenv("NWIIU_UPSCALE_STATS") != nullptr &&
                     std::getenv("NWIIU_UPSCALE_STATS")[0] == '1'};
     metalfx::Timing mfx_sum_{};

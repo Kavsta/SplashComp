@@ -5128,6 +5128,8 @@ SwapPacer* Gx2Runtime::resolve_pacer() {
                     }
                 },
                 SwapPacer::kNtscVblankNs, cap);
+            pacer_->set_vsync_grace_ns(
+                parse_vsync_grace_ns(NWII_CACHED_GETENV("NWIIU_VSYNC_GRACE_US")));
             // NWIIU_SWAP_PACE_CLOCK=0 (debug): pace without the clock tie.
             const char* ck = NWII_CACHED_GETENV("NWIIU_SWAP_PACE_CLOCK");
             if (ck == nullptr || ck[0] != '0')
@@ -5186,7 +5188,7 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
     std::fprintf(stderr,
                  "PACE-STATS flips/s=%.2f vsync_waits/s=%.2f interval=%u "
                  "guest_time_ratio=%.3f os_time_reads/s=%.0f pace_sleep_ms/flip=%.2f "
-                 "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu swap_blocks=%llu\n",
+                 "idle_sleep_ms/flip=%.2f hist[<20,20-28,28-38,38-52,>=52]=%llu,%llu,%llu,%llu,%llu swap_blocks=%llu grace_hits=%llu\n",
                  static_cast<double>(flips - pace_stat_flips_) / wall,
                  static_cast<double>(state_.vsync_wait_count -
                                      pace_stat_vsyncs_) / wall,
@@ -5205,7 +5207,8 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
                  static_cast<unsigned long long>(pace_hist_[2]),
                  static_cast<unsigned long long>(pace_hist_[3]),
                  static_cast<unsigned long long>(pace_hist_[4]),
-                 static_cast<unsigned long long>(pace_swap_blocks_));
+                 static_cast<unsigned long long>(pace_swap_blocks_),
+                 static_cast<unsigned long long>(pacer_ ? pacer_->grace_hits() : 0));
     pace_hist_.fill(0);
     pace_stat_sleep_ = pace_sleep_ns_;
     pace_stat_idle_ = clock_tie_ ? clock_tie_->idle_sleep_ns() : 0;

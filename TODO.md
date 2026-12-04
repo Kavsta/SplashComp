@@ -1,12 +1,52 @@
 # Project backlog
 
-Updated 2026-12-03. Read the [current handoff](docs/handoffs/current.md) for
+Updated 2026-12-04. Read the [current handoff](docs/handoffs/current.md) for
 measurement details and limitations.
 
-The current overnight baseline and measurement procedure are in the
-[fountain FPS report](docs/investigations/2026-12-03-fountain-fps-baseline.md).
-The [December 2 publication handoff](docs/handoffs/2026-12-02-publication.md)
-covers the earlier integration.
+Local publication scope: [integration-to-publication handoff](docs/handoffs/2026-12-02-publication.md).
+Publication was authorized on 2026-12-02. The fetched public main is an ancestor;
+the integration and local work are included in this handoff revision. Preserve
+other contributors' work during subsequent synchronization.
+
+## Current demanding-area targets, 2026-12-04
+
+- [x] Load an isolated copy of the completed save and benchmark Ruddy Road and The Crimson Tower. Score the moving plaza from the clean index-hash route. [Results](docs/investigations/2026-12-04-demanding-area-baselines.md)
+- [x] Capture renderer, GX2, main-thread and Metal work on the fountain and moving plaza, with the waterfront as a capped control. Time arena pressure on the moving plaza. [Comparative profile](docs/investigations/2026-12-04-fountain-route-attribution.md)
+- [x] Trial within-draw descriptor reuse and validated direct shader reads at the fountain. Initial benefits vary by control. [Trial notes](docs/investigations/2026-12-04-demanding-route-trials.md)
+- [x] Split GX2 retirement and pressure cost by scan, sort, destruction and coalescing. Large retirement sweeps spend most time erasing records.
+- [ ] Repeat the 30-swap crowded retirement interval against a same-binary 120-swap control at comparable plaza landmarks. The first trial reduced the largest sweep from 36.41 to 14.09 ms.
+- [x] Compare full and empty pipeline journals with otherwise identical input caches. Time the startup cost and the first map render.
+- [x] Run clean fixed-node and navigation map benchmarks. Localize the separate 1.44 s map load using guest PC and LR samples.
+- [x] Benchmark the restored rainbow fountain and Black Bowser's Castle entrance and first bridge from the completed save. Capture Metal on the restored fountain.
+- [ ] Confirm live differential admissions and measure the corrected shard 2735 guest CPU candidate. The original private build bypassed the wrapper at dispatch registration.
+- [ ] Time a warm castle crossing and a battle with visible effects. Keep capped waterfront and tower views as regression controls.
+
+## Renderer preparation and GX2 replay, 2026-12-04
+
+Details: [fresh fountain profiling and external research](docs/investigations/2026-12-04-renderer-replay-research.md).
+The user prioritized renderer/GX2 investigation before harder guest CPU work.
+Two private diagnostic games stopped normally; production and winner unchanged.
+
+- [x] Measure current synchronous draw phases with residency/audio/shader parity; distinguish nested costs from recoverable savings.
+- [x] Census exact PM4 repetition, uniform duplication/push costs and record-capacity flushes; inspect Cemu, Dolphin, PPSSPP, RT64, SDL, Metal, Unreal and Khronos primary sources, including Color Splash's Cemu performance patch.
+- [x] Benchmark the index-hash mechanism on M4: current 0.80–0.86 ms versus approximately 0.061 ms with XXH3-128 NEON on synthetic representative spans. No in-game gain established.
+- [x] Validate and retain faster 128-bit index hashing in the Apple silicon fast profile. Two matched fountain windows save 0.94–1.15 ms and the standalone build passes the walk to the waterfront. [Results](docs/investigations/2026-12-04-renderer-cache-trials.md)
+- [x] Trial narrower geometry keys and exact PM4 decode reuse separately. Geometry throughput was flat and PM4 timing needs another matched run. Both candidates stay private.
+- [ ] Narrow geometry-cache dependencies and repeated per-draw descriptor work after proving every retained geometry input.
+- [ ] Evaluate exact PM4 decoded recipes, shader content preparation and packed uniform/binding identities in that order; naive per-push byte comparisons are not a free win.
+- [ ] Measure full batch attachment/dependency boundaries before considering continuation across capacity chunks; larger limits alone already failed to help.
+- [ ] Close the approximately 9 ms fountain gap and validate adjoining/heavier scenes. Keep guest CPU and async work deferred under the current priority.
+
+## Fountain followthrough, 2026-12-04
+
+Details: [comparison and integration evidence](docs/investigations/2026-12-04-fountain-performance-followthrough.md).
+
+- [x] Finish missing residency/grace and defer/grace comparisons; retain all three settings.
+- [x] Audit friend/local source and build evidence on GitHub without asking the friend; no hidden CPU-generator change found.
+- [x] Integrate the winner with repaired audio and retained shader work; fix live baseline residency precedence.
+- [x] Pass focused tests and actual GPU image checks; validate the corrected plaza-to-waterfront route.
+- [x] Profile the integrated build afresh; retain a small executor sampling guard from three reverse comparisons.
+- [ ] Close the remaining approximately 9–10 ms fountain gap to stable 30 FPS with a substantial, newly measured CPU optimization.
 
 ## Safety integration checkpoint, 2026-12-01
 
@@ -39,8 +79,6 @@ Details: [safety handoff](docs/handoffs/2026-12-01-safety.md).
 The user's current priority is larger gameplay FPS gains with repaired music
 retained. Read [the renderer-path investigation](docs/investigations/2026-12-02-larger-fps-renderer-path.md).
 
-- [x] Retain the verified Metal vertex-register specialization in `color-splash-fast`. Record the kept-shader route baseline and short dips. Keep the neutral executor, dispatch and guest routine prototypes outside production.
-- [ ] Test one exact texture or uniform setup reuse candidate at the focused fountain entrance and on the walk. Record time saved in the chosen scope, output checks, FPS distributions and 20-flip route segments. Stable 30 FPS at the fountain remains the goal.
 - [x] Split normal-renderer preparation costs and test synchronous texture-signature reuse. Existing direct reads save ~0.47 ms/frame in the signature scope; the new sample-cache layer loses ~0.15 FPS against adjacent direct controls and stays private. Fresh signature/memory suite + 8,064 bounded cases and 1,152 live cached/direct comparisons pass. Unchanged original executable with `NWIIU_TEX_SIG_FAST=1` reaches the fountain at 19.965 FPS; no default change. See [December 3 preparation work](docs/investigations/2026-12-03-render-preparation.md).
 - [ ] Attribute ~2.1 ms/frame of staging to vertex versus index data before extending reuse. Prove immutable identity and batch/resource lifetime; previous vertex-only reuse/residency and geometry lookup were FPS-neutral. Pipeline lookup (~0.095 ms) alone is a small target.
 - [x] Complete the [normal-renderer follow-up](docs/investigations/2026-12-02-normal-fountain-followup.md): exact-index lookup passes checks/live geometry comparisons but no repeatable FPS gain; current-audio function regions show only a small ~0.16–0.19 FPS signal. Keep both private.

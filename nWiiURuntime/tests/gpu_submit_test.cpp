@@ -76,6 +76,19 @@ void test_ring_capacity() {
     test::require(ring_capacity(5u << 20, 4u << 20) == (8u << 20), "grows");
 }
 
+void test_residency_control_overrides_profile() {
+    for (const bool profile : {false, true}) {
+        test::require(!resident_geometry_enabled(profile, true, false),
+                      "live baseline disables residency even when the profile enables it");
+        test::require(resident_geometry_enabled(profile, true, true),
+                      "live resident experiment enables residency regardless of the profile");
+        for (const bool experiment : {false, true}) {
+            test::require(resident_geometry_enabled(profile, false, experiment) == profile,
+                          "without live control the explicit environment setting wins");
+        }
+    }
+}
+
 void test_resident_geometry_lifetime_and_bounds() {
     using Resource = std::shared_ptr<const std::vector<uint8_t>>;
     ResidentGeometryCache<Resource> cache(128, 2);
@@ -176,8 +189,14 @@ void test_batch_flush_points() {
 }  // namespace
 
 int main() {
+    test::require(nwii::runtime::resident_geometry_gate("1") &&
+                      !nwii::runtime::resident_geometry_gate(nullptr) &&
+                      !nwii::runtime::resident_geometry_gate("0") &&
+                      !nwii::runtime::resident_geometry_gate("11"),
+                  "NWIIU_RESIDENT_GEOMETRY is exactly 1");
     test_arena_alignment_and_reset();
     test_immutable_vertex_staging();
+    test_residency_control_overrides_profile();
     test_resident_geometry_lifetime_and_bounds();
     test_ring_capacity();
     test_batch_full();

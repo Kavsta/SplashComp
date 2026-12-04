@@ -107,6 +107,9 @@ inline Vars profile_vars(std::string_view name) {
         // verify 0 mismatches over ~240k compares (fountain + cut route),
         // dip fps 25.7/25.8 -> 26.3/27.1; cut.sh frame dumps match off-runs.
         v.emplace_back("NWIIU_PREP_DRAW", "1");
+#if defined(__APPLE__) && defined(__aarch64__)
+        v.emplace_back("NWIIU_PREP_INDEX_HASH", "1");
+#endif
         // hookcov 2026-11-30 (b2 cut.sh, 2 runs/arm, per-block patch test
         // codegen): native LZ11 loop hook. Boot frame c1 501-507 vs 508 ms off,
         // headroom 18.66 vs 18.53 ms/flip, second scene load ~29 swaps earlier,
@@ -123,6 +126,22 @@ inline Vars profile_vars(std::string_view name) {
         // (frame 86/81 -> 59/56 ms); headroom neutral; byte-identical (unit test),
         // frame dumps within off/off run noise.
         v.emplace_back("NWIIU_TEX_COMP_FAST", "1");
+        // csperf 2026-12-03 (b2 Port Prisma pad6 fountain, 2 runs/arm, FT
+        // per-frame): resident vertex buffers (Kavsta ed6b645 experiment, own
+        // gate without stage timing). Fountain mean 38.5 -> 35.5/35.6 ms, share
+        // of frames > 34 ms 65 % -> 41/43 %; walk/canal unchanged at 30.0;
+        // GPU-RESIDENT 0 misses, ~52 MB; frame dumps within run noise.
+        v.emplace_back("NWIIU_RESIDENT_GEOMETRY", "1");
+        // csperf 2026-12-03, USER-approved (accepts +1 frame of present latency):
+        // MetalFX scaler is committed and the previous slot presented, so the
+        // main thread no longer waits on the upscale every frame. Fountain mean
+        // 35.7 -> 34.2-34.4 ms, frames > 34 ms 42 % -> 24-27 %, approach p99
+        // 60 -> 48-51 ms. Env-overridable (NWIIU_UPSCALE_DEFER=0).
+        v.emplace_back("NWIIU_UPSCALE_DEFER", "1");
+        // csperf R3, USER-approved: a vsync wait arriving within 4 ms after a
+        // vblank counts that vblank (no extra whole-vblank wait). Fountain mean
+        // 35.7 -> 34.2-34.5 ms, p95 47 -> 36-37 ms. Env-overridable.
+        v.emplace_back("NWIIU_VSYNC_GRACE_US", "4000");
     }
     return v;
 }

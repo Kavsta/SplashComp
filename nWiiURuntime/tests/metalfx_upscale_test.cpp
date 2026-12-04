@@ -185,6 +185,42 @@ void test_scaler() {
                       "upscale() still works in ring mode");
     }
 
+    // csperf NWIIU_UPSCALE_DEFER: each call presents the previous call's frame
+    // (complete), the first call its own; frames A, A, B for inputs A, B, C.
+    test::require(parse_defer("1") && !parse_defer(nullptr) && !parse_defer("0"), "defer switch");
+    for (const float k : {0.0f, 0.6f}) {
+        std::vector<uint8_t> ia = img, ib(img.size()), ic(img.size());
+        for (size_t i = 0; i < img.size(); ++i) {
+            ib[i] = static_cast<uint8_t>(255 - img[i]);
+            ic[i] = static_cast<uint8_t>(img[i] / 2);
+        }
+        for (size_t i = 3; i < img.size(); i += 4) ib[i] = ic[i] = 255;
+        Spatial ref, def;
+        test::require(ref.configure(W, H, W * S, H * S, Options{ColorMode::perceptual, k}) &&
+                          def.configure(W, H, W * S, H * S,
+                                        Options{ColorMode::perceptual, k, true, true}),
+                      "defer configure");
+        std::vector<uint8_t> wa, wb, got;
+        test::require(ref.upscale(ia.data(), wa) && ref.upscale(ib.data(), wb), "reference frames");
+        auto same = [&](int slot, const std::vector<uint8_t>& want) {
+            if (slot < 0 || !def.read_surface(static_cast<uint32_t>(slot), got) ||
+                got.size() != want.size()) return false;
+            for (size_t i = 0; i < want.size(); ++i)
+                if (std::abs(int(want[i]) - int(got[i])) > 1) return false;
+            return true;
+        };
+        const int s1 = def.upscale_to_surface(ia.data());
+        test::require(same(s1, wa), "defer: first call shows its own frame");
+        const int s2 = def.upscale_to_surface(ib.data());
+        test::require(s2 == s1 && same(s2, wa), "defer: second call repeats the first frame");
+        const int s3 = def.upscale_to_surface(ic.data());
+        test::require(s3 == static_cast<int>(next_surface(static_cast<uint32_t>(s1))) && same(s3, wb),
+                      "defer: third call shows the second frame (complete)");
+        std::vector<uint8_t> via;
+        test::require(def.upscale(ia.data(), via) && via.size() == wa.size(),
+                      "copy upscale after a deferred frame drains it");
+    }
+
     // srgb colour mode: hardware sRGB decode + linear scaler; output stays the
     // sRGB-encoded frame (flat colour in = same colour out).
     std::vector<uint8_t> flat(static_cast<size_t>(W) * H * 4);

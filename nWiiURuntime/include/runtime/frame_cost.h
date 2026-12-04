@@ -46,6 +46,14 @@ inline bool on() {
     }();
     return v;
 }
+// NWIIU_FRAME_TIMES mode: 0 off; 1 = FRAME-SPIKE lines (>50 ms) + FRAMETIMES
+// summary; 2 = also one "FT swap=<n> ms=<x>" line per frame, so a route window
+// (swap range) can be scored offline as p50/p95/p99 frame time. Logging only.
+inline int frame_times_mode(const char* v) {
+    if (v == nullptr) return 0;
+    if (v[0] == '2' && v[1] == '\0') return 2;
+    return v[0] == '1' ? 1 : 0;
+}
 inline uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
