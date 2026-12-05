@@ -3,6 +3,9 @@
 #include "test_support.h"
 
 #include <atomic>
+#include <filesystem>
+#include <span>
+#include <vector>
 #include <fstream>
 #include <mutex>
 #include <set>
@@ -479,7 +482,34 @@ void test_trig_turns_salts_keys() {
     latte_set_trig_turns_for_test(-1);
 }
 
+// csplazapre NWIIU_SHADER_CACHE_PAGEIN helper: reads whole files of the named
+// subdirectories only, stops at the byte cap, skips missing directories.
+void test_page_in_dir() {
+    test::TempDir tmp;
+    const auto d = tmp.path() / "c";
+    std::filesystem::create_directories(d / "tr");
+    std::filesystem::create_directories(d / "st");
+    std::filesystem::create_directories(d / "other");
+    const auto put = [](const std::filesystem::path& p, size_t n, uint8_t v) {
+        const std::vector<uint8_t> bytes(n, v);
+        test::write_bytes(p, std::as_bytes(std::span(bytes)));
+    };
+    put(d / "tr" / "a.nwtr", 3000, 1);
+    put(d / "tr" / "b.nwtr", (1 << 20) + 5, 2);
+    put(d / "st" / "c.nwst", 10, 3);
+    put(d / "other" / "x", 999, 4);
+    uint64_t files = 0;
+    test::require(page_in_dir(d, {"tr", "st", "msl"}, 1ull << 30, &files) == 3000 + (1 << 20) + 5 + 10 &&
+                      files == 3,
+                  "reads every file of tr/ st/, skips missing msl/ and unnamed dirs");
+    test::require(page_in_dir(d, {"tr"}, 100, &files) == 3000 && files == 1,
+                  "stops once the cap is reached (whole first file)");
+    test::require(page_in_dir(tmp.path() / "none", {"tr"}, 100, &files) == 0 && files == 0,
+                  "missing cache dir");
+}
+
 int main() {
+    test_page_in_dir();
     test_trig_turns_salts_keys();
     test_hash_stability();
     test_serialization_roundtrip();

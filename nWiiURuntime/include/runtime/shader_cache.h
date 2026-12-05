@@ -33,6 +33,11 @@
 //                                 replay is done (default 1), max
 //                                 NWIIU_SHADER_PREWARM_MAX_S (default 180)
 //   NWIIU_SHADER_PREWARM_THREADS=n worker threads (default min(4, cores-2))
+//   NWIIU_SHADER_CACHE_PAGEIN=1   csplazapre (default off): at cache open, one
+//                                 background thread reads the tr/ st/ msl/ files
+//                                 once (up to NWIIU_SHADER_CACHE_PAGEIN_MB, default
+//                                 512) so later disk loads hit the OS file cache
+//                                 (cold-cache scene loads). Nothing is parsed.
 
 #include "runtime/latte_shader.h"
 
@@ -172,6 +177,12 @@ bool parse_record_ext(std::span<const uint8_t> bytes, PipelineRecord& r);
 struct CacheStats {
     uint64_t hits = 0, misses = 0, corrupt = 0, stores = 0;
 };
+
+// csplazapre: reads every regular file under dir/<sub> for each sub (sorted
+// order, whole files) until max_bytes is reached; returns the bytes read.
+// Missing directories are skipped. Used by NWIIU_SHADER_CACHE_PAGEIN.
+uint64_t page_in_dir(const std::filesystem::path& dir, const std::vector<std::string>& subs,
+                     uint64_t max_bytes, uint64_t* files = nullptr);
 
 class ShaderDiskCache {
 public:

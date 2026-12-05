@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -734,6 +735,34 @@ bool deserialize_source(std::span<const uint8_t> bytes, ShaderSource& s) {
 
 // ---------------------------------------------------------------- disk cache
 
+uint64_t page_in_dir(const std::filesystem::path& dir, const std::vector<std::string>& subs,
+                     uint64_t max_bytes, uint64_t* files) {
+    uint64_t total = 0, n = 0;
+    std::vector<char> buf(1 << 20);
+    for (const auto& sub : subs) {
+        std::error_code ec;
+        std::vector<std::filesystem::path> paths;
+        for (std::filesystem::directory_iterator it(dir / sub, ec), end; !ec && it != end;
+             it.increment(ec)) {
+            if (it->is_regular_file(ec)) paths.push_back(it->path());
+        }
+        std::sort(paths.begin(), paths.end());
+        for (const auto& path : paths) {
+            if (total >= max_bytes) break;
+            FILE* f = std::fopen(path.string().c_str(), "rb");
+            if (f == nullptr) continue;
+            size_t got = 0;
+            while (total < max_bytes && (got = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+                total += got;
+            }
+            std::fclose(f);
+            ++n;
+        }
+    }
+    if (files != nullptr) *files = n;
+    return total;
+}
+
 ShaderDiskCache::ShaderDiskCache(std::filesystem::path dir)
     : dir_(std::move(dir)) {}
 
@@ -1004,7 +1033,24 @@ ShaderCache* ShaderCache::instance() {
         const bool enabled = !off && ((on != nullptr && on[0] == '1') ||
                                       (dir != nullptr && dir[0] != 0));
         if (enabled) {
-            return new ShaderCache(default_dir(), build_stamp());
+            auto* c = new ShaderCache(default_dir(), build_stamp());
+            if (const char* p = std::getenv("NWIIU_SHADER_CACHE_PAGEIN");
+                p != nullptr && p[0] == '1' && p[1] == '\0') {
+                const char* mb = std::getenv("NWIIU_SHADER_CACHE_PAGEIN_MB");
+                const unsigned long m = mb != nullptr ? std::strtoul(mb, nullptr, 10) : 0;
+                const uint64_t cap = uint64_t{m >= 1 && m <= 8192 ? m : 512} << 20;
+                std::thread([dir = default_dir(), cap] {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    uint64_t files = 0;
+                    const uint64_t bytes = page_in_dir(dir, {"tr", "st", "msl"}, cap, &files);
+                    const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                        std::chrono::steady_clock::now() - t0).count();
+                    std::fprintf(stderr, "SHADER-CACHE-PAGEIN files=%llu mb=%.1f ms=%lld\n",
+                                 static_cast<unsigned long long>(files),
+                                 static_cast<double>(bytes) / (1 << 20), static_cast<long long>(ms));
+                }).detach();
+            }
+            return c;
         }
         // Cache off: the prewarm-from-journal path stays on by default and
         // replays an existing journal read-only.
