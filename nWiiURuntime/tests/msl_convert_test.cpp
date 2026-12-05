@@ -107,6 +107,20 @@ int main() {
     test::require(convert_cached(dir, vs, Stage::vertex, 0) == vmsl, "convert_cached");
     test::require(load_cached(dir, k).has_value(), "repaired");
     test::require(convert_cached({}, ps, Stage::fragment, 2) == pmsl, "no-dir convert");
+    // csshaderlist R: the Metal cold salt only appends a comment line
+    {
+        std::string text = vmsl;
+        apply_cold_salt(text, nullptr);
+        test::require(text == vmsl, "no salt: text unchanged");
+        apply_cold_salt(text, "");
+        test::require(text == vmsl, "empty salt: text unchanged");
+        apply_cold_salt(text, "r1");
+        test::require(text.size() > vmsl.size() && text.compare(0, vmsl.size(), vmsl) == 0 &&
+                          text.find("// nwiiu-metal-cold r1\n") == vmsl.size() + 1,
+                      "salt appended as a trailing comment");
+        test::require(load_cached(dir, k).has_value() && *load_cached(dir, k) == vmsl,
+                      "salt never reaches the msl/ disk cache");
+    }
     // csshaderlist S3: optimizer result cache. The optimizer runs only on an MSL
     // miss; the key is the pre-optimizer SPIR-V + optimizer salt (never the plain key).
     {

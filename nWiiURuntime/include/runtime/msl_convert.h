@@ -140,6 +140,14 @@ inline constexpr uint32_t kOptimizerVersion = 1;
 bool opt_cache_enabled();
 std::string opt_cache_key(const std::vector<uint32_t>& pre_opt_spirv, Stage stage,
                           uint32_t sampler_count, bool frag_depth = true);
+// csshaderlist R (diagnostic, NWIIU_METAL_COLD_SALT=<text>, default off): a
+// trailing comment with the salt is appended to every MSL text handed to Metal,
+// so the per-user Metal compiler cache (com.apple.metal, shared by all builds
+// and agents, not clearable without disturbing them) misses for every shader:
+// a cold first-install run without deleting anyone's cache. The comment does
+// not change the compiled code; our msl/ disk cache is untouched.
+void apply_cold_salt(std::string& msl_text, const char* salt);
+const char* cold_salt();  // NWIIU_METAL_COLD_SALT or nullptr
 using OptimizeFn = std::vector<uint32_t> (*)(const std::vector<uint32_t>&);
 // load_cached(opt key), else convert(optimize(spirv)) and store. `optimized`
 // (optional) receives true when the optimizer ran. `dir` empty = no cache.

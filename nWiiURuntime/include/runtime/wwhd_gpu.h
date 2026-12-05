@@ -2593,6 +2593,10 @@ private:
                     static_cast<uint32_t>(translated.ps_sampler_slots.size()),
                     has_depth_target);
             }
+            if (const char* salt = msl::cold_salt()) {  // diag: Metal compiler cache miss
+                msl::apply_cold_salt(vertex_msl, salt);
+                msl::apply_cold_salt(fragment_msl, salt);
+            }
         }
         if (metal && msl::scalar_regs_enabled()) {  // csgpu NWIIU_MSL_SCALAR_REGS
             if (auto v = msl::scalarize_registers(vertex_msl)) vertex_msl = std::move(*v);

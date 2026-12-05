@@ -475,6 +475,21 @@ std::string convert_cached(const std::filesystem::path& dir,
     return text;
 }
 
+void apply_cold_salt(std::string& msl_text, const char* salt) {
+    if (salt == nullptr || salt[0] == '\0') return;
+    msl_text += "\n// nwiiu-metal-cold ";
+    msl_text += salt;
+    msl_text += '\n';
+}
+
+const char* cold_salt() {
+    static const char* salt = [] {
+        const char* v = std::getenv("NWIIU_METAL_COLD_SALT");
+        return v != nullptr && v[0] != '\0' ? v : nullptr;
+    }();
+    return salt;
+}
+
 bool opt_cache_enabled() {
     static const bool on = [] {
         const char* v = std::getenv("NWIIU_SHADER_OPT_CACHE");
