@@ -3,11 +3,13 @@
 #include "runtime/cafe_abi.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
+#include "runtime/heap_chunks.h"
 
 #include <array>
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -24,6 +26,10 @@ public:
     // pmspeed3: NWIIU_HEAP_MIRROR_DELTA=1 rewrites only the block headers an
     // alloc/free/resize touched (default off); -1 follows the env var.
     static void set_delta_mirror(int mode);
+    // heapscan NWIIU_HEAP_FAST=1 (default off): cheaper expanded-heap
+    // alloc / free / resize with identical results (addresses, guest block
+    // headers, free-list order); -1 follows the env var.
+    static void set_heap_fast(int mode);
 
     explicit CafeCoreinit(
         ExecutionImage& image,
@@ -111,6 +117,27 @@ private:
         bool from_end;
     };
 
+    // heapscan NWIIU_HEAP_FAST: the same free list (address order) and
+    // allocation set (result address order) in chunked containers.
+    struct UsedRec {
+        uint32_t key;  // result address
+        ExpandedAllocation a;
+    };
+    struct FreeTraits {
+        static uint32_t key(const FreeBlock& b) { return b.address; }
+        static uint32_t size(const FreeBlock& b) { return b.size; }
+    };
+    struct UsedTraits {
+        static uint32_t key(const UsedRec& r) { return r.key; }
+        static uint32_t size(const UsedRec&) { return 0; }
+    };
+    using FastFree = SortedChunks<FreeBlock, FreeTraits, true>;
+    using FastUsed = SortedChunks<UsedRec, UsedTraits, false, 64>;
+    struct FastLists {
+        FastFree free;
+        FastUsed used;
+    };
+
     struct ExpandedHeap {
         uint32_t handle;
         uint32_t start;
@@ -136,6 +163,9 @@ private:
         // since the last mirror, and whether a full mirror primed the shadow.
         mutable std::vector<uint32_t> mirror_dirty{};
         mutable bool mirror_primed{false};
+        // heapscan: set when the heap was created with NWIIU_HEAP_FAST; then
+        // `free` / `allocated` stay empty and these lists hold the state.
+        std::shared_ptr<FastLists> fast{};
     };
     struct UnitHeap {
         uint32_t handle;
@@ -198,6 +228,16 @@ struct FastMutexState {
     uint32_t resize_expanded_impl(uint32_t handle, uint32_t address,
                                   uint32_t new_size, uint32_t pc);
     uint32_t last_alloc_steps_{};
+    uint32_t allocate_expanded_fast(ExpandedHeap& heap, uint32_t handle,
+                                    uint32_t size, int32_t alignment,
+                                    uint32_t magnitude, uint32_t header,
+                                    uint32_t minimum_split, uint32_t pc);
+    void free_expanded_fast(ExpandedHeap& heap, uint32_t address, uint32_t pc);
+    uint32_t resize_expanded_fast(ExpandedHeap& heap, uint32_t address,
+                                  uint32_t new_size, uint32_t pc);
+    void mirror_expanded_fast(const ExpandedHeap& heap, uint32_t pc);
+    void mirror_block_fast(const ExpandedHeap& heap, uint32_t block,
+                           const ExpandedHeap::MirrorRec& rec, uint32_t pc);
     [[noreturn]] void fault(const char* reason, uint32_t address,
                             uint32_t width, uint32_t pc,
                             MemoryAccess access = MemoryAccess::read) const;

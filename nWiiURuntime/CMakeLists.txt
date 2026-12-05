@@ -251,6 +251,11 @@ target_link_libraries(heap_oplog_test PRIVATE nwiiu_runtime)
 target_include_directories(heap_oplog_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME heap_oplog_test COMMAND heap_oplog_test)
 
+add_executable(heap_fast_test tests/heap_fast_test.cpp)
+target_link_libraries(heap_fast_test PRIVATE nwiiu_runtime)
+target_include_directories(heap_fast_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME heap_fast_test COMMAND heap_fast_test)
+
 add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -461,6 +466,9 @@ if(TARGET SDL3::SDL3)
 endif()
 
 # Offline static shader scanner (no GPU needed).
+# heapscan: replays an NWIIU_HEAP_OPLOG file (reference vs NWIIU_HEAP_FAST).
+add_executable(heap_replay tools/heap_replay.cpp)
+target_link_libraries(heap_replay PRIVATE nwiiu_runtime)
 add_executable(nwiiu_shader_scan tools/shader_scan.cpp)
 target_link_libraries(nwiiu_shader_scan PRIVATE nwiiu_runtime)
 add_executable(nwiiu_pipeline_merge tools/pipeline_merge.cpp)
