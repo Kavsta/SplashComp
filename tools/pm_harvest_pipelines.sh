@@ -17,6 +17,12 @@
 #     (vs_id, ps_full) are computed under the profile's gates (NWIIU_SPI_MAP,
 #     NWIIU_CUBE, NWIIU_SHADER_MASK) exactly as the game computes them; ids
 #     harvested under other gates do not resolve on a player's machine.
+#   Unresolvable records are skipped: a journal record with no src/ blob in any
+#     input dir keeps only the ids its run stored (that run's gates, an older
+#     translator), which can never match a player's pipelines. The merge prints
+#     "no src anywhere (skipped): N". PM_KEEP_UNRESOLVED=1 lists them anyway. An
+#     existing <list> given as --add is kept as is: to purge records already in
+#     it, remove it and re-harvest from all sources.
 set -eu
 [ $# -ge 2 ] || { sed -n 2,14p "$0"; exit 3; }
 OUT=$1; shift
@@ -28,7 +34,8 @@ export NWIIU_PROFILE=$PM_PROFILE
 ADD=(); [ -s "$OUT" ] && ADD=(--add "$OUT")
 SIG=${OUT%.nwpl}.nwsg; SADD=(); [ -s "$SIG" ] && SADD=(--add "$SIG")
 TMP=$OUT.new.$$
-"$M" merge --out "$TMP" --gates "${PM_GATES:-all}" ${ADD[@]+"${ADD[@]}"} "$@"
+KEEP=(); [ "${PM_KEEP_UNRESOLVED:-0}" = 1 ] && KEEP=(--keep-unresolved)
+"$M" merge --out "$TMP" --gates "${PM_GATES:-all}" ${KEEP[@]+"${KEEP[@]}"} ${ADD[@]+"${ADD[@]}"} "$@"
 mv "$TMP" "$OUT"
 "$M" sigs --out "$SIG.new.$$" ${SADD[@]+"${SADD[@]}"} "$@"
 mv "$SIG.new.$$" "$SIG"

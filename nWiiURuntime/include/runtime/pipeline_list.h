@@ -104,6 +104,17 @@ bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r, bool re
 bool fill_ids_any(const std::vector<std::filesystem::path>& dirs, PipelineRecord& r,
                   bool recompute = false);
 
+// csshaderlist task 2: the harvest rule for journal records. Ids are recomputed
+// from the record's src blob (its own dir first, then any of `dirs`). A record
+// with no src blob anywhere keeps only the ids its journal run stored, which
+// follow that run's gates (and an older translator): they can never match a
+// player's pipelines, so with drop_unresolved they are skipped, not listed.
+struct HarvestIds {
+    size_t own = 0, cross = 0, unresolved = 0, dropped = 0;  // own dir / another dir / no src anywhere / of those skipped
+};
+HarvestIds resolve_harvest_ids(std::vector<PipelineRecord>& recs, size_t own_dir,
+                               const std::vector<std::filesystem::path>& dirs, bool drop_unresolved);
+
 // --- stage index: stamp-free id -> stamped stage key ---
 class StageIndex {
 public:

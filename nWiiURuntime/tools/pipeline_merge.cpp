@@ -5,7 +5,7 @@
 // program hash, never programs).
 //
 //   nwiiu_pipeline_merge merge --out LIST [--gates raster,formats|all|none]
-//                              [--add LIST]... CACHE_DIR_OR_JOURNAL...
+//                              [--add LIST]... [--keep-unresolved] CACHE_DIR_OR_JOURNAL...
 //   nwiiu_pipeline_merge sigs  --out FILE.nwsg CACHE_DIR...
 //   nwiiu_pipeline_merge info  LIST
 //   nwiiu_pipeline_merge coverage LIST LOG...
@@ -32,7 +32,7 @@ using namespace nwii::runtime;
 namespace {
 int usage() {
     std::fprintf(stderr,
-                 "usage: nwiiu_pipeline_merge merge --out LIST [--gates G] [--add LIST]... SRC...\n"
+                 "usage: nwiiu_pipeline_merge merge --out LIST [--gates G] [--add LIST]... [--keep-unresolved] SRC...\n"
                  "       nwiiu_pipeline_merge sigs --out FILE CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge info LIST\n"
                  "       nwiiu_pipeline_merge coverage LIST LOG...\n"
@@ -54,9 +54,11 @@ int main(int argc, char** argv) {
         std::filesystem::path out;
         plist::Gates gates{true, true};
         std::vector<std::filesystem::path> inputs, lists;
+        bool keep_unresolved = false;
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--out" && i + 1 < argc) out = argv[++i];
+            else if (a == "--keep-unresolved") keep_unresolved = true;
             else if (a == "--gates" && i + 1 < argc) {
                 const auto g = plist::parse_gates(argv[++i]);
                 if (!g) { std::fprintf(stderr, "bad --gates\n"); return 3; }
@@ -117,18 +119,19 @@ int main(int argc, char** argv) {
                 recs = shcache::PipelineJournal(in, in.filename() == "pipelines2.nwj").read();
             }
             // ids always recomputed under the profile: own dir first, then any
-            // input dir holding the same translation key (box 3 journal copies)
-            for (auto& r : recs) {
-                if (plist::fill_ids(dirs[i], r, true)) continue;
-                if (plist::fill_ids_any(dirs, r, true)) ++cross;
-                else ++no_src;
-            }
+            // input dir holding the same translation key (box 3 journal copies);
+            // a record with no src blob anywhere can never match a player's
+            // pipelines and is skipped (--keep-unresolved lists it anyway)
             raw += recs.size();
+            const auto got = plist::resolve_harvest_ids(recs, i, dirs, !keep_unresolved);
+            cross += got.cross;
+            no_src += got.unresolved;
             sources.push_back(std::move(recs));
         }
         // local cache dirs first: their translation keys resolve on this box
         for (auto& l : from_lists) sources.push_back(std::move(l));
-        std::printf("ids from another dir's src: %zu, no src anywhere (stored ids kept): %zu\n", cross, no_src);
+        std::printf("ids from another dir's src: %zu, no src anywhere (%s): %zu\n", cross,
+                    keep_unresolved ? "stored ids kept" : "skipped", no_src);
         const auto merged = plist::merge(sources);
         const auto kept = plist::filter(merged, gates);
         size_t with_ids = 0, raster = 0, fmt = 0, with_full = 0;

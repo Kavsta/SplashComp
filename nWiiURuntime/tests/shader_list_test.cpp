@@ -287,6 +287,28 @@ void S2_first_launch_resolves_exactly() {
                   copied.ps_cube == cube && copied.vs_id == rec.vs_id,
               "H ps_full filled from another dir holding the key");
     }
+    {  // H2: records with no resolvable source are skipped by the harvest rule (never matchable)
+        const auto other = tmp.path() / "copied";
+        std::vector<shcache::PipelineRecord> recs(3, rec);
+        recs[0].vs_id = {0x11, 0x22};  // own dir has the blob: ids recomputed
+        recs[1].key = {0xDEAD, 0xBEEF};  // no src blob anywhere: stored ids only
+        recs[1].vs_id = {0x55, 0x66};
+        recs[1].ps_full = {0x77, 0x88};
+        recs[2].vs_id = recs[2].ps_id = recs[2].ps_full = {};  // from a dir without src, key held by box A
+        auto own_dir_first = recs;
+        const auto got = plist::resolve_harvest_ids(recs, 0, {box_a, other}, true);
+        check(got.own == 2 && got.cross == 0 && got.dropped == 1 && recs.size() == 2,
+              "H2 the record without any src blob is dropped");
+        check(recs[0].vs_id == rec.vs_id && recs[1].ps_full == rec.ps_full,
+              "H2 kept records carry ids recomputed from the src blob");
+        const auto cross = plist::resolve_harvest_ids(own_dir_first, 1, {box_a, other}, true);
+        check(cross.own == 0 && cross.cross == 2 && cross.dropped == 1 && own_dir_first.size() == 2,
+              "H2 records resolved through another dir's src are kept");
+        auto keep = std::vector<shcache::PipelineRecord>{rec, rec};
+        keep[1].key = {0xDEAD, 0xBEEF};
+        const auto kept = plist::resolve_harvest_ids(keep, 0, {box_a}, false);
+        check(kept.unresolved == 1 && kept.dropped == 0 && keep.size() == 2, "H2 drop_unresolved=false lists them anyway (counted)");
+    }
     {  // H: harvest recomputes stored ids (they follow the journal run's gates)
         shcache::PipelineRecord stale = rec;
         stale.vs_id = {0x11, 0x22};
