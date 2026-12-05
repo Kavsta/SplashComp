@@ -198,7 +198,16 @@ public:
                     live_snap_vtx_max_ = static_cast<uint32_t>(
                         rthread::parse_size(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_VTX_KB"),
                                             1024, 1, 65536) << 10);
-                    live_snap_ = std::make_unique<rthread::SnapArena>(mb << 20);
+                    // stage 2e (NWIIU_RENDER_THREAD_SNAP_DESC=1): descriptors
+                    // shared by content-checked slots after the arena
+                    const char* desc = NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_DESC");
+                    const bool desc_on = desc != nullptr && desc[0] == '1' && desc[1] == 0;
+                    constexpr uint32_t kDescSlots = 16384;
+                    live_snap_ = std::make_unique<rthread::SnapArena>(
+                        mb << 20, desc_on ? rthread::DescCache::storage_bytes(kDescSlots) : 0);
+                    if (desc_on)
+                        live_desc_ = std::make_unique<rthread::DescCache>(
+                            live_snap_->extra(), live_snap_->extra_offset(), kDescSlots);
                     // VERIFY with level 2: a record-time copy of the stage 2c
                     // ranges (vertex buffers up to 8 MB) that every renderer
                     // read is compared with (rthread::ReadCheck).
@@ -208,11 +217,12 @@ public:
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
                              "frames_in_flight=%u ring=%zu surf_async=%d snap=%u snap_mb=%zu "
-                             "snap_vtx_kb=%u read_check=%d\n",
+                             "snap_vtx_kb=%u read_check=%d snap_desc=%d vtx_range=%d\n",
                              live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames,
                              live_ring_->capacity(), live_surf_async_, live_snap_level_,
                              live_snap_ ? live_snap_->capacity() >> 20 : size_t{0},
-                             live_snap_vtx_max_ >> 10, live_shadow_ ? 1 : 0);
+                             live_snap_vtx_max_ >> 10, live_shadow_ ? 1 : 0,
+                             live_desc_ ? 1 : 0, vtx_range_on_ ? 1 : 0);
             }
         }
     }
@@ -7963,6 +7973,7 @@ private:
             if (live_shadow_ && command.verified) live_shadow_capture(command, state);
         }
         if (event == Gx2Event::swap_scan_buffers) {
+            if (live_desc_) live_desc_end_frame();
             command.invalidates = gx2_.take_texture_invalidates();
             command.recheck = gx2_.take_texture_recheck();
             std::array<int16_t, CafeRuntime::kAudioFrameSamples> samples;
@@ -8029,9 +8040,17 @@ private:
         std::array<uint64_t, 5> ranges{};
         auto& plan = live_snap_plan_;
         plan.clear();
+        // stage 2e: descriptors from the shared, content-checked slots
+        const uint64_t desc_done = live_desc_ ? live_ring_->completed() : 0;
+        const size_t desc_first = command.snaps.size();
         // plan a range (copied at the next flush)
         const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
             if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
+            if (live_desc_ && kind <= rthread::kSnapSampler &&
+                size <= rthread::DescCache::kStride &&
+                live_desc_add(command, desc_first, address, static_cast<uint32_t>(size),
+                              ticket, desc_done))
+                return;
             if (!plan.empty() && plan.back().address == address && plan.back().size >= size)
                 return;  // same binding again
             plan.push_back({kind, address, size, 0});
@@ -8100,6 +8119,43 @@ private:
             if (bytes[i] != 0) live_snap_bytes_[i].fetch_add(bytes[i], std::memory_order_relaxed);
             if (ranges[i] != 0) live_snap_range_n_[i].fetch_add(ranges[i], std::memory_order_relaxed);
         }
+    }
+
+    // Stage 2e (rthread::DescCache): serve one descriptor range of a command
+    // from a shared slot whose bytes equal the live bytes now. false = not
+    // served (fault, table full, no free slot): the caller plans the stage 2d
+    // copy instead.
+    bool live_desc_add(LiveCommand& command, size_t first, uint32_t address, uint32_t size,
+                       uint64_t ticket, uint64_t done) {
+        for (size_t i = first; i < command.snaps.size(); ++i) {
+            const auto& r = command.snaps[i];
+            if (r.address == address && r.size >= size) return true;  // already in this command
+        }
+        uint8_t buffer[rthread::DescCache::kStride];
+        const uint8_t* live = image_.memory.flat_span(address, size);
+        if (live == nullptr) {
+            try {
+                image_.memory.read_bytes(address, std::span<uint8_t>(buffer, size), 0);
+            } catch (...) {
+                return false;  // unmapped: the plan path meets it as before
+            }
+            live = buffer;
+        }
+        const uint64_t offset = live_desc_->get(address, size, live, ticket, done);
+        if (offset == rthread::DescCache::kMiss) return false;
+        command.snaps.push_back({address, size, offset});
+        return true;
+    }
+    // Guest thread, at each swap: unmap descriptors unused in the frame and
+    // fold the cache counters into the RT-STATS atomics.
+    void live_desc_end_frame() {
+        live_desc_->end_frame();
+        const auto st = live_desc_->take_stats();
+        live_desc_n_[0].fetch_add(st.hits, std::memory_order_relaxed);
+        live_desc_n_[1].fetch_add(st.fills, std::memory_order_relaxed);
+        live_desc_n_[2].fetch_add(st.rewrites, std::memory_order_relaxed);
+        live_desc_n_[3].fetch_add(st.misses, std::memory_order_relaxed);
+        live_desc_mapped_.store(live_desc_->mapped(), std::memory_order_relaxed);
     }
 
     // colour / depth buffer descriptors (GX2ColorBuffer 0x9C, GX2DepthBuffer
@@ -8205,6 +8261,14 @@ private:
             range = rthread::scan_index_range(desc, nullptr);
         }
         live_snap_plan_.clear();
+        if (!use.inputs.empty()) {
+            // stage 2e: how the renderer will read this draw's vertices
+            // (drawn index range with NWIIU_VTX_RANGE, else whole buffers)
+            const bool range_mode = options.vertex_ranges && !range.empty &&
+                                    range.max_index - range.min_index < drawprep::max_range_vertices;
+            live_vtx_mode_[range_mode ? 0 : (options.vertex_ranges ? 1 : 2)].fetch_add(
+                1, std::memory_order_relaxed);
+        }
         rthread::plan_vertices(state, use, options, range,
             [&](uint32_t kind, uint32_t address, uint64_t size) {
                 if (size > live_snap_vtx_max_) {
@@ -8497,6 +8561,24 @@ private:
                               static_cast<unsigned long long>(live_use_stale_.load()),
                               live_uses_.size());
                 fences += text;
+                std::snprintf(text, sizeof text, " vtx_draws(range/whole/off)=%.0f/%.0f/%.0f",
+                              live_vtx_mode_[0].exchange(0) / 300.0,
+                              live_vtx_mode_[1].exchange(0) / 300.0,
+                              live_vtx_mode_[2].exchange(0) / 300.0);
+                fences += text;
+            }
+            if (live_desc_) {
+                // stage 2e: descriptor uses per frame served by a shared slot
+                // (hit), a new slot (fill / rewrite = same address, new bytes)
+                // or the stage 2d copy (miss); addresses mapped
+                std::snprintf(text, sizeof text,
+                              " desc(hit/fill/rewrite/miss per frame)=%.0f/%.1f/%.1f/%.1f desc_mapped=%llu",
+                              live_desc_n_[0].exchange(0) / 300.0,
+                              live_desc_n_[1].exchange(0) / 300.0,
+                              live_desc_n_[2].exchange(0) / 300.0,
+                              live_desc_n_[3].exchange(0) / 300.0,
+                              static_cast<unsigned long long>(live_desc_mapped_.load()));
+                fences += text;
             }
         }
         std::string verify;
@@ -8580,6 +8662,13 @@ private:
     std::array<std::atomic<uint64_t>, 5> live_snap_bytes_{};
     std::atomic<uint64_t> live_snap_vtx_skipped_{}, live_snap_vtx_skipped_bytes_{};
     std::atomic<uint64_t> live_snap_overflow_{}, live_snap_ns_{};
+    // stage 2e (NWIIU_RENDER_THREAD_SNAP_DESC=1): guest thread only
+    std::unique_ptr<rthread::DescCache> live_desc_;
+    std::array<std::atomic<uint64_t>, 4> live_desc_n_{};  // hit, fill, rewrite, miss
+    std::atomic<uint64_t> live_desc_mapped_{};
+    // narrowed draws by vertex read: drawn range, whole buffer (range empty /
+    // pathological), whole buffer (VTX_RANGE off)
+    std::array<std::atomic<uint64_t>, 3> live_vtx_mode_{};
     // stage 2d (NWIIU_RENDER_THREAD_SNAP=2)
     uint32_t live_snap_level_{};
     rthread::UseTable live_uses_;               // render thread publishes, guest reads
