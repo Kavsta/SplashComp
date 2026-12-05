@@ -193,3 +193,13 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
 - Plaza: the warm plaza xlate (5.5 ms, of which xmiss 4.6 ms over 824 misses) is
   the in-memory translation memo (scene load = new descriptor addresses), not a
   compile; the list does not change it.
+
+### Round 2 status (2026-12-05)
+
+- Scanner container `gfd` (profile `extensions`): reads GX2 GFD streams embedded in other files (Color Splash: `content/Effect/**/*.ptcl.lz`), keyed from the
+  GX2 struct words like the runtime's direct GX2SetVertexShader path. Route coverage 129/137 VS, 135/137 PS programs.
+- Harvest rule: journal records with no src blob anywhere, or whose legacy blob cannot prove the cube mask (no ps_full), are skipped
+  (`--keep-unresolved` / `PM_KEEP_UNRESOLVED=1` lists them). Color Splash list now 442 records. A `--add` list is kept as is: re-harvest from all sources to purge.
+- Staged pairs are cached (`staged_pair_key`): warm card 0.29 s (was 1.09 s). The translation memo shares instead of copying.
+- Rehearsal: cold 5 translates / 9 pipelines (was 15 / 20), warm 0 / 0 (game gate PASS). Remaining cold residue = 18 records whose VS/PS are runtime-patched or
+  size-variant programs of archive shaders, plus one program found in no container; allowlist stays empty (needs the USER). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 6.
