@@ -152,6 +152,11 @@ void test_malformed_input_names_the_line() {
     test::require_throws(
         [] { parse_game_config("[nope]\n"); }, "unknown table",
         "unknown tables are rejected");
+    {  // csshaderlist: the runtime's [shader_list] table is skipped, not refused
+        const auto cfg = parse_game_config(
+            "project_name = \"x\"\n[shader_list]\nlist = \"configs/t/t.nwpl\"\ngates = \"raster,formats\"\n");
+        test::require(cfg.project_name == "x", "[shader_list] table is accepted (read by the runtime)");
+    }
     test::require_throws(
         [] { parse_game_config("project_name = \"x\"\n[target]\nname = 5\n"); },
         "expected a quoted string", "type mismatch is rejected");
