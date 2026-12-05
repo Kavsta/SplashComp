@@ -29,6 +29,18 @@ inline constexpr uint64_t kBadgeHoldMs = 1200;  // minimum time the badge stays 
 inline constexpr uint64_t kCardHoldMs = 250;    // card lingers after the work ends
 inline constexpr uint64_t kSpinnerMs = 900;     // one spinner revolution
 
+// csshaderlist R diag NWIIU_SHADER_LIVE_ALL=1 (default off): log every live
+// compile as a SHADER-LIVE line, not only the stalls over kStallMs, so a
+// rehearsal names each record the shipped list missed.
+inline bool should_log_live(uint64_t ms, bool all) { return all || ms > kStallMs; }
+inline bool log_live(uint64_t ms) {
+    static const bool all = [] {
+        const char* v = std::getenv("NWIIU_SHADER_LIVE_ALL");
+        return v != nullptr && v[0] == '1';
+    }();
+    return should_log_live(ms, all);
+}
+
 struct Counters {
     // Prewarm (replay of the journal): done counts finished entries (built,
     // skipped or failed alike, so the card always completes).

@@ -1215,7 +1215,7 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
                 disk_.store_stage(pkey, ps);
             }
         }
-        if (live.elapsed_ms() > progress::kStallMs && !progress::t_replay_thread) {
+        if (progress::log_live(live.elapsed_ms()) && !progress::t_replay_thread) {
             std::fprintf(stderr,
                          "SHADER-LIVE translate %s stage_hits=%d ms=%llu\n",
                          key.hex().c_str(), (vhit ? 1 : 0) + (phit ? 1 : 0),
@@ -1240,7 +1240,7 @@ LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
     } else {
         progress::LiveScope live(progress::LiveKind::translate);  // counted only off the prewarm threads
         t = translator_(input);
-        if (live.elapsed_ms() > progress::kStallMs &&
+        if (progress::log_live(live.elapsed_ms()) &&
             !progress::t_replay_thread) {
             std::fprintf(stderr, "SHADER-LIVE translate %s stage_hits=0 ms=%llu\n",
                          key.hex().c_str(),

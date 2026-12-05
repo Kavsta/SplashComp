@@ -534,6 +534,10 @@ void test_page_in_dir() {
 // csshaderlist S0: the live counter split (translate / pipeline / other) and
 // the SHADER-LIVE-COUNT line the gate parses.
 void test_live_counter_split() {
+    // csshaderlist R diag: NWIIU_SHADER_LIVE_ALL logs every live compile
+    test::require(!progress::should_log_live(16, false) && progress::should_log_live(17, false),
+                  "default: only stalls over kStallMs are logged");
+    test::require(progress::should_log_live(0, true), "NWIIU_SHADER_LIVE_ALL: every live compile");
     using namespace nwii::runtime::progress;
     Counters c;
     { LiveScope a(LiveKind::translate, c); }

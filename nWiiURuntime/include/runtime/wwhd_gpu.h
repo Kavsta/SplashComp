@@ -2819,7 +2819,7 @@ private:
         if (result != pipeline) {
             SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
         }
-        if (live_compile.elapsed_ms() > progress::kStallMs &&
+        if (progress::log_live(live_compile.elapsed_ms()) &&
             !progress::t_replay_thread) {
             std::fprintf(stderr,
                          "SHADER-LIVE pipeline %08x%08x blend=%08x ms=%llu "
