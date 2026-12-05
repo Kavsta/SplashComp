@@ -1,5 +1,11 @@
 # Changelog
 
+## 2026-12-05
+
+- `NWIIU_TEX_UPLOAD_BATCH=1` (staged texture uploads submitted as one batch) is now
+  part of `NWIIU_PROFILE=color-splash-fast` (USER-approved). Plaza max 76 vs 83-87 ms,
+  fountain neutral, frames correct. `NWIIU_TEX_UPLOAD_BATCH=0` opts out.
+
 ## 2026-12-02 (safety integration and performance handoff)
 
 Full scope, provenance,
