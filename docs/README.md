@@ -7,6 +7,7 @@ investigation records.
 
 - [macOS build guide](building/macos.md)
 - [Current Color Splash handoff](handoffs/current.md)
+- [Evaluating the 2026-12-05 fast-profile defaults](handoffs/2026-12-05-evaluate-fast-profile.md)
 - [Performance prompt for a collaborator's agent](handoffs/2026-12-05-performance-agent.md)
 - [Complete integration-to-publication handoff and change inventory](handoffs/2026-12-02-publication.md)
 - [Profile-switch continuation checkpoint](handoffs/2026-12-01-business-profile.md)

@@ -273,6 +273,41 @@ void test_tex_upload_batch_row() {
                   "explicit env value overrides the batch row");
 }
 
+// cscombo / cscombo3 12-05 (USER go 12-05): combined main-thread stack, fast only.
+void test_combo_rows() {
+    const std::pair<const char*, const char*> rows[] = {
+        {"NWIIU_RENDER_THREAD", "1"},        {"NWIIU_RENDER_THREAD_RING", "2048"},
+        {"NWIIU_RENDER_THREAD_SURF_ASYNC", "2"}, {"NWIIU_RENDER_THREAD_SNAP", "2"},
+        {"NWIIU_NATIVE_CHAIN", "2"},         {"NWIIU_BLOCK_CHAIN", "1"},
+        {"NWIIU_GX2_LEAN", "1"}};
+    for (const auto& [k, val] : rows) {
+        test::require(has(profile_vars("color-splash-fast"), k, val),
+                      "color-splash-fast sets the combo row");
+    }
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            for (const auto& [k, v] : rows) {
+                test::require(key != k, "other profiles leave the combo rows unset");
+            }
+        }
+    }
+    // Pending a clean b2 pair: still opt-in, not profile rows.
+    for (const auto& [key, val] : profile_vars("color-splash-fast")) {
+        test::require(key != "NWIIU_UPSCALE_GPU_INPUT" && key != "NWIIU_SCAN_COPY_FAST",
+                      "GPU_INPUT / SCAN_COPY_FAST stay opt-in");
+    }
+    Env e;
+    e.set("NWIIU_RENDER_THREAD", "0");
+    e.set("NWIIU_BLOCK_CHAIN", "0");
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    test::require(std::string(e.get("NWIIU_RENDER_THREAD")) == "0" &&
+                      std::string(e.get("NWIIU_BLOCK_CHAIN")) == "0",
+                  "explicit env values override the combo rows");
+    test::require(std::string(e.get("NWIIU_NATIVE_CHAIN")) == "2",
+                  "the other combo rows still apply");
+}
+
 // pmsblock: Latte SIN/COS in turns, in both color-splash profiles only.
 void test_trig_turns() {
     for (const char* name : {"color-splash", "color-splash-fast"}) {
@@ -291,6 +326,7 @@ int main() {
     test_spike_gates();
     test_csperf_present_rows();
     test_tex_upload_batch_row();
+    test_combo_rows();
     test_unknown_and_empty();
     test_color_splash();
     test_wwhd();

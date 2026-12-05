@@ -146,6 +146,24 @@ inline Vars profile_vars(std::string_view name) {
         // texture uploads submitted as one batch. Plaza max 76 vs 83-87 ms,
         // fountain neutral, frames correct. Env-overridable (=0).
         v.emplace_back("NWIIU_TEX_UPLOAD_BATCH", "1");
+        // cscombo / cscombo3 2026-12-05 (USER go 2026-12-05): combined main-
+        // thread stack. Live-read render thread (2d: ring 2048, async surface
+        // requests level 2, snapshot of only what the shader pair reads), lean
+        // native re-dispatch with direct block entry (F1), guarded block tail
+        // calls (F2) and cheaper GX2 / import entry. Main guest thread
+        // b2 22.6 -> 12.2 ms/frame, box 3 30.1 -> 13.8 ms/frame; box 3
+        // fountain 23.6 -> 29.8 fps; plaza max b2 83-88 -> 70 ms, box 3
+        // 97-103 -> 78 ms; VERIFY read_check 0 bad; frames within run noise.
+        // NATIVE_CHAIN=2 / BLOCK_CHAIN=1 need a runner generated with
+        // --chain-blocks (configs/color-splash.toml [generator]); without it
+        // they fall back to =1 / do nothing. Each row env-overridable (=0).
+        v.emplace_back("NWIIU_RENDER_THREAD", "1");
+        v.emplace_back("NWIIU_RENDER_THREAD_RING", "2048");
+        v.emplace_back("NWIIU_RENDER_THREAD_SURF_ASYNC", "2");
+        v.emplace_back("NWIIU_RENDER_THREAD_SNAP", "2");
+        v.emplace_back("NWIIU_NATIVE_CHAIN", "2");
+        v.emplace_back("NWIIU_BLOCK_CHAIN", "1");
+        v.emplace_back("NWIIU_GX2_LEAN", "1");
     }
     return v;
 }

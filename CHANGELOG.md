@@ -2,6 +2,23 @@
 
 ## 2026-12-05
 
+- `NWIIU_PROFILE=color-splash-fast` now enables the combined main-thread stack:
+  `NWIIU_RENDER_THREAD=1`, `NWIIU_RENDER_THREAD_RING=2048`,
+  `NWIIU_RENDER_THREAD_SURF_ASYNC=2`, `NWIIU_RENDER_THREAD_SNAP=2`,
+  `NWIIU_NATIVE_CHAIN=2`, `NWIIU_BLOCK_CHAIN=1`, `NWIIU_GX2_LEAN=1`. Main guest
+  thread 22.6 -> 12.2 ms/frame (M6) and 30.1 -> 13.8 ms/frame (M5 Pro, fountain
+  23.6 -> 29.8 fps); plaza-entry max 83-88 -> 70 ms (M6). Each row opts out with `=0`.
+  How to evaluate: [docs/handoffs/2026-12-05-evaluate-fast-profile.md](docs/handoffs/2026-12-05-evaluate-fast-profile.md).
+- Game configs can carry a `[generator]` table (`chain_blocks`, `batch_accounting`)
+  that sets the defaults of `nwiiu-recompile --chain-blocks / --batch-accounting`;
+  `--no-chain-blocks` / `--no-batch-accounting` force them off. `configs/color-splash.toml`
+  enables both, so the standard generate command builds the chained runner.
+  Regenerate existing exports. A plain runner still works with every profile.
+- New, default off: `NWIIU_UPSCALE_GPU_INPUT` now honours `NWIIU_UPSCALE_DEFER`,
+  `NWIIU_SCAN_COPY_FAST` (in-place guest scan copy + banded encode), diagnostics
+  `NWIIU_GPU_TIME=1|2` (Metal GPU time per frame) and `NWIIU_HLE_CENSUS`. The
+  first two are pending a clean pair before joining the profile.
+
 - `NWIIU_TEX_UPLOAD_BATCH=1` (staged texture uploads submitted as one batch) is now
   part of `NWIIU_PROFILE=color-splash-fast` (USER-approved). Plaza max 76 vs 83-87 ms,
   fountain neutral, frames correct. `NWIIU_TEX_UPLOAD_BATCH=0` opts out.

@@ -86,6 +86,13 @@ Generate the native project using the checked-in game profile:
       --config configs/color-splash.toml \
       "$GAME_RPX" export/color-splash
 
+The profile's `[generator]` table turns on `--chain-blocks --batch-accounting`
+(the summary prints `Options: chain-blocks=on batch-accounting=on`), which the
+`color-splash-fast` runtime profile uses. Exports generated before 2026-12-05
+must be regenerated to get them; `--no-chain-blocks --no-batch-accounting`
+generates the plain output for comparisons. See
+[the evaluation guide](../handoffs/2026-12-05-evaluate-fast-profile.md).
+
 Configure and compile its native executable:
 
     cmake -S . -B build/color-splash \
