@@ -1,6 +1,7 @@
 #include "runtime/executor.h"
 #include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
+#include "runtime/gx2_lean.h"
 #include "runtime/frame_cost.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/hle_time_profile.h"
@@ -207,6 +208,36 @@ void Executor::register_hle(uint32_t address, HleHandler handler) {
     if (!hle_handlers_.emplace(address, std::move(handler)).second) {
         throw std::invalid_argument("HLE address already registered");
     }
+}
+
+// gx2lean NWIIU_GX2_LEAN=import: direct-mapped, per host thread cache of the
+// two map lookups. Both maps only grow (entries are never erased, std::map
+// nodes never move), so a slot stays valid while both sizes are unchanged;
+// any registration invalidates every slot, misses included.
+void Executor::lookup_import_cached(uint32_t pc, const ImportTarget*& import,
+                                    const HleHandler*& handler) const {
+    struct Slot {
+        uint64_t owner = 0;  // Executor::import_cache_id_
+        uint32_t pc = 1;  // never a guest pc (pcs are word aligned)
+        size_t imports = 0, handlers = 0;
+        const ImportTarget* import = nullptr;
+        const HleHandler* handler = nullptr;
+    };
+    static thread_local std::array<Slot, 1024> slots;
+    Slot& slot = slots[(pc >> 2) & (slots.size() - 1)];
+    const size_t imports = image_.imports.size();
+    const size_t handlers = hle_handlers_.size();
+    if (slot.owner != import_cache_id_ || slot.pc != pc || slot.imports != imports ||
+        slot.handlers != handlers) {
+        slot = Slot{import_cache_id_, pc, imports, handlers, nullptr, nullptr};
+        if (const auto found = image_.imports.find(pc); found != image_.imports.end()) {
+            slot.import = &found->second;
+            if (const auto h = hle_handlers_.find(pc); h != hle_handlers_.end())
+                slot.handler = &h->second;
+        }
+    }
+    import = slot.import;
+    handler = slot.handler;
 }
 
 size_t Executor::trace_enter(uint32_t address, uint32_t thread_id,
@@ -1631,14 +1662,24 @@ ExecutionSlice Executor::run_slice(
             ++counts.fallbacks;
         }
 
-        const auto import = image_.imports.find(cpu.pc);
-        if (import != image_.imports.end()) {
-            const auto handler = hle_handlers_.find(cpu.pc);
-            if (handler == hle_handlers_.end()) {
+        const ImportTarget* import_target = nullptr;
+        const HleHandler* import_handler = nullptr;
+        if (gx2lean::on(gx2lean::kImport)) {
+            lookup_import_cached(cpu.pc, import_target, import_handler);
+        } else if (const auto import = image_.imports.find(cpu.pc);
+                   import != image_.imports.end()) {
+            import_target = &import->second;
+            if (const auto handler = hle_handlers_.find(cpu.pc);
+                handler != hle_handlers_.end()) {
+                import_handler = &handler->second;
+            }
+        }
+        if (import_target != nullptr) {
+            if (import_handler == nullptr) {
                 auto stop = make_stop(StopCategory::missing_hle,
                                       "unimplemented Cafe import", cpu);
-                stop.module = import->second.module;
-                stop.symbol = import->second.symbol;
+                stop.module = (*import_target).module;
+                stop.symbol = (*import_target).symbol;
                 std::copy_n(cpu.gpr.begin() + 3, stop.argument_gprs.size(),
                             stop.argument_gprs.begin());
                 return terminal(std::move(stop));
@@ -1673,7 +1714,7 @@ ExecutionSlice Executor::run_slice(
                         totals.add(pc, thread, import, acquired-start, wall, held);
                     }
                 }
-            } gate_scope{hle_gate_, cpu.pc, active_thread, import->second};
+            } gate_scope{hle_gate_, cpu.pc, active_thread, (*import_target)};
             ++counts.hle_calls;
             framecost::census_hit(cpu.lr);  // NWIIU_IMPORT_CENSUS (off: one compare)
             // NWIIU_IMPORT_TRACE=1 logs the first call of every import
@@ -1693,7 +1734,7 @@ ExecutionSlice Executor::run_slice(
                     };
                     static Counts counts;
                     const std::string key =
-                        import->second.module + "::" + import->second.symbol;
+                        (*import_target).module + "::" + (*import_target).symbol;
                     if (counts.map[key]++ == 0) {
                         std::fprintf(stderr, "IMPFIRST %s thread=%u lr=%08X insn=%llu\n",
                                      key.c_str(), active_thread, cpu.lr,
@@ -1702,7 +1743,7 @@ ExecutionSlice Executor::run_slice(
                 }
             }
             const size_t trace_slot =
-                trace_enter(cpu.pc, active_thread, import->second);
+                trace_enter(cpu.pc, active_thread, (*import_target));
             HleAction action;
             // cshotspot NWIIU_GUEST_CENSUS: wall time inside the handler
             struct HleTime {
@@ -1712,14 +1753,33 @@ ExecutionSlice Executor::run_slice(
                     if (total != nullptr) *total += framecost::now_ns() - t0;
                 }
             } hle_time{nullptr, 0};
+            // gx2lean NWIIU_HLE_CENSUS: per-import wall + draw time inside
+            struct HleCensusScope {
+                uint32_t thread = 0, pc = 0;
+                const char* name = nullptr;
+                uint64_t t0 = 0, d0 = 0;
+                ~HleCensusScope() {
+                    if (name != nullptr)
+                        framecost::hle_census().add(thread, pc, name,
+                                                    framecost::now_ns() - t0,
+                                                    framecost::draw_ns_now() - d0);
+                }
+            } hle_census_scope;
+            if (framecost::hle_census_on()) {
+                hle_census_scope.thread = active_thread;
+                hle_census_scope.pc = cpu.pc;
+                hle_census_scope.name = (*import_target).symbol.c_str();
+                hle_census_scope.d0 = framecost::draw_ns_now();
+                hle_census_scope.t0 = framecost::now_ns();
+            }
             if (framecost::guest_census_on()) {
-                hle_time.total = import->second.module == "gx2"
+                hle_time.total = (*import_target).module == "gx2"
                                      ? &counts.gx2_ns
                                      : &counts.hle_other_ns;
                 hle_time.t0 = framecost::now_ns();
             }
             try {
-                action = handler->second(cpu, image_.memory);
+                action = (*import_handler)(cpu, image_.memory);
             } catch (const GuestFault& fault) {
                 return terminal(with_faulting_word(
                     make_guest_fault_stop(fault, cpu)));

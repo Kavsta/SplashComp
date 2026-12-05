@@ -1,3 +1,4 @@
+#include "runtime/gx2_lean.h"
 #include "runtime/startup_trace.h"
 #include <string_view>
 #include "runtime/cafe_runtime.h"
@@ -1886,14 +1887,25 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
     if (records_display_command) {
         const uint32_t command =
             gx2_.register_display_list_handler(symbol, handler);
-        handler = [this, command, handler = std::move(handler)](
-                      CPUContext& cpu, GuestMemory& memory) {
-            const CPUContext recorded = cpu;
-            if (gx2_.record_display_list_command(command, recorded)) {
-                return HleAction::return_to_lr;
-            }
-            return handler(cpu, memory);
-        };
+        if (gx2lean::on(gx2lean::kRecord)) {
+            // gx2lean: the recorder only reads the context; no copy.
+            handler = [this, command, handler = std::move(handler)](
+                          CPUContext& cpu, GuestMemory& memory) {
+                if (gx2_.record_display_list_command(command, cpu)) {
+                    return HleAction::return_to_lr;
+                }
+                return handler(cpu, memory);
+            };
+        } else {
+            handler = [this, command, handler = std::move(handler)](
+                          CPUContext& cpu, GuestMemory& memory) {
+                const CPUContext recorded = cpu;
+                if (gx2_.record_display_list_command(command, recorded)) {
+                    return HleAction::return_to_lr;
+                }
+                return handler(cpu, memory);
+            };
+        }
     }
     // Flight recorder: GX2 calls (verbose) and H264 calls (light) record the
     // symbol hash and the first three argument registers. The wrapper is

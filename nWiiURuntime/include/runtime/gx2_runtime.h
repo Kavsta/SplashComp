@@ -554,6 +554,20 @@ private:
     uint64_t prepared_replay_swap_{~uint64_t{0}};
     uint64_t prepared_replay_commands_{}, generic_replay_commands_{};
     std::vector<std::string> display_list_handler_names_;
+    // gx2lean: which argument register carries the recorded payload address
+    // (precomputed from the name; replaces per-command string compares).
+    enum class PayloadArg : uint8_t { r3, indices_r6, uniforms_r5 };
+    std::vector<PayloadArg> display_list_payload_arg_;
+    // gx2lean replay: one scratch context per nesting depth (replays nest
+    // through GX2CallDisplayList), reset per command instead of rebuilt.
+    std::vector<std::unique_ptr<CPUContext>> replay_scratch_;
+    // gx2lean record: capacity of the last finished recording per core, so
+    // the next recording starts with room instead of growing from zero.
+    std::array<size_t, 3> recording_capacity_hint_{};
+    // gx2lean copydl: handler index by name for the PM4 shader-list path
+    // (0 = not registered, else index + 1), filled on first use.
+    std::map<std::string, uint32_t, std::less<>> display_list_index_by_name_;
+    uint32_t display_list_index(std::string_view name);
     std::vector<uint8_t> display_list_stack_words_;
     std::vector<uint32_t> display_list_payload_bytes_;
     std::array<std::vector<RecordedDisplayListCommand>, 3>

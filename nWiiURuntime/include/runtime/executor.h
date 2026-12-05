@@ -137,6 +137,8 @@ private:
     using NativePage = std::array<RegisteredNative, 0x4000>;
     size_t trace_enter(uint32_t address, uint32_t thread_id,
                        const ImportTarget& import);
+    void lookup_import_cached(uint32_t pc, const ImportTarget*& import,
+                              const HleHandler*& handler) const;
 
     ExecutionImage& image_;
     std::vector<std::unique_ptr<NativePage>> native_pages_;
@@ -146,6 +148,13 @@ private:
     std::atomic<uint64_t> native_dispatch_count_{};
     std::atomic<uint64_t> native_fallback_count_{};
     HleGate* hle_gate_{};
+    // gx2lean import cache owner tag: unique per executor for the process
+    // lifetime (an address can be reused by a later executor).
+    uint64_t import_cache_id_{next_import_cache_id()};
+    static uint64_t next_import_cache_id() {
+        static std::atomic<uint64_t> next{1};
+        return next.fetch_add(1, std::memory_order_relaxed);
+    }
     std::map<uint32_t, HleHandler> hle_handlers_;
     std::array<HleCallTrace, kHleTraceCapacity> hle_trace_{};
     size_t hle_trace_size_{};

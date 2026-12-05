@@ -1,5 +1,7 @@
 #include <cstdio>
 #include <cstdlib>
+#include "runtime/gx2_lean.h"
+#include <iterator>
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_scan_convert.h"
@@ -1918,9 +1920,31 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
                                name == "GX2SetStencilMaskReg"))
             ? 8u
             : 0);
+    display_list_payload_arg_.push_back(
+        name == "GX2DrawIndexedEx" ? PayloadArg::indices_r6
+        : (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg")
+            ? PayloadArg::uniforms_r5
+            : PayloadArg::r3);
     display_list_handler_names_.push_back(std::move(name));
     display_list_handlers_.push_back(std::move(handler));
     return static_cast<uint32_t>(display_list_handlers_.size());
+}
+
+uint32_t Gx2Runtime::display_list_index(std::string_view name) {
+    if (const auto it = display_list_index_by_name_.find(name);
+        it != display_list_index_by_name_.end()) {
+        return it->second;
+    }
+    // First registered handler of that name, as the linear searches pick.
+    // Only hits are cached: a handler registered later is still found.
+    for (size_t index = 0; index < display_list_handler_names_.size(); ++index) {
+        if (display_list_handler_names_[index] == name) {
+            const auto value = static_cast<uint32_t>(index + 1);
+            display_list_index_by_name_.emplace(std::string(name), value);
+            return value;
+        }
+    }
+    return 0;
 }
 
 bool Gx2Runtime::record_display_list_command(uint32_t command,
@@ -1967,7 +1991,12 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
     uint32_t data_source = 0;
     uint32_t data_size = 0;
     const auto& name = display_list_handler_names_[command - 1];
-    if (name == "GX2DrawIndexedEx") {
+    // gx2lean record: the payload kind is precomputed per command (same
+    // classification as the name compares below).
+    const bool lean_record = gx2lean::on(gx2lean::kRecord);
+    const PayloadArg payload_arg = display_list_payload_arg_[command - 1];
+    if (lean_record ? payload_arg == PayloadArg::indices_r6
+                    : name == "GX2DrawIndexedEx") {
         const uint32_t index_size =
             cpu.gpr[5] == 0 || cpu.gpr[5] == 4 ? 2u : 4u;
         const uint64_t bytes =
@@ -1979,8 +2008,9 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         }
         data_source = cpu.gpr[6];
         data_size = static_cast<uint32_t>(bytes);
-    } else if (name == "GX2SetVertexUniformReg" ||
-               name == "GX2SetPixelUniformReg") {
+    } else if (lean_record ? payload_arg == PayloadArg::uniforms_r5
+                           : (name == "GX2SetVertexUniformReg" ||
+                              name == "GX2SetPixelUniformReg")) {
         if (cpu.gpr[4] > std::numeric_limits<uint32_t>::max() / 4) {
             throw GuestFault("GX2 display list uniform data is too large",
                              cpu.gpr[5], cpu.gpr[4], cpu.pc,
@@ -1988,8 +2018,8 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         }
         data_source = cpu.gpr[5];
         data_size = cpu.gpr[4] * 4;
-        if (name == "GX2SetVertexUniformReg" &&
-            NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
+        if (NWII_CACHED_GETENV("NWIIU_UNIFORM_TRACE") != nullptr &&
+            name == "GX2SetVertexUniformReg" &&
             cpu.gpr[3] < 20 && cpu.gpr[3] + cpu.gpr[4] > 12) {
             std::fprintf(stderr,
                          "VS-RECORD pc=%08X lr=%08X data=%08X "
@@ -2622,6 +2652,12 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         }
     } replay_end{address, display_list.commands.size()};
     uint32_t replay_data_offset = 0;
+    const bool lean_replay = gx2lean::on(gx2lean::kReplay);
+    const size_t scratch_depth = active_replay_lists_.size() - 1;
+    if (lean_replay) {
+        while (replay_scratch_.size() <= scratch_depth)
+            replay_scratch_.push_back(std::make_unique<CPUContext>());
+    }
 
     for (const auto& recorded : display_list.commands) {
         const auto command_start = profile ? std::chrono::steady_clock::now()
@@ -2646,9 +2682,11 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         }
         uint32_t data_address = 0;
         if (!recorded.data.empty()) {
-            const auto& name = display_list_handler_names_[command - 1];
-            const bool scratch_index =
-                transient_indices && name == "GX2DrawIndexedEx";
+            const bool scratch_index = transient_indices &&
+                (lean_replay ? display_list_payload_arg_[command - 1] ==
+                                   PayloadArg::indices_r6
+                             : display_list_handler_names_[command - 1] ==
+                                   "GX2DrawIndexedEx");
             replay_data_offset =
                 (replay_data_offset + 15) & ~uint32_t{15};
             data_address =
@@ -2670,6 +2708,38 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                 kind != PreparedCommand::generic) {
                 apply_prepared_command(kind, recorded, data_address, pc);
                 if (prepared_replay_trace_) ++prepared_replay_commands_;
+            } else if (lean_replay) {
+                // gx2lean replay: the handler sees the same registers as in
+                // the fresh context below (pc, r1, r3-r10, f1-f8 lane 0, all
+                // other gpr / lr / ctr / cr / xer zero, f1-f8 lane 1 zero);
+                // nothing else of the scratch is reset because no GX2
+                // handler reads it.
+                CPUContext& replay = *replay_scratch_[scratch_depth];
+                replay.gpr.fill(0);
+                replay.pc = pc;
+                replay.lr = 0;
+                replay.ctr = 0;
+                replay.xer = 0;
+                replay.cr.fill(0);
+                for (uint32_t index = 0; index < 8; ++index) {
+                    replay.gpr[3 + index] = recorded.gpr[index];
+                    replay.fpr[1 + index] = {recorded.fpr[index], 0};
+                }
+                if (stack_words != 0)
+                    replay.gpr[1] = kDisplayListReplayScratch - 40;
+                if (!recorded.data.empty()) {
+                    switch (display_list_payload_arg_[command - 1]) {
+                    case PayloadArg::indices_r6: replay.gpr[6] = data_address; break;
+                    case PayloadArg::uniforms_r5: replay.gpr[5] = data_address; break;
+                    case PayloadArg::r3: replay.gpr[3] = data_address; break;
+                    }
+                }
+                const auto action = display_list_handlers_[command - 1](replay, memory_);
+                if (action != HleAction::return_to_lr) {
+                    throw std::runtime_error(
+                        "GX2 display list command requested control transfer");
+                }
+                if (prepared_replay_trace_) ++generic_replay_commands_;
             } else {
                 CPUContext replay;
                 replay.pc = pc;
@@ -3343,14 +3413,66 @@ runtime.register_handler(
             return false;
         }
         static const bool trace = NWII_CACHED_GETENV("NWIIU_DL_NAMES") != nullptr;
+        const bool lean_copydl = gx2lean::on(gx2lean::kCopyDl);
+        // gx2lean copydl: start the handler search at the first handler of
+        // that name (the loops below take the first match), or past the end.
+        const auto lean_first_index = [this](std::string_view wanted) -> size_t {
+            const uint32_t found = display_list_index(wanted);
+            return found != 0 ? found - 1 : display_list_handler_names_.size();
+        };
         const uint32_t list = cpu.gpr[3];
         const uint32_t bytes = cpu.gpr[4] & ~3u;
         std::vector<uint32_t> list_words(bytes / 4);
-        for (uint32_t i = 0; i < list_words.size(); ++i) {
-            list_words[i] = memory_.read32(list + i * 4, cpu.pc);
+        if (lean_copydl) {
+            // gx2lean copydl: one bounds-checked read of the whole list
+            // (the handlers validated the range already) instead of a
+            // checked read32 per word; same host-endian words.
+            std::vector<uint8_t> raw(list_words.size() * 4);
+            memory_.read_bytes(list, raw, cpu.pc);
+            for (size_t i = 0; i < list_words.size(); ++i) {
+                uint32_t w;
+                std::memcpy(&w, raw.data() + i * 4, 4);
+                list_words[i] = __builtin_bswap32(w);
+            }
+        } else {
+            for (uint32_t i = 0; i < list_words.size(); ++i) {
+                list_words[i] = memory_.read32(list + i * 4, cpu.pc);
+            }
         }
         // Shared pure decode (also used by the offline shader scanner).
-        const pm4::DecodedList decoded = pm4::decode_list(list_words);
+        // gx2lean copydl: decode_list is pure, so equal words reuse the
+        // previous decode (exact word compare, not just the hash).
+        std::shared_ptr<const pm4::DecodedList> decoded_ptr;
+        if (lean_copydl) {
+            static std::unordered_map<
+                uint64_t, std::vector<std::pair<std::vector<uint32_t>,
+                                                std::shared_ptr<const pm4::DecodedList>>>>
+                decode_cache;
+            static size_t decode_cache_entries = 0;
+            uint64_t key = 0xCBF29CE484222325ull ^ list_words.size();
+            for (const uint32_t w : list_words) key = (key ^ w) * 0x100000001B3ull;
+            auto& bucket = decode_cache[key];
+            for (const auto& [words, value] : bucket) {
+                if (words == list_words) {
+                    decoded_ptr = value;
+                    break;
+                }
+            }
+            if (decoded_ptr == nullptr) {
+                if (decode_cache_entries >= 4096) {
+                    decode_cache.clear();
+                    decode_cache_entries = 0;
+                }
+                decoded_ptr = std::make_shared<const pm4::DecodedList>(
+                    pm4::decode_list(list_words));
+                decode_cache[key].emplace_back(list_words, decoded_ptr);
+                ++decode_cache_entries;
+            }
+        } else {
+            decoded_ptr = std::make_shared<const pm4::DecodedList>(
+                pm4::decode_list(list_words));
+        }
+        const pm4::DecodedList& decoded = *decoded_ptr;
         const auto& ctx = decoded.ctx;
         const auto& uniform_blocks = decoded.uniform_blocks;
         const bool bad = decoded.bad;
@@ -3378,8 +3500,8 @@ runtime.register_handler(
             } catch (const GuestFault&) {
                 continue;
             }
-            for (size_t index = 0; index < display_list_handler_names_.size();
-                 ++index) {
+            for (size_t index = lean_copydl ? lean_first_index(wanted) : 0;
+                 index < display_list_handler_names_.size(); ++index) {
                 if (display_list_handler_names_[index] != wanted) {
                     continue;
                 }
@@ -3425,10 +3547,9 @@ runtime.register_handler(
             const pm4::BlendRegs blend = pm4::blend_regs(decoded);
             const uint32_t valid = blend.valid;
             if (valid != 0) {
-                for (size_t index = 0; index < display_list_handler_names_.size();
-                     ++index) {
-                    if (display_list_handler_names_[index] !=
-                        "NWIIU_SetLatteBlendRegs") {
+                for (size_t index = lean_copydl ? lean_first_index("NWIIU_SetLatteBlendRegs") : 0;
+                     index < display_list_handler_names_.size(); ++index) {
+                    if (display_list_handler_names_[index] != "NWIIU_SetLatteBlendRegs") {
                         continue;
                     }
                     CPUContext issue = cpu;
@@ -3448,10 +3569,9 @@ runtime.register_handler(
             if (!decoded.has(0x1E0 + target)) {
                 continue;
             }
-            for (size_t index = 0; index < display_list_handler_names_.size();
-                 ++index) {
-                if (display_list_handler_names_[index] !=
-                    "NWIIU_SetLatteBlendTarget") {
+            for (size_t index = lean_copydl ? lean_first_index("NWIIU_SetLatteBlendTarget") : 0;
+                 index < display_list_handler_names_.size(); ++index) {
+                if (display_list_handler_names_[index] != "NWIIU_SetLatteBlendTarget") {
                     continue;
                 }
                 CPUContext issue = cpu;
@@ -3466,10 +3586,9 @@ runtime.register_handler(
         }
         if (NWII_CACHED_GETENV("NWIIU_ALPHA_TEST") != nullptr &&
             (decoded.has(0x104) || decoded.has(0x10E))) {
-            for (size_t index = 0; index < display_list_handler_names_.size();
-                 ++index) {
-                if (display_list_handler_names_[index] !=
-                    "NWIIU_SetLatteAlphaTest") {
+            for (size_t index = lean_copydl ? lean_first_index("NWIIU_SetLatteAlphaTest") : 0;
+                 index < display_list_handler_names_.size(); ++index) {
+                if (display_list_handler_names_[index] != "NWIIU_SetLatteAlphaTest") {
                     continue;
                 }
                 CPUContext issue = cpu;
@@ -3502,8 +3621,11 @@ runtime.register_handler(
         // The game rewrites its dynamic shader program buffers after the draw
         // is queued, so snapshot the program bytes into the private region
         // (words[size_word] = size bytes, words[ptr_word] = program address).
-        const auto synth = [&](std::vector<uint32_t> words, uint32_t size_word,
-                               uint32_t ptr_word) {
+        // Bumped whenever the private region wraps and the caches above are
+        // cleared (gx2lean copydl entries from before are then stale).
+        static uint64_t synth_generation = 0;
+        const auto synth_inner = [&](std::vector<uint32_t> words, uint32_t size_word,
+                                     uint32_t ptr_word) {
             const uint32_t prog = words[ptr_word];
             uint32_t size = std::min<uint32_t>(words[size_word], pm4::kMaxProgramBytes);
             std::vector<uint8_t> code(size);
@@ -3565,6 +3687,7 @@ runtime.register_handler(
                 next = 0;
                 cache.clear();
                 fast_cache.clear();
+                ++synth_generation;
             }
             const uint32_t addr = kBase + next;
             next += span;
@@ -3582,9 +3705,70 @@ runtime.register_handler(
             }
             return addr;
         };
+        // gx2lean copydl: in front of the SYNTH_FAST path. The fast path
+        // copies the program bytes and hashes them on every call; this keeps
+        // the bytes of each (words, program address, size) seen and compares
+        // them with guest memory in place. Equal words + equal program bytes
+        // = the object the fast path returns for them (same region
+        // generation); anything else falls through to synth_inner.
+        struct LeanSynth {
+            std::vector<uint32_t> words;  // ptr word zeroed
+            uint32_t prog{}, size{}, ptr_word{}, size_word{};
+            std::vector<uint8_t> code;
+            uint32_t addr{};
+        };
+        static std::unordered_map<uint64_t, std::vector<LeanSynth>> lean_synth;
+        static uint64_t lean_synth_generation = 0;
+        const auto synth = [&](std::vector<uint32_t> words, uint32_t size_word,
+                               uint32_t ptr_word) -> uint32_t {
+            const uint32_t prog = words[ptr_word];
+            const uint32_t size =
+                std::min<uint32_t>(words[size_word], pm4::kMaxProgramBytes);
+            if (!(lean_copydl && synth_fast && size != 0)) {
+                return synth_inner(std::move(words), size_word, ptr_word);
+            }
+            if (lean_synth_generation != synth_generation) {
+                lean_synth.clear();
+                lean_synth_generation = synth_generation;
+            }
+            std::vector<uint32_t> masked = words;
+            masked[ptr_word] = 0;
+            uint64_t key = 0x9E3779B97F4A7C15ull ^ size ^ (uint64_t{prog} << 32) ^
+                           (uint64_t{ptr_word} << 20) ^ (uint64_t{size_word} << 26);
+            for (const uint32_t w : masked) key = (key ^ w) * 0x100000001B3ull;
+            auto& bucket = lean_synth[key];
+            for (const auto& e : bucket) {
+                if (e.prog != prog || e.size != size || e.ptr_word != ptr_word ||
+                    e.size_word != size_word || e.words != masked) continue;
+                size_t offset = 0;
+                bool equal = true;
+                const bool visited = memory_.visit_bytes(
+                    prog, size, cpu.pc, [&](const uint8_t* p, size_t n) {
+                        if (equal && std::memcmp(p, e.code.data() + offset, n) != 0)
+                            equal = false;
+                        offset += n;
+                    });
+                if (visited && equal && offset == size) return e.addr;
+            }
+            LeanSynth entry{masked, prog, size, ptr_word, size_word,
+                            std::vector<uint8_t>(size), 0};
+            memory_.read_bytes(prog, entry.code, cpu.pc);
+            entry.addr = synth_inner(std::move(words), size_word, ptr_word);
+            if (lean_synth_generation != synth_generation) {
+                // the region wrapped inside synth_inner: older entries are stale
+                lean_synth.clear();
+                lean_synth_generation = synth_generation;
+            }
+            auto& slot = lean_synth[key];
+            // a program buffer the game rewrites keeps a few recent versions
+            if (slot.size() >= 8) slot.erase(slot.begin());
+            slot.push_back(std::move(entry));
+            if (lean_synth.size() > 8192) lean_synth.clear();
+            return slot.back().addr;
+        };
         const auto issue_shader = [&](const char* wanted, uint32_t object) {
-            for (size_t index = 0; index < display_list_handler_names_.size();
-                 ++index) {
+            for (size_t index = lean_copydl ? lean_first_index(wanted) : 0;
+                 index < display_list_handler_names_.size(); ++index) {
                 if (display_list_handler_names_[index] != wanted) {
                     continue;
                 }
@@ -3781,12 +3965,15 @@ runtime.register_handler(
             uint64_t payload_size = 0;
             uint64_t indexless_payload_size = 0;
             uint32_t max_index_size = 0;
+            const bool lean_end = gx2lean::on(gx2lean::kRecord);
             for (const auto& command : commands) {
                 if (!command.data.empty()) {
                     payload_size = (payload_size + 15) & ~uint64_t{15};
                     payload_size += command.data.size();
-                    if (display_list_handler_names_[command.command - 1] ==
-                        "GX2DrawIndexedEx") {
+                    if (lean_end ? display_list_payload_arg_[command.command - 1] ==
+                                       PayloadArg::indices_r6
+                                 : display_list_handler_names_[command.command - 1] ==
+                                       "GX2DrawIndexedEx") {
                         max_index_size = std::max(max_index_size,
                             static_cast<uint32_t>(command.data.size()));
                     } else {
@@ -3810,6 +3997,25 @@ runtime.register_handler(
                 replay_address = old->second.replay_address;
                 replay_capacity = old->second.replay_capacity;
             }
+            if (lean_end) {
+                // gx2lean record: one map lookup; the stored list gets an
+                // exact-size copy and the recording buffer keeps its capacity
+                // for the next list on this core (no regrowth from zero).
+                std::vector<RecordedDisplayListCommand> finished;
+                finished.reserve(commands.size());
+                std::move(commands.begin(), commands.end(),
+                          std::back_inserter(finished));
+                commands.clear();
+                auto& entry = recorded_display_lists_[display_list.address];
+                entry = {size, display_list.capacity, replay_address,
+                         replay_capacity, std::move(finished)};
+                entry.payload_size = static_cast<uint32_t>(payload_size);
+                entry.indexless_payload_size =
+                    static_cast<uint32_t>(indexless_payload_size);
+                entry.max_index_size = max_index_size;
+                entry.last_used = state_.swap_count;
+                entry.recorded_swap = state_.swap_count;
+            } else {
             recorded_display_lists_[display_list.address] = {
                 size, display_list.capacity, replay_address, replay_capacity,
                 std::move(commands)};
@@ -3826,6 +4032,7 @@ runtime.register_handler(
                 state_.swap_count;
             recorded_display_lists_[display_list.address].recorded_swap =
                 state_.swap_count;
+            }
             ++stat_lists_recorded_;
             retire_stale_display_lists();
             if (NWII_CACHED_GETENV("NWIIU_DL_ARENA_STATS") != nullptr) {
