@@ -2567,6 +2567,10 @@ private:
                 static_cast<uint32_t>(translated.ps_sampler_slots.size()),
                 has_depth_target);
         }
+        if (metal && msl::scalar_regs_enabled()) {  // csgpu NWIIU_MSL_SCALAR_REGS
+            if (auto v = msl::scalarize_registers(vertex_msl)) vertex_msl = std::move(*v);
+            if (auto f = msl::scalarize_registers(fragment_msl)) fragment_msl = std::move(*f);
+        }
         const SDL_GPUShaderCreateInfo vertex_info{
             metal ? vertex_msl.size()
                   : translated.vertex_spirv.size() * sizeof(uint32_t),

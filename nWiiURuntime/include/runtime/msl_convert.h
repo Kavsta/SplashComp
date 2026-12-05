@@ -90,6 +90,11 @@ std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
 // Scalarize the two validated Color Splash vertex sources. An unrecognized
 // source keeps the normal Metal compiler path.
 std::optional<std::string> specialize_vertex_registers(std::string_view source);
+// csgpu NWIIU_MSL_SCALAR_REGS=1 (default off): the same register rewrite for
+// any converted MSL whose `R` uses are all constant indices (vertex and
+// fragment); nullopt = keep the source (no register array, dynamic index, ...).
+std::optional<std::string> scalarize_registers(std::string_view source);
+bool scalar_regs_enabled();
 
 // Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
 // backend tag and the converter stamp (bump kConverterVersion on any change

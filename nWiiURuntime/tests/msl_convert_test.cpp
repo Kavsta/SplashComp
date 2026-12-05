@@ -269,5 +269,53 @@ int main() {
         test::require(has(text, "fragment main0") && !has(text, "function_constant"),
                       "folded shader converts without a function constant");
     }
+    {   // csgpu NWIIU_MSL_SCALAR_REGS: generic register-array scalarization
+        const std::string init =
+            "    spvUnsafeArray<float4, 128> R;\n"
+            "    for (int i = 0; i < 128; i++)\n"
+            "    {\n"
+            "        R[i] = float4(0.0);\n"
+            "    }\n";
+        const std::string head = "fragment main0_out main0(main0_in in [[stage_in]])\n{\n";
+        const auto basic = scalarize_registers(
+            head + init + "    R[0] = in.v0;\n    R[5].x = R[0].y * 2.0;\n"
+                          "    float4 outR[2]; outR[1] = R[5]; float R_1 = R[5].x;\n");
+        test::require(basic.has_value(), "constant indices scalarize");
+        test::require(has(*basic, "float4 guest_r0 = float4(0.0);") &&
+                          has(*basic, "float4 guest_r5 = float4(0.0);") &&
+                          !has(*basic, "guest_r1 ") && !has(*basic, "spvUnsafeArray<float4, 128> R"),
+                      "referenced registers only, array gone");
+        test::require(has(*basic, "guest_r5.x = guest_r0.y * 2.0;"), "uses renamed");
+        test::require(has(*basic, "outR[1] = guest_r5;") && has(*basic, "float R_1 = guest_r5.x;"),
+                      "other identifiers untouched");
+        test::require(!scalarize_registers(head + init + "    int j = 3; R[j] = in.v0;\n"),
+                      "dynamic index keeps the source");
+        test::require(!scalarize_registers(head + init + "    foo(R);\n"), "whole-array use keeps it");
+        test::require(!scalarize_registers(head + init + "    R[128] = in.v0;\n"), "out of range");
+        test::require(!scalarize_registers(head + "    float4 x = in.v0;\n"), "no register file");
+        test::require(!scalarize_registers("float R(float x) { return x; }\n" + head + init +
+                                           "    R[0] = in.v0;\n"),
+                      "R before the declaration keeps it");
+        test::require(!scalarize_registers(head + init + "    R[0] = in.v0;\n" + init),
+                      "two register files keep it");
+        // end to end on the translator's pattern: GLSL R[128] + init loop -> MSL -> rewrite
+        const auto spv = compile(R"(#version 450
+layout(location=0) in vec4 v0;
+layout(location=0) out vec4 outColor0;
+layout(std140, set=3, binding=0) uniform PsRegs { vec4 c[4]; };
+void main() {
+  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;
+  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);
+  R[0] = v0;
+  R[3].xy = R[0].xy * c[1].xy;
+  outColor0 = R[3] + R[7];
+})", shaderc_glsl_fragment_shader);
+        const auto msl = spirv_to_msl(spv, Stage::fragment, 0);
+        test::require(has(msl, "spvUnsafeArray<float4, 128> R;"), "translator pattern in MSL");
+        const auto out = scalarize_registers(msl);
+        test::require(out.has_value() && has(*out, "guest_r0") && has(*out, "guest_r3") &&
+                          has(*out, "guest_r7") && !has(*out, " R["),
+                      "SPIRV-Cross output scalarizes");
+    }
     return 0;
 }
