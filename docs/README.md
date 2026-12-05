@@ -15,6 +15,7 @@ investigation records.
 - [Active backlog](../TODO.md)
 - [Environment variables and runtime switches](env.md)
 - [Wind Waker HD bring-up](games/wwhd-bringup.md)
+- [Bring-up step: shipped shader list and startup precompile (every title)](games/bringup-shader-list.md)
 
 ## Investigations
 

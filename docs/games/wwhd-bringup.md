@@ -37,6 +37,12 @@ Speed set (frame-identical, cutscene 13.8 -> ~21+ fps):
 - `NWIIU_SCAN_RGB10_TABLE=1` RGB10A2 sRGB scan encode via tables.
 - `NWIIU_SCAN_SKIP_DRC_GUEST=1` skip the DRC guest scan copy.
 
+## Shader list
+
+Follow the generic [shader list bring-up step](bringup-shader-list.md): harvest
+the WWHD journals into `configs/wwhd-eu-v0/` once the route is stable, then run
+the cold rehearsal and the live-compile gate.
+
 ## What this branch adds on top of the shared base
 
 - Profile gate documentation (correctness + speed sets).
