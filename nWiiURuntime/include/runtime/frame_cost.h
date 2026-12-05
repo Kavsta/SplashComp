@@ -288,13 +288,18 @@ inline std::string take_pc_samples(size_t top = pc_sample_top()) {
 // guest thread, counts of what Executor::run_slice did: guest instructions,
 // native dispatches (run_slice -> generated dispatcher entries), native
 // fallbacks, HLE import calls, interpreter steps and slices. Printed as
-// " gc=THREAD:ins/disp/fb/hle/interp/slices,..." (per frame) at the end of each
-// FRAME-COST-WIN line. Flushed once per slice; off costs one cached bool.
+// " gc=THREAD:ins/disp/fb/hle/interp/slices/gx2ms/hlems,..." (per frame) at the
+// end of each FRAME-COST-WIN line; gx2ms / hlems = wall ms inside gx2 / other
+// import handlers (two clock reads per import call while on, so thread slice
+// time minus both = generated code + dispatch + interpreter). Flushed once per
+// slice; off costs one cached bool.
 struct GuestCounts {
     uint64_t ins = 0, disp = 0, fallback = 0, hle = 0, interp = 0, slices = 0;
+    uint64_t gx2_ns = 0, hle_other_ns = 0;  // wall time inside gx2 / other import handlers
     void add(const GuestCounts& o) {
         ins += o.ins; disp += o.disp; fallback += o.fallback;
         hle += o.hle; interp += o.interp; slices += o.slices;
+        gx2_ns += o.gx2_ns; hle_other_ns += o.hle_other_ns;
     }
 };
 inline bool guest_census_on() {
@@ -327,13 +332,15 @@ struct GuestCensus {
         char buf[160];
         for (size_t i = 0; i < v.size() && i < 6; ++i) {
             const GuestCounts& c = v[i].second;
-            std::snprintf(buf, sizeof(buf), "%s%08X:%llu/%llu/%llu/%llu/%llu/%llu", i == 0 ? " gc=" : ",",
+            std::snprintf(buf, sizeof(buf), "%s%08X:%llu/%llu/%llu/%llu/%llu/%llu/%.2f/%.2f", i == 0 ? " gc=" : ",",
                           v[i].first, static_cast<unsigned long long>(c.ins / f),
                           static_cast<unsigned long long>(c.disp / f),
                           static_cast<unsigned long long>(c.fallback / f),
                           static_cast<unsigned long long>(c.hle / f),
                           static_cast<unsigned long long>(c.interp / f),
-                          static_cast<unsigned long long>(c.slices / f));
+                          static_cast<unsigned long long>(c.slices / f),
+                          static_cast<double>(c.gx2_ns) / 1e6 / static_cast<double>(f),
+                          static_cast<double>(c.hle_other_ns) / 1e6 / static_cast<double>(f));
             out += buf;
         }
         return out;

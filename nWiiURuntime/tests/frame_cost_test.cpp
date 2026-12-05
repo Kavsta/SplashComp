@@ -1,5 +1,6 @@
 // pmspike: NWIIU_FRAME_COST accumulator (frame_cost.h), synthetic timings.
 #include "runtime/frame_cost.h"
+#include "runtime/host_pc_sample.h"
 #include "test_support.h"
 
 #include <algorithm>
@@ -41,17 +42,42 @@ static void test_window() {
 static void test_guest_census() {
     fc::GuestCensus g;
     for (int f = 0; f < 30; ++f) {
-        g.add(0x01000000, {3'000'000, 40'000, 2, 5'000, 10, 20});
-        g.add(0x4DEA5D30, {600'000, 9'000, 0, 300, 0, 4});
+        g.add(0x01000000, {3'000'000, 40'000, 2, 5'000, 10, 20, 7'500'000, 1'250'000});
+        g.add(0x4DEA5D30, {600'000, 9'000, 0, 300, 0, 4, 0, 500'000});
     }
     const std::string r = g.take(30);
-    test::require(r == " gc=01000000:3000000/40000/2/5000/10/20,4DEA5D30:600000/9000/0/300/0/4",
+    test::require(r == " gc=01000000:3000000/40000/2/5000/10/20/7.50/1.25,4DEA5D30:600000/9000/0/300/0/4/0.00/0.50",
                   "guest census per-frame averages, sorted by instructions");
     test::require(g.take(30).empty(), "guest census take resets");
 }
 
+// cshotspot NWIIU_HOSTPC_SAMPLE: window parse + histogram (unslid pcs, main flag)
+static void test_hostpc() {
+    namespace hp = nwii::runtime::hostpc;
+    uint32_t a = 0, b = 0;
+    test::require(hp::parse_window("3650-4050", a, b) && a == 3650 && b == 4050, "hostpc window");
+    test::require(!hp::parse_window(nullptr, a, b) && !hp::parse_window("", a, b), "hostpc unset is off");
+    test::require(!hp::parse_window("4050-3650", a, b) && !hp::parse_window("10", a, b) &&
+                      !hp::parse_window("10-20x", a, b), "hostpc bad windows are off");
+    hp::Samples s;
+    s.pcs.assign(8, 0);
+    s.threads.assign(8, 0);
+    s.record(0x100004000, true, 0x01000000);
+    s.record(0x100004000, true, 0x01000000);
+    s.record(0x100004000, false);
+    s.record(0x100008010, true, 0x1016E6D0);
+    const auto h = s.histogram(0x4000);
+    test::require(h.size() == 3, "hostpc histogram rows");
+    test::require(h.at({0x100000000, 1, 0x01000000}) == 2 && h.at({0x100000000, 0, 0}) == 1 &&
+                      h.at({0x100004010, 1, 0x1016E6D0}) == 1,
+                  "hostpc histogram counts per unslid pc, thread flag and guest thread");
+    for (int i = 0; i < 20; ++i) s.record(0x100009000, true);
+    test::require(s.histogram(0).size() <= 5, "hostpc records stop at capacity");
+}
+
 int main() {
     test_window();
+    test_hostpc();
     test_guest_census();
     test::require(fc::frame_times_mode(nullptr) == 0, "unset NWIIU_FRAME_TIMES is off");
     test::require(fc::frame_times_mode("") == 0 && fc::frame_times_mode("0") == 0, "empty / 0 are off");

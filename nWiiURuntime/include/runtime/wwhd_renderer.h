@@ -13,6 +13,7 @@
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/frame_cost.h"
+#include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
 #include "runtime/gx2_mrt.h"
 #include "runtime/gx2_rt_sample.h"
@@ -7780,6 +7781,7 @@ private:
         // pmasync: per-frame time spikes (NWIIU_FRAME_TIMES=1, logging only).
         static const int frame_times =
             framecost::frame_times_mode(NWII_CACHED_GETENV("NWIIU_FRAME_TIMES"));
+        hostpc::on_swap(swap);  // cshotspot NWIIU_HOSTPC_SAMPLE (off: one cached bool)
         if (frame_times != 0) {
             const uint64_t ns = SDL_GetTicksNS();
             if (frame_prev_ns_ != 0) {

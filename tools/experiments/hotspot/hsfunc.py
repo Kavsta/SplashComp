@@ -7,6 +7,9 @@ args = sys.argv[1:]
 ms = None
 if '--ms' in args:
     k = args.index('--ms'); ms = float(args[k + 1]); del args[k:k + 2]
+bodyms = None
+if '--bodyms' in args:
+    k = args.index('--bodyms'); bodyms = float(args[k + 1]); del args[k:k + 2]
 export, files = args[0], args[1:]
 cache = os.path.join(os.path.dirname(files[0]), 'entries.pickle')
 if os.path.exists(cache):
@@ -56,7 +59,7 @@ for k, v in cats.most_common():
     print('  cat %-48s %6d %5.1f%%%s' % (k, v, 100.0 * v / tot, ('  %.2f ms/f' % (ms * v / tot)) if ms else ''))
 print('-- guest block samples by PPC instruction class (sample lands on that instruction)')
 for k, v in opc.most_common():
-    print('  %-44s %6d %5.1f%% of guest%s' % (k, v, 100.0 * v / g, ('  %.2f ms/f' % (ms * v / tot)) if ms else ''))
+    print('  %-44s %6d %5.1f%% of guest%s' % (k, v, 100.0 * v / g, ('  %.2f ms/f' % (bodyms * v / g)) if bodyms else ''))
 cum = 0
 print('rank entry     samples  %thread %guest  cum%guest  ms/frame  blocks  hottest addr (share of fn)')
 for r, (e, c) in enumerate(by.most_common(int(os.environ.get('TOP', '40'))), 1):
@@ -66,7 +69,7 @@ for r, (e, c) in enumerate(by.most_common(int(os.environ.get('TOP', '40'))), 1):
     nb = bisect.bisect_left(blocks, end) - bisect.bisect_left(blocks, e)
     ha, hc = per_addr[e].most_common(1)[0]
     print('%3d  %08X  %6d  %5.2f  %5.2f  %6.1f  %8s  %5d  %08X (%.0f%%) size=%d'
-          % (r, e, c, 100.0 * c / tot, 100.0 * c / g, 100.0 * cum / g, ('%.3f' % (ms * c / tot)) if ms else '-', nb, ha, 100.0 * hc / c, end - e))
+          % (r, e, c, 100.0 * c / tot, 100.0 * c / g, 100.0 * cum / g, ('%.3f' % (bodyms * c / g)) if bodyms else (('%.3f' % (ms * c / tot)) if ms else '-'), nb, ha, 100.0 * hc / c, end - e))
 # concentration
 vals = sorted(by.values(), reverse=True)
 for n in (10, 25, 50, 100, 200, 500):

@@ -1,6 +1,7 @@
 #include "runtime/executor.h"
 #include "runtime/env_cache.h"
 #include "runtime/frame_cost.h"
+#include "runtime/host_pc_sample.h"
 #include "runtime/hle_time_profile.h"
 #include "runtime/patch_bypass.h"
 
@@ -1289,6 +1290,8 @@ ExecutionSlice Executor::run_slice(
         uint64_t fallbacks{};
         uint64_t hle_calls{};   // cshotspot NWIIU_GUEST_CENSUS
         uint64_t interp_steps{};
+        uint64_t gx2_ns{};
+        uint64_t hle_other_ns{};
         ~CountFlush() {
             self.native_dispatch_count_.fetch_add(dispatches,
                                                   std::memory_order_relaxed);
@@ -1298,11 +1301,20 @@ ExecutionSlice Executor::run_slice(
                 framecost::guest_census().add(
                     thread, {cpu.instruction_count - start_instructions,
                              dispatches, fallbacks, hle_calls, interp_steps,
-                             1});
+                             1, gx2_ns, hle_other_ns});
             }
         }
     } counts{*this, cpu, active_thread, cpu.instruction_count};
     framecost::PcSampleScope sample_scope;
+    struct HostPcThread {  // cshotspot NWIIU_HOSTPC_SAMPLE: tag samples with the guest thread
+        bool on;
+        HostPcThread(uint32_t thread) : on(hostpc::configured()) {
+            if (on) hostpc::current_guest_thread().store(thread, std::memory_order_relaxed);
+        }
+        ~HostPcThread() {
+            if (on) hostpc::current_guest_thread().store(0, std::memory_order_relaxed);
+        }
+    } host_pc_thread{active_thread};
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
         // loads on every dispatched block when PC sampling is disabled.
@@ -1630,6 +1642,20 @@ ExecutionSlice Executor::run_slice(
             const size_t trace_slot =
                 trace_enter(cpu.pc, active_thread, import->second);
             HleAction action;
+            // cshotspot NWIIU_GUEST_CENSUS: wall time inside the handler
+            struct HleTime {
+                uint64_t* total;
+                uint64_t t0;
+                ~HleTime() {
+                    if (total != nullptr) *total += framecost::now_ns() - t0;
+                }
+            } hle_time{nullptr, 0};
+            if (framecost::guest_census_on()) {
+                hle_time.total = import->second.module == "gx2"
+                                     ? &counts.gx2_ns
+                                     : &counts.hle_other_ns;
+                hle_time.t0 = framecost::now_ns();
+            }
             try {
                 action = handler->second(cpu, image_.memory);
             } catch (const GuestFault& fault) {
