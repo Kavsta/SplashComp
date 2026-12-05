@@ -216,3 +216,11 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
   (`verify miss pair ... vs[16]=8/a`).
 - Profile switches still off by decision (USER). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 7.
 
+
+## Optional: pre-translate every scanned program (`NWIIU_SHADER_PRETRANSLATE=1`, default off)
+
+After the first-launch scan and the list prewarm, translate each scanned PS variant under cube mask 0 and the masks the shipped list recorded, and write the vertex / fragment MSL entries under
+the keys the pipeline build looks up (fragment: depth target x alpha test x injected-depth keep/strip). Nothing is produced for state-dependent parts: the pair translation (needs the fetch
+program), VS programs without a harvested signature, other cube masks. Own marker (`scan/pretranslate.nwsk`): warm launches skip it. Measured on Color Splash (b2): covered routes are already 0 live;
+in a simulated no-harvest area it cut live translates 82 -> 64 and stall time 16 %, for a first-launch card of 17-29 s (was 6.9 s) and +250-470 MB of cache. Left off; the lever is more harvest
+(list records, signatures, masks). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 9.
