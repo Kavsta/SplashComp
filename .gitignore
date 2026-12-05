@@ -69,3 +69,7 @@ log.txt
 *.ini
 *.log
 third_party/sdl3-patched/
+
+# Python bytecode
+__pycache__/
+*.pyc
