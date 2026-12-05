@@ -63,9 +63,12 @@ struct Counters {
     // pipelines (the replay counters above). 0 = no phase card.
     std::atomic<uint32_t> phase{0};
     std::atomic<uint64_t> scan_done{0}, scan_total{0};
+    // NWIIU_SHADER_PRETRANSLATE: phase 3 = translating every scanned program
+    // the list did not cover (pretr_done / pretr_total).
+    std::atomic<uint64_t> pretr_done{0}, pretr_total{0};
 };
 
-inline constexpr uint32_t kPhaseNone = 0, kPhaseScan = 1, kPhaseBuild = 2;
+inline constexpr uint32_t kPhaseNone = 0, kPhaseScan = 1, kPhaseBuild = 2, kPhasePretranslate = 3;
 
 // What a LiveScope compiles (S0 split of the total live counter).
 enum class LiveKind : uint8_t { other, translate, pipeline };
@@ -143,6 +146,7 @@ struct Snapshot {
     uint64_t live_translate = 0, live_pipeline = 0, live_async = 0;
     uint32_t phase = 0;
     uint64_t scan_done = 0, scan_total = 0;
+    uint64_t pretr_done = 0, pretr_total = 0;
 };
 
 inline Snapshot read(const Counters& c = counters()) {
@@ -160,6 +164,8 @@ inline Snapshot read(const Counters& c = counters()) {
     s.phase = c.phase.load(std::memory_order_relaxed);
     s.scan_total = c.scan_total.load(std::memory_order_relaxed);
     s.scan_done = std::min(c.scan_done.load(std::memory_order_relaxed), s.scan_total);
+    s.pretr_total = c.pretr_total.load(std::memory_order_relaxed);
+    s.pretr_done = std::min(c.pretr_done.load(std::memory_order_relaxed), s.pretr_total);
     return s;
 }
 
@@ -225,6 +231,18 @@ public:
             card_until_ = now + kCardHoldMs;
             return v;
         }
+        if (s.phase == kPhasePretranslate) {
+            v.mode = Mode::Card;
+            v.done = s.pretr_done;
+            v.total = s.pretr_total;
+            const float f = s.pretr_total == 0 ? 0.0f
+                                               : static_cast<float>(s.pretr_done) /
+                                                     static_cast<float>(s.pretr_total);
+            pretr_fraction_ = std::max(pretr_fraction_, f);
+            v.fraction = pretr_fraction_;
+            card_until_ = now + kCardHoldMs;
+            return v;
+        }
         const bool replaying = s.replay_total != 0 && s.replay_done < s.replay_total;
         if (replaying) {
             card_until_ = now + kCardHoldMs;
@@ -249,13 +267,15 @@ public:
 
 private:
     uint64_t card_until_ = 0, badge_until_ = 0, seen_stall_end_ = 0;
-    float scan_fraction_ = 0.0f;
+    float scan_fraction_ = 0.0f, pretr_fraction_ = 0.0f;
 };
 
 // "compiling shaders 312/510", "compiling shader (live) 3", "" when idle.
 inline std::string format_status(const View& v) {
     if (v.mode == Mode::Card) {
-        return std::string(v.phase == kPhaseScan ? "scanning shaders " : "compiling shaders ") +
+        return std::string(v.phase == kPhaseScan          ? "scanning shaders "
+                           : v.phase == kPhasePretranslate ? "translating shaders "
+                                                           : "compiling shaders ") +
                std::to_string(v.done) + "/" + std::to_string(v.total);
     }
     if (v.mode == Mode::Badge) {

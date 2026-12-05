@@ -430,6 +430,17 @@ std::optional<ShaderKey> StageIndex::vs(const ShaderKey& id) const {
     const auto it = vs_.find(id);
     return it == vs_.end() ? std::nullopt : std::optional<ShaderKey>(it->second);
 }
+namespace {
+std::vector<ShaderKey> distinct_values(std::initializer_list<const std::map<ShaderKey, ShaderKey>*> maps) {
+    std::set<ShaderKey> seen;
+    for (const auto* m : maps)
+        for (const auto& [id, stage] : *m) seen.insert(stage);
+    return {seen.begin(), seen.end()};
+}
+}  // namespace
+std::vector<ShaderKey> StageIndex::vs_stage_keys() const { return distinct_values({&vs_}); }
+std::vector<ShaderKey> StageIndex::ps_stage_keys() const { return distinct_values({&ps_, &psf_}); }
+
 void StageIndex::set_psf(const ShaderKey& id, const ShaderKey& stage) { psf_[id] = stage; }
 std::optional<ShaderKey> StageIndex::psf(const ShaderKey& id) const {
     const auto it = psf_.find(id);

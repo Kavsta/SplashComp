@@ -132,6 +132,9 @@ public:
     void set_psf(const shcache::ShaderKey& full_id, const shcache::ShaderKey& stage);
     std::optional<shcache::ShaderKey> psf(const shcache::ShaderKey& full_id) const;
     size_t size() const { return ps_.size() + vs_.size() + psf_.size(); }
+    // Distinct stamped stage keys (NWIIU_SHADER_PRETRANSLATE walks these).
+    std::vector<shcache::ShaderKey> vs_stage_keys() const;
+    std::vector<shcache::ShaderKey> ps_stage_keys() const;  // ps + exact (psf) entries
     std::string serialize(std::string_view stamp) const;
     // False (index left empty) for a different stamp / format / garbage.
     bool parse(std::string_view text, std::string_view stamp);

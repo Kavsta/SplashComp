@@ -386,6 +386,8 @@ public:
     // csshaderlist S2: PS programs of the player's dump (in-process scan), so
     // list records with ps_full resolve their PS stage exactly. Optional.
     void set_ps_catalog(std::shared_ptr<const plist::PsCatalog> c) { ps_catalog_ = std::move(c); }
+    const std::shared_ptr<const plist::PsCatalog>& ps_catalog() const { return ps_catalog_; }
+    const StageTranslators& stage_translators() const { return stages_; }
     ShaderDiskCache& disk() { return disk_; }
     PipelineJournal& journal() { return journal_; }
     PipelineJournal& journal_ext() { return journal_ext_; }

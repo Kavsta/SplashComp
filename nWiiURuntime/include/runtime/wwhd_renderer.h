@@ -39,6 +39,7 @@
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/first_launch.h"
+#include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/wwhd_gpu.h"
@@ -2868,6 +2869,13 @@ private:
         // csshaderlist S2: first launch with a shipped list = scan the
         // player's dump first (phase "SCANNING SHADERS").
         uint64_t scan_ms = 0;
+        // NWIIU_SHADER_PRETRANSLATE: translate every scanned program the list did not cover
+        // (after the list prewarm below). Needs the scan's PS catalog, so a launch whose scan
+        // marker matches but whose pretranslate marker does not rescans (cheap).
+        bool pretr_pending = false;
+        std::string pretr_want;
+        uint64_t vs_programs = 0;
+        const bool pretr_on = pretranslate::enabled() && !cache->read_only();
         if (titlecfg::shader_list_enabled() && !cache->read_only()) {
             const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
             const char* toml = NWII_CACHED_GETENV("NWIIU_TITLE_CONFIG");
@@ -2891,8 +2899,17 @@ private:
                     }
                     firstlaunch::Outcome outcome;
                     const uint64_t t0 = SDL_GetTicks();
-                    if (!firstlaunch::needs_scan(req.cache_dir, firstlaunch::marker(
-                                                                     req.stamp, req.list, req.sigs))) {
+                    const std::string scan_marker = firstlaunch::marker(req.stamp, req.list, req.sigs);
+                    bool scan_needed = firstlaunch::needs_scan(req.cache_dir, scan_marker);
+                    if (pretr_on) {
+                        pretr_want = pretranslate::marker(scan_marker, pretranslate::options_from_env(*cache));
+                        if (pretranslate::needs_run(req.cache_dir, pretr_want)) {
+                            pretr_pending = true;
+                            if (!scan_needed) req.force = true;  // the catalog only exists in memory
+                            scan_needed = true;
+                        }
+                    }
+                    if (!scan_needed) {
                         outcome.skipped = true;
                         outcome.why = "marker";
                     } else {
@@ -2909,6 +2926,8 @@ private:
                     }
                     scan_ms = SDL_GetTicks() - t0;
                     if (outcome.catalog) cache->set_ps_catalog(outcome.catalog);
+                    vs_programs = outcome.report.unique_vs;
+                    if (!outcome.catalog || !outcome.why.empty()) pretr_pending = false;  // scan refused / interrupted
                     std::fprintf(stderr, "%s\n", firstlaunch::log_line(outcome).c_str());
                 }
             }
@@ -2957,12 +2976,45 @@ private:
                      static_cast<unsigned long long>(SDL_GetTicks() - start),
                      static_cast<unsigned long long>(spirvopt::runs()),
                      msl::opt_cache_enabled() ? 1 : 0);
+        uint64_t pretr_ms = 0;
+        if (pretr_pending) {
+            auto popts = pretranslate::options_from_env(*cache);
+            popts.catalog = cache->ps_catalog().get();
+            plist::StageIndex index;
+            if (index.load(plist::StageIndex::path(cache->disk().dir()), cache->stamp())) {
+                popts.ps_stage_keys = index.ps_stage_keys();
+                popts.vs_stage_keys = index.vs_stage_keys();
+            }
+            auto& pc = progress::counters();
+            popts.progress_done = &pc.pretr_done;
+            popts.progress_total = &pc.pretr_total;
+            std::atomic<bool> cancel{false};
+            popts.cancel = &cancel;
+            pc.phase.store(progress::kPhasePretranslate);
+            std::atomic<bool> pretr_done{false};
+            pretranslate::Result pres;
+            const uint64_t pt0 = SDL_GetTicks();
+            std::thread pretr_thread([&] {
+                pres = pretranslate::run(popts);
+                pretr_done.store(true, std::memory_order_release);
+            });
+            hold_card([&] { return pretr_done.load(std::memory_order_acquire); },
+                      [&] {
+                          cancel.store(true, std::memory_order_release);
+                          pretr_thread.join();
+                      });
+            if (pretr_thread.joinable()) pretr_thread.join();
+            pretr_ms = SDL_GetTicks() - pt0;
+            if (!pres.cancelled) pretranslate::write_marker(cache->disk().dir(), pretr_want);
+            std::fprintf(stderr, "%s\n", pretranslate::log_line(pres, vs_programs).c_str());
+        }
         progress::counters().phase.store(progress::kPhaseNone);
         // csshaderlist: the whole startup prepare behind the card (scan +
         // prewarm), the number the cold/warm rehearsals report.
-        std::fprintf(stderr, "SHADER-PREPARE scan_ms=%llu prewarm_ms=%llu total_ms=%llu hold=%d\n",
+        std::fprintf(stderr, "SHADER-PREPARE scan_ms=%llu prewarm_ms=%llu pretranslate_ms=%llu total_ms=%llu hold=%d\n",
                      static_cast<unsigned long long>(scan_ms),
-                     static_cast<unsigned long long>(SDL_GetTicks() - prewarm_start),
+                     static_cast<unsigned long long>(SDL_GetTicks() - prewarm_start - pretr_ms),
+                     static_cast<unsigned long long>(pretr_ms),
                      static_cast<unsigned long long>(SDL_GetTicks() - start), hold ? 1 : 0);
     }
 

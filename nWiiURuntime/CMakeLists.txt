@@ -24,7 +24,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp
-                                  src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp
+                                  src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -448,6 +448,13 @@ target_include_directories(shader_list_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_list_test COMMAND shader_list_test)
 set_tests_properties(shader_list_test PROPERTIES ENVIRONMENT "NWIIU_CUBE=1;NWIIU_SPI_MAP=1")
 target_compile_definitions(shader_list_test PRIVATE NWIIU_REPO_DIR="${CMAKE_SOURCE_DIR}")
+
+# NWIIU_SHADER_PRETRANSLATE: exact-key pre-translation of scanned programs.
+add_executable(pretranslate_test tests/pretranslate_test.cpp)
+target_link_libraries(pretranslate_test PRIVATE nwiiu_runtime)
+target_include_directories(pretranslate_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME pretranslate_test COMMAND pretranslate_test)
+set_tests_properties(pretranslate_test PROPERTIES ENVIRONMENT "NWIIU_CUBE=1;NWIIU_SPI_MAP=1")
 
 # Offline shader cache prepare (journal replay without the game).
 find_package(SDL3 CONFIG QUIET)
