@@ -92,6 +92,11 @@ std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir);
 std::optional<uint32_t> recover_cube(const shcache::ShaderSource& src, uint64_t pipeline_hash);
 // Fill vs_id/ps_id of a record from its src blob (false when none/unreadable).
 bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r);
+// csshaderlist H: a record still without ps_full (its own dir had no src blob,
+// e.g. a journal copied from another box) is filled from any of `dirs` that
+// holds the src blob of its translation key (same key = same shader inputs).
+// True when ps_full is known afterwards.
+bool fill_ids_any(const std::vector<std::filesystem::path>& dirs, PipelineRecord& r);
 
 // --- stage index: stamp-free id -> stamped stage key ---
 class StageIndex {

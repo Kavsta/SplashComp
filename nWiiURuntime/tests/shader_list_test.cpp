@@ -275,6 +275,18 @@ void S2_first_launch_resolves_exactly() {
     rec.streams = {{0, 30, 8}};
     check(plist::fill_ids(box_a, rec) && !(rec.ps_full == shcache::ShaderKey{}) && rec.ps_cube == cube,
           "S2 record carries ps_full + cube from the sidecar");
+    {  // H: a journal copied from another box (no src there) fills from box A
+        shcache::PipelineRecord copied = rec;
+        copied.vs_id = copied.ps_id = copied.ps_full = {};
+        copied.ps_cube = 0;
+        const auto other = tmp.path() / "copied";
+        std::filesystem::create_directories(other);
+        check(!plist::fill_ids_any({other}, copied) && copied.ps_full == shcache::ShaderKey{},
+              "H no src anywhere: ps_full stays unknown");
+        check(plist::fill_ids_any({other, box_a}, copied) && copied.ps_full == rec.ps_full &&
+                  copied.ps_cube == cube && copied.vs_id == rec.vs_id,
+              "H ps_full filled from another dir holding the key");
+    }
     // a legacy record (no ps_full) for the other pair: must not be built
     shcache::PipelineRecord legacy = rec;
     legacy.pipeline_hash = 0xBEEFull;

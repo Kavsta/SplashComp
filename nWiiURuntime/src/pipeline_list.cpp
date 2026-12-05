@@ -356,6 +356,19 @@ bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
     }
 }
 
+bool fill_ids_any(const std::vector<std::filesystem::path>& dirs, PipelineRecord& r) {
+    for (const auto& d : dirs) {
+        if (!zero(r.ps_full)) {
+            break;
+        }
+        PipelineRecord probe = r;
+        if (fill_ids(d, probe) && !zero(probe.ps_full)) {
+            r = std::move(probe);
+        }
+    }
+    return !zero(r.ps_full);
+}
+
 std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir) {
     shcache::PipelineJournal legacy(dir / "pipelines.nwj");
     shcache::PipelineJournal ext(dir / "pipelines2.nwj", true);

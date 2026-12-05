@@ -101,6 +101,18 @@ int main(int argc, char** argv) {
         }
         // local cache dirs first: their translation keys resolve on this box
         for (auto& l : from_lists) sources.push_back(std::move(l));
+        // csshaderlist H: records whose own dir lacks the src blob (journals
+        // copied from another box, older lists) take ps_full from any input
+        // cache dir holding the same translation key.
+        std::vector<std::filesystem::path> dirs;
+        for (const auto& in : inputs)
+            dirs.push_back(std::filesystem::is_directory(in) ? std::filesystem::path(in)
+                                                             : std::filesystem::path(in).parent_path());
+        size_t cross = 0;
+        for (auto& src : sources)
+            for (auto& r : src)
+                if ((r.ps_full.lo | r.ps_full.hi) == 0 && plist::fill_ids_any(dirs, r)) ++cross;
+        std::printf("ps_full filled from other dirs: %zu\n", cross);
         const auto merged = plist::merge(sources);
         const auto kept = plist::filter(merged, gates);
         size_t with_ids = 0, raster = 0, fmt = 0, with_full = 0;
