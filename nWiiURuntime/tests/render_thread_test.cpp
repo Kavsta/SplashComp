@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -493,6 +494,225 @@ static void test_parse_ring_slots() {
     test::require(ring.capacity() == 2048, "ring rounds up to a power of two");
 }
 
+// ---- stage 2c: by-value draw inputs (SnapArena / SnapView) ----
+
+static void test_parse_snap() {
+    test::require(rt::parse_snap(nullptr) == 0, "unset is off");
+    test::require(rt::parse_snap("") == 0, "empty is off");
+    test::require(rt::parse_snap("0") == 0, "0 is off");
+    test::require(rt::parse_snap("1") == 1, "1 is on");
+    test::require(rt::parse_snap("2") == 0, "unknown level is off");
+    test::require(rt::parse_snap("10") == 0, "junk is off");
+    test::require(rt::parse_size(nullptr, 64, 4, 1024) == 64, "unset size keeps the default");
+    test::require(rt::parse_size("128", 64, 4, 1024) == 128, "size taken");
+    test::require(rt::parse_size("1", 64, 4, 1024) == 4, "size clamped up");
+    test::require(rt::parse_size("99999999999", 64, 4, 1024) == 1024, "size clamped down");
+    test::require(rt::parse_size("12x", 64, 4, 1024) == 64, "junk size keeps the default");
+    test::require(std::string_view(rt::fence_name(rt::kFenceSnap)) == "snap", "snap fence name");
+}
+
+static void test_snap_view() {
+    std::array<uint8_t, 64> base{};
+    for (size_t i = 0; i < base.size(); ++i) base[i] = static_cast<uint8_t>(i);
+    const std::array<rt::SnapRange, 2> ranges{{{0x1000, 16, 0}, {0x2000, 8, 32}}};
+    const rt::SnapView view(ranges.data(), ranges.size(), base.data());
+    test::require(!view.empty(), "view with ranges");
+    test::require(view.find(0x1000, 16) == base.data(), "whole range");
+    test::require(view.find(0x1004, 4) == base.data() + 4, "inside range");
+    test::require(view.find(0x2006, 2) == base.data() + 38, "second range");
+    test::require(view.find(0x1000, 4) == base.data(), "back to the first range");
+    test::require(view.find(0x100E, 4) == nullptr, "crosses the end: live");
+    test::require(view.find(0x0FFE, 4) == nullptr, "starts below: live");
+    test::require(view.find(0x1010, 1) == nullptr, "just past the end: live");
+    test::require(view.find(0x3000, 4) == nullptr, "unrelated: live");
+    const rt::SnapView none;
+    test::require(none.empty() && none.find(0x1000, 4) == nullptr, "empty view: live");
+}
+
+// One thread: ticket ownership, wrap with padding, waits, overflow.
+static void test_snap_arena_single() {
+    rt::SnapArena arena(256);
+    uint64_t done = 0;
+    std::vector<uint64_t> waited;
+    const auto completed = [&] { return done; };
+    const auto wait = [&](uint64_t t) {
+        waited.push_back(t);
+        done = t;  // the "consumer" finishes up to t
+        return true;
+    };
+    uint64_t off = 0;
+    // command 1: 100 + 60 bytes, command 2: 80 bytes -> 240 of 256 in use
+    test::require(arena.alloc(100, 1, completed, wait, &off) != nullptr && off == 0, "first");
+    test::require(arena.alloc(60, 1, completed, wait, &off) != nullptr && off == 100, "same cmd");
+    test::require(arena.alloc(80, 2, completed, wait, &off) != nullptr && off == 160, "second");
+    test::require(arena.in_use() == 240 && waited.empty(), "no wait while it fits");
+    // command 3: 40 bytes do not fit the 16-byte tail: pad, wrap to 0, and
+    // wait for command 1 (owner of [0, 160)).
+    test::require(arena.alloc(40, 3, completed, wait, &off) != nullptr && off == 0, "wrapped");
+    test::require(waited.size() == 1 && waited[0] == 1, "waited for the oldest owner only");
+    // already completed owners are reclaimed without a wait
+    done = 2;
+    test::require(arena.alloc(100, 4, completed, wait, &off) != nullptr && off == 40, "reclaimed");
+    test::require(waited.size() == 1, "no wait for completed owners");
+    // larger than the arena: overflow, read live
+    test::require(arena.alloc(300, 5, completed, wait, &off) == nullptr, "too large");
+    // only the command's own bytes are left: it cannot wait for itself
+    done = 4;
+    test::require(arena.alloc(200, 6, completed, wait, &off) != nullptr, "fits after reclaim");
+    test::require(arena.alloc(100, 6, completed, wait, &off) == nullptr, "own bytes: overflow");
+    const auto stats = arena.take_stats();
+    test::require(stats.overflow == 2 && stats.waits == 1 && stats.ranges == 6, "stats");
+    // failed consumer: allocation gives up
+    rt::SnapArena small(64);
+    const auto fail = [](uint64_t) { return false; };
+    const auto none = [] { return uint64_t{0}; };
+    test::require(small.alloc(64, 1, none, fail, &off) != nullptr, "fills");
+    test::require(small.alloc(8, 2, none, fail, &off) == nullptr, "failure: overflow, no hang");
+}
+
+// Two threads, a synthetic GX2 stream: each draw reads a "uniform block" and
+// a "vertex range" of fake guest memory; the guest rewrites both right after
+// queuing the draw (the Color Splash hazard after GX2CopySurface). The
+// render thread computes a checksum per draw through the command's SnapView
+// (live where a range is not copied). With copies, every checksum must equal
+// the synchronous one (bytes at queue time); without, the overtaken draws
+// differ. `ring_slots` / `arena_bytes` small = both rings wrap many times
+// with the consumer running (the wrap case); `hold` = consumer starts only
+// after everything is queued (maximum run-ahead).
+namespace {
+struct SnapCmd {
+    uint32_t id{};
+    uint32_t ublock{}, ublock_size{};
+    uint32_t vertex{}, vertex_size{};
+    bool stop{};
+    std::vector<rt::SnapRange> snaps;
+};
+uint64_t snap_checksum(const std::vector<uint8_t>& memory, const rt::SnapView& view,
+                       uint32_t address, uint32_t size) {
+    rt::RangeHash hash;
+    if (const uint8_t* p = view.find(address, size)) {
+        hash.add(p, size);
+    } else {
+        hash.add(memory.data() + address, size);  // live read
+    }
+    return hash.value;
+}
+}  // namespace
+
+static void test_snap_stream(size_t ring_slots, size_t arena_bytes, bool snap, bool hold,
+                             uint32_t spin) {
+    constexpr uint32_t kDraws = 6000;
+    using SRing = rt::Ring<SnapCmd>;
+    SRing ring(ring_slots, spin);
+    rt::SnapArena arena(arena_bytes);
+    // racing plain bytes would be a data race: the guest writes them while
+    // the render thread may read them live (the hazard itself), so the
+    // "guest memory" is atomics copied into a scratch vector per read.
+    std::vector<std::atomic<uint8_t>> guest(1 << 14);
+    for (size_t i = 0; i < guest.size(); ++i) guest[i].store(static_cast<uint8_t>(i * 7));
+    const auto read_guest = [&](uint32_t address, uint32_t size, uint8_t* out) {
+        for (uint32_t i = 0; i < size; ++i) out[i] = guest[address + i].load(std::memory_order_relaxed);
+    };
+    std::vector<uint64_t> expected(kDraws), got(kDraws);
+    std::atomic<bool> held{hold};
+    std::thread consumer([&] {
+        std::vector<uint8_t> live(guest.size());
+        while (held.load()) std::this_thread::yield();
+        for (;;) {
+            SnapCmd* c = ring.peek();
+            if (c == nullptr) {
+                ring.wait_work(Clock::now() + std::chrono::milliseconds(50));
+                continue;
+            }
+            if (c->stop) {
+                ring.complete();
+                return;
+            }
+            const rt::SnapView view(c->snaps.data(), c->snaps.size(), arena.base());
+            read_guest(c->ublock, c->ublock_size, live.data() + c->ublock);
+            read_guest(c->vertex, c->vertex_size, live.data() + c->vertex);
+            rt::RangeHash h;
+            const uint64_t a = snap_checksum(live, view, c->ublock, c->ublock_size);
+            const uint64_t b = snap_checksum(live, view, c->vertex, c->vertex_size);
+            h.add(reinterpret_cast<const uint8_t*>(&a), 8);
+            h.add(reinterpret_cast<const uint8_t*>(&b), 8);
+            got[c->id] = h.value;
+            // the render thread falls behind now and then (a slow draw), so
+            // the producer meets a full arena / ring
+            if (c->id % 500 == 499) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            ring.complete();
+        }
+    });
+    uint32_t seed = 777;
+    const auto next = [&] { seed = seed * 1103515245u + 12345u; return (seed >> 16) & 0x7FFF; };
+    std::vector<uint8_t> scratch(guest.size());
+    for (uint32_t id = 0; id < kDraws; ++id) {
+        // 8 uniform blocks of 256 bytes at 0x0000..0x07FF, a vertex pool
+        // 0x1000..0x3FFF read in ranges of 64..1024 bytes
+        const uint32_t ublock = (next() % 8) * 256;
+        const uint32_t vsize = 64 + (next() % 16) * 64;
+        const uint32_t vertex = 0x1000 + (next() % 8) * 1024;
+        SnapCmd& c = ring.begin();
+        const uint64_t ticket = ring.submitted() + 1;
+        c.id = id;
+        c.ublock = ublock;
+        c.ublock_size = 256;
+        c.vertex = vertex;
+        c.vertex_size = vsize;
+        c.stop = false;
+        c.snaps.clear();
+        // synchronous reference: the bytes at queue time
+        read_guest(ublock, 256, scratch.data() + ublock);
+        read_guest(vertex, vsize, scratch.data() + vertex);
+        {
+            const rt::SnapView none;
+            rt::RangeHash h;
+            const uint64_t a = snap_checksum(scratch, none, ublock, 256);
+            const uint64_t b = snap_checksum(scratch, none, vertex, vsize);
+            h.add(reinterpret_cast<const uint8_t*>(&a), 8);
+            h.add(reinterpret_cast<const uint8_t*>(&b), 8);
+            expected[id] = h.value;
+        }
+        if (snap) {
+            for (const auto& [address, size] :
+                 {std::pair{ublock, 256u}, std::pair{vertex, vsize}}) {
+                uint64_t offset = 0;
+                uint8_t* to = arena.alloc(
+                    size, ticket, [&] { return ring.completed(); },
+                    [&](uint64_t t) { return ring.wait(t); }, &offset);
+                test::require(to != nullptr, "every range fits the arena");
+                read_guest(address, size, to);
+                c.snaps.push_back({address, size, offset});
+            }
+        }
+        ring.commit();
+        // the guest rewrites what it just queued (no fence, as after a copy)
+        for (uint32_t i = 0; i < 256; i += 4) guest[ublock + i].fetch_add(1);
+        for (uint32_t i = 0; i < vsize; i += 16) guest[vertex + i].fetch_add(3);
+    }
+    if (hold) {
+        held.store(false);
+    }
+    auto& stop = ring.begin();
+    stop.stop = true;
+    stop.snaps.clear();
+    ring.commit();
+    consumer.join();
+    uint32_t differ = 0;
+    for (uint32_t id = 0; id < kDraws; ++id) differ += got[id] != expected[id];
+    const auto stats = arena.take_stats();
+    if (snap) {
+        test::require(differ == 0, "copied inputs: every draw renders as the synchronous path");
+        test::require(stats.overflow == 0, "no range fell back to live");
+        if (arena_bytes < 64 * 1024) {
+            test::require(stats.bytes > 4 * arena.capacity(), "the arena wrapped many times");
+            test::require(stats.waits > 0, "a full arena waited for the render thread");
+        }
+    } else if (hold) {
+        test::require(differ > kDraws / 2, "without copies the overtaken draws read new bytes");
+    }
+}
+
 int main() {
     test_parse_mode();
     test_parse_ring_slots();
@@ -511,5 +731,16 @@ int main() {
     test_surface_async_stream(0, false);
     test_surface_async_stream(0, true);
     test_surface_async_stream(2000, true);
+    test_parse_snap();
+    test_snap_view();
+    test_snap_arena_single();
+    // consumer held: everything queued before anything runs (ring and
+    // arena large enough to hold the whole stream)
+    test_snap_stream(8192, 16 << 20, false, true, 0);
+    test_snap_stream(8192, 16 << 20, true, true, 0);
+    // wrap case: 64-slot ring, 8 KB arena, both wrap many times while the
+    // render thread runs; producer waits on the arena
+    test_snap_stream(64, 8 << 10, true, false, 0);
+    test_snap_stream(64, 8 << 10, true, false, 2000);
     return 0;
 }

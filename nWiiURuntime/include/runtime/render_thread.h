@@ -341,6 +341,192 @@ inline uint64_t surface_request_key(uint32_t kind, const uint32_t* words, size_t
     return hash.value == 0 ? 1 : hash.value;
 }
 
+// csrender stage 2c NWIIU_RENDER_THREAD_SNAP=1 (default off): by-value copy
+// of the guest ranges a queued draw reads (uniform blocks, indices, vertex
+// buffers, texture / sampler descriptors), taken when the draw is queued, so
+// a guest write that overtakes the queued draw cannot change what it renders
+// (the synchronous renderer reads them at that same point).
+//
+// The bytes live in one circular arena shared by all commands. A command's
+// bytes are released when the render thread has completed its ticket; the
+// producer reclaims space in ticket order and waits only when the arena is
+// full of bytes still in flight.
+struct SnapRange {
+    uint32_t address{};  // guest address of the first byte
+    uint32_t size{};
+    uint64_t offset{};   // physical offset in the arena storage
+};
+
+class SnapArena {
+public:
+    struct Stats {
+        uint64_t bytes{};       // bytes copied
+        uint64_t ranges{};
+        uint64_t waits{};       // allocations that had to wait for the consumer
+        uint64_t overflow{};    // ranges that did not fit (read live instead)
+    };
+
+    // capacity in bytes, rounded up to 64.
+    explicit SnapArena(size_t capacity)
+        : capacity_(capacity < 64 ? 64 : (capacity + 63) & ~size_t{63}),
+          storage_(std::make_unique<uint8_t[]>(capacity_)) {}
+    SnapArena(const SnapArena&) = delete;
+    SnapArena& operator=(const SnapArena&) = delete;
+
+    size_t capacity() const { return capacity_; }
+    const uint8_t* base() const { return storage_.get(); }
+    uint64_t in_use() const { return head_ - tail_; }
+
+    // Producer: room for `size` bytes owned by the command that will be
+    // published with `ticket`. `completed()` returns the consumer's completed
+    // count; `wait(t)` blocks until t commands are completed (false = the
+    // consumer failed). Returns the storage or nullptr when the bytes cannot
+    // fit (larger than everything not owned by `ticket` itself, or failure);
+    // the caller then reads the range live.
+    template <class Completed, class Wait>
+    uint8_t* alloc(size_t size, uint64_t ticket, Completed&& completed, Wait&& wait,
+                   uint64_t* offset) {
+        if (size == 0 || size > capacity_) {
+            ++stats_.overflow;
+            return nullptr;
+        }
+        const uint64_t done = completed();
+        while (count_ != 0 && front().ticket <= done) pop();
+        bool waited = false;
+        size_t pad = 0;
+        for (;;) {
+            const size_t pos = static_cast<size_t>(head_ % capacity_);
+            pad = pos + size > capacity_ ? capacity_ - pos : 0;
+            if (head_ + pad + size - tail_ <= capacity_) break;
+            if (count_ == 0) {
+                // nothing in flight: restart at the beginning of the storage
+                head_ = tail_ = head_ + (capacity_ - pos);
+                continue;
+            }
+            if (front().ticket >= ticket) {
+                // only this command's own bytes are left: it cannot wait for
+                // itself
+                ++stats_.overflow;
+                return nullptr;
+            }
+            if (!waited) {
+                ++stats_.waits;
+                waited = true;
+            }
+            if (!wait(front().ticket)) {
+                ++stats_.overflow;
+                return nullptr;
+            }
+            pop();
+        }
+        head_ += pad;
+        const uint64_t start = head_ % capacity_;
+        head_ += size;
+        if (count_ != 0 && back().ticket == ticket) {
+            back().end = head_;
+        } else {
+            push({head_, ticket});
+        }
+        stats_.bytes += size;
+        ++stats_.ranges;
+        *offset = start;
+        return storage_.get() + start;
+    }
+
+    Stats take_stats() {
+        const Stats out = stats_;
+        stats_ = {};
+        return out;
+    }
+
+private:
+    struct Owner {
+        uint64_t end{};     // monotonic byte position after the command's bytes
+        uint64_t ticket{};  // the command's ticket
+    };
+    // FIFO of owners (producer only), grows by doubling.
+    Owner& front() { return owners_[first_ & (owner_cap_ - 1)]; }
+    Owner& back() { return owners_[(first_ + count_ - 1) & (owner_cap_ - 1)]; }
+    void pop() {
+        tail_ = front().end;
+        ++first_;
+        --count_;
+    }
+    void push(Owner owner) {
+        if (count_ == owner_cap_) {
+            const size_t next = owner_cap_ == 0 ? 256 : owner_cap_ * 2;
+            auto grown = std::make_unique<Owner[]>(next);
+            for (size_t i = 0; i < count_; ++i)
+                grown[i] = owners_[(first_ + i) & (owner_cap_ - 1)];
+            owners_ = std::move(grown);
+            owner_cap_ = next;
+            first_ = 0;
+        }
+        owners_[(first_ + count_) & (owner_cap_ - 1)] = owner;
+        ++count_;
+    }
+
+    size_t capacity_;
+    std::unique_ptr<uint8_t[]> storage_;
+    uint64_t head_{};  // monotonic: next byte to hand out
+    uint64_t tail_{};  // monotonic: first byte still owned
+    std::unique_ptr<Owner[]> owners_;
+    size_t owner_cap_{}, first_{}, count_{};
+    Stats stats_;
+};
+
+// Render-thread view of one command's copies: guest range -> copied bytes.
+// A read is served from a copy only when it lies wholly inside one range;
+// anything else reads live memory (exactly as without the copy).
+class SnapView {
+public:
+    SnapView() = default;
+    SnapView(const SnapRange* ranges, size_t count, const uint8_t* base)
+        : ranges_(ranges), count_(count), base_(base) {}
+    bool empty() const { return count_ == 0; }
+    const uint8_t* find(uint32_t address, uint64_t size) const {
+        if (count_ == 0) return nullptr;
+        // sequential word reads hit the same range: try the last hit first
+        if (const uint8_t* p = in(ranges_[last_], address, size)) return p;
+        for (size_t i = 0; i < count_; ++i) {
+            if (const uint8_t* p = in(ranges_[i], address, size)) {
+                last_ = i;
+                return p;
+            }
+        }
+        return nullptr;
+    }
+
+private:
+    const uint8_t* in(const SnapRange& r, uint32_t address, uint64_t size) const {
+        const uint32_t off = address - r.address;  // wraps when below
+        if (off >= r.size || size > uint64_t{r.size} - off) return nullptr;
+        return base_ + r.offset + off;
+    }
+    const SnapRange* ranges_{};
+    size_t count_{};
+    const uint8_t* base_{};
+    mutable size_t last_{};
+};
+
+// NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 on.
+inline uint32_t parse_snap(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == 0 ? 1 : 0;
+}
+
+// Positive decimal size with a fallback (NWIIU_RENDER_THREAD_SNAP_MB /
+// _VTX_KB); clamped to [lo, hi].
+inline size_t parse_size(const char* value, size_t fallback, size_t lo, size_t hi) {
+    if (value == nullptr || *value == 0) return fallback;
+    size_t n = 0;
+    for (const char* c = value; *c != 0; ++c) {
+        if (*c < '0' || *c > '9') return fallback;
+        n = n * 10 + static_cast<size_t>(*c - '0');
+        if (n > hi) return hi;
+    }
+    return n < lo ? lo : n;
+}
+
 // Fence kinds, for the RT-STATS line.
 enum FenceKind : int {
     kFenceSerial = 0,
@@ -349,11 +535,12 @@ enum FenceKind : int {
     kFenceSurface,
     kFenceListRerecord,
     kFenceBlockReuse,
+    kFenceSnap,
     kFenceKinds,
 };
 inline const char* fence_name(int kind) {
     static constexpr const char* names[kFenceKinds] = {
-        "serial", "drawdone", "swap", "surface", "rerecord", "blockreuse"};
+        "serial", "drawdone", "swap", "surface", "rerecord", "blockreuse", "snap"};
     return kind >= 0 && kind < kFenceKinds ? names[kind] : "?";
 }
 
