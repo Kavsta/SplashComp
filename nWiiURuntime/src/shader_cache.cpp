@@ -554,6 +554,19 @@ ShaderKey vs_stage_key(std::span<const uint8_t> vs_program,
     return h.key();
 }
 
+ShaderKey staged_pair_key(const ShaderKey& record_key, const ShaderKey& vs_stage,
+                          const ShaderKey& ps_stage, std::string_view stamp) {
+    KeyHasher h;
+    h.header(stamp, "SPAIR");
+    for (const ShaderKey& k : {record_key, vs_stage, ps_stage}) {
+        h.u32(static_cast<uint32_t>(k.lo));
+        h.u32(static_cast<uint32_t>(k.lo >> 32));
+        h.u32(static_cast<uint32_t>(k.hi));
+        h.u32(static_cast<uint32_t>(k.hi >> 32));
+    }
+    return h.key();
+}
+
 ShaderKey vs_stage_id(std::span<const uint8_t> vs_program,
                       std::span<const uint32_t> vs_regs,
                       std::span<const VertexSigEntry> signature) {
@@ -1342,6 +1355,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         return result;
     }
     std::atomic<uint64_t> rekeyed{0};
+    std::atomic<uint64_t> staged_cached{0};
     std::atomic<uint64_t> ps_exact{0}, unresolved_vs{0}, unresolved_ps{0},
         unresolved_legacy{0};
     std::mutex index_mutex;
@@ -1351,6 +1365,11 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     const uint64_t start = progress::now_ms();
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> built{0}, skipped{0}, failed{0};
+    std::atomic<uint64_t> us_load{0}, us_build{0}, us_staged{0};
+    const auto elapsed_us = [](std::chrono::steady_clock::time_point since) {
+        return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - since).count());
+    };
     const auto worker = [&] {
         const bool was_replay = progress::t_replay_thread;
         progress::t_replay_thread = true;
@@ -1367,6 +1386,8 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 try {
                     LatteTranslation t;
                     ShaderSource src;
+                    const auto load_start = std::chrono::steady_clock::now();
+                    bool was_staged = false;
                     // A legacy src blob (no cube sidecar) under NWIIU_CUBE does not
                     // know its cube mask: rekeying or translating from it could build
                     // the wrong PS for this pipeline, so it only counts when the
@@ -1415,6 +1436,27 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                             disk_.store(rec.key, t);
                         }
                         have = true;
+                    }
+                    // csshaderlist task 3: an earlier launch assembled this exact pair (same
+                    // record key, same VS and PS stage keys): load it whole instead of loading
+                    // two stages and assembling again.
+                    if (!have && have_index && !(r.vs_id == ShaderKey{}) &&
+                        !(r.ps_full == ShaderKey{})) {
+                        const auto known_vk = stage_index.vs(r.vs_id);
+                        std::optional<ShaderKey> known_pk;
+                        {
+                            std::lock_guard lock(index_mutex);
+                            known_pk = stage_index.psf(r.ps_full);
+                        }
+                        if (known_vk && known_pk &&
+                            disk_.load(staged_pair_key(r.key, *known_vk, *known_pk, stamp_), t) ==
+                                ShaderDiskCache::Load::hit) {
+                            t.cache_key = {r.key.lo, r.key.hi};
+                            have = true;
+                            was_staged = true;
+                            staged.fetch_add(1);
+                            staged_cached.fetch_add(1);
+                        }
                     }
                     if (!have && have_index && !(r.vs_id == ShaderKey{}) &&
                         !(r.ps_id == ShaderKey{})) {
@@ -1465,19 +1507,30 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                              disk_.load_stage(*pk, ps) == ShaderDiskCache::Load::hit)) {
                             t = assemble_latte(std::move(vs), std::move(ps), {});
                             t.cache_key = {r.key.lo, r.key.hi};
+                            if (!read_only_) {  // next launch loads the assembled pair whole
+                                disk_.store(staged_pair_key(r.key, *vk, *pk, stamp_), t);
+                            }
                             have = true;
                             staged.fetch_add(1);
+                            was_staged = true;
                             if (exact_new) ps_exact.fetch_add(1);
                         }
                     }
+                    us_load.fetch_add(elapsed_us(load_start), std::memory_order_relaxed);
                     if (!have) {
                         skipped.fetch_add(1);
                     } else if (!build) {
                         built.fetch_add(1);
-                    } else if (build(rec, t)) {
-                        built.fetch_add(1);
                     } else {
-                        failed.fetch_add(1);
+                        const auto build_start = std::chrono::steady_clock::now();
+                        const bool ok = build(rec, t);
+                        (was_staged ? us_staged : us_build)
+                            .fetch_add(elapsed_us(build_start), std::memory_order_relaxed);
+                        if (ok) {
+                            built.fetch_add(1);
+                        } else {
+                            failed.fetch_add(1);
+                        }
                     }
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "SHADER-PREWARM entry %zu failed: %s\n",
@@ -1502,9 +1555,13 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.failed = failed;
     result.staged = staged;
     result.ps_exact = ps_exact;
+    result.staged_cached = staged_cached;
     result.unresolved_vs = unresolved_vs;
     result.unresolved_ps = unresolved_ps;
     result.unresolved_legacy = unresolved_legacy;
+    result.us_load = us_load;
+    result.us_build = us_build;
+    result.us_staged = us_staged;
     if (index_dirty && !read_only_) {
         stage_index.save(plist::StageIndex::path(disk_.dir()), stamp_);
     }
@@ -1521,7 +1578,8 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     }
     if (!list_status.empty()) {
         std::fprintf(stderr, "SHADER-PREWARM-LIST built=%llu staged=%llu skipped=%llu failed=%llu "
-                     "ps_exact=%llu unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu\n",
+                     "ps_exact=%llu unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu "
+                     "staged_cached=%llu ms_load=%llu ms_build=%llu ms_build_staged=%llu\n",
                      static_cast<unsigned long long>(result.built),
                      static_cast<unsigned long long>(result.staged),
                      static_cast<unsigned long long>(result.skipped),
@@ -1529,7 +1587,11 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                      static_cast<unsigned long long>(result.ps_exact),
                      static_cast<unsigned long long>(result.unresolved_vs),
                      static_cast<unsigned long long>(result.unresolved_ps),
-                     static_cast<unsigned long long>(result.unresolved_legacy));
+                     static_cast<unsigned long long>(result.unresolved_legacy),
+                     static_cast<unsigned long long>(result.staged_cached),
+                     static_cast<unsigned long long>(result.us_load / 1000),
+                     static_cast<unsigned long long>(result.us_build / 1000),
+                     static_cast<unsigned long long>(result.us_staged / 1000));
     }
     return result;
 }

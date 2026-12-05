@@ -376,6 +376,7 @@ void S2_first_launch_resolves_exactly() {
     check(firstlaunch::run(req).skipped, "S2 run() honours the marker");
 
     setenv("NWIIU_PREWARM_LIST", list.c_str(), 1);
+    std::vector<uint32_t> want_vs, want_ps;
     {
         shcache::ShaderCache cache(box_b, "st");
         cache.set_ps_catalog(out.catalog);
@@ -394,13 +395,23 @@ void S2_first_launch_resolves_exactly() {
         const auto want = direct.translate(played.input());
         check(got_vs == want.vertex_spirv && got_ps == want.fragment_spirv,
               "S2 prewarmed translation equals the live one (cube mask honoured)");
+        check(res.staged_cached == 0, "S3 the first launch assembles (nothing cached yet)");
+        want_vs = got_vs;
+        want_ps = got_ps;
     }
     {
         // second launch: no catalog, the exact PS comes from the index
         shcache::ShaderCache cache(box_b, "st");
-        const auto res = cache.prewarm({}, 1);
+        std::vector<uint32_t> warm_vs, warm_ps;
+        const auto res = cache.prewarm([&](const shcache::PipelineRecord&, const LatteTranslation& t) {
+            warm_vs = t.vertex_spirv;
+            warm_ps = t.fragment_spirv;
+            return true;
+        }, 1);
         check(res.built == 1 && res.staged == 1 && res.ps_exact == 0 && res.unresolved_ps == 0,
               "S2 warm launch resolves through the index without a scan");
+        check(res.staged_cached == 1 && warm_vs == want_vs && warm_ps == want_ps,
+              "S3 the warm launch loads the assembled pair whole, identical to the first launch's");
         // the draw: content-key miss, both stages hit -> no live translate
         const auto before = progress::read();
         cache.translate(played.input());
@@ -408,6 +419,19 @@ void S2_first_launch_resolves_exactly() {
               "S2 the draw assembles from stored stages (no live translate)");
     }
     unsetenv("NWIIU_PREWARM_LIST");
+}
+
+// S3: the staged-pair key is exact (every component matters) and never a live content key.
+void S3_staged_pair_key() {
+    const shcache::ShaderKey rk{1, 2}, vk{3, 4}, pk{5, 6};
+    const auto base = shcache::staged_pair_key(rk, vk, pk, "st");
+    check(base == shcache::staged_pair_key(rk, vk, pk, "st"), "S3 deterministic");
+    check(!(base == shcache::staged_pair_key({9, 2}, vk, pk, "st")) &&
+              !(base == shcache::staged_pair_key(rk, {3, 9}, pk, "st")) &&
+              !(base == shcache::staged_pair_key(rk, vk, {9, 6}, "st")) &&
+              !(base == shcache::staged_pair_key(rk, vk, pk, "st2")),
+          "S3 record key, VS stage, PS stage and stamp each change the key");
+    check(!(base == shcache::staged_pair_key(rk, pk, vk, "st")), "S3 stage order matters");
 }
 
 // The card: scan phase shows the scan counters, the bar never moves back.
@@ -445,6 +469,7 @@ int main() {
     X2_cube_recovered_from_pipeline_hash();
     S2_first_launch_resolves_exactly();
     S2_card_progress_monotonic();
+    S3_staged_pair_key();
     std::printf("shader_list_test: %d checks passed\n", g_checks);
     return 0;
 }

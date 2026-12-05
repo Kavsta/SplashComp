@@ -26,7 +26,8 @@ KINDS = {"game_translate", "game_pipeline", "game_async", "prepare_skipped", "pr
 LIST_OK = re.compile(r"SHADER-PREWARM-LIST list ok entries=(\d+) merged=(\d+) active=(\d+)")
 LIST_REFUSED = re.compile(r"SHADER-PREWARM-LIST list refused: (.*)")
 LIST_DONE = re.compile(r"SHADER-PREWARM-LIST built=(\d+) staged=(\d+) skipped=(\d+) failed=(\d+)"
-                       r"(?: ps_exact=(\d+) unresolved_vs=(\d+) unresolved_ps=(\d+) unresolved_legacy=(\d+))?")
+                       r"(?: ps_exact=(\d+) unresolved_vs=(\d+) unresolved_ps=(\d+) unresolved_legacy=(\d+))?"
+                       r"(?: staged_cached=(\d+) ms_load=(\d+) ms_build=(\d+) ms_build_staged=(\d+))?")
 PREWARM = re.compile(r"SHADER-PREWARM entries=(\d+) built=(\d+) skipped=(\d+) failed=(\d+) hold=(\d) ms=(\d+)")
 PREPARE = re.compile(r"SHADER-PREPARE scan_ms=(\d+) prewarm_ms=(\d+) total_ms=(\d+) hold=(\d)")
 SCAN = re.compile(r"SHADER-PREPARE-SCAN ran=(\d)(.*)")
@@ -88,6 +89,8 @@ def judge_prepare(text, allow=None):
         info.append("list prewarm: built %d (%d from scan stages), skipped %d, failed %d" % (built, staged, skipped, failed))
         if d.group(5) is not None:
             info.append("resolve: ps_exact %s, unresolved vs %s / ps %s / legacy %s" % d.groups()[4:8])
+        if d.group(9) is not None:
+            info.append("prewarm cost (worker ms): staged_cached %s, load %s, build %s, build_staged %s" % d.groups()[8:12])
         if failed:
             bad.append("%d list pipelines failed to build" % failed)
         if skipped > cap("prepare_skipped"):

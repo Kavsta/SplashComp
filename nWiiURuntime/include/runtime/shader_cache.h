@@ -193,6 +193,13 @@ ShaderKey ps_stage_full_id(std::span<const uint8_t> ps_program,
 // True when the PS stage depends on more than the program (cube / shader mask
 // / SPI map gates on): then only ps_full identifies a PS stage.
 bool ps_stage_needs_regs();
+// csshaderlist task 3: key of a staged pair translation (assembled from a VS stage and
+// a PS stage, no src/ blob). Exact: the record's translation key, both stage keys (which
+// carry the stamp and every gate) and the stamp. Never equal to a live content key, so
+// only the prewarm ever reads these entries.
+ShaderKey staged_pair_key(const ShaderKey& record_key, const ShaderKey& vs_stage,
+                          const ShaderKey& ps_stage, std::string_view stamp);
+
 ShaderKey vs_stage_id(std::span<const uint8_t> vs_program,
                       std::span<const uint32_t> vs_regs,
                       std::span<const VertexSigEntry> signature);
@@ -291,9 +298,14 @@ struct PrewarmResult {
     // csshaderlist S2: of `staged`, PS stages translated exactly from the
     // catalog this launch (ps_full matched); skipped records split by why.
     uint64_t ps_exact = 0;
+    uint64_t staged_cached = 0;  // of `staged`: loaded from the staged-pair cache (no stage loads / assembly)
     uint64_t unresolved_vs = 0;      // vs_id not in the stage index / st/
     uint64_t unresolved_ps = 0;      // ps_full not matched by any catalog variant
     uint64_t unresolved_legacy = 0;  // record without ps_full under PS-register gates
+    // csshaderlist task 3: worker-summed microseconds, where a prewarm spends its time.
+    uint64_t us_load = 0;      // tr/ + src/ loads and the staged assembly (VS/PS stage loads)
+    uint64_t us_build = 0;     // the build callback for translations loaded/built from tr/ or src/
+    uint64_t us_staged = 0;    // the build callback for staged (assembled) translations
 };
 
 // Callback that builds the GPU pipeline for one record (the translation is
