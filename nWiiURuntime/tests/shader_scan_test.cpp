@@ -934,6 +934,36 @@ void V1_register_variants() {
     check(idx.load(plist::StageIndex::path(tmp.path() / "c1"), "scanstamp") && idx.vs(target).has_value() &&
               *idx.vs(target) == shcache::vs_stage_key(blob.vs_program, blob.vs_regs, sig, "scanstamp"),
           "V1 the index maps the variant id to the stage key the runtime asks for");
+    // the same edited words seen with a second vertex layout: both ids resolve, one shared stage
+    {
+        auto blob2 = blob;
+        blob2.fetch_program = fx::fetch_program({{.semantic = 0, .format = 31}});
+        const auto sig2 = shcache::vertex_signature(latte_vertex_inputs(blob2.fetch_program, blob2.vs_regs));
+        const auto target2 = shcache::vs_stage_id(blob2.vs_program, blob2.vs_regs, sig2);
+        check(!(target2 == target), "V1 a second layout gives a second stage id");
+        const auto journal2 = tmp.path() / "journal2";
+        {
+            shcache::ShaderDiskCache disk(journal2);
+            disk.store_source(shcache::content_key(blob.input(), "scanstamp"), blob);
+            disk.store_source(shcache::content_key(blob2.input(), "scanstamp"), blob2);
+        }
+        const auto sig_file2 = tmp.path() / "pm2.nwsg";
+        check(plist::write_signatures(sig_file2, plist::signatures_from_cache(journal2)), "V1 two-layout signatures written");
+        plist::VariantRecord rec2{target2, base_id, rec.edits};
+        check(plist::write_variants(tmp.path() / "pm2.nwvr", {rec, rec2}), "V1 two variants written");
+        auto oa = options(tmp.path(), tmp.path() / "c4");
+        oa.signatures_file = sig_file2;
+        const auto ra = run_scan(oa);
+        auto ob = options(tmp.path(), tmp.path() / "c5");
+        ob.signatures_file = sig_file2;
+        ob.variants_file = tmp.path() / "pm2.nwvr";
+        const auto rb = run_scan(ob);
+        plist::StageIndex idx2;
+        check(rb.variants_built == 2 && rb.unique_vs == ra.unique_vs + 1 &&
+                  idx2.load(plist::StageIndex::path(tmp.path() / "c5"), "scanstamp") && idx2.vs(target).has_value() &&
+                  idx2.vs(target2).has_value(),
+              "V1 two layouts of one edited stage both resolve");
+    }
     // a record whose id does not match the edits is rejected, an out-of-range edit too
     plist::VariantRecord wrong = rec;
     wrong.edits = {{16, n_old + 1}, {17 + n_old, 6}};

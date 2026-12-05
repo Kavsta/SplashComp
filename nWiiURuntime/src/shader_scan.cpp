@@ -887,7 +887,15 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                     if (!(shcache::vs_stage_id(vs_list[vi].program, pm4::vs_regs(obj), sig) == rec.vs_id)) continue;
                     StageId id{obj.words, vs_list[vi].program};
                     id.words[obj.ptr_word] = 0;
-                    if (!vs_index.emplace(std::move(id), vs_list.size()).second) { built = true; break; }
+                    const auto [pos, fresh] = vs_index.emplace(std::move(id), vs_list.size());
+                    if (!fresh) {
+                        // same edited words already built for another vertex layout: add this layout to that stage
+                        vs_work[pos->second].sigs.emplace(sig, inputs);
+                        vs_work[pos->second].pinned.insert(sig);
+                        built = true;
+                        ++rep.variants_built;
+                        break;
+                    }
                     UniqueStage u;
                     u.obj = std::move(obj);
                     u.program = vs_list[vi].program;
