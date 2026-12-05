@@ -233,9 +233,6 @@ std::string validate_profile(const Profile& p) {
         if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd") {
             return "unknown container kind '" + c + "'";
         }
-        if (c == "rpx_gfd") {
-            return "container kind '" + c + "' is not implemented yet";
-        }
     }
     for (const auto& c : p.compression) {
         if (c != "lz11_wrapped" && c != "none") {
@@ -392,6 +389,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     std::vector<std::filesystem::path> files, gfd_files;
     const bool want_gfd = contains(opt.profile.containers, "gfd");
     const bool want_bfsha = contains(opt.profile.containers, "nw4f_bfsha");
+    const bool want_rpx = contains(opt.profile.containers, "rpx_gfd");
     const std::vector<std::string> gfd_exts =
         opt.profile.extensions.empty() ? std::vector<std::string>{"gsh", "ptcl"} : opt.profile.extensions;
     for (const auto& root : opt.profile.roots) {
@@ -420,6 +418,18 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         }
     }
     std::sort(gfd_files.begin(), gfd_files.end());
+    // rpx_gfd: static GX2 shader structs in the title's own executables (<title_root>/code/*.rpx)
+    std::set<std::filesystem::path> rpx_set;
+    if (want_rpx) {
+        std::error_code ec;
+        for (std::filesystem::directory_iterator it(opt.title_root / "code", ec), end; !ec && it != end;
+             it.increment(ec)) {
+            if (it->is_regular_file(ec) && it->path().extension() == ".rpx") {
+                rpx_set.insert(it->path());
+                gfd_files.push_back(it->path());
+            }
+        }
+    }
     if (opt.test_reverse_listing) std::reverse(files.begin(), files.end());
     std::sort(files.begin(), files.end());
     rep.files_seen = files.size();
@@ -517,37 +527,50 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                                         ", record " + std::to_string(st.program.size()) + ")");
                 continue;
             }
-            std::vector<uint8_t> program(st.program);
-            program.insert(program.end(), st.tail.begin(), st.tail.end());
-            program.resize(size);
-            // same extension the runtime applies (SQ_PGM_SIZE can omit trailing fetch clauses)
-            const uint32_t extent = static_cast<uint32_t>(
-                std::min<size_t>(latte_program_extent(program), pm4::kMaxProgramBytes));
-            if (extent > size && extent <= st.program.size() + st.tail.size()) {
-                program.assign(st.program.begin(), st.program.end());
+            // The display list's SQ_PGM_SIZE and the record's own program size can disagree (Color Splash: 9 vertex
+            // stages list 3696 bytes, the record 2496); the game submits either one depending on the shader. Both
+            // variants are emitted; the first (display list size) keeps the pair/stage bookkeeping, the second is a
+            // pure addition for exact resolution.
+            const auto emit = [&](pm4::ShaderObject variant_obj, uint32_t variant_size, bool primary) {
+                std::vector<uint8_t> program(st.program);
                 program.insert(program.end(), st.tail.begin(), st.tail.end());
-                program.resize(extent);
-                obj->words[obj->size_word] = extent;
+                program.resize(variant_size);
+                // same extension the runtime applies (SQ_PGM_SIZE can omit trailing fetch clauses)
+                const uint32_t extent = static_cast<uint32_t>(
+                    std::min<size_t>(latte_program_extent(program), pm4::kMaxProgramBytes));
+                if (extent > variant_size && extent <= st.program.size() + st.tail.size()) {
+                    program.assign(st.program.begin(), st.program.end());
+                    program.insert(program.end(), st.tail.begin(), st.tail.end());
+                    program.resize(extent);
+                    variant_obj.words[variant_obj.size_word] = extent;
+                }
+                StageId id{variant_obj.words, program};
+                id.words[variant_obj.ptr_word] = 0;
+                auto& index = vertex ? vs_index : ps_index;
+                auto& list = vertex ? vs_list : ps_list;
+                auto [it, inserted] = index.emplace(std::move(id), list.size());
+                if (inserted) {
+                    UniqueStage u;
+                    u.obj = std::move(variant_obj);
+                    u.program = std::move(program);
+                    u.archive = archives[ai].name;
+                    u.index = static_cast<uint32_t>(si);
+                    list.push_back(std::move(u));
+                }
+                auto& u = list[it->second];
+                if (counted.insert({ai * 2 + (vertex ? 0 : 1), it->second}).second) {
+                    u.sources += archives[ai].sources;
+                    u.streamout_only = u.streamout_only && streamout;
+                }
+                if (primary) stage_to_unique[si] = static_cast<int64_t>(it->second);
+            };
+            emit(*obj, size, true);
+            const uint32_t record_size = static_cast<uint32_t>(st.program.size());
+            if (record_size != size && record_size >= 8 && record_size <= pm4::kMaxProgramBytes) {
+                pm4::ShaderObject by_record = *obj;
+                by_record.words[by_record.size_word] = record_size;
+                emit(std::move(by_record), record_size, false);
             }
-            StageId id{obj->words, program};
-            id.words[obj->ptr_word] = 0;
-            auto& index = vertex ? vs_index : ps_index;
-            auto& list = vertex ? vs_list : ps_list;
-            auto [it, inserted] = index.emplace(std::move(id), list.size());
-            if (inserted) {
-                UniqueStage u;
-                u.obj = std::move(*obj);
-                u.program = std::move(program);
-                u.archive = archives[ai].name;
-                u.index = static_cast<uint32_t>(si);
-                list.push_back(std::move(u));
-            }
-            auto& u = list[it->second];
-            if (counted.insert({ai * 2 + (vertex ? 0 : 1), it->second}).second) {
-                u.sources += archives[ai].sources;
-                u.streamout_only = u.streamout_only && streamout;
-            }
-            stage_to_unique[si] = static_cast<int64_t>(it->second);
         }
         for (const auto& p : a.programs) {
             ++rep.programs;
@@ -567,6 +590,13 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             g.name = f.filename().string();
             std::vector<uint8_t> bytes;
             if (!read_file(f, bytes)) { g.failed = true; return; }
+            if (rpx_set.count(f) != 0) {
+                g.key = bytes_key(bytes);
+                const auto regions = gfd::rpx_data_regions(bytes);
+                if (regions.empty()) { g.failed = true; return; }
+                g.shaders = gfd::find_struct_shaders(regions);
+                return;
+            }
             if (f.extension() == ".lz") {
                 auto d = lz::decompress_wrapped(bytes);
                 if (!d) { g.failed = true; return; }

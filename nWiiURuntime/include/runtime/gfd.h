@@ -19,6 +19,7 @@
 
 #include <cstdint>
 #include <span>
+#include <string>
 #include <vector>
 
 namespace nwii::runtime::gfd {
@@ -39,5 +40,31 @@ inline constexpr uint32_t kPsSizeWord = 41, kPsPtrWord = 42;
 // returns its shaders in file order. Headers whose struct is shorter than the
 // size/pointer words, or without a matching program block, are skipped.
 std::vector<Shader> find_shaders(std::span<const uint8_t> bytes);
+
+// ---- rpx_gfd: GX2 shader structs initialised in an RPX's own data sections.
+//
+// Some programs are not in any content file: the game links a static
+// GX2VertexShader / GX2PixelShader struct (registers, then size word and a
+// pointer to the program bytes) into its data. The runtime keys such a shader
+// from the struct words, so the scanner can too: it finds structs whose program
+// pointer lands inside a loaded section and whose register counts are sane.
+
+struct Region {
+    uint32_t address = 0;
+    std::vector<uint8_t> bytes;
+};
+
+// Inflates the loaded, non-executable PROGBITS sections of an RPX (big-endian
+// ELF, SHF_RPL_ZLIB sections carry a 4-byte inflated size first). Empty on any
+// damage (never throws).
+std::vector<Region> rpx_data_regions(std::span<const uint8_t> rpx);
+
+// Finds static shader structs in `regions` (4-byte aligned scan). The program
+// must be 256-byte aligned, 8-byte sized and lie fully inside one region; the
+// register counts must be in range (num_spi_vs_out_id <= 10, num_sq_vtx_semantic <= 32,
+// num_spi_ps_input_cntl <= 32) and a vertex struct must carry GX2's unused-slot fill
+// (0xFFFFFFFF out ids, 0xFF semantics), which also keeps a vertex struct from reading as a pixel one.
+// Results are in address order; identical (words, program) pairs are kept once.
+std::vector<Shader> find_struct_shaders(std::span<const Region> regions);
 
 }  // namespace nwii::runtime::gfd

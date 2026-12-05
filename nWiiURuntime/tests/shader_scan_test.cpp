@@ -2,6 +2,7 @@
 // robustness (R), harvest/verify (H). Synthetic archives only.
 #include "runtime/nw4f_bfsha.h"
 #include "support/gfd_builder.h"
+#include "support/rpx_builder.h"
 #include "runtime/pipeline_list.h"
 #include "runtime/pm4_shader.h"
 #include "runtime/shader_cache.h"
@@ -285,7 +286,7 @@ void G2_unknown_container() {
     p.containers = {"nw4f_bfsh"};
     check(validate_profile(p).find("unknown container") != std::string::npos, "G2 unknown container kind");
     p.containers = {"rpx_gfd"};
-    check(validate_profile(p).find("not implemented") != std::string::npos, "G2 rpx_gfd recognised but not implemented");
+    check(validate_profile(p).empty(), "G2 rpx_gfd container accepted");
     p.containers = {"gfd"};
     check(validate_profile(p).empty(), "G2 gfd container accepted");
     p.containers = {"gfd", "nw4f_bfsha"};
@@ -470,7 +471,8 @@ void R6_register_size_larger_than_record() {
     auto raw = fsha::build(s);
     write_bytes(tmp.path() / "content/shaders/tail.bfsha.lz", fsha::lz11_wrap(raw));
     const auto rep = run_scan(options(tmp.path(), tmp.path() / "c"));
-    check(rep.failures.empty() && rep.unique_vs == 1, "R6 register size beyond the record is read from the file bytes after it");
+    check(rep.failures.empty() && rep.unique_vs == 2,
+          "R6 register size beyond the record is read from the file bytes after it (plus the record-size sibling)");
 }
 
 void R5_stage_without_registers() {
@@ -773,6 +775,77 @@ void C1_gfd_container() {
     check(r4.archives == 2 && r4.gfd_files == 2 && r4.unique_ps == 4, "C1 bfsha and gfd together");
 }
 
+// ------------------------------------------------- rpx_gfd + record-size sibling
+
+// A static GX2 shader struct in code/main.rpx's data: keyed from the struct words like the gfd container.
+void C2_rpx_gfd_container() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program();
+    std::vector<uint8_t> data(0x800, 0);
+    std::copy(vp.begin(), vp.end(), data.begin() + 0x100);
+    std::copy(pp.begin(), pp.end(), data.begin() + 0x400);
+    const auto vs = rpx_fx::struct_bytes(rpx_fx::vs_regs(1, 0, 0x108), 52, static_cast<uint32_t>(vp.size()), 0x10000100, 60);
+    const auto ps = rpx_fx::struct_bytes({2, 2, 0x14000002, 0, 1}, 41, static_cast<uint32_t>(pp.size()), 0x10000400, 50);
+    std::copy(vs.begin(), vs.end(), data.begin() + 0x500);
+    std::copy(ps.begin(), ps.end(), data.begin() + 0x600);
+    write_bytes(tmp.path() / "code/main.rpx", rpx_fx::build({{1, 3, 0x10000000, data, true}}));
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.profile.containers = {"rpx_gfd"};
+    o.profile.roots = {};
+    plist::PsCatalog cat;
+    o.ps_catalog = &cat;
+    const auto rep = run_scan(o);
+    for (const auto& f : rep.failures) std::fprintf(stderr, "C2 failure %s: %s\n", f.where.c_str(), f.message.c_str());
+    if (rep.refused) std::fprintf(stderr, "C2 refused: %s\n", rep.refusal.c_str());
+    check(!rep.refused && rep.failures.empty(), "C2 rpx scan succeeds");
+    check(rep.gfd_files == 1 && rep.unique_vs == 1 && rep.unique_ps == 1 && rep.gfd_shaders == 2,
+          "C2 one VS and one PS struct found in the rpx");
+    const auto it = cat.by_id.find(shcache::ps_stage_id(pp));
+    check(it != cat.by_id.end() && it->second.size() == 1 && it->second[0].regs.size() == pm4::kPsRegWords &&
+              it->second[0].regs[2] == 0x14000002,
+          "C2 the PS lands in the catalog under its struct words");
+    // no rpx in code/: nothing found, no failure
+    test::TempDir none;
+    auto o2 = options(none.path(), none.path() / "c");
+    o2.profile.containers = {"rpx_gfd"};
+    const auto r2 = run_scan(o2);
+    check(!r2.refused && r2.unique_vs == 0 && r2.archives_failed == 0, "C2 title without an rpx scans clean");
+    // a broken rpx is reported, never fatal
+    write_bytes(none.path() / "code/main.rpx", std::vector<uint8_t>(100, 7));
+    check(run_scan(o2).archives_failed == 1, "C2 unreadable rpx is reported");
+}
+
+// The display list's program size and the record's own size can disagree; both programs are emitted.
+void C3_record_size_sibling() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program();
+    fsha::Spec s;
+    s.name = "sized";
+    // display lists claim 2 more 8-byte units than the records hold (the bytes exist: they follow in the file)
+    s.stages = {{2, fsha::vs_dl(units(vp) + 2, {0}), vp}, {5, fsha::ps_dl(units(pp) + 2, 0x14000002), pp}, vs_stage(3)};
+    s.programs = {{0, 1}, {2, 1}};
+    write_bytes(tmp.path() / "content/shaders/sized.bfsha", fsha::build(s));
+    auto o = options(tmp.path(), tmp.path() / "c");
+    plist::PsCatalog cat;
+    o.ps_catalog = &cat;
+    const auto rep = run_scan(o);
+    for (const auto& f : rep.failures) std::fprintf(stderr, "C3 failure %s: %s\n", f.where.c_str(), f.message.c_str());
+    check(!rep.refused && rep.failures.empty(), "C3 scan succeeds");
+    check(rep.unique_vs == 3 && rep.unique_ps == 2, "C3 display-list size and record size are both emitted");
+    check(cat.by_id.count(shcache::ps_stage_id(pp)) == 1 &&
+              cat.by_id.at(shcache::ps_stage_id(pp)).size() >= 1,
+          "C3 the exact record-size PS program is in the catalog");
+    // equal sizes: no sibling
+    fsha::Spec t;
+    t.name = "plain";
+    t.stages = {vs_stage(0), ps_stage(false)};
+    t.programs = {{0, 1}};
+    test::TempDir tmp2;
+    write_bytes(tmp2.path() / "content/shaders/plain.bfsha", fsha::build(t));
+    const auto r2 = run_scan(options(tmp2.path(), tmp2.path() / "c"));
+    check(r2.unique_vs == 1 && r2.unique_ps == 1, "C3 no sibling when the sizes agree");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -809,6 +882,8 @@ int main(int argc, char** argv) {
     P1_signature_file_and_stage_index();
     P2_list_from_another_box_prewarms_from_scan_stages();
     C1_gfd_container();
+    C2_rpx_gfd_container();
+    C3_record_size_sibling();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);
     return 0;
 }

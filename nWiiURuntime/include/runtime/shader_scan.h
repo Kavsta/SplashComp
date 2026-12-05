@@ -31,7 +31,7 @@
 namespace nwii::runtime::scan {
 
 struct Profile {
-    std::vector<std::string> containers;   // "nw4f_bfsha" | "gfd" ("rpx_gfd" not implemented)
+    std::vector<std::string> containers;   // "nw4f_bfsha" | "gfd" | "rpx_gfd" (static shader structs in <root>/code/*.rpx)
     // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
     // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
     // gfd shaders always key from the GX2 struct words (the runtime's

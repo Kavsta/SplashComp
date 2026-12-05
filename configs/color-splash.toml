@@ -157,11 +157,12 @@ batch_accounting = true
 # (LZ11-wrapped *.bfsha.lz) whose stages are PM4 display lists, i.e. the same
 # decode path the runtime uses (NWIIU_DL_PATCH_SHADERS=1) -> key_path "pm4_dl".
 [shader_scan]
-containers = ["nw4f_bfsha", "gfd"]
+containers = ["nw4f_bfsha", "gfd", "rpx_gfd"]
 roots = ["content/shaders", "content/Effect"]
 compression = ["lz11_wrapped", "none"]
 # gfd: the particle packs embed GX2 shader structs ("Gfx2" blocks); their key words
 # are the struct words (the runtime's GX2SetVertexShader path), not display lists.
+# rpx_gfd: static GX2 shader structs linked into code/*.rpx (one 336-byte vertex shader).
 extensions = ["ptcl"]
 key_path = "pm4_dl"
 skip_streamout = true
