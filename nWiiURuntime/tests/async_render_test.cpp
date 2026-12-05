@@ -1,5 +1,6 @@
 #include "runtime/async_render.h"
 #include "runtime/gx2_draw_prep.h"
+#include "runtime/snap_plan.h"
 #include "test_support.h"
 
 #include <array>
@@ -415,8 +416,79 @@ void check_live_overlay() {
     test::require(view.read32(0x30104, 0) == 0xEEEEEEEEu, "empty view: live");
 }
 
+// csrender stage 2d VERIFY: with a ReadCheck set, every read form reports the
+// bytes it returned and whether the copies served it. The shadow (whole bound
+// range, record time) is [0x30100, 0x30200); the narrowed copy covers only
+// [0x30100, 0x30140). Reads inside the copy match the shadow; a read of the
+// shadow outside the copy is a coverage miss and, after the guest rewrite,
+// a mismatch; reads outside the shadow are not checked.
+void check_read_check() {
+    GuestMemory memory;
+    memory.map(0x30000, 0x2000, {true, true, false});
+    for (uint32_t i = 0; i < 0x2000; i += 4) memory.write32(0x30000 + i, 0x01000000u + i, 0);
+    rthread::SnapArena arena(4096), shadow_arena(4096);
+    uint64_t offset = 0, shadow_offset = 0;
+    uint8_t* to = arena.alloc(0x40, 1, [] { return uint64_t{0}; },
+                              [](uint64_t) { return true; }, &offset);
+    uint8_t* sh = shadow_arena.alloc(0x100, 1, [] { return uint64_t{0}; },
+                                     [](uint64_t) { return true; }, &shadow_offset);
+    memory.read_bytes(0x30100, std::span<uint8_t>(to, 0x40), 0);
+    memory.read_bytes(0x30100, std::span<uint8_t>(sh, 0x100), 0);
+    const std::array<rthread::SnapRange, 1> ranges{{{0x30100, 0x40, offset}}};
+    const std::array<rthread::SnapRange, 1> shadow_ranges{{{0x30100, 0x100, shadow_offset}}};
+    const std::array<uint8_t, 1> kinds{{rthread::kSnapBlock}};
+    RenderMemory view(memory);
+    const rthread::SnapView snap(ranges.data(), ranges.size(), arena.base());
+    const rthread::SnapView shadow(shadow_ranges.data(), shadow_ranges.size(), shadow_arena.base());
+    rthread::ReadCheck check;
+    // draw 1: guest memory unchanged; one read outside the copy (miss, not bad)
+    check.begin(&shadow, kinds.data());
+    view.overlay(&snap);
+    view.check(&check);
+    test::require(view.read32(0x30104, 0) == 0x01000104u, "checked read32 returns the copy");
+    test::require(view.read16(0x30106, 0) == 0x0104u && view.read8(0x30107, 0) == 0x04u,
+                  "checked read16 / read8");
+    std::array<uint8_t, 8> bytes{};
+    view.read_bytes(0x30138, bytes, 0);
+    test::require(view.flat_span(0x30100, 0x40) == to, "checked flat_span is the copy");
+    view.visit_bytes(0x30120, 0x10, 0, [](const uint8_t*, size_t) {});
+    test::require(view.read32(0x30180, 0) == 0x01000180u, "outside the copy: live");
+    test::require(view.read32(0x30400, 0) == 0x01000400u, "outside the shadow: live, unchecked");
+    view.check(nullptr);
+    view.overlay(nullptr);
+    check.end();
+    test::require(check.bad(rthread::kSnapBlock) == 0, "unchanged memory: no mismatch");
+    test::require(check.miss(rthread::kSnapBlock) == 1, "read outside the copy: coverage miss");
+    test::require(check.checked() == 7, "six reads inside the shadow plus the miss");
+    // draw 2: the guest rewrote the block after queuing
+    memory.fill(0x30000, 0x2000, std::array<uint8_t, 1>{0xEE}, 0);
+    check.begin(&shadow, kinds.data());
+    view.overlay(&snap);
+    view.check(&check);
+    test::require(view.read32(0x30110, 0) == 0x01000110u, "copy still holds queue-time bytes");
+    view.check(nullptr);
+    view.overlay(nullptr);
+    check.end();
+    test::require(check.bad(rthread::kSnapBlock) == 0, "read served by the copy: no mismatch");
+    check.begin(&shadow, kinds.data());
+    view.overlay(&snap);
+    view.check(&check);
+    std::array<uint8_t, 0x10> live{};
+    view.read_bytes(0x301F0, live, 0);
+    bool chunks = false;
+    view.visit_bytes(0x30180, 0x20, 0, [&](const uint8_t* data, size_t) { chunks = data[0] == 0xEE; });
+    view.check(nullptr);
+    view.overlay(nullptr);
+    check.end();
+    test::require(chunks && live[0] == 0xEE, "live reads return the new bytes");
+    test::require(check.bad(rthread::kSnapBlock) == 1 && check.first_bad_address() == 0x301F0,
+                  "live read of a rewritten shadow range: one bad draw");
+    test::require(check.draws() == 3, "draws counted");
+}
+
 int main() {
     check_live_overlay();
+    check_read_check();
     check_capture_traffic(8);
     check_capture_traffic(12);
     check_compacted_capture_runs(8);
