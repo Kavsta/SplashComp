@@ -18,6 +18,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 
@@ -40,7 +41,15 @@ struct Counters {
     // Monotonic ms stamp of the end of the most recent stalling compile
     // (0 = none yet).
     std::atomic<uint64_t> last_stall_end_ms{0};
+    // csshaderlist S0: every live compile by kind, whatever it took (the
+    // SHADER-LIVE lines only show the ones over kStallMs). `async` = pipeline
+    // builds a draw handed to the NWIIU_SHADER_ASYNC workers (the draw was
+    // skipped: pop-in, not a stall, but still a compile the list missed).
+    std::atomic<uint64_t> live_translate{0}, live_pipeline{0}, live_async{0};
 };
+
+// What a LiveScope compiles (S0 split of the total live counter).
+enum class LiveKind : uint8_t { other, translate, pipeline };
 
 inline Counters& counters() {
     static Counters instance;
@@ -70,10 +79,17 @@ inline bool card_enabled() {
 class LiveScope {
 public:
     explicit LiveScope(Counters& c = counters())
+        : LiveScope(LiveKind::other, c) {}
+    explicit LiveScope(LiveKind kind, Counters& c = counters())
         : c_(c), counted_(!t_replay_thread), start_(now_ms()) {
         if (counted_) {
             c_.live_started.fetch_add(1, std::memory_order_relaxed);
             c_.live.fetch_add(1, std::memory_order_relaxed);
+            if (kind == LiveKind::translate) {
+                c_.live_translate.fetch_add(1, std::memory_order_relaxed);
+            } else if (kind == LiveKind::pipeline) {
+                c_.live_pipeline.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     ~LiveScope() {
@@ -105,6 +121,7 @@ struct Snapshot {
     uint64_t replay_done = 0, replay_total = 0;
     int32_t live = 0;
     uint64_t stalls = 0, stall_ms = 0, last_stall_end_ms = 0;
+    uint64_t live_translate = 0, live_pipeline = 0, live_async = 0;
 };
 
 inline Snapshot read(const Counters& c = counters()) {
@@ -116,7 +133,28 @@ inline Snapshot read(const Counters& c = counters()) {
     s.stalls = c.stalls.load(std::memory_order_relaxed);
     s.stall_ms = c.stall_ms.load(std::memory_order_relaxed);
     s.last_stall_end_ms = c.last_stall_end_ms.load(std::memory_order_relaxed);
+    s.live_translate = c.live_translate.load(std::memory_order_relaxed);
+    s.live_pipeline = c.live_pipeline.load(std::memory_order_relaxed);
+    s.live_async = c.live_async.load(std::memory_order_relaxed);
     return s;
+}
+
+// csshaderlist S0: the total live-compile line (every kLiveCountSwaps swaps,
+// at NWIIU_EXIT_SWAP and at clean exit), read by tools/pm_shadergate.sh game.
+//   SHADER-LIVE-COUNT translate=N pipeline=M async=A stalls=K stall_ms=T swap=S at=<why>
+inline constexpr uint64_t kLiveCountSwaps = 600;
+inline std::string live_count_line(const Snapshot& s, uint64_t swap, const char* at) {
+    char line[256];
+    std::snprintf(line, sizeof line,
+                  "SHADER-LIVE-COUNT translate=%llu pipeline=%llu async=%llu "
+                  "stalls=%llu stall_ms=%llu swap=%llu at=%s",
+                  static_cast<unsigned long long>(s.live_translate),
+                  static_cast<unsigned long long>(s.live_pipeline),
+                  static_cast<unsigned long long>(s.live_async),
+                  static_cast<unsigned long long>(s.stalls),
+                  static_cast<unsigned long long>(s.stall_ms),
+                  static_cast<unsigned long long>(swap), at != nullptr ? at : "");
+    return line;
 }
 
 enum class Mode : uint8_t { Hidden, Card, Badge };

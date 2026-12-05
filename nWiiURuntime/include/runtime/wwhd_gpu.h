@@ -286,6 +286,11 @@ public:
         }
     }
 
+    size_t pipeline_count() {
+        std::lock_guard lock(pipelines_mutex_);
+        return pipelines_.size();
+    }
+
     bool depth_supported() const {
         return depth_format_ != SDL_GPU_TEXTUREFORMAT_INVALID;
     }
@@ -2410,9 +2415,14 @@ private:
                         raster_key, mrt_masks, mrt_blend] {
                 progress::t_replay_thread = true;  // not a render-thread stall
                 const uint64_t t0 = progress::now_ms();
+                const size_t had = pipeline_count();
                 build_pipeline(base_key, translated_copy, stream_copy,
                                format_copy, raster_key, mrt_masks, mrt_blend);
                 const uint64_t ms = progress::now_ms() - t0;
+                if (pipeline_count() != had) {  // S0: a real build, not a hit
+                    progress::counters().live_async.fetch_add(
+                        1, std::memory_order_relaxed);
+                }
                 if (ms > progress::kStallMs) {
                     std::fprintf(stderr,
                                  "SHADER-ASYNC pipeline %08x%08x blend=%08x "
@@ -2475,7 +2485,7 @@ private:
         }
         // Miss: a live compile when this is the render thread (progress card /
         // stall counters); prewarm threads are excluded by t_replay_thread.
-        progress::LiveScope live_compile;
+        progress::LiveScope live_compile(progress::LiveKind::pipeline);
         const bool metal = backend_ == msl::Backend::metal;
         // pm-silhouette narrowing (both backends): the injected
         // gl_FragDepth = FragCoord.z (NWIIU_DISCARD_FRAGDEPTH) stays only for

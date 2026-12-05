@@ -241,6 +241,9 @@ public:
         }
         gx2_.attach_event_callback(nullptr, nullptr);
         prewarm_job_.reset();
+        std::fprintf(stderr, "%s\n",
+                     progress::live_count_line(progress::read(), swap_count_, "exit")
+                         .c_str());
         if (const auto snap = progress::read(); snap.stalls != 0) {
             std::fprintf(stderr, "SHADER-LIVE-SUMMARY stalls=%llu stall_ms=%llu\n",
                          static_cast<unsigned long long>(snap.stalls),
@@ -6805,6 +6808,11 @@ private:
         }
         ++swap_count_;
         swap_base_draw_ = state.draw_count;
+        if (swap_count_ % progress::kLiveCountSwaps == 0) {  // csshaderlist S0
+            std::fprintf(stderr, "%s\n",
+                         progress::live_count_line(progress::read(), swap_count_,
+                                                   "periodic").c_str());
+        }
         if (prep_draw_mode_ != prepdraw::Mode::Off) {  // pm-prepdraw stage 0/1
             prep_draw_.end_swap(swap_count_);
             if (prep_draw_mode_ != prepdraw::Mode::Profile) {
@@ -7397,6 +7405,9 @@ private:
                 if (const uint64_t exit_swap = exit_swap_target();
                     exit_swap != 0 && swap_count_ >= exit_swap) {
                     // pmfix3 NWIIU_EXIT_SWAP: the data is in, stop the run
+                    std::fprintf(stderr, "%s\n",
+                                 progress::live_count_line(progress::read(), swap_count_,
+                                                           "exit-swap").c_str());
                     std::fprintf(stderr, "EXIT-SWAP swap=%llu reached\n",
                                  static_cast<unsigned long long>(swap_count_));
                     std::fflush(stderr);

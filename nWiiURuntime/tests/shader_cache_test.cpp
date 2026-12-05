@@ -508,8 +508,43 @@ void test_page_in_dir() {
                   "missing cache dir");
 }
 
+// csshaderlist S0: the live counter split (translate / pipeline / other) and
+// the SHADER-LIVE-COUNT line the gate parses.
+void test_live_counter_split() {
+    using namespace nwii::runtime::progress;
+    Counters c;
+    { LiveScope a(LiveKind::translate, c); }
+    { LiveScope b(LiveKind::pipeline, c); }
+    { LiveScope d(LiveKind::pipeline, c); }
+    { LiveScope e(c); }  // other: in the total only
+    t_replay_thread = true;
+    { LiveScope r(LiveKind::pipeline, c); }
+    t_replay_thread = false;
+    auto s = read(c);
+    test::require(s.live_translate == 1 && s.live_pipeline == 2 &&
+                      c.live_started == 4,
+                  "live compiles split by kind; replay threads not counted");
+    const auto line = live_count_line(s, 1200, "periodic");
+    test::require(line == "SHADER-LIVE-COUNT translate=1 pipeline=2 async=0 stalls=0 "
+                          "stall_ms=0 swap=1200 at=periodic",
+                  "count line format");
+    // a translate miss through the cache counts as a live translate; a hit does not
+    test::TempDir tmp;
+    Fixture f;
+    const auto before = read();
+    ShaderCache cache(tmp.path() / "c", "s1", &stub_translate);
+    cache.translate(f.input());
+    cache.translate(f.input());
+    const auto after = read();
+    test::require(after.live_translate == before.live_translate + 1,
+                  "one live translate for a miss, none for the hit");
+    test::require(after.live_pipeline == before.live_pipeline,
+                  "translates are not pipelines");
+}
+
 int main() {
     test_page_in_dir();
+    test_live_counter_split();
     test_trig_turns_salts_keys();
     test_hash_stability();
     test_serialization_roundtrip();

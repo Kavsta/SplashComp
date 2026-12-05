@@ -1090,7 +1090,7 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
         *stage_hits = (vhit ? 1 : 0) + (phit ? 1 : 0);
     }
     if (!vhit || !phit) {
-        progress::LiveScope live;  // counted only when a stage is translated
+        progress::LiveScope live(progress::LiveKind::translate);  // counted only when a stage is translated
         if (!vhit) {
             vs = stages_.vertex(input.vs_program, input.vs_regs, inputs);
             if (!read_only_) {
@@ -1126,7 +1126,7 @@ LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
     if (use_stages_) {
         t = build(input, key);
     } else {
-        progress::LiveScope live;  // counted only off the prewarm threads
+        progress::LiveScope live(progress::LiveKind::translate);  // counted only off the prewarm threads
         t = translator_(input);
         if (live.elapsed_ms() > progress::kStallMs &&
             !progress::t_replay_thread) {
