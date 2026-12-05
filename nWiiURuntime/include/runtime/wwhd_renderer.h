@@ -29,6 +29,7 @@
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_uniform_read.h"
 #include "runtime/gx2_texture_signature.h"
+#include "runtime/tex_preload.h"
 #include "runtime/compile_card.h"
 #include "runtime/load_overlay.h"
 #include "runtime/res_scale.h"
@@ -1680,6 +1681,189 @@ private:
                      value.image_size, base.c_str());
     }
 
+    // csplazapre NWIIU_TEX_PRELOAD (runtime/tex_preload.h).
+    struct TexPreloadJob {
+        TextureKey key;
+        Surface value;
+        uint32_t descriptor{};
+        uint64_t sig{};
+        bool ok{};
+        std::vector<uint8_t> pixels;
+    };
+    // Worker thread: decode `value` from a snapshot of its image bytes.
+    bool decode_snapshot(const Surface& value, const std::vector<uint8_t>& raw,
+                         std::vector<uint8_t>& pixels) const {
+        pixels.assign(static_cast<size_t>(value.width) * value.height * 4, 0);
+        struct Use {
+            Use(uint32_t base, uint32_t size, const uint8_t* data) {
+                decode_src() = {base, size, data, 0, 0xFFFFFFFFu};
+            }
+            ~Use() { decode_src() = {}; }
+        } use(value.image, static_cast<uint32_t>(raw.size()), raw.data());
+        try {
+            decode_format(value, pixels);
+        } catch (const std::exception&) {
+            return false;
+        }
+        apply_component_map(comp_replicate_on()
+                                ? comp_map_replicate(value.format & 0x3Fu,
+                                                     value.component_map,
+                                                     comp_replicate_mask())
+                                : value.component_map,
+                            pixels, snorm_bc5(value) ? 127 : 255);
+        return true;
+    }
+    // Draw path, texture not in the cache: was it announced by an init?
+    void tex_preload_first_use(const TextureKey& key) {
+        if (const auto it = tex_preload_seen_.find(key); it != tex_preload_seen_.end()) {
+            ++tex_preload_stats_.miss_announced;
+            ++tex_preload_stats_.lead[texpreload::lead_bucket(swap_count_ - it->second)];
+            tex_preload_seen_.erase(it);
+        } else {
+            ++tex_preload_stats_.miss_unknown;
+        }
+    }
+    void tex_preload_swap() {
+        const int mode = texpreload::mode();
+        // plazacombo: the live render thread (NWIIU_RENDER_THREAD) owns the
+        // texture cache and reads guest memory like sync mode, so only the
+        // snapshot ring (NWIIU_ASYNC_RENDER) skips the preload.
+        if (snapshot_async() || gpu_ == nullptr) return;
+        for (const uint32_t d : texpreload::feed().drain()) {
+            ++tex_preload_stats_.inits;
+            texpreload::SurfaceDesc sd;
+            Surface value;
+            try {
+                value = surface(d);  // GX2Surface: imageSize 0x20, image 0x24
+                sd = {mem_.read32(d + 0x00, 0), value.width, value.height,
+                      mem_.read32(d + 0x0C, 0), mem_.read32(d + 0x18, 0), mem_.read32(d + 0x1C, 0),
+                      value.format, value.image, value.image_size};
+            } catch (const std::exception&) {
+                ++tex_preload_stats_.ineligible;
+                continue;
+            }
+            if (!texpreload::eligible(sd) ||
+                (texpreload::is_bc(value.format) && tex_bc_native_mode() != 0)) {
+                if (++tex_preload_stats_.ineligible <= 12 && mode == 2) {
+                    std::fprintf(stderr,
+                                 "TEX-PRELOAD-SKIP tex=%08X dim=%u %ux%u depth=%u aa=%u use=%X "
+                                 "fmt=%X image=%08X size=%u\n",
+                                 d, sd.dim, sd.width, sd.height, sd.depth, sd.aa, sd.use,
+                                 sd.format, sd.image, sd.image_size);
+                }
+                continue;
+            }
+            const auto key = texture_key(value);
+            if (gpu_textures_.count(key) != 0 || tex_preload_seen_.count(key) != 0) {
+                ++tex_preload_stats_.known;
+                continue;
+            }
+            if (mode == 2) {  // trace: remember the announcement only
+                tex_preload_seen_.emplace(key, swap_count_);
+                continue;
+            }
+            if (movie_tag(value)) {
+                ++tex_preload_stats_.ineligible;
+                continue;
+            }
+            std::vector<uint8_t> raw(value.image_size);
+            try {
+                mem_.read_bytes(value.image, raw, 0);
+            } catch (const std::exception&) {
+                ++tex_preload_stats_.ineligible;
+                continue;
+            }
+            const uint64_t sig = content_signature(mem_, value);
+            tex_preload_seen_.emplace(key, swap_count_);
+            ++tex_preload_stats_.queued;
+            if (!tex_preload_pool_) {
+                tex_preload_pool_ = std::make_unique<texpreload::Pool<TexPreloadJob>>(
+                    texpreload::parse_threads(NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_THREADS")));
+            }
+            tex_preload_pool_->submit(
+                [this, key, value, d, sig, raw = std::move(raw)]() {
+                    TexPreloadJob job{key, value, d, sig, false, {}};
+                    job.ok = decode_snapshot(value, raw, job.pixels);
+                    return job;
+                });
+        }
+        if (tex_preload_pool_) {
+            for (auto& job : tex_preload_pool_->take_ready()) {
+                tex_preload_ready_.push_back(std::move(job));
+            }
+        }
+        std::vector<TexPreloadJob> batch;
+        texpreload::take_within_budget(
+            tex_preload_ready_, texpreload::budget_bytes(),
+            [](const TexPreloadJob& j) { return static_cast<uint64_t>(j.pixels.size()); }, batch);
+        for (auto& job : batch) {
+            // still announced (not yet used): adopt; otherwise the draw won
+            if (tex_preload_seen_.erase(job.key) == 0 || gpu_textures_.count(job.key) != 0) {
+                ++tex_preload_stats_.late;
+                continue;
+            }
+            if (!job.ok) {
+                ++tex_preload_stats_.failed;
+                continue;
+            }
+            try {
+                if (texture_key(surface(job.descriptor)) != job.key) {
+                    ++tex_preload_stats_.moved;
+                    continue;
+                }
+                if (content_signature(mem_, job.value) != job.sig) {
+                    ++tex_preload_stats_.stale;
+                    continue;
+                }
+            } catch (const std::exception&) {
+                ++tex_preload_stats_.moved;
+                continue;
+            }
+            create_static_texture(job.key, job.value, job.descriptor, job.pixels);
+            tex_preload_adopted_.insert(job.key);
+            ++tex_preload_stats_.adopted;
+            tex_preload_stats_.adopted_bytes += job.pixels.size();
+        }
+        if (swap_count_ % 60 == 0 && !(tex_preload_stats_ == tex_preload_logged_)) {
+            tex_preload_logged_ = tex_preload_stats_;
+            std::fprintf(stderr, "%s\n",
+                         tex_preload_stats_
+                             .line(swap_count_, tex_preload_pool_ ? tex_preload_pool_->pending() : 0,
+                                   tex_preload_adopted_.size())
+                             .c_str());
+        }
+    }
+
+    // The CPU decode of one sampled surface into RGBA8 (level 0), by format.
+    // Reads only through src8 (+ members fixed at start): with decode_src()
+    // set to a snapshot it is safe on any thread (csplazapre).
+    void decode_format(const Surface& value, std::vector<uint8_t>& pixels) const {
+        switch (value.format & 0x3Fu) {
+        case 0x01: decode_r8(value, pixels); break;
+        case 0x07: decode_rg8(value, pixels); break;
+        case 0x05:
+            if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
+                throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
+            }
+            decode_r16(value, pixels);
+            break;
+        case 0x19:
+        case 0x1A: decode_rgba8(value, pixels); break;
+        case 0x0E: decode_r32_float(value, pixels); break;
+        case 0x11: decode_r24_unorm_x8(value, pixels); break;
+        case 0x10: decode_r16g16_float(value, pixels); break;
+        case 0x16: decode_r11g11b10_float(value, pixels); break;
+        case 0x31: decode_bc1(value, pixels); break;
+        case 0x33: decode_bc3(value, pixels); break;
+        case 0x34: decode_bc4(value, pixels); break;
+        case 0x35: decode_bc5(value, pixels); break;
+        default:
+            throw std::runtime_error(
+                "unsupported sampled GX2 texture format " +
+                std::to_string(value.format));
+        }
+    }
+
     std::vector<uint8_t> decoded_pixels(const Surface& value) {
         framecost::Scope dec_cost(framecost::TexDecode);
         std::vector<uint8_t> pixels(
@@ -1687,32 +1871,7 @@ private:
         if (movie_pixels(value, pixels)) {
             return pixels;
         }
-        const auto decode = [&] {
-            switch (value.format & 0x3Fu) {
-            case 0x01: decode_r8(value, pixels); break;
-            case 0x07: decode_rg8(value, pixels); break;
-            case 0x05:
-                if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
-                    throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));
-                }
-                decode_r16(value, pixels);
-                break;
-            case 0x19:
-            case 0x1A: decode_rgba8(value, pixels); break;
-            case 0x0E: decode_r32_float(value, pixels); break;
-            case 0x11: decode_r24_unorm_x8(value, pixels); break;
-            case 0x10: decode_r16g16_float(value, pixels); break;
-            case 0x16: decode_r11g11b10_float(value, pixels); break;
-            case 0x31: decode_bc1(value, pixels); break;
-            case 0x33: decode_bc3(value, pixels); break;
-            case 0x34: decode_bc4(value, pixels); break;
-            case 0x35: decode_bc5(value, pixels); break;
-            default:
-                throw std::runtime_error(
-                    "unsupported sampled GX2 texture format " +
-                    std::to_string(value.format));
-            }
-        };
+        const auto decode = [&] { decode_format(value, pixels); };
         const uint32_t hw_format = value.format & 0x3Fu;
         const bool bc = hw_format == 0x31 || hw_format == 0x33 || hw_format == 0x34 ||
                         hw_format == 0x35;
@@ -2068,6 +2227,9 @@ private:
         const auto key = texture_key(value);
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
+            if (!tex_preload_adopted_.empty() && tex_preload_adopted_.erase(key) != 0) {
+                ++tex_preload_stats_.hits;
+            }
             refresh_gpu_texture(key, value, found->second);
             if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
                 std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
@@ -2076,6 +2238,7 @@ private:
             return found->second;
         }
         framecost::Scope tex_cost(framecost::Texture);
+        if (texpreload::mode() != 0) tex_preload_first_use(key);
         // cscemu NWIIU_TEX_BC_NATIVE: BCn as native GPU BC (detile only).
         if (tex_bc_native_mode() != 0 && !movie_tag(value)) {
             if (auto native = create_bc_native(key, value, descriptor)) {
@@ -2127,6 +2290,15 @@ private:
                 std::fclose(f);
             }
         }
+        return create_static_texture(key, value, descriptor, pixels);
+    }
+
+    // First-use creation of a static (CPU-decoded) sampled texture from its
+    // level-0 RGBA8 pixels: signature record, mips, sRGB/snorm format,
+    // upload. Shared by the draw path and NWIIU_TEX_PRELOAD adoption.
+    WwhdGpu::Texture& create_static_texture(const TextureKey& key, const Surface& value,
+                                            uint32_t descriptor,
+                                            const std::vector<uint8_t>& pixels) {
         if (texture_revalidate_ && !snapshot_async()) {
             validate_texture_signature(
                 gpu_texture_sigs_[key], swap_count_,
@@ -7182,6 +7354,7 @@ private:
                     swap(state);
                     last_swap_ns_ = framecost::now_ns() - swap_t0;  // csgpu FTR
                 }
+                if (texpreload::mode() != 0) tex_preload_swap();
                 if (gpu_) gpu_->stage_frame_end();
                 if (render_timing_ && ++render_cost_.swaps == 30) {
                     std::fprintf(stderr,
@@ -8880,6 +9053,11 @@ private:
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
+    // csplazapre NWIIU_TEX_PRELOAD state (main thread; the pool is below).
+    std::map<TextureKey, uint64_t> tex_preload_seen_;   // announced, not yet used/adopted
+    std::set<TextureKey> tex_preload_adopted_;          // preloaded, not yet sampled
+    std::deque<TexPreloadJob> tex_preload_ready_;
+    texpreload::Stats tex_preload_stats_, tex_preload_logged_;
     std::map<TextureKey, uint32_t> movie_tex_serials_;  // last tagged serial uploaded
     std::map<TextureKey, TextureSignatureState> async_guest_sigs_;
     std::map<TextureKey, TextureSampleSignature> async_sample_sigs_;
@@ -9272,6 +9450,9 @@ private:
     std::map<std::pair<uint32_t, uint32_t>, WwhdGpu::Texture> mrt_placeholders_;
     std::map<DepthMapKey, WwhdGpu::Texture> depth_snapshots_;
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;
+    // csplazapre: last member, so its workers are joined before anything a
+    // decode job reads is destroyed.
+    std::unique_ptr<texpreload::Pool<TexPreloadJob>> tex_preload_pool_;
 };
 
 } // namespace nwii::runtime

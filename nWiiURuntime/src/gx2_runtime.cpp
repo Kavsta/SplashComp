@@ -5,6 +5,7 @@
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_scan_convert.h"
+#include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/render_thread.h"
@@ -1410,6 +1411,8 @@ void init_texture_regs(GuestMemory& memory, CPUContext& cpu) {
     write_be32(memory, address + 0x90, word4, pc);
     write_be32(memory, address + 0x94, word5, pc);
     write_be32(memory, address + 0x98, word6, pc);
+    // csplazapre NWIIU_TEX_PRELOAD: announce the texture to the renderer.
+    if (texpreload::mode() != 0) texpreload::feed().push(address);
 }
 
 // Source: Decaf gx2_sampler.cpp GX2InitSamplerClamping + latte_registers_sq.h
