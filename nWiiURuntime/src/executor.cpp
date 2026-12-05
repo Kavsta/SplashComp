@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
 #include "runtime/frame_cost.h"
 #include "runtime/host_pc_sample.h"
@@ -113,10 +114,16 @@ ExecutionStop Executor::with_faulting_word(ExecutionStop stop) const {
 }
 
 Executor::Executor(ExecutionImage& image)
-    : image_(image), native_pages_(0x10000) {}
+    : image_(image), native_pages_(0x10000) {
+    if (const char* mode = std::getenv("NWIIU_NATIVE_CHAIN");
+        mode != nullptr && !dispatch_diagnostics_enabled()) {
+        const long value = std::strtol(mode, nullptr, 10);
+        native_chain_ = value < 0 ? 0 : (value > 2 ? 2 : static_cast<int>(value));
+    }
+}
 
 void Executor::register_native(uint32_t address, uint64_t instruction_count,
-                               NativeThunk thunk) {
+                               NativeThunk thunk, NativeThunk block) {
     if (instruction_count == 0) {
         throw std::invalid_argument(
             "native thunk instruction count must be positive");
@@ -127,14 +134,14 @@ void Executor::register_native(uint32_t address, uint64_t instruction_count,
     }
     if ((address & 3) != 0) {
         unaligned_native_thunks_.insert_or_assign(
-            address, RegisteredNative{instruction_count, thunk});
+            address, RegisteredNative{instruction_count, thunk, nullptr});
         return;
     }
     auto& page = native_pages_[address >> 16];
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
     }
-    (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk};
+    (*page)[(address & 0xFFFF) >> 2] = {instruction_count, thunk, block};
 }
 
 namespace {
@@ -193,7 +200,7 @@ void Executor::register_patch(uint32_t address, NativeThunk thunk) {
     if (page == nullptr) {
         page = std::make_unique<NativePage>();
     }
-    (*page)[(address & 0xFFFF) >> 2] = {1, thunk};
+    (*page)[(address & 0xFFFF) >> 2] = {1, thunk, nullptr};
 }
 
 void Executor::register_hle(uint32_t address, HleHandler handler) {
@@ -1250,6 +1257,54 @@ ExecutionStop Executor::run(CPUContext& cpu, uint64_t max_instructions) {
     return stop;
 }
 
+// cschain F1 (NWIIU_NATIVE_CHAIN): the next transfer after a native dispatch,
+// without the diagnostic preamble of a full run_slice iteration. Every test the
+// full iteration makes before a native dispatch is made here in the same order
+// (running, budget, registered native, patch bypass, block fits); anything
+// else (import, interpreter fallback, unaligned pc, pending bypass, a dispatch
+// that made no progress) returns to run_slice, which decides exactly as before.
+// So instruction_count at every block boundary and every slice end is
+// unchanged. Callers hold the GuestFault try region.
+void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
+                             uint64_t& dispatches) {
+    const PatchBypass& bypass = t_patch_bypass;
+    const bool direct = native_chain_ >= 2;
+    GuestMemory& memory = image_.memory;
+    while (cpu.running) {
+        const uint64_t count = cpu.instruction_count;
+        const uint32_t pc = cpu.pc;
+        if (count >= endpoint || (pc & 3) != 0) {
+            return;
+        }
+        const NativePage* page = native_pages_[pc >> 16].get();
+        if (page == nullptr) {
+            return;
+        }
+        const RegisteredNative& next = (*page)[(pc & 0xFFFF) >> 2];
+        if (next.instruction_count == 0 ||
+            next.instruction_count > endpoint - count ||
+            bypass.cpu != nullptr) {
+            return;
+        }
+        ++dispatches;
+        cpu.current_instruction.reset();
+        // The shard dispatcher's own entry tests for this block: a runtime
+        // patch in its range sends it back (the dispatcher returns), a hook
+        // address is a patch entry without `block`, and the relocated-word
+        // checks only apply without an executor.
+        if (direct && next.block != nullptr &&
+            !(g_patch_any &&
+              range_has_patch(pc, static_cast<uint32_t>(next.instruction_count)))) {
+            next.block(cpu, memory);
+        } else {
+            next.thunk(cpu, memory);
+        }
+        if (cpu.pc == pc && cpu.instruction_count == count) {
+            return;
+        }
+    }
+}
+
 ExecutionSlice Executor::run_slice(
     CPUContext& cpu, uint64_t absolute_instruction_endpoint) {
     return run_slice(cpu, absolute_instruction_endpoint, 0);
@@ -1315,6 +1370,9 @@ ExecutionSlice Executor::run_slice(
             if (on) hostpc::current_guest_thread().store(0, std::memory_order_relaxed);
         }
     } host_pc_thread{active_thread};
+    // cschain F1: per-slice, so a test can flip the mode between slices.
+    const bool lean = native_chain_ != 0 && !sample_scope.enabled &&
+                      !profile_opening;
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
         // loads on every dispatched block when PC sampling is disabled.
@@ -1508,6 +1566,10 @@ ExecutionSlice Executor::run_slice(
             cpu.native_executor = this;
             try {
                 native->thunk(cpu, image_.memory);
+                if (lean) {
+                    lean_dispatch(cpu, absolute_instruction_endpoint,
+                                  counts.dispatches);
+                }
             } catch (const GuestFault& fault) {
                 if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {
                     for (const uint32_t base : {cpu.gpr[10], cpu.gpr[12]}) {

@@ -20,7 +20,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
-                                  src/patch_guard.cpp src/flightrec.cpp
+                                  src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp

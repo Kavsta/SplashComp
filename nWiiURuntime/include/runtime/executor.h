@@ -81,8 +81,10 @@ using HleHandler = std::function<HleAction(CPUContext&, GuestMemory&)>;
 class Executor {
 public:
     explicit Executor(ExecutionImage& image);
+    // `block`, when given, is the recompiled block function itself (no shard
+    // dispatcher around it); NWIIU_NATIVE_CHAIN=2 enters it directly.
     void register_native(uint32_t address, uint64_t instruction_count,
-                         NativeThunk thunk);
+                         NativeThunk thunk, NativeThunk block = nullptr);
     void register_patch(uint32_t address, NativeThunk thunk);
     bool is_patched(uint32_t address) const {
         return patched_addresses_.contains(address);
@@ -104,6 +106,13 @@ public:
         return native_fallback_count_.load(std::memory_order_relaxed);
     }
     void set_hle_gate(HleGate* gate) { hle_gate_ = gate; }
+    // NWIIU_NATIVE_CHAIN (cschain, default 0): after a native dispatch returns,
+    // 1 = re-dispatch the next recompiled pc in a lean loop (same tests as the
+    // full run_slice iteration, without its diagnostic preamble);
+    // 2 = as 1, and enter the registered block function directly instead of
+    // its shard dispatcher. Any per-dispatch diagnostic env keeps 0.
+    int native_chain() const { return native_chain_; }
+    void set_native_chain(int mode) { native_chain_ = mode; }  // tests
     void register_hle(uint32_t address, HleHandler handler);
     void set_trace_enabled(bool enabled) { trace_enabled_ = enabled; }
     void snapshot_trace(ExecutionStop& stop, uint32_t active_thread) const;
@@ -121,7 +130,10 @@ private:
     struct RegisteredNative {
         uint64_t instruction_count{};
         NativeThunk thunk{};
+        NativeThunk block{};
     };
+    void lean_dispatch(CPUContext& cpu, uint64_t endpoint,
+                       uint64_t& dispatches);
     using NativePage = std::array<RegisteredNative, 0x4000>;
     size_t trace_enter(uint32_t address, uint32_t thread_id,
                        const ImportTarget& import);
@@ -140,5 +152,6 @@ private:
     size_t hle_trace_cursor_{};
     bool hle_trace_truncated_{};
     bool trace_enabled_{};
+    int native_chain_{};
 };
 } // namespace nwii::runtime

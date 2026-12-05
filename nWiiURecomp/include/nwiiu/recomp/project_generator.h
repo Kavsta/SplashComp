@@ -22,6 +22,17 @@ struct ProjectSummary {
     std::vector<uint32_t> uncovered_hooks;
 };
 
+struct ProjectOptions {
+    // --chain-blocks (cschain F2): every block also ends in guarded tail calls
+    // to its static successors (run only with NWIIU_BLOCK_CHAIN=1), and every
+    // block is registered with its own function so NWIIU_NATIVE_CHAIN=2 can
+    // enter it without the shard dispatcher. Off = unchanged output.
+    bool chain_blocks{false};
+    // Blocks per block_NNNN.cpp shard. Tests use small shards to get
+    // cross-shard edges from a handful of blocks.
+    size_t blocks_per_shard{128};
+};
+
 // The profile decides what the emitted project is called (`<prefix>-native`,
 // `<prefix>-module`), which title id the module reports to the host, and which
 // image the generated runner will accept. Everything it contributes is baked
@@ -30,4 +41,8 @@ ProjectSummary generate_native_project(
     const analyzer::RpxImage& image, const analyzer::Analysis& analysis,
     const std::filesystem::path& output_directory,
     const analyzer::GameConfig& config);
+ProjectSummary generate_native_project(
+    const analyzer::RpxImage& image, const analyzer::Analysis& analysis,
+    const std::filesystem::path& output_directory,
+    const analyzer::GameConfig& config, const ProjectOptions& options);
 } // namespace nwiiu::recomp

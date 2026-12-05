@@ -14,6 +14,7 @@ uint32_t g_patch_lo = 0xFFFFFFFFu;
 uint32_t g_patch_hi = 0u;
 uint32_t g_patched_count = 0;
 bool g_disable_range_active = false;
+bool g_patch_any = false;
 extern const bool g_reloc_blocks_enabled =
     std::getenv("NWIIU_RELOC_BLOCKS") != nullptr;
 
@@ -33,6 +34,7 @@ struct DisableRange {
     uint32_t only_hi = env_u32("NWIIU_ONLY_HI", 0);
     DisableRange() {
         g_disable_range_active = hi > lo || only_hi > only_lo;
+        g_patch_any = g_patch_any || g_disable_range_active;
     }
 };
 const DisableRange g_disable_range;
@@ -45,6 +47,7 @@ void set_patched_addresses(const uint32_t* addresses, uint32_t count) {
         g_patched_count = 0;
         g_patch_lo = 0xFFFFFFFFu;
         g_patch_hi = 0u;
+        g_patch_any = g_disable_range_active;
         return;
     }
     g_sorted.assign(addresses, addresses + count);
@@ -57,6 +60,7 @@ void set_patched_addresses(const uint32_t* addresses, uint32_t count) {
     // blocks with one compare instead of a call and a binary search.
     g_patch_lo = g_sorted.front();
     g_patch_hi = g_sorted.back();
+    g_patch_any = true;
 }
 
 bool range_has_patch_slow(uint32_t start, uint32_t instructions) {
