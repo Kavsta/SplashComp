@@ -11,6 +11,7 @@
 #include "runtime/gpu_stream.h"
 #include "runtime/gpu_submit.h"
 #include "runtime/resident_geometry.h"
+#include "runtime/tex_upload_batch.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
 #include "runtime/shader_async.h"
@@ -342,6 +343,10 @@ public:
         if (batch_buffer_ != nullptr) {
             SDL_ReleaseGPUBuffer(device_, batch_buffer_);
         }
+        if (upl_tb_ != nullptr) {
+            if (upl_map_ != nullptr) SDL_UnmapGPUTransferBuffer(device_, upl_tb_);
+            SDL_ReleaseGPUTransferBuffer(device_, upl_tb_);
+        }
         for (const auto& [key, pipeline] : pipelines_) {
             static_cast<void>(key);
             SDL_ReleaseGPUGraphicsPipeline(device_, pipeline);
@@ -617,6 +622,19 @@ public:
         size_t total = 0;
         for (uint32_t i = 0; i < count; ++i) total += levels[i].size();
         if (total == 0) return;
+        {
+            size_t staged = 0;
+            for (uint32_t i = 0; i < count; ++i) staged += texbatch::align_up(levels[i].size());
+            if (upl_begin(texture.handle, staged)) {
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t lw = std::max<uint32_t>(1u, texture.width >> i);
+                    const uint32_t lh = std::max<uint32_t>(1u, texture.height >> i);
+                    upl_.add_copy(texture.handle, i, lw, lh,
+                                  upl_put(levels[i].data(), levels[i].size()));
+                }
+                return;
+            }
+        }
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, total);
         auto* mapped = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, transfer, false));
         if (mapped == nullptr) {
@@ -674,6 +692,25 @@ public:
         }
         size_t total = level0.size();
         for (uint32_t i = 0; i < count; ++i) total += levels[i].size();
+        {
+            size_t staged = texbatch::align_up(level0.size());
+            for (uint32_t i = 0; i < count; ++i) staged += texbatch::align_up(levels[i].size());
+            if (upl_begin(texture.handle, staged)) {
+                upl_.add_copy(texture.handle, 0, texture.width, texture.height,
+                              upl_put(level0.data(), level0.size()));
+                if (!complete) {
+                    upl_.add_generate(texture.handle);
+                }
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint32_t lw = std::max<uint32_t>(1u, texture.width >> (i + 1));
+                    const uint32_t lh = std::max<uint32_t>(1u, texture.height >> (i + 1));
+                    upl_.add_copy(texture.handle, i + 1u, lw, lh,
+                                  upl_put(levels[i].data(), levels[i].size()),
+                                  texbatch::Phase::after_mips);
+                }
+                return;
+            }
+        }
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, total);
         auto* mapped = static_cast<uint8_t*>(
             SDL_MapGPUTransferBuffer(device_, transfer, false));
@@ -734,6 +771,15 @@ public:
             flush();
             SDL_WaitForGPUIdle(device_);
         }
+        if (upl_begin(texture.handle, texbatch::align_up(pixels.size()))) {
+            const size_t at = upl_put(pixels.data(), pixels.size());
+            upl_.add_copy(texture.handle, 0, texture.width * texture.scale,
+                          texture.height * texture.scale, at);
+            if (texture.levels > 1) {
+                upl_.add_generate(texture.handle);
+            }
+            return;
+        }
         auto* transfer = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD,
                                          pixels.size());
         void* mapped = SDL_MapGPUTransferBuffer(device_, transfer, false);
@@ -765,6 +811,9 @@ public:
 
     void release(Texture texture) {
         flush_if_used(texture.handle);
+        if (upl_.contains(texture.handle)) {
+            flush_uploads();
+        }
         if (texture.handle != nullptr) {
             SDL_ReleaseGPUTexture(device_, texture.handle);
         }
@@ -903,6 +952,7 @@ public:
     // recorded draw in one command buffer, one render pass per run of draws
     // with the same target.
     void flush() {
+        flush_uploads();  // cspresent NWIIU_TEX_UPLOAD_BATCH: staged uploads first
         if (gpu_batch_mode() == 2) {
             flush_stream();
             return;
@@ -2019,6 +2069,93 @@ private:
         }
     }
 
+    // cspresent NWIIU_TEX_UPLOAD_BATCH (tex_upload_batch.h). True = the
+    // operation joins the staged batch (caller then upl_put()s its bytes and
+    // records its copies); false = take the direct one-off path.
+    bool upl_begin(SDL_GPUTexture* handle, size_t staged_bytes) {
+        if (!upl_cfg_.on || handle == nullptr || (gpu_sync_bits() & 2u) != 0) {
+            return false;
+        }
+        const auto admit = upl_.admit(handle, staged_bytes);
+        if (admit == texbatch::Admit::direct) {
+            ++upl_stats_.direct;
+            return false;
+        }
+        if (admit == texbatch::Admit::submit_first) {
+            ++upl_stats_.forced;
+            flush_uploads();
+        }
+        if (upl_tb_ == nullptr) {
+            upl_tb_ = transfer_buffer(SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, upl_.capacity());
+            std::fprintf(stderr, "TEX-UPLOAD-BATCH on staging=%zu MB\n", upl_.capacity() >> 20);
+        }
+        if (upl_map_ == nullptr) {
+            // cycle=true: SDL_GPU rotates to another backing buffer while the
+            // previous batch is still in flight (the staging ring).
+            upl_map_ = static_cast<uint8_t*>(SDL_MapGPUTransferBuffer(device_, upl_tb_, true));
+            if (upl_map_ == nullptr) {
+                fail("SDL_MapGPUTransferBuffer upload batch");
+            }
+        }
+        upl_.begin_op(handle);
+        ++upl_stats_.ops;
+        return true;
+    }
+    size_t upl_put(const uint8_t* bytes, size_t size) {
+        const size_t at = upl_.reserve(size);
+        std::memcpy(upl_map_ + at, bytes, size);
+        upl_stats_.bytes += size;
+        return at;
+    }
+    void flush_uploads() {
+        if (upl_.empty() || upl_flushing_) {
+            return;
+        }
+        upl_flushing_ = true;
+        framecost::Scope cost(framecost::Texture);
+        SDL_UnmapGPUTransferBuffer(device_, upl_tb_);
+        upl_map_ = nullptr;
+        auto* command = SDL_AcquireGPUCommandBuffer(device_);
+        if (command == nullptr) {
+            upl_flushing_ = false;
+            fail("SDL_AcquireGPUCommandBuffer upload batch");
+        }
+        SDL_GPUCopyPass* copy = nullptr;
+        for (const auto& step : texbatch::plan(upl_)) {
+            if (step.kind == texbatch::StepKind::copy) {
+                const auto& c = upl_.copies()[step.index];
+                if (copy == nullptr) copy = SDL_BeginGPUCopyPass(command);
+                const SDL_GPUTextureTransferInfo src{upl_tb_, static_cast<uint32_t>(c.offset),
+                                                     c.width, c.height};
+                const SDL_GPUTextureRegion dst{static_cast<SDL_GPUTexture*>(c.texture),
+                                               c.level, 0, 0, 0, 0, c.width, c.height, 1};
+                SDL_UploadToGPUTexture(copy, &src, &dst, false);
+            } else {
+                if (copy != nullptr) {
+                    SDL_EndGPUCopyPass(copy);
+                    copy = nullptr;
+                }
+                SDL_GenerateMipmapsForGPUTexture(
+                    command, static_cast<SDL_GPUTexture*>(upl_.generate()[step.index]));
+            }
+        }
+        if (copy != nullptr) SDL_EndGPUCopyPass(copy);
+        upl_.clear();
+        upl_flushing_ = false;
+        submit(command);
+        if (++upl_stats_.batches % 2000 == 0) {
+            std::fprintf(stderr,
+                         "TEX-UPLOAD-BATCH batches=%llu ops=%llu (%.1f/batch) MB=%.1f direct=%llu "
+                         "forced=%llu\n",
+                         static_cast<unsigned long long>(upl_stats_.batches),
+                         static_cast<unsigned long long>(upl_stats_.ops),
+                         double(upl_stats_.ops) / double(upl_stats_.batches),
+                         double(upl_stats_.bytes) / (1 << 20),
+                         static_cast<unsigned long long>(upl_stats_.direct),
+                         static_cast<unsigned long long>(upl_stats_.forced));
+        }
+    }
+
     void ensure_batch_buffers(size_t bytes) {
         const size_t need = ring_capacity(bytes, 4u << 20);
         if (need <= batch_capacity_ && batch_buffer_ != nullptr) {
@@ -2068,6 +2205,14 @@ private:
     uint32_t stage_swap_{},stage_batch_in_frame_{},stage_report_frames_{},stage_trace_batches_{};
     uint64_t stage_batches_{},stage_draws_{},stage_passes_{},stage_uploaded_{};
     SDL_GPUTransferBuffer* batch_transfer_{};
+    // cspresent NWIIU_TEX_UPLOAD_BATCH
+    texbatch::Config upl_cfg_{texbatch::parse(std::getenv("NWIIU_TEX_UPLOAD_BATCH"),
+                                              std::getenv("NWIIU_TEX_UPLOAD_BATCH_MB"))};
+    texbatch::Batch upl_{upl_cfg_.cap_bytes};
+    SDL_GPUTransferBuffer* upl_tb_{};
+    uint8_t* upl_map_{};
+    bool upl_flushing_{};
+    texbatch::Stats upl_stats_{};
     SDL_GPUBuffer* batch_buffer_{};
     size_t batch_capacity_{};
     double timing_record_ms_{}, timing_flush_ms_{}, timing_last_record_{},
@@ -2151,6 +2296,9 @@ private:
     }
 
     SDL_GPUCommandBuffer* command_buffer() {
+        // cspresent NWIIU_TEX_UPLOAD_BATCH: staged uploads go on the queue
+        // before any other command buffer (same order as unbatched uploads).
+        flush_uploads();
         auto* command = SDL_AcquireGPUCommandBuffer(device_);
         if (command == nullptr) {
             fail("SDL_AcquireGPUCommandBuffer");

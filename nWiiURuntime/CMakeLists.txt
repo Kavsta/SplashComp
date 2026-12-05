@@ -20,7 +20,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp
                                   src/native_hooks.cpp
-                                  src/patch_guard.cpp src/flightrec.cpp
+                                  src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
@@ -165,6 +165,10 @@ add_test(NAME frame_cost_test COMMAND frame_cost_test)
 add_executable(render_thread_test tests/render_thread_test.cpp)
 target_include_directories(render_thread_test PRIVATE include ../nWiiUAnalyzer/tests)
 add_test(NAME render_thread_test COMMAND render_thread_test)
+add_executable(tex_upload_batch_test tests/tex_upload_batch_test.cpp)
+target_link_libraries(tex_upload_batch_test PRIVATE nwiiu_runtime)
+target_include_directories(tex_upload_batch_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME tex_upload_batch_test COMMAND tex_upload_batch_test)
 
 add_executable(gx2_runtime_test tests/gx2_runtime_test.cpp)
 target_link_libraries(gx2_runtime_test PRIVATE nwiiu_runtime)

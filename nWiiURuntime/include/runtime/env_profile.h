@@ -142,6 +142,10 @@ inline Vars profile_vars(std::string_view name) {
         // vblank counts that vblank (no extra whole-vblank wait). Fountain mean
         // 35.7 -> 34.2-34.5 ms, p95 47 -> 36-37 ms. Env-overridable.
         v.emplace_back("NWIIU_VSYNC_GRACE_US", "4000");
+        // cspresent 2026-12-04 (b2 prisma-pad6), USER-approved 2026-12-05: staged
+        // texture uploads submitted as one batch. Plaza max 76 vs 83-87 ms,
+        // fountain neutral, frames correct. Env-overridable (=0).
+        v.emplace_back("NWIIU_TEX_UPLOAD_BATCH", "1");
     }
     return v;
 }

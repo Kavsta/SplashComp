@@ -3,10 +3,12 @@
 #include "nwiiu/analyzer/ppc_instruction.h"
 #include "runtime/ppc_semantics.h"
 
+#include <algorithm>
 #include <iomanip>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <vector>
 
 namespace nwiiu::recomp {
 namespace {
@@ -463,16 +465,27 @@ case 599:
 void emit_instruction(std::ostringstream& output,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
-                      const std::map<uint32_t, uint32_t>& branch_overrides) {
+                      const std::map<uint32_t, uint32_t>& branch_overrides,
+                      bool batch_accounting = false) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
-    // Recompiled blocks only need the instruction count, which the host uses
-    // to charge the quantum. trace_instruction also maintains a 32-entry PC
-    // ring with a modulo and an optional store on every guest instruction,
-    // which only the headless runner ever reads back; on this path it is pure
-    // overhead and the module has to keep pace with a JIT.
-    output << "    ++cpu.instruction_count;\n";
+    if (batch_accounting) {
+        // --batch-accounting (cschain F3): the block adds its instruction
+        // count once at its end, and the pc becomes a literal here, so every
+        // helper (memory slow paths, faults, branch targets) sees the exact
+        // pc as a constant; the compiler drops the stores that nothing can
+        // observe. A fault materialises the count in the block's handler.
+        output << "    cpu.pc = " << hex32(address) << ";\n";
+    } else {
+        // Recompiled blocks only need the instruction count, which the host
+        // uses to charge the quantum. trace_instruction also maintains a
+        // 32-entry PC ring with a modulo and an optional store on every guest
+        // instruction, which only the headless runner ever reads back; on
+        // this path it is pure overhead and the module has to keep pace with
+        // a JIT.
+        output << "    ++cpu.instruction_count;\n";
+    }
 
     const uint32_t opcode = instruction.opcode();
     const uint32_t xo = instruction.extended_opcode();
@@ -1129,11 +1142,47 @@ case 599:
     }
     throw std::invalid_argument("unsupported PowerPC instruction");
 }
+// Static successors of a block: taken target of a direct branch or call, and
+// the fall-through where execution can continue past the last instruction.
+// Register targets (bclr, bcctr) and overridden branches have no static taken
+// target. The runtime compares cpu.pc with each before entering it, so a
+// successor that is not taken is harmless.
+std::vector<uint32_t> chain_successors(
+    uint32_t start_address, std::span<const uint32_t> instructions,
+    const std::map<uint32_t, uint32_t>& branch_overrides) {
+    const uint32_t last_address =
+        start_address +
+        static_cast<uint32_t>((instructions.size() - 1) * sizeof(uint32_t));
+    const PpcInstruction last{instructions.back()};
+    const uint32_t fallthrough = last_address + 4;
+    const bool overridden = branch_overrides.contains(last_address);
+    std::vector<uint32_t> result;
+    if (last.opcode() == 18) {
+        if (!overridden) {
+            result.push_back(last.branch_target(last_address));
+        }
+    } else if (last.opcode() == 16) {
+        if (!overridden) {
+            result.push_back(last.branch_target(last_address));
+        }
+        result.push_back(fallthrough);
+    } else if (last.opcode() == 19 &&
+               (last.extended_opcode() == 16 ||
+                last.extended_opcode() == 528)) {
+        if ((last.bo() & 0x14) != 0x14) {
+            result.push_back(fallthrough);
+        }
+    } else {
+        result.push_back(fallthrough);
+    }
+    return result;
+}
+
 std::string generate_native(
     std::string_view name, uint32_t start_address,
     std::span<const uint32_t> instructions,
     const std::map<uint32_t, uint32_t>& branch_overrides,
-    bool require_terminator) {
+    bool require_terminator, const NativeBlockOptions* options = nullptr) {
     if (!is_identifier(name)) {
         throw std::invalid_argument("invalid native function identifier");
     }
@@ -1152,27 +1201,71 @@ std::string generate_native(
     }
     validate_overrides(start_address, instructions, branch_overrides);
 
+    std::vector<uint32_t> chain;
+    if (options != nullptr && options->chain) {
+        for (const uint32_t successor :
+             chain_successors(start_address, instructions, branch_overrides)) {
+            if (options->chain_targets.contains(successor) &&
+                std::find(chain.begin(), chain.end(), successor) ==
+                    chain.end()) {
+                chain.push_back(successor);
+            }
+        }
+    }
+    const bool batch = options != nullptr && options->batch_accounting;
     std::ostringstream output;
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
-              "#include \"runtime/ppc_semantics.h\"\n\n"
+              "#include \"runtime/ppc_semantics.h\"\n";
+    if (batch) {
+        output << "#include \"runtime/batch_accounting.h\"\n";
+    }
+    if (!chain.empty()) {
+        output << "#include \"runtime/block_chain.h\"\n"
+                  "#if NWII_CAN_CHAIN\n";
+        for (const uint32_t successor : chain) {
+            output << "extern \"C\" void "
+                   << options->chain_targets.at(successor).symbol
+                   << "(nwii::runtime::CPUContext&, "
+                      "nwii::runtime::GuestMemory&);\n";
+        }
+        output << "#endif\n";
+    }
+    output << "\n"
               "extern \"C\" void "
            << name
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"
               "    (void)memory;\n";
+    if (batch) {
+        output << "    try {\n";
+    }
     for (size_t index = 0; index < instructions.size(); ++index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
             emit_instruction(output, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
-                             branch_overrides);
+                             branch_overrides, batch);
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +
                                         "): " + error.what());
         }
+    }
+    if (batch) {
+        // Anything thrown inside the body (GuestFault from a memory slow path,
+        // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of
+        // the instruction that threw; the handler adds the instructions up to
+        // and including it, exactly what the per-instruction count held.
+        output << "    } catch (...) {\n"
+                  "        nwii::runtime::batch_fault(cpu, "
+               << hex32(start_address)
+               << ");\n"
+                  "        throw;\n"
+                  "    }\n"
+                  "    cpu.instruction_count += "
+               << instructions.size() << ";\n";
     }
     if (!valid_terminator) {
         output << "    cpu.pc = "
@@ -1180,6 +1273,22 @@ std::string generate_native(
                                             instructions.size() *
                                             sizeof(uint32_t)))
                << ";\n";
+    }
+    if (!chain.empty()) {
+        // Guarded tail call into a static successor: the same tests the shard
+        // dispatcher and the executor make before entering a block, so
+        // pre-emption points do not move (block_chain.h).
+        output << "#if NWII_CAN_CHAIN\n"
+                  "    if (nwii::runtime::g_block_chain) {\n";
+        for (const uint32_t successor : chain) {
+            const auto& target = options->chain_targets.at(successor);
+            output << "        if (cpu.pc == " << hex32(successor)
+                   << " && nwii::runtime::chain_ok(cpu, " << hex32(successor)
+                   << ", " << target.instruction_count << ")) {\n"
+                   << "            NWII_MUSTTAIL return " << target.symbol
+                   << "(cpu, memory);\n        }\n";
+        }
+        output << "    }\n#endif\n";
     }
     output << "}\n";
     return output.str();
@@ -1192,6 +1301,15 @@ std::string generate_native_block(
     const std::map<uint32_t, uint32_t>& branch_overrides) {
     return generate_native(name, start_address, instructions, branch_overrides,
                            false);
+}
+
+std::string generate_native_block(
+    std::string_view name, uint32_t start_address,
+    std::span<const uint32_t> instructions,
+    const std::map<uint32_t, uint32_t>& branch_overrides,
+    const NativeBlockOptions& options) {
+    return generate_native(name, start_address, instructions, branch_overrides,
+                           false, &options);
 }
 
 std::string generate_native_function(

@@ -24,6 +24,10 @@ extern bool g_disable_range_active;
 // enabling them breaks rendering; NWIIU_RELOC_BLOCKS re-enables them so the
 // defect can be reproduced without regenerating the module.
 extern const bool g_reloc_blocks_enabled;
+// g_patched_count != 0 || g_disable_range_active, kept in step by
+// set_patched_addresses: one load for the common "no patch at all" case on
+// chained block edges (block_chain.h).
+extern bool g_patch_any;
 
 void set_patched_addresses(const uint32_t* addresses, uint32_t count);
 

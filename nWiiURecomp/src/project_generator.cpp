@@ -22,7 +22,6 @@
 
 namespace nwiiu::recomp {
 namespace {
-constexpr size_t kBlocksPerShard = 128;
 
 // Profile strings reach the generated sources as C++ literals. Nothing in a
 // profile is trusted to be identifier-safe, so escape rather than assume.
@@ -188,7 +187,8 @@ std::map<uint32_t, uint32_t> block_overrides(
 
 std::string registry_source(std::span<const TranslatedBlock> blocks,
                             size_t shard_count,
-                            const std::set<uint32_t>& patch_coverage) {
+                            const std::set<uint32_t>& patch_coverage,
+                            size_t blocks_per_shard) {
     std::ostringstream output;
     output << "#include \"runtime/executor.h\"\n\n"
               "#include <algorithm>\n"
@@ -211,7 +211,7 @@ std::string registry_source(std::span<const TranslatedBlock> blocks,
            << blocks.size() << "> kRecompiledBlocks{{\n";
     for (size_t index = 0; index < blocks.size(); ++index) {
         output << "    {" << hex32(blocks[index].block.start) << ", &"
-               << dispatch_name(index / kBlocksPerShard) << "},\n";
+               << dispatch_name(index / blocks_per_shard) << "},\n";
     }
     const uint32_t range_lo = blocks.empty() ? 0u : blocks.front().block.start;
     const uint32_t range_hi = blocks.empty() ? 0u : blocks.back().block.start + 4u;
@@ -614,6 +614,18 @@ ProjectSummary generate_native_project(
     const analyzer::RpxImage& image, const analyzer::Analysis& analysis,
     const std::filesystem::path& output_directory,
     const analyzer::GameConfig& config) {
+    return generate_native_project(image, analysis, output_directory, config,
+                                   ProjectOptions{});
+}
+
+ProjectSummary generate_native_project(
+    const analyzer::RpxImage& image, const analyzer::Analysis& analysis,
+    const std::filesystem::path& output_directory,
+    const analyzer::GameConfig& config, const ProjectOptions& options) {
+    if (options.blocks_per_shard == 0) {
+        throw std::invalid_argument("blocks_per_shard must be positive");
+    }
+    const size_t blocks_per_shard = options.blocks_per_shard;
     if (output_directory.empty() || output_directory.filename().empty()) {
         throw std::invalid_argument("output directory must name a directory");
     }
@@ -643,6 +655,24 @@ ProjectSummary generate_native_project(
     for (const auto& relocation : image.relocations) {
         if (relocation.type != analyzer::kRppcRel24) {
             external_unsafe_relocations.insert(relocation.source_address);
+        }
+    }
+
+    // --chain-blocks: every recompiled block start may be entered directly,
+    // except imports (HLE entry points) and hookable addresses (a patch there
+    // must stay visible to the dispatcher's is_patched test).
+    NativeBlockOptions block_options;
+    block_options.batch_accounting = options.batch_accounting;
+    if (options.chain_blocks) {
+        block_options.chain = true;
+        for (const auto& block : blocks) {
+            if (execution_image.imports.contains(block.start) ||
+                hook_addresses.contains(block.start)) {
+                continue;
+            }
+            block_options.chain_targets.emplace(
+                block.start, ChainTarget{block.instruction_count,
+                                         symbol_name(block.start)});
         }
     }
 
@@ -685,8 +715,12 @@ ProjectSummary generate_native_project(
                  external_safe && !overrides.contains(block.start),
                  hook_addresses.contains(block.start),
                  std::move(relocated_words),
-                 generate_native_block(symbol, block.start, instructions,
-                                       overrides)});
+                 options.chain_blocks || options.batch_accounting
+                     ? generate_native_block(symbol, block.start,
+                                             instructions, overrides,
+                                             block_options)
+                     : generate_native_block(symbol, block.start,
+                                             instructions, overrides)});
             instruction_count += block.instruction_count;
         } catch (const std::exception& error) {
             diagnostics.emplace_back(block.start, error.what());
@@ -703,13 +737,13 @@ ProjectSummary generate_native_project(
     }
 
     const size_t shard_count =
-        (translated.size() + kBlocksPerShard - 1) / kBlocksPerShard;
+        (translated.size() + blocks_per_shard - 1) / blocks_per_shard;
     std::vector<std::pair<std::filesystem::path, std::string>> files;
     files.reserve(shard_count + 4);
     for (size_t shard = 0; shard < shard_count; ++shard) {
         std::string source;
-        const size_t begin = shard * kBlocksPerShard;
-        const size_t end = std::min(begin + kBlocksPerShard, translated.size());
+        const size_t begin = shard * blocks_per_shard;
+        const size_t end = std::min(begin + blocks_per_shard, translated.size());
         for (size_t index = begin; index < end; ++index) {
             if (!source.empty()) {
                 source.push_back('\n');
@@ -784,16 +818,23 @@ ProjectSummary generate_native_project(
         source += "\nvoid " + registration_name(shard) +
                   "(nwii::runtime::Executor& executor) {\n";
         for (size_t index = begin; index < end; ++index) {
+            // --chain-blocks also hands over the block function itself, which
+            // NWIIU_NATIVE_CHAIN=2 enters without the dispatcher around it.
             source += "    executor.register_native(" +
                       hex32(translated[index].block.start) + ", " +
                       std::to_string(translated[index].block.instruction_count) +
-                      ", &" + dispatcher + ");\n";
+                      ", &" + dispatcher +
+                      (options.chain_blocks
+                           ? ", &" + translated[index].symbol
+                           : std::string{}) +
+                      ");\n";
         }
         source += "}\n";
         files.emplace_back(shard_name(shard), std::move(source));
     }
     files.emplace_back("registry.cpp", registry_source(translated, shard_count,
-                                                       patch_coverage));
+                                                       patch_coverage,
+                                                       blocks_per_shard));
     files.emplace_back("main.cpp", runner_source(config));
     files.emplace_back("module.cpp", module_source(config));
     files.emplace_back("program.cmake",
