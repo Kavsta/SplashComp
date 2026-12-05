@@ -239,6 +239,30 @@ void msl_state_variants(bool optimize, bool opt_cache) {
     check(r2.msl_new == 0 && r2.msl_cached > 0 && r2.bytes_msl == 0, "msl: second pass writes nothing");
 }
 
+// The cube mask is draw state: only 0 and the masks the list recorded are produced, each under its own key.
+void cube_masks() {
+    Rig rig;
+    shcache::ShaderDiskCache disk(rig.cache);
+    auto o = rig.options(false, false, false, false);
+    o.disk = &disk;
+    o.cube_masks = {1, 1};  // duplicates and 0 are folded
+    const auto before = count_files(rig.cache / "st");
+    const auto r = pretranslate::run(o);
+    check(r.masks == 2 && r.ps_variants == 2 && r.ps_translated == 4 && count_files(rig.cache / "st") == before + 4,
+          "masks: 2 variants x {0, recorded mask 1} = 4 PS stages");
+    const auto in = blob(0, 1, rig.fetch, 1);
+    LatteStage have;
+    check(disk.load_stage(shcache::ps_stage_key(in.ps_program, kStamp, in.ps_regs, 1), have) ==
+              shcache::ShaderDiskCache::Load::hit,
+          "masks: stage under the recorded mask");
+    check(have.spirv == translate_pixel_stage(in.ps_program, in.ps_regs, 1).spirv, "masks: content = translator output for that mask");
+    check(!disk.has_stage(shcache::ps_stage_key(in.ps_program, kStamp, in.ps_regs, 2)), "masks: an unrecorded mask is not produced");
+    shcache::ShaderCache cache(rig.cache, kStamp);
+    int hits = -1;
+    (void)cache.build(in.input(), shcache::content_key(in.input(), kStamp), &hits);
+    check(hits == 2, "masks: the runtime pair lookup under mask 1 finds both stages");
+}
+
 LatteStage throwing_pixel(std::span<const uint8_t>, std::span<const uint32_t>, uint32_t) {
     throw std::runtime_error("boom");
 }
@@ -303,6 +327,7 @@ void marker_and_card() {
 
 int main() {
     exact_stage_keys();
+    cube_masks();
     msl_state_variants(false, false);
     if (spirvopt::available()) {
         msl_state_variants(true, true);

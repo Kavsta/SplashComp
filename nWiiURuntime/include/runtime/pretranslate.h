@@ -9,9 +9,9 @@
 // section 9):
 //   pixel stage  (st/)   keyed by ps_stage_key(program, stamp, regs, cube mask).
 //                        Everything but the cube mask is known from the dump (the
-//                        program and its display-list registers); mask 0 is the
-//                        one mask that needs no draw state, so only that key is
-//                        produced (masks of list-named stages already exist).
+//                        program and its display-list registers). The mask is draw
+//                        state: only mask 0 and the masks the shipped list recorded
+//                        are produced, one key each; any other mask stays live.
 //   vertex stage (st/)   keyed by vs_stage_key(program, regs, signature). The
 //                        signature is the fetch layout = draw state: only the
 //                        stages the scan built from a harvested signature exist,
@@ -44,6 +44,10 @@ struct Options {
     std::string stamp;
     shcache::StageTranslators stages;  // replaceable for tests
     const plist::PsCatalog* catalog = nullptr;  // scanned PS programs + display-list registers
+    // Cube masks to translate every scanned PS variant under: 0 plus the masks the shipped list
+    // recorded (harvested play: the mask is the bound texture types, not derivable from the dump;
+    // Color Splash draws carry 0x8000 almost everywhere). Empty = {0}.
+    std::vector<uint32_t> cube_masks;
     std::vector<shcache::ShaderKey> ps_stage_keys;  // list-named PS stages (any cube mask)
     std::vector<shcache::ShaderKey> vs_stage_keys;  // scan-built VS stages (known signatures)
     unsigned threads = 0;
@@ -60,7 +64,8 @@ struct Options {
 Options options_from_env(shcache::ShaderCache& cache);
 
 struct Result {
-    uint64_t ps_variants = 0;     // scanned PS programs (display-list variants) at cube mask 0
+    uint64_t ps_variants = 0;     // scanned PS programs (display-list variants)
+    uint64_t masks = 0;           // cube masks each variant was translated under
     uint64_t ps_stages = 0;       // distinct PS stages visited (variants + list-named)
     uint64_t ps_translated = 0;   // of those: translated now (not in st/ yet)
     uint64_t vs_stages = 0;       // VS stages visited

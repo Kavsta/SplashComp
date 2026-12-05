@@ -2980,6 +2980,12 @@ private:
         if (pretr_pending) {
             auto popts = pretranslate::options_from_env(*cache);
             popts.catalog = cache->ps_catalog().get();
+            {  // the cube masks harvested play bound (the mask is draw state; the list records it)
+                std::set<uint32_t> masks;
+                for (const auto& rec : cache->replay_records())
+                    if (!(rec.ps_full == shcache::ShaderKey{})) masks.insert(rec.ps_cube);
+                popts.cube_masks.assign(masks.begin(), masks.end());
+            }
             plist::StageIndex index;
             if (index.load(plist::StageIndex::path(cache->disk().dir()), cache->stamp())) {
                 popts.ps_stage_keys = index.ps_stage_keys();

@@ -137,24 +137,30 @@ Result run(const Options& o) {
     struct Job {
         enum Kind { ps_variant, ps_stage, vs_stage } kind;
         const plist::PsVariant* variant = nullptr;
+        uint32_t cube = 0;
         shcache::ShaderKey key;
     };
     std::vector<Job> jobs;
     std::set<shcache::ShaderKey> ps_seen;
+    std::set<uint32_t> masks(o.cube_masks.begin(), o.cube_masks.end());
+    masks.insert(0);
     if (o.catalog != nullptr) {
         for (const auto& [id, variants] : o.catalog->by_id) {
             for (const auto& v : variants) {
-                const auto key = shcache::ps_stage_key(v.program, o.stamp, v.regs, 0);
                 ++r.ps_variants;
-                if (ps_seen.insert(key).second) jobs.push_back({Job::ps_variant, &v, key});
+                for (const uint32_t mask : masks) {
+                    const auto key = shcache::ps_stage_key(v.program, o.stamp, v.regs, mask);
+                    if (ps_seen.insert(key).second) jobs.push_back({Job::ps_variant, &v, mask, key});
+                }
             }
         }
     }
+    r.masks = masks.size();
     for (const auto& k : o.ps_stage_keys) {
-        if (ps_seen.insert(k).second) jobs.push_back({Job::ps_stage, nullptr, k});
+        if (ps_seen.insert(k).second) jobs.push_back({Job::ps_stage, nullptr, 0, k});
     }
     r.ps_stages = jobs.size();
-    for (const auto& k : o.vs_stage_keys) jobs.push_back({Job::vs_stage, nullptr, k});
+    for (const auto& k : o.vs_stage_keys) jobs.push_back({Job::vs_stage, nullptr, 0, k});
     r.vs_stages = o.vs_stage_keys.size();
     if (o.progress_total != nullptr) o.progress_total->store(jobs.size());
     if (o.progress_done != nullptr) o.progress_done->store(0);
@@ -174,7 +180,7 @@ Result run(const Options& o) {
                     LatteStage st;
                     if (j.kind == Job::ps_variant) {
                         if (o.disk->load_stage(j.key, st) != shcache::ShaderDiskCache::Load::hit) {
-                            st = o.stages.pixel(j.variant->program, j.variant->regs, 0);
+                            st = o.stages.pixel(j.variant->program, j.variant->regs, j.cube);
                             o.disk->store_stage(j.key, st);
                             c.ps_translated.fetch_add(1);
                         }
@@ -220,10 +226,11 @@ Result run(const Options& o) {
 std::string log_line(const Result& r, uint64_t vs_programs) {
     char buf[512];
     std::snprintf(buf, sizeof buf,
-                  "SHADER-PRETRANSLATE ps_variants=%llu ps_stages=%llu ps_translated=%llu vs_stages=%llu "
+                  "SHADER-PRETRANSLATE ps_variants=%llu masks=%llu ps_stages=%llu ps_translated=%llu vs_stages=%llu "
                   "vs_programs=%llu msl_new=%llu msl_cached=%llu failed=%llu ms=%llu bytes_st=%llu "
                   "bytes_msl=%llu cancelled=%d",
-                  static_cast<unsigned long long>(r.ps_variants), static_cast<unsigned long long>(r.ps_stages),
+                  static_cast<unsigned long long>(r.ps_variants), static_cast<unsigned long long>(r.masks),
+                  static_cast<unsigned long long>(r.ps_stages),
                   static_cast<unsigned long long>(r.ps_translated), static_cast<unsigned long long>(r.vs_stages),
                   static_cast<unsigned long long>(vs_programs), static_cast<unsigned long long>(r.msl_new),
                   static_cast<unsigned long long>(r.msl_cached), static_cast<unsigned long long>(r.failed),
