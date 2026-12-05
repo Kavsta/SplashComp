@@ -805,6 +805,7 @@ public:
         if (want == nullptr) return;  // not a by-reference range of the draw
         const uint32_t kind = kinds_[shadow_->last()];
         ++checked_;
+        read_bytes_[kind] += size;
         if (!from_copy) miss_ |= 1u << kind;
         if (std::memcmp(want, bytes, static_cast<size_t>(size)) != 0) {
             bad_ |= 1u << kind;
@@ -815,11 +816,14 @@ public:
     uint64_t checked() const { return checked_; }
     uint64_t bad(size_t kind) const { return bad_draws_[kind]; }
     uint64_t miss(size_t kind) const { return miss_draws_[kind]; }
+    // bytes the renderer read inside the class's ranges (repeats counted)
+    uint64_t read_bytes(size_t kind) const { return read_bytes_[kind]; }
     uint32_t first_bad_address() const { return first_bad_; }
     void reset_counts() {
         draws_ = checked_ = 0;
         bad_draws_ = {};
         miss_draws_ = {};
+        read_bytes_ = {};
     }
 
 private:
@@ -827,7 +831,7 @@ private:
     const uint8_t* kinds_{};
     uint32_t bad_{}, miss_{}, first_bad_{};
     uint64_t draws_{}, checked_{};
-    std::array<uint64_t, kKinds> bad_draws_{}, miss_draws_{};
+    std::array<uint64_t, kKinds> bad_draws_{}, miss_draws_{}, read_bytes_{};
 };
 
 // Positive decimal size with a fallback (NWIIU_RENDER_THREAD_SNAP_MB /

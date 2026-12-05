@@ -460,6 +460,8 @@ void check_read_check() {
     test::require(check.bad(rthread::kSnapBlock) == 0, "unchanged memory: no mismatch");
     test::require(check.miss(rthread::kSnapBlock) == 1, "read outside the copy: coverage miss");
     test::require(check.checked() == 7, "six reads inside the shadow plus the miss");
+    test::require(check.read_bytes(rthread::kSnapBlock) == 4 + 2 + 1 + 8 + 0x40 + 0x10 + 4,
+                  "bytes read per class (stage 2e read_kb)");
     // draw 2: the guest rewrote the block after queuing
     memory.fill(0x30000, 0x2000, std::array<uint8_t, 1>{0xEE}, 0);
     check.begin(&shadow, kinds.data());

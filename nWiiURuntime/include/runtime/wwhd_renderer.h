@@ -8604,6 +8604,13 @@ private:
             }
             std::snprintf(text, sizeof text, " first_bad=%08X", live_check_.first_bad_address());
             verify += text;
+            // stage 2e: what the renderer actually read of the copied classes
+            verify += " read_kb(per frame):";
+            for (size_t i = 0; i < kLiveVerifyNames.size(); ++i) {
+                std::snprintf(text, sizeof text, " %s=%.1f", kLiveVerifyNames[i],
+                              live_check_.read_bytes(i) / 300.0 / 1024.0);
+                verify += text;
+            }
             live_check_.reset_counts();
             // the stage 2c whole-range hash below is an upper bound once the
             // copies are narrowed (unread bytes the guest rewrote count too)
