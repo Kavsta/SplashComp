@@ -2761,7 +2761,13 @@ private:
         info.target_info = {color.data(), color_count, depth_format,
                             depth_format != SDL_GPU_TEXTUREFORMAT_INVALID, 0,
                             0, 0};
+        if (gpuenc::on()) {  // csgpu NWIIU_GPU_ENC: "vs/ps" tag for the Metal pipeline
+            char tag[24];
+            std::snprintf(tag, sizeof tag, "%08x/%08x", std::get<0>(key), std::get<1>(key));
+            gpuenc::thread_pipe_tag() = tag;
+        }
         auto* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &info);
+        if (gpuenc::on()) gpuenc::thread_pipe_tag().clear();
         SDL_ReleaseGPUShader(device_, vertex);
         SDL_ReleaseGPUShader(device_, fragment);
         if (pipeline == nullptr) {

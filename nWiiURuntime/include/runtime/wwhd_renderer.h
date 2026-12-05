@@ -7174,7 +7174,9 @@ private:
                 {
                     CostScope swap_cost(render_timing_ ? &render_cost_.events[
                         static_cast<size_t>(Gx2Event::swap_scan_buffers)] : nullptr);
+                    const uint64_t swap_t0 = framecost::now_ns();
                     swap(state);
+                    last_swap_ns_ = framecost::now_ns() - swap_t0;  // csgpu FTR
                 }
                 if (gpu_) gpu_->stage_frame_end();
                 if (render_timing_ && ++render_cost_.swaps == 30) {
@@ -7950,10 +7952,11 @@ private:
         const auto start = std::chrono::steady_clock::now();
         const bool ok = live_ring_->wait(ticket);
         live_fence_n_[static_cast<size_t>(kind)].fetch_add(1, std::memory_order_relaxed);
-        live_fence_ns_[static_cast<size_t>(kind)].fetch_add(
+        const uint64_t waited = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count(),
-            std::memory_order_relaxed);
+                std::chrono::steady_clock::now() - start).count());
+        live_fence_ns_[static_cast<size_t>(kind)].fetch_add(waited, std::memory_order_relaxed);
+        live_fence_total_ns_.fetch_add(waited, std::memory_order_relaxed);  // csgpu FTR
         if (!ok) live_rethrow();
     }
 
@@ -8493,8 +8496,14 @@ private:
                     live_ring_->fail();
                 }
             }
-            live_busy_ns_ += std::chrono::duration_cast<std::chrono::nanoseconds>(
-                std::chrono::steady_clock::now() - start).count();
+            {
+                const uint64_t busy = static_cast<uint64_t>(
+                    std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        std::chrono::steady_clock::now() - start).count());
+                live_busy_ns_ += busy;
+                live_busy_total_ns_.fetch_add(busy, std::memory_order_relaxed);  // csgpu FTR
+                live_cmds_total_.fetch_add(1, std::memory_order_relaxed);
+            }
             live_ring_->complete();
             if (swap && ++live_swaps_ % 300 == 0) live_stats();
         }
@@ -8671,6 +8680,10 @@ private:
     std::array<std::atomic<uint64_t>, 4> live_surface_yes_{};
     std::array<std::atomic<uint64_t>, rthread::kFenceKinds> live_fence_ns_{};
     uint64_t live_busy_ns_{}, live_swaps_{};   // render thread only
+    // csgpu NWIIU_FRAME_TRACE: monotonic totals for the per-frame FTR line
+    std::atomic<uint64_t> live_busy_total_ns_{}, live_cmds_total_{}, live_fence_total_ns_{};
+    uint64_t last_swap_ns_{};
+    uint64_t ftr_busy_{}, ftr_cmds_{}, ftr_fence_{};
     // stage 2c (NWIIU_RENDER_THREAD_SNAP=1): arena of by-value draw inputs
     // (allocated by the guest thread, read by the render thread).
     std::unique_ptr<rthread::SnapArena> live_snap_;
@@ -8756,16 +8769,37 @@ private:
                 frame_max_ms_ = std::max(frame_max_ms_, ms);
                 frame_gt50_ += ms > 50.0;
                 frame_gt100_ += ms > 100.0;
+                // csgpu NWIIU_FRAME_TRACE=<lo>-<hi>: one FTR line per frame in range
+                static uint32_t tr_lo = 0, tr_hi = 0;
+                static const bool tr = gpuenc::parse_range(
+                    NWII_CACHED_GETENV("NWIIU_FRAME_TRACE"), tr_lo, tr_hi);
+                const bool trace = tr && swap >= tr_lo && swap <= tr_hi;
+                std::string cost;
+                if (framecost::on()) cost = framecost::take_and_reset();
                 if (ms > 50.0) {
                     if (framecost::on()) {
                         std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f cost %s\n", swap,
-                                     ms, framecost::take_and_reset().c_str());
+                                     ms, cost.c_str());
                     } else {
                         std::fprintf(stderr, "FRAME-SPIKE swap=%u ms=%.1f\n", swap,
                                      ms);
                     }
-                } else if (framecost::on()) {
-                    framecost::take_and_reset();
+                }
+                if (tr) {
+                    const uint64_t busy = live_busy_total_ns_.load(std::memory_order_relaxed);
+                    const uint64_t cmds = live_cmds_total_.load(std::memory_order_relaxed);
+                    const uint64_t fence = live_fence_total_ns_.load(std::memory_order_relaxed);
+                    if (trace)
+                        std::fprintf(stderr,
+                                     "FTR swap=%u ms=%.2f rt_busy=%.2f rt_cmds=%llu gwait=%.2f "
+                                     "swap_ms=%.2f %s\n",
+                                     swap, ms, (busy - ftr_busy_) / 1e6,
+                                     static_cast<unsigned long long>(cmds - ftr_cmds_),
+                                     (fence - ftr_fence_) / 1e6, last_swap_ns_ / 1e6,
+                                     cost.c_str());
+                    ftr_busy_ = busy;
+                    ftr_cmds_ = cmds;
+                    ftr_fence_ = fence;
                 }
                 // cscemu NWIIU_FRAME_COST=2: steady-state window averages
                 if (framecost::window_on() && framecost::window().full()) {

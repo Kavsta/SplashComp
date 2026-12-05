@@ -1,6 +1,7 @@
 // pmload: MetalFX spatial scaler wrapper (see runtime/metalfx_upscale.h).
 // Compiled as Objective-C++ on Apple (CMake adds -x objective-c++ -fobjc-arc).
 #include "runtime/metalfx_upscale.h"
+#include "runtime/gpu_enc.h"
 
 #if defined(__APPLE__) && defined(__OBJC__)
 #import <Metal/Metal.h>
@@ -319,9 +320,13 @@ bool Spatial::upscale(const uint8_t* rgba_in, std::vector<uint8_t>& rgba_out) {
         // resolution): content size = texture size, content scale range 1.
         m.scaler.inputContentWidth = m.in_w;
         m.scaler.inputContentHeight = m.in_h;
-        [m.scaler encodeToCommandBuffer:cb];
+        {
+            nwii::runtime::gpuenc::TagScope enc_tag("mfx");  // csgpu diag tag
+            [m.scaler encodeToCommandBuffer:cb];
+        }
         id<MTLTexture> result = m.out_tex;
         if (m.sharp_tex != nil && m.sharpen != nil) {
+            nwii::runtime::gpuenc::TagScope enc_tag("mfx-k");  // csgpu diag tag
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:m.sharpen];
             [ce setTexture:m.out_view atIndex:0];
@@ -382,8 +387,12 @@ int Spatial::upscale_to_surface(const uint8_t* rgba_in) {
         if (!sharpen_pass) {
             m.scaler.outputTexture = m.ring_tex[slot];
         }
-        [m.scaler encodeToCommandBuffer:cb];
+        {
+            nwii::runtime::gpuenc::TagScope enc_tag("mfx");  // csgpu diag tag
+            [m.scaler encodeToCommandBuffer:cb];
+        }
         if (sharpen_pass) {
+            nwii::runtime::gpuenc::TagScope enc_tag("mfx-k");  // csgpu diag tag
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:m.sharpen];
             [ce setTexture:m.out_view atIndex:0];
@@ -517,6 +526,7 @@ int Spatial::upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode)
         const auto t0 = std::chrono::steady_clock::now();
         id<MTLCommandBuffer> cb = [m.queue commandBuffer];
         {
+            nwii::runtime::gpuenc::TagScope enc_tag("mfx-k");  // csgpu diag tag
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:m.input_pass];
             [ce setTexture:src atIndex:0];
@@ -533,8 +543,12 @@ int Spatial::upscale_texture_to_surface(void* mtl_src_texture, bool srgb_encode)
         if (!sharpen_pass) {
             m.scaler.outputTexture = m.ring_tex[slot];
         }
-        [m.scaler encodeToCommandBuffer:cb];
+        {
+            nwii::runtime::gpuenc::TagScope enc_tag("mfx");  // csgpu diag tag
+            [m.scaler encodeToCommandBuffer:cb];
+        }
         if (sharpen_pass) {
+            nwii::runtime::gpuenc::TagScope enc_tag("mfx-k");  // csgpu diag tag
             id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
             [ce setComputePipelineState:m.sharpen];
             [ce setTexture:m.out_view atIndex:0];

@@ -32,6 +32,8 @@
 #include <utility>
 #include <vector>
 
+#include "runtime/gpu_enc.h"
+
 namespace nwii::runtime::gputime {
 
 inline int parse_mode(const char* e) {
@@ -193,6 +195,7 @@ inline void on_swap(uint32_t swap, int md) {
     static Window win;
     for (const auto& f : agg().drain_before(swap - kLag + 1)) {
         if (md == 2) std::fprintf(stderr, "%s\n", gt_line(f).c_str());
+        if (gpuenc::on()) gpuenc::on_frame(f.frame);  // csgpu NWIIU_GPU_ENC
         win.frames.push_back(f);
         if (win.full()) {
             std::fprintf(stderr, "%s\n", win.report(agg().late()).c_str());

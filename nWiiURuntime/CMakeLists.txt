@@ -233,6 +233,11 @@ target_link_libraries(gpu_time_test PRIVATE nwiiu_runtime)
 target_include_directories(gpu_time_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gpu_time_test COMMAND gpu_time_test)
 
+add_executable(gpu_enc_test tests/gpu_enc_test.cpp)
+target_link_libraries(gpu_enc_test PRIVATE nwiiu_runtime)
+target_include_directories(gpu_enc_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gpu_enc_test COMMAND gpu_enc_test)
+
 add_executable(scan_copy_fast_test tests/scan_copy_fast_test.cpp)
 target_link_libraries(scan_copy_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(scan_copy_fast_test PRIVATE ../nWiiUAnalyzer/tests)
