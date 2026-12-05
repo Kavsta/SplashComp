@@ -399,6 +399,29 @@ void test_prewarm_rekeys_records_after_a_gate_change() {
     const auto again = fresh.prewarm(nullptr, 1);
     test::require(again.built == 2 && g_translations == 0,
                   "second prewarm loads the re-keyed translations");
+    // S5: with the rewrite on, the stale records are written back once with
+    // their current key; the next launch re-keys nothing.
+    {
+        test::TempDir tmp2;
+        std::filesystem::copy(tmp.path(), tmp2.path(), std::filesystem::copy_options::recursive |
+                                                       std::filesystem::copy_options::overwrite_existing);
+        ShaderCache c2(tmp2.path(), "s", &stub_translate);
+        setenv("NWIIU_JOURNAL_REWRITE", "1", 1);
+        const auto first = c2.prewarm(nullptr, 1);
+        test::require(first.rekeyed == 2 && first.rewritten >= 2, "S5 stale records rewritten");
+        ShaderCache c3(tmp2.path(), "s", &stub_translate);
+        const auto second = c3.prewarm(nullptr, 1);
+        test::require(second.rekeyed == 0 && second.built == 2,
+                      "S5 next launch: nothing to re-key, both still built");
+        test::require(c3.journal_ext().read().size() == 2, "S5 journal holds one record per pipeline");
+        // rewrite replaces in place and dedupes
+        auto recs = c3.journal_ext().read();
+        recs[0].key = {7, 7};
+        test::require(c3.journal_ext().rewrite({recs[0]}) == 2 &&
+                          c3.journal_ext().read()[0].key == ShaderKey{7, 7},
+                      "S5 rewrite replaces the same pipeline in place");
+        unsetenv("NWIIU_JOURNAL_REWRITE");
+    }
     latte_set_discard_fragdepth_for_test(-1);
     const auto same = fresh.prewarm(nullptr, 1);
     test::require(same.built == 2, "gates back: stored keys valid again");

@@ -250,6 +250,10 @@ public:
     std::vector<PipelineRecord> read(uint64_t* dropped = nullptr) const;
     // Appends unless an identical record was read/appended already.
     bool append(const PipelineRecord& record);
+    // csshaderlist S5: replace records in place (same pipeline identity, see
+    // same_pipeline minus the key) or append them; the file is rewritten
+    // atomically and deduplicated. Returns records written.
+    size_t rewrite(const std::vector<PipelineRecord>& updates);
     size_t known() const;
     const std::filesystem::path& file() const { return file_; }
 
@@ -276,8 +280,13 @@ struct StageTranslators {
                         uint32_t) = &translate_pixel_stage;
 };
 
+// csshaderlist S5: rewrite re-keyed journal records (default: on with
+// NWIIU_SHADER_LIST=1; NWIIU_JOURNAL_REWRITE=0|1 overrides).
+bool journal_rewrite_enabled();
+
 struct PrewarmResult {
     uint64_t entries = 0, built = 0, skipped = 0, failed = 0;
+    uint64_t rekeyed = 0, rewritten = 0;  // S5: stale records, and how many were written back
     uint64_t staged = 0;  // of `built`: assembled from scan stages (no tr/ or src/)
     // csshaderlist S2: of `staged`, PS stages translated exactly from the
     // catalog this launch (ps_full matched); skipped records split by why.

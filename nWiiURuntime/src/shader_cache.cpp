@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <map>
 #include <thread>
 
 #include <fcntl.h>
@@ -1031,6 +1032,56 @@ bool PipelineJournal::append(const PipelineRecord& record) {
     return ok;
 }
 
+size_t PipelineJournal::rewrite(const std::vector<PipelineRecord>& updates) {
+    if (!ext_) {
+        return 0;  // the legacy file keeps its layout for older builds
+    }
+    std::lock_guard lock(mutex_);
+    auto records = read();
+    const auto identity = [](PipelineRecord r) {
+        r.key = {};
+        r.vs_id = {};
+        r.ps_id = {};
+        r.ps_full = {};
+        r.ps_cube = 0;
+        return serialize_record_ext(r);
+    };
+    std::map<std::vector<uint8_t>, size_t> at;
+    std::vector<PipelineRecord> out;
+    for (auto& r : records) {
+        if (at.emplace(identity(r), out.size()).second) out.push_back(std::move(r));
+    }
+    for (const auto& u : updates) {
+        const auto [it, inserted] = at.emplace(identity(u), out.size());
+        if (inserted) out.push_back(u);
+        else out[it->second] = u;
+    }
+    std::vector<uint8_t> bytes;
+    for (const auto& r : out) {
+        const auto payload = serialize_record_ext(r);
+        Writer w;
+        w.put<uint32_t>(kJr2Magic);
+        w.put<uint32_t>(static_cast<uint32_t>(payload.size()));
+        w.out.insert(w.out.end(), payload.begin(), payload.end());
+        w.put<uint64_t>(fnv64(payload.data(), payload.size()));
+        bytes.insert(bytes.end(), w.out.begin(), w.out.end());
+    }
+    if (!write_file_atomic(file_, bytes)) {
+        return 0;
+    }
+    known_.clear();
+    loaded_ = false;
+    return out.size();
+}
+
+bool journal_rewrite_enabled() {  // read per prewarm (once per launch)
+    if (const char* v = std::getenv("NWIIU_JOURNAL_REWRITE"); v != nullptr && v[0] != '\0') {
+        return v[0] == '1';
+    }
+    const char* l = std::getenv("NWIIU_SHADER_LIST");
+    return l != nullptr && l[0] == '1';
+}
+
 size_t PipelineJournal::known() const {
     std::lock_guard lock(mutex_);
     const_cast<PipelineJournal*>(this)->load_known();
@@ -1255,8 +1306,10 @@ std::vector<PipelineRecord> ShaderCache::replay_records(std::string* status) {
             note = "list refused: " + why;
         }
     }
-    sources.push_back(journal_.read());
+    // ext first: a record rewritten with its current key (S5) wins over the
+    // stale legacy copy of the same pipeline (merge keeps the first).
     sources.push_back(journal_ext_.read());
+    sources.push_back(journal_.read());
     auto merged = plist::merge(sources);
     auto filtered = plist::filter(merged, plist::gates_from_env());
     if (!note.empty()) {
@@ -1293,6 +1346,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         unresolved_legacy{0};
     std::mutex index_mutex;
     bool index_dirty = false;
+    std::vector<PipelineRecord> updates;  // S5 (under index_mutex)
     const plist::PsCatalog* catalog = ps_catalog_.get();
     const uint64_t start = progress::now_ms();
     std::atomic<size_t> next{0};
@@ -1324,6 +1378,28 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     PipelineRecord rec = r;
                     rec.key = plan.key;
                     if (plan.rekeyed) rekeyed.fetch_add(1);
+                    if (have_src && (plan.rekeyed || (rec.ps_full == ShaderKey{} && src.has_cube))) {
+                        // S5: write the record back with its current key + ids
+                        PipelineRecord fixed = rec;
+                        bool filled = false;
+                        try {
+                            const auto inputs = latte_vertex_inputs(src.fetch_program, src.vs_regs);
+                            fixed.vs_id = vs_stage_id(src.vs_program, src.vs_regs, vertex_signature(inputs));
+                            fixed.ps_id = ps_stage_id(src.ps_program);
+                            if (src.has_cube) {
+                                fixed.ps_full = ps_stage_full_id(src.ps_program, src.ps_regs, src.ps_cube_mask);
+                                fixed.ps_cube = src.ps_cube_mask;
+                            }
+                            filled = true;
+                        } catch (const std::exception&) {
+                            fixed.vs_id = r.vs_id;  // ids unknown: keep the stored ones
+                            fixed.ps_id = r.ps_id;
+                        }
+                        if (plan.rekeyed || filled) {
+                            std::lock_guard lock(index_mutex);
+                            updates.push_back(std::move(fixed));
+                        }
+                    }
                     bool have = disk_.load(rec.key, t) == ShaderDiskCache::Load::hit;
                     if (!have && have_src) {
                         t = this->build(src.input(), rec.key);
@@ -1424,6 +1500,13 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.unresolved_legacy = unresolved_legacy;
     if (index_dirty && !read_only_) {
         stage_index.save(plist::StageIndex::path(disk_.dir()), stamp_);
+    }
+    result.rekeyed = rekeyed;
+    if (!updates.empty() && !read_only_ && journal_rewrite_enabled()) {
+        journal_ext_.rewrite(updates);
+        result.rewritten = updates.size();
+        std::fprintf(stderr, "SHADER-JOURNAL-REWRITE records=%zu (re-keyed or ids filled)\n",
+                     updates.size());
     }
     if (rekeyed.load() != 0) {
         std::fprintf(stderr, "SHADER-PREWARM-REKEY rekeyed=%llu (journal written under other gates)\n",
