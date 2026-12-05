@@ -1727,7 +1727,7 @@ private:
                                        v.swizzle, v.pitch, v.component_map);
     }
     void tex_preload_first_use(const TextureKey& key, const Surface& value) {
-        if (tex_preload_list().enabled() && !async_) {
+        if (tex_preload_list().enabled() && !snapshot_async()) {
             tex_preload_list().add(tex_content_key(value, content_signature(mem_, value)));
         }
         if (const auto it = tex_preload_seen_.find(key); it != tex_preload_seen_.end()) {
