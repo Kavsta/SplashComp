@@ -3645,7 +3645,10 @@ private:
                     const bool stored = shader_content_memo_.count(content) != 0;
                     auto t = drawprep::content_memo_get(
                         shader_content_memo_, content, kShaderContentMemoCap,
-                        [&] { return translate_shader(state); });
+                        [&] {
+                            framecost::Scope disk_cost(framecost::XlateDisk);
+                            return translate_shader(state);
+                        });
                     // NWIIU_SHADER_CONTENT_MEMO_VERIFY=1: every memo hit is
                     // translated again and compared field by field.
                     static const bool verify =
@@ -3684,6 +3687,7 @@ private:
                     }
                     return t;
                 }
+                framecost::Scope disk_cost(framecost::XlateDisk);
                 return translate_shader(state);
             });
     }
