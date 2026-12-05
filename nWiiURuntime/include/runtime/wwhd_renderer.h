@@ -38,6 +38,7 @@
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
 #include "runtime/render_thread.h"
+#include "runtime/snap_plan.h"
 
 #include <thread>
 #include <exception>
@@ -189,22 +190,29 @@ public:
                                  : rthread::parse_surf_async(surf_async);
                 // stage 2c: by-value copies of each queued draw's inputs
                 // (default off).
-                if (rthread::parse_snap(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP")) != 0) {
+                // stage 2d (=2): only the bytes the shaders read (snap_plan.h).
+                live_snap_level_ = rthread::parse_snap(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP"));
+                if (live_snap_level_ != 0) {
                     const size_t mb = rthread::parse_size(
                         NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_MB"), 64, 4, 1024);
                     live_snap_vtx_max_ = static_cast<uint32_t>(
                         rthread::parse_size(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_VTX_KB"),
                                             1024, 1, 65536) << 10);
                     live_snap_ = std::make_unique<rthread::SnapArena>(mb << 20);
+                    // VERIFY with level 2: a record-time copy of the stage 2c
+                    // ranges (vertex buffers up to 8 MB) that every renderer
+                    // read is compared with (rthread::ReadCheck).
+                    if (live_snap_level_ >= 2 && live_verify_)
+                        live_shadow_ = std::make_unique<rthread::SnapArena>(size_t{256} << 20);
                 }
                 std::fprintf(stderr,
                              "RENDER-THREAD on: live reads, no snapshots, mode=%s verify=%d "
-                             "frames_in_flight=%u ring=%zu surf_async=%d snap=%d snap_mb=%zu "
-                             "snap_vtx_kb=%u\n",
+                             "frames_in_flight=%u ring=%zu surf_async=%d snap=%u snap_mb=%zu "
+                             "snap_vtx_kb=%u read_check=%d\n",
                              live_serial_ ? "serial" : "on", live_verify_ ? 1 : 0, frames,
-                             live_ring_->capacity(), live_surf_async_, live_snap_ ? 1 : 0,
+                             live_ring_->capacity(), live_surf_async_, live_snap_level_,
                              live_snap_ ? live_snap_->capacity() >> 20 : size_t{0},
-                             live_snap_vtx_max_ >> 10);
+                             live_snap_vtx_max_ >> 10, live_shadow_ ? 1 : 0);
             }
         }
     }
@@ -2698,6 +2706,10 @@ private:
         if (!latte_cube_enabled()) {
             return 0;
         }
+        // csrender stage 2d: taken by value when the draw was queued
+        if (current_live_ != nullptr && current_live_->cube_valid &&
+            &state == &current_live_->state)
+            return current_live_->cube_mask;
         uint32_t mask = 0;
         for (size_t slot = 0; slot < state.pixel_texture_addresses.size() && slot < 32;
              ++slot) {
@@ -3780,6 +3792,9 @@ private:
         }
         const auto fallback = [&](std::string_view reason,
                                   uint32_t input_buffer = UINT32_MAX) {
+            // stage 2d: the software path reads whole buffers; this pair's
+            // later draws are copied as stage 2c
+            if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_mark_full(state);
             if (flightrec::on()) {
                 flightrec::note_fallback(std::string(reason).c_str(),
                                          state.draw_count);
@@ -3872,6 +3887,7 @@ private:
             return fallback(error.what());
         }
         const LatteTranslation& translated = *translated_ptr;
+        if (live_snap_level_ >= 2 && current_live_ != nullptr) live_use_publish(state, translated);
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
             state.draw_count <= 40) {
             std::fprintf(
@@ -7846,6 +7862,13 @@ private:
         std::vector<std::pair<uint32_t, uint32_t>> invalidates;
         std::vector<int16_t> audio;
         std::vector<rthread::SnapRange> snaps;  // stage 2c by-value draw inputs
+        // stage 2d: content key of the DrawUse the copies were planned from
+        // (0 = stage 2c set); VERIFY shadow (whole ranges, one kind each)
+        uint64_t use_content{};
+        uint32_t cube_mask{};   // by value (word 0 of each bound pixel texture == 3)
+        bool cube_valid{};
+        std::vector<rthread::SnapRange> shadow;
+        std::vector<uint8_t> shadow_kind;
     };
 
     // NWIIU_RENDER_THREAD_VERIFY=1: content hash of the by-reference ranges
@@ -7928,12 +7951,16 @@ private:
         command.verified = live_verify_ && event == Gx2Event::draw;
         if (command.verified) command.verify = live_ranges_hash(state);
         command.snaps.clear();
+        command.use_content = 0;
+        command.shadow.clear();
+        command.shadow_kind.clear();
         if (live_snap_ && event != Gx2Event::swap_scan_buffers) {
             const auto start = std::chrono::steady_clock::now();
             live_snap_capture(command, event, state);
             live_snap_ns_.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                         std::chrono::steady_clock::now() - start).count(),
                                     std::memory_order_relaxed);
+            if (live_shadow_ && command.verified) live_shadow_capture(command, state);
         }
         if (event == Gx2Event::swap_scan_buffers) {
             command.invalidates = gx2_.take_texture_invalidates();
@@ -7950,6 +7977,46 @@ private:
         if (live_serial_) live_wait(ticket, rthread::kFenceSerial);
     }
 
+    // Render thread, stage 2d: publish what this shader pair reads (once per
+    // pair and content key), for the guest thread's copy plan. A command whose
+    // copies were planned from a different content key than the one executing
+    // now counts as stale (its unread-by-plan bytes were read live).
+    void live_use_publish(const Gx2State& state, const LatteTranslation& translated) {
+        const uint64_t content = current_shader_hash_;
+        if (current_live_->use_content != 0 && current_live_->use_content != content)
+            live_use_stale_.fetch_add(1, std::memory_order_relaxed);
+        const rthread::UseTable::Key key{state.vertex_shader_address,
+                                         state.pixel_shader_address,
+                                         state.fetch_shader_address};
+        auto& seen = live_use_seen_[key];
+        if (seen.published && seen.content == content) return;
+        std::vector<uint8_t> instance(translated.vertex_inputs.size(), 0);
+        if (instance_fetch_on()) {
+            const auto& rates = fetch_rates(state);
+            for (size_t i = 0; i < instance.size(); ++i)
+                instance[i] = instance_rate_input(rates, translated.vertex_inputs[i].semantic) ? 1 : 0;
+        }
+        auto use = std::make_shared<const rthread::DrawUse>(rthread::make_draw_use(
+            content, translated.vertex_inputs, instance, translated.vs_sampler_slots,
+            translated.ps_sampler_slots, translated.vertex_uniform_blocks,
+            translated.fragment_uniform_blocks, translated.vertex_fetch_blocks,
+            translated.fragment_fetch_blocks));
+        seen = {content, false, true};
+        live_uses_.publish(key, std::move(use));
+    }
+    void live_use_mark_full(const Gx2State& state) {
+        const rthread::UseTable::Key key{state.vertex_shader_address,
+                                         state.pixel_shader_address,
+                                         state.fetch_shader_address};
+        auto& seen = live_use_seen_[key];
+        if (seen.published && seen.full && seen.content == current_shader_hash_) return;
+        seen = {current_shader_hash_, true, true};
+        auto use = std::make_shared<rthread::DrawUse>();
+        use->full = true;
+        use->content = current_shader_hash_;
+        live_uses_.publish(key, std::move(use));
+    }
+
     // Guest thread, stage 2c: copy the by-reference inputs of a queued event
     // into the arena: for every event the colour / depth buffer descriptors
     // it may read (clears and scan copies too, so a later live read of a
@@ -7958,13 +8025,30 @@ private:
     // synchronous renderer would read at this point.
     void live_snap_capture(LiveCommand& command, Gx2Event event, const Gx2State& state) {
         const uint64_t ticket = live_ring_->submitted() + 1;
-        const auto add = [&](size_t kind, uint32_t address, uint64_t size) {
-            if (address == 0 || size == 0) return;
-            if (!command.snaps.empty() && command.snaps.back().address == address &&
-                command.snaps.back().size >= size) return;  // same binding again
+        std::array<uint64_t, 5> bytes{};
+        std::array<uint64_t, 5> ranges{};
+        auto& plan = live_snap_plan_;
+        plan.clear();
+        // plan a range (copied at the next flush)
+        const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
+            if (address == 0 || size == 0 || size > 0xFFFFFFFFull) return;
+            if (!plan.empty() && plan.back().address == address && plan.back().size >= size)
+                return;  // same binding again
+            plan.push_back({kind, address, size, 0});
+        };
+        // one arena allocation for every planned range (the consumer's
+        // completed count is read once, not per range), then the copies;
+        // returns the start of the block (nullptr: everything read live)
+        const auto flush = [&]() -> uint8_t* {
+            if (plan.empty()) return nullptr;
+            uint64_t total = 0;
+            for (auto& r : plan) {
+                r.at = total;
+                total += (r.size + 15) & ~uint64_t{15};
+            }
             uint64_t offset = 0;
-            uint8_t* to = live_snap_->alloc(
-                static_cast<size_t>(size), ticket,
+            uint8_t* to = total > live_snap_->capacity() ? nullptr : live_snap_->alloc(
+                static_cast<size_t>(total), ticket,
                 [this] { return live_ring_->completed(); },
                 [this](uint64_t t) {
                     live_wait(t, rthread::kFenceSnap);
@@ -7972,22 +8056,65 @@ private:
                 },
                 &offset);
             if (to == nullptr) {  // read live, as without the copy
-                live_snap_overflow_.fetch_add(1, std::memory_order_relaxed);
-                return;
+                live_snap_overflow_.fetch_add(plan.size(), std::memory_order_relaxed);
+                plan.clear();
+                return nullptr;
             }
-            try {
-                image_.memory.read_bytes(address, std::span<uint8_t>(to, static_cast<size_t>(size)), 0);
-            } catch (...) {
-                return;  // unmapped: the renderer meets the fault live, as before
+            for (auto& r : plan) {
+                try {
+                    image_.memory.read_bytes(
+                        r.address, std::span<uint8_t>(to + r.at, static_cast<size_t>(r.size)), 0);
+                } catch (...) {
+                    r.size = 0;  // unmapped: the renderer meets the fault live, as before
+                    continue;
+                }
+                command.snaps.push_back({r.address, static_cast<uint32_t>(r.size), offset + r.at});
+                bytes[r.kind] += r.size;
+                ++ranges[r.kind];
             }
-            command.snaps.push_back({address, static_cast<uint32_t>(size), offset});
-            live_snap_bytes_[kind].fetch_add(size, std::memory_order_relaxed);
+            return to;
         };
-        // colour / depth buffer descriptors (GX2ColorBuffer 0x9C, GX2DepthBuffer
-        // 0xAC), as the snapshot capture of NWIIU_ASYNC_RENDER takes them
+        live_snap_descriptors(plan, state, add);
+        command.cube_valid = false;
+        if (event == Gx2Event::draw) {
+            std::shared_ptr<const rthread::DrawUse> use;
+            if (live_snap_level_ >= 2) {
+                use = live_uses_.find({state.vertex_shader_address, state.pixel_shader_address,
+                                       state.fetch_shader_address});
+                if (use != nullptr && use->full) use = nullptr;
+            }
+            if (use != nullptr) {
+                live_snap_narrow(command, state, *use, add, flush);
+                command.use_content = use->content;
+                ++live_snap_narrowed_;
+            } else {
+                live_snap_full(state, add, live_snap_vtx_max_);
+                flush();
+                live_snap_unplanned_ += live_snap_level_ >= 2;
+            }
+        } else {
+            flush();
+        }
+        plan.clear();
+        for (size_t i = 0; i < bytes.size(); ++i) {
+            if (bytes[i] != 0) live_snap_bytes_[i].fetch_add(bytes[i], std::memory_order_relaxed);
+            if (ranges[i] != 0) live_snap_range_n_[i].fetch_add(ranges[i], std::memory_order_relaxed);
+        }
+    }
+
+    // colour / depth buffer descriptors (GX2ColorBuffer 0x9C, GX2DepthBuffer
+    // 0xAC) for every event, as the snapshot capture of NWIIU_ASYNC_RENDER
+    // takes them (a clear and a later draw must read the same bytes).
+    struct LivePlanned {
+        uint32_t kind{}, address{};
+        uint64_t size{}, at{};  // at = offset in the command's arena block
+    };
+    template <class Add>
+    static void live_snap_descriptors(const std::vector<LivePlanned>& planned,
+                                      const Gx2State& state, Add&& add) {
         const auto descriptor = [&](uint32_t address, uint32_t size) {
             if (address == 0) return;
-            for (const auto& r : command.snaps)
+            for (const auto& r : planned)
                 if (r.address == address && r.size >= size) return;
             add(0, address, size);
         };
@@ -7996,7 +8123,12 @@ private:
         descriptor(state.last_color_clear.args[0], 0x9C);
         descriptor(state.last_depth_stencil_clear.args[0], 0xAC);
         descriptor(state.last_scan_copy.args[0], 0x9C);
-        if (event != Gx2Event::draw) return;
+    }
+
+    // stage 2c set: every bound range of the draw (the ranges
+    // NWIIU_RENDER_THREAD_VERIFY hashes). Vertex buffers over `vtx_max` stay live.
+    template <class Add>
+    void live_snap_full(const Gx2State& state, Add&& add, uint32_t vtx_max) {
         for (const uint32_t a : state.vertex_texture_addresses) add(0, a, 0x9C);
         for (const uint32_t a : state.pixel_texture_addresses) add(0, a, 0x9C);
         for (const uint32_t a : state.pixel_sampler_addresses) add(1, a, 0x0C);
@@ -8011,13 +8143,106 @@ private:
         }
         for (const auto& b : state.attribute_buffers) {
             if (!b.valid || b.size == 0) continue;
-            if (b.size > live_snap_vtx_max_) {
+            if (b.size > vtx_max) {
                 live_snap_vtx_skipped_.fetch_add(1, std::memory_order_relaxed);
                 live_snap_vtx_skipped_bytes_.fetch_add(b.size, std::memory_order_relaxed);
                 continue;  // too large to copy per draw: read live
             }
             add(4, b.address, b.size);
         }
+    }
+
+    // stage 2d set: only what the pair's shaders read (snap_plan.h). Two
+    // flushes: descriptors, textures, blocks and indices first (the drawn
+    // vertex range comes from the copied indices), then the vertex spans.
+    // The cube mask (word 0 of every bound pixel texture) travels by value.
+    template <class Add, class Flush>
+    void live_snap_narrow(LiveCommand& command, const Gx2State& state,
+                          const rthread::DrawUse& use, Add&& add, Flush&& flush) {
+        const bool cube = latte_cube_enabled();
+        const rthread::PlanOptions options{vtx_range_on_, ub_oor_read_enabled(), false};
+        if (cube) {
+            uint32_t mask = 0;
+            try {
+                for (size_t slot = 0; slot < state.pixel_texture_addresses.size() && slot < 32; ++slot) {
+                    const uint32_t d = state.pixel_texture_addresses[slot];
+                    if (d != 0 && image_.memory.read32(d, 0) == 3u) mask |= 1u << slot;
+                }
+                command.cube_mask = mask;
+                command.cube_valid = true;
+            } catch (...) {
+                command.cube_valid = false;  // the renderer reads it live, as before
+            }
+        }
+        rthread::plan_textures(state, use, options, add);
+        rthread::plan_blocks(state, use, options, add);
+        const auto& draw = state.last_draw;
+        const auto desc = drawprep_desc(draw);
+        const uint64_t index_bytes = draw.indexed ? uint64_t{draw.count} * drawprep::index_size(desc) : 0;
+        const bool copy_indices = draw.indexed && draw.indices != 0 && index_bytes != 0 &&
+                                  index_bytes <= (1u << 20);
+        if (copy_indices) add(3, draw.indices, index_bytes);
+        const size_t index_slot = copy_indices ? live_snap_plan_.size() - 1 : SIZE_MAX;
+        const bool index_planned = copy_indices && live_snap_plan_.back().address == draw.indices &&
+                                   live_snap_plan_.back().size >= index_bytes;
+        uint8_t* block = flush();
+        drawprep::IndexRange range;
+        if (draw.indexed) {
+            const bool copied = block != nullptr && index_planned &&
+                                live_snap_plan_[index_slot].size != 0;
+            if (copied) {
+                range = rthread::scan_index_range(desc, block + live_snap_plan_[index_slot].at);
+            } else if (draw.count != 0) {
+                // not copied (too large / overflow): the range from live bytes,
+                // as the renderer will read them
+                try {
+                    range = drawprep::read_indices(image_.memory, desc, live_snap_index_scratch_);
+                } catch (...) {
+                    range = {};
+                }
+            }
+        } else {
+            range = rthread::scan_index_range(desc, nullptr);
+        }
+        live_snap_plan_.clear();
+        rthread::plan_vertices(state, use, options, range,
+            [&](uint32_t kind, uint32_t address, uint64_t size) {
+                if (size > live_snap_vtx_max_) {
+                    live_snap_vtx_skipped_.fetch_add(1, std::memory_order_relaxed);
+                    live_snap_vtx_skipped_bytes_.fetch_add(size, std::memory_order_relaxed);
+                    return;
+                }
+                add(kind, address, size);
+            });
+        flush();
+    }
+
+    // VERIFY with level 2: the stage 2c set again, into the shadow arena, with
+    // its class per range (rthread::ReadCheck compares every renderer read).
+    void live_shadow_capture(LiveCommand& command, const Gx2State& state) {
+        const uint64_t ticket = live_ring_->submitted() + 1;
+        const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) -> const uint8_t* {
+            if (address == 0 || size == 0) return nullptr;
+            uint64_t offset = 0;
+            uint8_t* to = live_shadow_->alloc(
+                static_cast<size_t>(size), ticket,
+                [this] { return live_ring_->completed(); },
+                [this](uint64_t t) {
+                    live_wait(t, rthread::kFenceSnap);
+                    return true;
+                },
+                &offset);
+            if (to == nullptr) return nullptr;
+            try {
+                image_.memory.read_bytes(address, std::span<uint8_t>(to, static_cast<size_t>(size)), 0);
+            } catch (...) {
+                return nullptr;
+            }
+            command.shadow.push_back({address, static_cast<uint32_t>(size), offset});
+            command.shadow_kind.push_back(static_cast<uint8_t>(kind));
+            return to;
+        };
+        live_snap_full(state, add, 8u << 20);
     }
 
     // Guest thread: a surface operation that needs its result (or may write
@@ -8162,16 +8387,31 @@ private:
                             for (size_t i = 0; i < now_hash.size(); ++i)
                                 live_verify_bad_[i] += now_hash[i] != command->verify[i];
                         }
+                        // stage 2d VERIFY: compare every read with the shadow
+                        const rthread::SnapView shadow(
+                            command->shadow.data(), command->shadow.size(),
+                            live_shadow_ ? live_shadow_->base() : nullptr, &live_shadow_sorted_);
+                        const bool checked = live_shadow_ && command->verified && !shadow.empty();
+                        if (checked) {
+                            live_check_.begin(&shadow, command->shadow_kind.data());
+                            mem_.check(&live_check_);
+                        }
                         swap = command->event == Gx2Event::swap_scan_buffers;
                         current_live_ = command;
                         mem_.overlay(&view);
                         execute(command->event, command->state, nullptr);
                         mem_.overlay(nullptr);
                         current_live_ = nullptr;
+                        if (checked) {
+                            mem_.check(nullptr);
+                            live_check_.end();
+                        }
                     }
                 } catch (...) {
                     current_live_ = nullptr;
                     mem_.overlay(nullptr);
+                    mem_.check(nullptr);
+                    if (live_check_.active()) live_check_.end();
                     {
                         std::lock_guard lock(async_mutex_);
                         async_error_ = std::current_exception();
@@ -8228,21 +8468,70 @@ private:
                               live_snap_bytes_[i].exchange(0) / 300.0 / 1024.0);
                 fences += text;
             }
-            char text[160];
+            char text[320];
             std::snprintf(text, sizeof text,
-                          " copy_ms=%.3f vtx_live=%.1f/%.1fKB overflow_total=%llu",
+                          " copy_ms=%.3f vtx_live=%.1f/%.1fKB overflow_total=%llu ranges(per frame):",
                           live_snap_ns_.exchange(0) / 300.0 / 1e6,
                           live_snap_vtx_skipped_.exchange(0) / 300.0,
                           live_snap_vtx_skipped_bytes_.exchange(0) / 300.0 / 1024.0,
                           static_cast<unsigned long long>(live_snap_overflow_.load()));
             fences += text;
+            for (size_t i = 0; i < kSnapNames.size(); ++i) {
+                std::snprintf(text, sizeof text, " %s=%.0f", kSnapNames[i],
+                              live_snap_range_n_[i].exchange(0) / 300.0);
+                fences += text;
+            }
+            if (live_snap_level_ >= 2) {
+                // stage 2d: draws planned from a published DrawUse vs copied
+                // as stage 2c (pair not yet translated / software path), uses
+                // whose content key no longer matched at execute (total)
+                const uint64_t narrowed = live_snap_narrowed_.exchange(0);
+                const uint64_t unplanned = live_snap_unplanned_.exchange(0);
+                std::snprintf(text, sizeof text,
+                              " planned=%.1f%% unplanned=%.1f use_stale_total=%llu uses=%zu",
+                              narrowed + unplanned == 0
+                                  ? 0.0
+                                  : 100.0 * static_cast<double>(narrowed) /
+                                        static_cast<double>(narrowed + unplanned),
+                              unplanned / 300.0,
+                              static_cast<unsigned long long>(live_use_stale_.load()),
+                              live_uses_.size());
+                fences += text;
+            }
         }
         std::string verify;
+        if (live_shadow_) {
+            // stage 2d: per class, draws where a renderer read returned bytes
+            // other than the record-time bytes (bad) and draws where a read of
+            // a by-reference range was not served by the copies (cover_miss)
+            char text[96];
+            std::snprintf(text, sizeof text, " read_check draws=%llu reads=%llu bad:",
+                          static_cast<unsigned long long>(live_check_.draws()),
+                          static_cast<unsigned long long>(live_check_.checked()));
+            verify += text;
+            for (size_t i = 0; i < kLiveVerifyNames.size(); ++i) {
+                std::snprintf(text, sizeof text, " %s=%llu", kLiveVerifyNames[i],
+                              static_cast<unsigned long long>(live_check_.bad(i)));
+                verify += text;
+            }
+            verify += " cover_miss:";
+            for (size_t i = 0; i < kLiveVerifyNames.size(); ++i) {
+                std::snprintf(text, sizeof text, " %s=%llu", kLiveVerifyNames[i],
+                              static_cast<unsigned long long>(live_check_.miss(i)));
+                verify += text;
+            }
+            std::snprintf(text, sizeof text, " first_bad=%08X", live_check_.first_bad_address());
+            verify += text;
+            live_check_.reset_counts();
+            // the stage 2c whole-range hash below is an upper bound once the
+            // copies are narrowed (unread bytes the guest rewrote count too)
+            verify += " |";
+        }
         if (live_verify_) {
             char text[64];
             std::snprintf(text, sizeof text, " verify_draws=%llu bad:",
                           static_cast<unsigned long long>(live_verify_draws_));
-            verify = text;
+            verify += text;
             for (size_t i = 0; i < live_verify_bad_.size(); ++i) {
                 std::snprintf(text, sizeof text, " %s=%llu", kLiveVerifyNames[i],
                               static_cast<unsigned long long>(live_verify_bad_[i]));
@@ -8291,6 +8580,20 @@ private:
     std::array<std::atomic<uint64_t>, 5> live_snap_bytes_{};
     std::atomic<uint64_t> live_snap_vtx_skipped_{}, live_snap_vtx_skipped_bytes_{};
     std::atomic<uint64_t> live_snap_overflow_{}, live_snap_ns_{};
+    // stage 2d (NWIIU_RENDER_THREAD_SNAP=2)
+    uint32_t live_snap_level_{};
+    rthread::UseTable live_uses_;               // render thread publishes, guest reads
+    struct LiveUseSeen { uint64_t content{}; bool full{}; bool published{}; };
+    std::unordered_map<rthread::UseTable::Key, LiveUseSeen, rthread::UseTable::KeyHash>
+        live_use_seen_;                         // render thread only
+    std::atomic<uint64_t> live_snap_narrowed_{}, live_snap_unplanned_{};
+    std::array<std::atomic<uint64_t>, 5> live_snap_range_n_{};
+    std::vector<LivePlanned> live_snap_plan_;   // guest thread only
+    std::atomic<uint64_t> live_use_stale_{};
+    std::vector<uint32_t> live_snap_index_scratch_;  // guest thread only
+    std::unique_ptr<rthread::SnapArena> live_shadow_;  // VERIFY read check
+    std::vector<rthread::SnapView::Sorted> live_shadow_sorted_;  // render thread only
+    rthread::ReadCheck live_check_;             // render thread only
     uint64_t live_verify_draws_{};             // render thread only
     std::array<uint64_t, 5> live_verify_bad_{};
 
