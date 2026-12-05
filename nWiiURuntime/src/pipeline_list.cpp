@@ -276,6 +276,56 @@ std::string read_list(const std::filesystem::path& file, std::vector<PipelineRec
 
 // ------------------------------------------------------------- cache dir
 
+namespace {
+constexpr uint64_t kFnvBasis = 1469598103934665603ull, kFnvPrime = 1099511628211ull;
+uint64_t be_word(const std::vector<uint8_t>& p, size_t i) {
+    return (uint64_t{p[i]} << 24) | (uint64_t{p[i + 1]} << 16) | (uint64_t{p[i + 2]} << 8) | p[i + 3];
+}
+// one program as the renderer hashes it: register words, size, BE program words
+void mix_program(uint64_t& h, const std::vector<uint32_t>& regs, const std::vector<uint8_t>& prog) {
+    const auto mix = [&h](uint64_t v) { h = (h ^ v) * kFnvPrime; };
+    for (const uint32_t w : regs) mix(w);
+    mix(static_cast<uint32_t>(prog.size()));
+    for (size_t i = 0; i + 4 <= prog.size() && i < 0x10000; i += 4) mix(be_word(prog, i));
+}
+uint64_t mix64(uint64_t h, uint64_t v) {  // = gx2_draw_prep.h mix64 (checked in shader_list_test)
+    h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= h >> 32;
+    return h;
+}
+}  // namespace
+
+std::optional<uint32_t> recover_cube(const shcache::ShaderSource& src, uint64_t pipeline_hash) {
+    if (src.vs_regs.size() != 0xD0 / 4 || src.ps_regs.size() != 0xA4 / 4) {
+        return std::nullopt;  // not a descriptor-read blob
+    }
+    // shader memo form
+    uint64_t vs = kFnvBasis, ps = kFnvBasis, fs = kFnvBasis;
+    mix_program(vs, src.vs_regs, src.vs_program);
+    mix_program(ps, src.ps_regs, src.ps_program);
+    mix_program(fs, {}, src.fetch_program);
+    uint64_t combined = 0x9AE16A3B2F90404Full;
+    combined = mix64(combined, vs);
+    combined = mix64(combined, ps);
+    combined = mix64(combined, fs);
+    if (combined == pipeline_hash) return 0u;
+    constexpr uint64_t kPrimeInverse = 0xCE965057AFF6957Bull;  // kFnvPrime^-1 mod 2^64
+    static_assert(kFnvPrime * kPrimeInverse == 1);
+    const uint64_t cube = (pipeline_hash * kPrimeInverse) ^ combined;
+    if (cube != 0 && cube < 0x10000) return static_cast<uint32_t>(cube);
+    // legacy whole-triple form (shader memo off): FNV seeded with the cube
+    // mask, not invertible, so masks of the first 8 texture slots are tried.
+    for (uint32_t c = 0; c < 0x100; ++c) {
+        uint64_t h = (kFnvBasis ^ c) * kFnvPrime;
+        mix_program(h, src.vs_regs, src.vs_program);
+        mix_program(h, src.ps_regs, src.ps_program);
+        mix_program(h, {}, src.fetch_program);
+        if (h == pipeline_hash) return c;
+    }
+    return std::nullopt;
+}
+
 bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
     if (!zero(r.vs_id) && !zero(r.ps_id) && !zero(r.ps_full)) {
         return true;
@@ -290,7 +340,13 @@ bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
         const auto sig = shcache::vertex_signature(inputs);
         r.vs_id = shcache::vs_stage_id(src.vs_program, src.vs_regs, sig);
         r.ps_id = shcache::ps_stage_id(src.ps_program);
-        if (src.has_cube) {  // legacy blobs: the cube mask is unknown, ps_full stays zero
+        if (!src.has_cube) {  // legacy blob: the pipeline hash proves the cube mask
+            if (const auto c = recover_cube(src, r.pipeline_hash)) {
+                src.ps_cube_mask = *c;
+                src.has_cube = true;
+            }
+        }
+        if (src.has_cube) {  // still unknown: ps_full stays zero
             r.ps_full = shcache::ps_stage_full_id(src.ps_program, src.ps_regs, src.ps_cube_mask);
             r.ps_cube = src.ps_cube_mask;
         }

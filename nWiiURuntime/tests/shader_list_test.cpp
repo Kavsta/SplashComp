@@ -4,6 +4,7 @@
 // depends on its registers and cube mask, as under the Color Splash profile.
 #include "runtime/compile_progress.h"
 #include "runtime/first_launch.h"
+#include "runtime/gx2_draw_prep.h"
 #include "runtime/nw4f_bfsha.h"
 #include "runtime/pipeline_list.h"
 #include "runtime/pm4_shader.h"
@@ -17,6 +18,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <map>
 
 namespace {
 using namespace nwii::runtime;
@@ -181,6 +183,76 @@ void X1_record_tail_sidecar_index() {
           "X1 full id differs by cube mask, program id does not");
 }
 
+// A guest memory holding three descriptors + programs, so the renderer's own
+// hash functions (gx2_draw_prep.h) give the pipeline hash a legacy record has.
+struct FakeMem {
+    std::map<uint32_t, uint8_t> bytes;
+    void put32(uint32_t a, uint32_t v) {
+        for (int i = 0; i < 4; ++i) bytes[a + i] = static_cast<uint8_t>(v >> (24 - 8 * i));
+    }
+    uint32_t read32(uint32_t a, int) const {
+        uint32_t v = 0;
+        for (int i = 0; i < 4; ++i) {
+            const auto it = bytes.find(a + i);
+            v = (v << 8) | (it == bytes.end() ? 0u : it->second);
+        }
+        return v;
+    }
+};
+
+void X2_cube_recovered_from_pipeline_hash() {
+    shcache::ShaderSource s;
+    s.vs_regs.resize(0xD0 / 4);
+    s.ps_regs.resize(0xA4 / 4);
+    for (size_t i = 0; i < s.vs_regs.size(); ++i) s.vs_regs[i] = 0x1000u + static_cast<uint32_t>(i);
+    for (size_t i = 0; i < s.ps_regs.size(); ++i) s.ps_regs[i] = 0x2000u + static_cast<uint32_t>(i) * 3;
+    s.vs_program = {1, 2, 3, 4, 5, 6, 7, 8};
+    s.ps_program = {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+    s.fetch_program = {0xA0, 0xA1, 0xA2, 0xA3};
+    FakeMem m;
+    const auto place = [&](uint32_t desc, uint32_t data, const std::vector<uint32_t>& regs,
+                           uint32_t size_off, uint32_t data_off, const std::vector<uint8_t>& prog) {
+        for (size_t i = 0; i < regs.size(); ++i) m.put32(desc + static_cast<uint32_t>(i) * 4, regs[i]);
+        m.put32(desc + size_off, static_cast<uint32_t>(prog.size()));
+        m.put32(desc + data_off, data);
+        for (size_t i = 0; i < prog.size(); ++i) m.bytes[data + static_cast<uint32_t>(i)] = prog[i];
+    };
+    place(0x10000, 0x40000, s.vs_regs, 0xD0, 0xD4, s.vs_program);
+    place(0x20000, 0x50000, s.ps_regs, 0xA4, 0xA8, s.ps_program);
+    place(0x30000, 0x60000, {}, 0x08, 0x0C, s.fetch_program);
+    const drawprep::ShaderTriple t{0x10000, 0x20000, 0x30000};
+    const uint64_t memo = drawprep::shader_combined_hash(m, t);
+    const auto with_cube = [&](uint64_t hash, uint32_t cube) {  // the renderer's memo mixing
+        return cube == 0 ? hash : (hash ^ cube) * 1099511628211ull;
+    };
+    check(plist::recover_cube(s, with_cube(memo, 0)) == 0u, "X2 memo form, no cube");
+    check(plist::recover_cube(s, with_cube(memo, 0x5)) == 5u, "X2 memo form, cube 0x5 recovered");
+    check(plist::recover_cube(s, with_cube(memo, 0x8001)) == 0x8001u, "X2 memo form, high slot");
+    // memo off: the renderer seeds the whole-triple FNV with the cube mask
+    // (h = (basis ^ cube) * prime, then drawprep's program mixing)
+    const auto seeded = [&](uint32_t cube) {
+        uint64_t h = (1469598103934665603ull ^ cube) * 1099511628211ull;
+        const auto mix = [&h](uint32_t v) { h = (h ^ v) * 1099511628211ull; };
+        const auto prog = [&](uint32_t d, uint32_t regs_bytes, uint32_t so, uint32_t dof) {
+            for (uint32_t i = 0; i < regs_bytes / 4; ++i) mix(m.read32(d + i * 4, 0));
+            const uint32_t size = m.read32(d + so, 0), data = m.read32(d + dof, 0);
+            mix(size);
+            for (uint32_t i = 0; i + 4 <= size; i += 4) mix(m.read32(data + i, 0));
+        };
+        prog(0x10000, 0xD0, 0xD0, 0xD4);
+        prog(0x20000, 0xA4, 0xA4, 0xA8);
+        prog(0x30000, 0, 0x08, 0x0C);
+        return h;
+    };
+    check(plist::recover_cube(s, seeded(0)) == 0u && plist::recover_cube(s, seeded(3)) == 3u,
+          "X2 memo-off form recovered too");
+    check(!plist::recover_cube(s, 0x123456789ull).has_value(), "X2 an unrelated hash recovers nothing");
+    auto other = s;
+    other.ps_program[0] ^= 1;
+    check(!plist::recover_cube(other, with_cube(memo, 0x5)).has_value(),
+          "X2 a different program never matches");
+}
+
 // ------------------------------------------------------------------- S2
 
 // Box A plays (src blob with cube sidecar -> record with ps_full), ships list +
@@ -305,6 +377,7 @@ void S2_card_progress_monotonic() {
 int main() {
     S1_profile_section_and_precedence();
     X1_record_tail_sidecar_index();
+    X2_cube_recovered_from_pipeline_hash();
     S2_first_launch_resolves_exactly();
     S2_card_progress_monotonic();
     std::printf("shader_list_test: %d checks passed\n", g_checks);

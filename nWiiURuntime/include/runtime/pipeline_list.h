@@ -83,6 +83,13 @@ std::string read_list(const std::filesystem::path& file,
 // Records of a cache dir: pipelines.nwj + pipelines2.nwj. Legacy records get
 // their ids filled from the dir's src/ blobs when present.
 std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir);
+// csshaderlist: the cube mask of a legacy src blob (written before the cube
+// sidecar) recovered from the record's pipeline hash, which the renderer
+// computes over exactly the blob's words plus the cube mask (shader memo form:
+// (combine(vs, ps, fs) ^ cube) * FNV prime, any mask < 2^16; legacy
+// whole-triple FNV form seeded with the cube mask, masks < 2^8). nullopt when
+// neither form reproduces the hash (the mask then stays unknown).
+std::optional<uint32_t> recover_cube(const shcache::ShaderSource& src, uint64_t pipeline_hash);
 // Fill vs_id/ps_id of a record from its src blob (false when none/unreadable).
 bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r);
 

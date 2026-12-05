@@ -1369,9 +1369,16 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     ShaderSource src;
                     // A legacy src blob (no cube sidecar) under NWIIU_CUBE does not
                     // know its cube mask: rekeying or translating from it could build
-                    // the wrong PS for this pipeline, so it only counts when exact.
-                    const bool have_src = disk_.load_source(r.key, src) &&
-                                          (src.has_cube || !latte_cube_enabled());
+                    // the wrong PS for this pipeline, so it only counts when the
+                    // mask is recovered from the record's pipeline hash.
+                    bool have_src = disk_.load_source(r.key, src);
+                    if (have_src && !src.has_cube) {  // legacy blob: the pipeline hash proves the mask
+                        if (const auto c = plist::recover_cube(src, r.pipeline_hash)) {
+                            src.ps_cube_mask = *c;
+                            src.has_cube = true;
+                        }
+                    }
+                    have_src = have_src && (src.has_cube || !latte_cube_enabled());
                     const auto plan = plan_prewarm_record(
                         r.key, have_src,
                         have_src ? content_key(src.input(), stamp_) : ShaderKey{});
