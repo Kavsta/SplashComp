@@ -6,9 +6,11 @@
 #include "test_support.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <filesystem>
 #include <numeric>
 #include <string>
 #include <vector>
@@ -179,6 +181,38 @@ void test_stats() {
     ++t.hits;
     test::require(!(t == s), "differs");
 }
+void test_content_key_and_list() {
+    const uint64_t k = content_key(0x1234, 256, 256, 0x31, 32768, 4, 0xD0000, 256, 0x00010203);
+    test::require(k == content_key(0x1234, 256, 256, 0x31, 32768, 4, 0xD0000, 256, 0x00010203),
+                  "key is deterministic");
+    test::require(k != content_key(0x1235, 256, 256, 0x31, 32768, 4, 0xD0000, 256, 0x00010203) &&
+                      k != content_key(0x1234, 128, 256, 0x31, 32768, 4, 0xD0000, 256, 0x00010203) &&
+                      k != content_key(0x1234, 256, 256, 0x33, 32768, 4, 0xD0000, 256, 0x00010203) &&
+                      k != content_key(0x1234, 256, 256, 0x31, 32768, 4, 0xD0000, 256, 0x03020100),
+                  "signature, size, format and component map change the key");
+    // no address in the key: the same content at another address = same key (by construction)
+    const std::string path = (std::filesystem::temp_directory_path() / "tex_preload_list_test.txt").string();
+    std::remove(path.c_str());
+    {
+        UseList off;
+        test::require(!off.enabled() && !off.add(1) && !off.contains(1), "no path = off");
+        UseList list(path);
+        test::require(list.enabled() && list.size() == 0, "missing file = empty list");
+        test::require(list.add(k) && !list.add(k) && list.add(0xFFFFFFFFFFFFFFFFull) && list.add(7),
+                      "add reports new keys once");
+        test::require(list.contains(k) && list.contains(7) && !list.contains(8), "contains");
+    }
+    {
+        FILE* f = std::fopen(path.c_str(), "a");
+        std::fputs("garbage\n12345\n", f);  // damaged lines are skipped
+        std::fclose(f);
+        UseList again(path);
+        test::require(again.size() == 3 && again.contains(k) && again.contains(7) &&
+                          again.contains(0xFFFFFFFFFFFFFFFFull),
+                      "reload keeps the keys, drops damaged lines");
+    }
+    std::remove(path.c_str());
+}
 }  // namespace
 
 int main() {
@@ -188,6 +222,7 @@ int main() {
     test_pool();
     test_budget();
     test_stats();
+    test_content_key_and_list();
     std::puts("tex_preload_test passed");
     return 0;
 }

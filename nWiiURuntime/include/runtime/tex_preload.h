@@ -19,6 +19,14 @@
 //                              ahead (to measure the hit rate)
 //   NWIIU_TEX_PRELOAD_MB=<n>   decoded RGBA bytes adopted per swap (default 32)
 //   NWIIU_TEX_PRELOAD_THREADS  decode threads (default 2, 1..8)
+//   NWIIU_TEX_PRELOAD_LIST=<file>  content-keyed use list (like the shader
+//                              pipeline journal): every first use appends the
+//                              texture's content key (signature + surface
+//                              parameters, no address); with a list set only
+//                              listed textures are preloaded. A game announces
+//                              its whole resource set, most of it never drawn
+//                              in a scene, so without a list the preload decodes
+//                              far more than it uses. Local data, never shipped.
 //
 // This header holds the policy parts (env, eligibility, feed, worker pool,
 // budget, counters); the renderer holds the decode and GPU parts.
@@ -31,6 +39,7 @@
 #include <deque>
 #include <functional>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <vector>
@@ -212,25 +221,73 @@ uint64_t take_within_budget(std::deque<T>& ready, uint64_t budget, BytesOf bytes
     return used;
 }
 
+// Content key of a texture: its content signature plus every surface
+// parameter that changes the decode, but not the guest address (heap
+// placement differs between runs). FNV-1a style 64-bit mix.
+inline uint64_t content_key(uint64_t sig, uint32_t width, uint32_t height, uint32_t format,
+                            uint32_t image_size, uint32_t mode, uint32_t swizzle, uint32_t pitch,
+                            uint32_t component_map) {
+    uint64_t h = 0xcbf29ce484222325ull ^ sig;
+    for (const uint32_t v : {width, height, format, image_size, mode, swizzle, pitch, component_map}) {
+        h = (h ^ v) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    return h;
+}
+
+// The use list: one 16-digit hex key per line; unreadable lines are skipped.
+class UseList {
+public:
+    explicit UseList(std::string path = {}) : path_(std::move(path)) { load(); }
+    bool enabled() const { return !path_.empty(); }
+    bool contains(uint64_t key) const { return keys_.count(key) != 0; }
+    size_t size() const { return keys_.size(); }
+    // Adds a key; appends it to the file when new. Returns true if new.
+    bool add(uint64_t key) {
+        if (!enabled() || !keys_.insert(key).second) return false;
+        if (FILE* f = std::fopen(path_.c_str(), "a")) {
+            std::fprintf(f, "%016llx\n", static_cast<unsigned long long>(key));
+            std::fclose(f);
+        }
+        return true;
+    }
+private:
+    void load() {
+        if (path_.empty()) return;
+        FILE* f = std::fopen(path_.c_str(), "r");
+        if (f == nullptr) return;
+        char line[64];
+        while (std::fgets(line, sizeof(line), f) != nullptr) {
+            char* end = nullptr;
+            const unsigned long long k = std::strtoull(line, &end, 16);
+            if (end - line == 16 && (*end == '\n' || *end == '\0' || *end == '\r')) keys_.insert(k);
+        }
+        std::fclose(f);
+    }
+    std::string path_;
+    std::set<uint64_t> keys_;
+};
+
 // Swaps between an init and the first use, bucketed: 0, 1-2, 3-10, 11-60, >60.
 inline size_t lead_bucket(uint64_t lead) {
     return lead == 0 ? 0 : lead <= 2 ? 1 : lead <= 10 ? 2 : lead <= 60 ? 3 : 4;
 }
 
 struct Stats {
-    uint64_t inits{}, ineligible{}, known{}, queued{}, failed{}, adopted{},
+    uint64_t inits{}, ineligible{}, known{}, unlisted{}, queued{}, failed{}, adopted{},
         adopted_bytes{}, late{}, moved{}, stale{}, hits{}, miss_announced{}, miss_unknown{};
     std::array<uint64_t, 5> lead{};
     // "TEX-PRELOAD swap=.. inits=.. ..." (one line, stable field order)
-    std::string line(uint64_t swap, size_t pending, size_t unused) const {
+    std::string line(uint64_t swap, size_t pending, size_t unused, size_t list = 0) const {
         char buf[512];
         std::snprintf(buf, sizeof(buf),
-                      "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu queued=%llu "
+                      "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu unlisted=%llu queued=%llu "
                       "failed=%llu adopted=%llu adopted_mb=%.1f late=%llu moved=%llu stale=%llu "
                       "hits=%llu miss_announced=%llu miss_unknown=%llu lead=%llu/%llu/%llu/%llu/%llu "
-                      "pending=%zu unused=%zu",
+                      "pending=%zu unused=%zu list=%zu",
                       static_cast<unsigned long long>(swap), static_cast<unsigned long long>(inits),
                       static_cast<unsigned long long>(ineligible), static_cast<unsigned long long>(known),
+                      static_cast<unsigned long long>(unlisted),
                       static_cast<unsigned long long>(queued), static_cast<unsigned long long>(failed),
                       static_cast<unsigned long long>(adopted),
                       static_cast<double>(adopted_bytes) / (1 << 20),
@@ -240,7 +297,7 @@ struct Stats {
                       static_cast<unsigned long long>(miss_unknown),
                       static_cast<unsigned long long>(lead[0]), static_cast<unsigned long long>(lead[1]),
                       static_cast<unsigned long long>(lead[2]), static_cast<unsigned long long>(lead[3]),
-                      static_cast<unsigned long long>(lead[4]), pending, unused);
+                      static_cast<unsigned long long>(lead[4]), pending, unused, list);
         return buf;
     }
     bool operator==(const Stats&) const = default;

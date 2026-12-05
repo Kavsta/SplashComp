@@ -1714,7 +1714,21 @@ private:
         return true;
     }
     // Draw path, texture not in the cache: was it announced by an init?
-    void tex_preload_first_use(const TextureKey& key) {
+    texpreload::UseList& tex_preload_list() {
+        static texpreload::UseList list{[] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_LIST");
+            return std::string(v != nullptr ? v : "");
+        }()};
+        return list;
+    }
+    uint64_t tex_content_key(const Surface& v, uint64_t sig) const {
+        return texpreload::content_key(sig, v.width, v.height, v.format, v.image_size, v.mode,
+                                       v.swizzle, v.pitch, v.component_map);
+    }
+    void tex_preload_first_use(const TextureKey& key, const Surface& value) {
+        if (tex_preload_list().enabled() && !async_) {
+            tex_preload_list().add(tex_content_key(value, content_signature(mem_, value)));
+        }
         if (const auto it = tex_preload_seen_.find(key); it != tex_preload_seen_.end()) {
             ++tex_preload_stats_.miss_announced;
             ++tex_preload_stats_.lead[texpreload::lead_bucket(swap_count_ - it->second)];
@@ -1766,14 +1780,21 @@ private:
                 ++tex_preload_stats_.ineligible;
                 continue;
             }
-            std::vector<uint8_t> raw(value.image_size);
+            uint64_t sig = 0;
+            std::vector<uint8_t> raw;
             try {
+                sig = content_signature(mem_, value);
+                if (tex_preload_list().enabled() &&
+                    !tex_preload_list().contains(tex_content_key(value, sig))) {
+                    ++tex_preload_stats_.unlisted;
+                    continue;
+                }
+                raw.resize(value.image_size);
                 mem_.read_bytes(value.image, raw, 0);
             } catch (const std::exception&) {
                 ++tex_preload_stats_.ineligible;
                 continue;
             }
-            const uint64_t sig = content_signature(mem_, value);
             tex_preload_seen_.emplace(key, swap_count_);
             ++tex_preload_stats_.queued;
             if (!tex_preload_pool_) {
@@ -1829,7 +1850,7 @@ private:
             std::fprintf(stderr, "%s\n",
                          tex_preload_stats_
                              .line(swap_count_, tex_preload_pool_ ? tex_preload_pool_->pending() : 0,
-                                   tex_preload_adopted_.size())
+                                   tex_preload_adopted_.size(), tex_preload_list().size())
                              .c_str());
         }
     }
@@ -2238,7 +2259,7 @@ private:
             return found->second;
         }
         framecost::Scope tex_cost(framecost::Texture);
-        if (texpreload::mode() != 0) tex_preload_first_use(key);
+        if (texpreload::mode() != 0) tex_preload_first_use(key, value);
         // cscemu NWIIU_TEX_BC_NATIVE: BCn as native GPU BC (detile only).
         if (tex_bc_native_mode() != 0 && !movie_tag(value)) {
             if (auto native = create_bc_native(key, value, descriptor)) {
