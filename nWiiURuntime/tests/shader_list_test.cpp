@@ -304,6 +304,21 @@ void S2_first_launch_resolves_exactly() {
         const auto cross = plist::resolve_harvest_ids(own_dir_first, 1, {box_a, other}, true);
         check(cross.own == 0 && cross.cross == 2 && cross.dropped == 1 && own_dir_first.size() == 2,
               "H2 records resolved through another dir's src are kept");
+        {  // a legacy blob (no cube sidecar) whose cube mask the pipeline hash cannot prove: ps_full unknown
+            auto legacy = blob(2, fetch, cube);
+            legacy.has_cube = false;
+            legacy.ps_cube_mask = 0;
+            const auto lkey = shcache::content_key(legacy.input(), "legacy");
+            disk_a.store_source(lkey, legacy);
+            shcache::PipelineRecord lrec = rec;
+            lrec.key = lkey;
+            lrec.pipeline_hash = 0x1234567ull;  // not the renderer's hash for any cube mask
+            lrec.ps_full = {};
+            std::vector<shcache::PipelineRecord> two{rec, lrec};
+            const auto lg = plist::resolve_harvest_ids(two, 0, {box_a}, true);
+            check(lg.unresolved == 1 && lg.dropped == 1 && two.size() == 1 && two[0].key == rec.key,
+                  "H2 a legacy record whose ps_full stays unknown is dropped");
+        }
         auto keep = std::vector<shcache::PipelineRecord>{rec, rec};
         keep[1].key = {0xDEAD, 0xBEEF};
         const auto kept = plist::resolve_harvest_ids(keep, 0, {box_a}, false);

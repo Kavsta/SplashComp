@@ -379,21 +379,22 @@ HarvestIds resolve_harvest_ids(std::vector<PipelineRecord>& recs, size_t own_dir
     std::vector<PipelineRecord> kept;
     kept.reserve(recs.size());
     for (auto& r : recs) {
-        if (own_dir < dirs.size() && fill_ids(dirs[own_dir], r, true)) {
+        bool found = own_dir < dirs.size() && fill_ids(dirs[own_dir], r, true);
+        if (found) {
             ++out.own;
-        } else if (const auto found = [&] {  // the first other dir holding the src blob (stored ids do not count)
-                       for (size_t d = 0; d < dirs.size(); ++d) {
-                           PipelineRecord probe = r;
-                           if (d != own_dir && fill_ids(dirs[d], probe, true)) {
-                               r = std::move(probe);
-                               return true;
-                           }
-                       }
-                       return false;
-                   }()) {
-            (void)found;
-            ++out.cross;
-        } else {
+        } else {  // the first other dir holding the src blob (stored ids do not count)
+            for (size_t d = 0; d < dirs.size() && !found; ++d) {
+                PipelineRecord probe = r;
+                if (d != own_dir && fill_ids(dirs[d], probe, true)) {
+                    r = std::move(probe);
+                    found = true;
+                    ++out.cross;
+                }
+            }
+        }
+        // no src blob anywhere, or a legacy blob whose cube mask cannot be proven (ps_full unknown):
+        // the exact PS identity of the record is unknowable
+        if (!found || zero(r.ps_full)) {
             ++out.unresolved;
             if (drop_unresolved) {
                 ++out.dropped;
