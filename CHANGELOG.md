@@ -22,6 +22,22 @@
   3 runs per arm): main guest thread 12.25 -> 11.10 ms/frame, render thread
   11.3 -> 10.4 ms, fountain frames over 34 ms 3.7 -> 0.7 %, GPU busy unchanged.
   Each opts out with `=0`.
+- The vertex-stream cache evicts in O(1) (touch-order list) instead of scanning
+  all entries on every insert once full. Same victims as before (randomized
+  test against the old scan). Plaza-entry frame 92 -> 56 ms on the M5 Pro
+  (3 runs per arm, render-thread verify clean); no change elsewhere. On by
+  default; `NWIIU_STREAM_LRU=0` restores the old scan for A/B.
+- New, default off, pending a look before any profile row:
+  `NWIIU_MSL_SCALAR_REGS=1` (translated shaders keep their register array in
+  separate variables instead of memory; M5 Pro GPU busy 21 -> 10 ms/frame,
+  fountain frames over 34 ms 23 -> 7 %), `NWIIU_TEX_PRELOAD` +
+  `NWIIU_TEX_PRELOAD_LIST` (decode a scene's textures before first use),
+  `NWIIU_SHADER_CACHE_PAGEIN` (boot page-in of the translation cache) and
+  `NWIIU_HEAP_FAST` (chunked expanded-heap allocator, same results). Together
+  on the M5 Pro: plaza-entry frame 52.8 -> 36.7 ms.
+- New diagnostics, default off: `NWIIU_GPU_ENC` (GPU time per render pass),
+  `NWIIU_FRAME_TRACE=lo-hi` (per-frame thread times), `NWIIU_HEAP_OPLOG`, and an
+  `xdisk` frame-cost bucket.
 
 - `NWIIU_TEX_UPLOAD_BATCH=1` (staged texture uploads submitted as one batch) is now
   part of `NWIIU_PROFILE=color-splash-fast` (USER-approved). Plaza max 76 vs 83-87 ms,
