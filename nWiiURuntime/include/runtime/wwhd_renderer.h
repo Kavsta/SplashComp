@@ -3011,11 +3011,11 @@ private:
         progress::counters().phase.store(progress::kPhaseNone);
         // csshaderlist: the whole startup prepare behind the card (scan +
         // prewarm), the number the cold/warm rehearsals report.
-        std::fprintf(stderr, "SHADER-PREPARE scan_ms=%llu prewarm_ms=%llu pretranslate_ms=%llu total_ms=%llu hold=%d\n",
+        std::fprintf(stderr, "SHADER-PREPARE scan_ms=%llu prewarm_ms=%llu total_ms=%llu hold=%d pretranslate_ms=%llu\n",
                      static_cast<unsigned long long>(scan_ms),
                      static_cast<unsigned long long>(SDL_GetTicks() - prewarm_start - pretr_ms),
-                     static_cast<unsigned long long>(pretr_ms),
-                     static_cast<unsigned long long>(SDL_GetTicks() - start), hold ? 1 : 0);
+                     static_cast<unsigned long long>(SDL_GetTicks() - start), hold ? 1 : 0,
+                     static_cast<unsigned long long>(pretr_ms));
     }
 
     // Progress card / badge on top of the presented frame.
