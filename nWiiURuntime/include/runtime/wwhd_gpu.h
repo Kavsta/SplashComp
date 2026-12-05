@@ -2555,27 +2555,44 @@ private:
         }
         // Preserve the existing injected-depth and alpha-test specialization
         // before optimization. Vertex position math remains untouched.
+        std::filesystem::path msl_dir;
+        if (metal) {
+            if (auto* cache = shcache::ShaderCache::instance();
+                cache != nullptr && !cache->read_only()) {
+                msl_dir = cache->disk().dir();
+            }
+        }
+        // csshaderlist S3: with NWIIU_SHADER_OPT_CACHE=1 the Metal path keys the
+        // fragment MSL on the pre-optimizer SPIR-V and runs the optimizer only
+        // on an MSL miss (fragment_msl filled here, the converter below skipped).
+        const bool opt_cached = metal && optimize_fragments_ && !msl_dir.empty() &&
+                                msl::opt_cache_enabled();
+        std::string fragment_msl;
+        if (opt_cached) {
+            fragment_msl = msl::convert_cached_optimized(
+                msl_dir, *fs_spirv, msl::Stage::fragment,
+                static_cast<uint32_t>(translated.ps_sampler_slots.size()),
+                has_depth_target, &spirvopt::optimize_fragment);
+        }
         std::vector<uint32_t> optimized_fs;
-        if (optimize_fragments_) {
+        if (optimize_fragments_ && !opt_cached) {
             optimized_fs = spirvopt::optimize_fragment(*fs_spirv);
             fs_spirv = &optimized_fs;
         }
-        std::string vertex_msl, fragment_msl;
+        std::string vertex_msl;
         if (metal) {
-            std::filesystem::path dir;
-            if (auto* cache = shcache::ShaderCache::instance();
-                cache != nullptr && !cache->read_only()) {
-                dir = cache->disk().dir();
-            }
+            const auto& dir = msl_dir;
             vertex_msl = msl::convert_cached(
                 dir, translated.vertex_spirv, msl::Stage::vertex,
                 static_cast<uint32_t>(translated.vs_sampler_slots.size()));
             // No depth attachment: Metal refuses a pipeline whose fragment
             // shader writes depth (a native Latte depth export too).
-            fragment_msl = msl::convert_cached(
-                dir, *fs_spirv, msl::Stage::fragment,
-                static_cast<uint32_t>(translated.ps_sampler_slots.size()),
-                has_depth_target);
+            if (!opt_cached) {
+                fragment_msl = msl::convert_cached(
+                    dir, *fs_spirv, msl::Stage::fragment,
+                    static_cast<uint32_t>(translated.ps_sampler_slots.size()),
+                    has_depth_target);
+            }
         }
         if (metal && msl::scalar_regs_enabled()) {  // csgpu NWIIU_MSL_SCALAR_REGS
             if (auto v = msl::scalarize_registers(vertex_msl)) vertex_msl = std::move(*v);

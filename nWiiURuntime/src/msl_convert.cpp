@@ -475,4 +475,40 @@ std::string convert_cached(const std::filesystem::path& dir,
     return text;
 }
 
+bool opt_cache_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_SHADER_OPT_CACHE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+std::string opt_cache_key(const std::vector<uint32_t>& pre_opt_spirv, Stage stage,
+                          uint32_t sampler_count, bool frag_depth) {
+    // The plain key of the input plus an optimizer salt: an optimized entry can
+    // never alias the unoptimized one of the same SPIR-V.
+    const std::string base =
+        cache_key(pre_opt_spirv, stage, sampler_count, Backend::metal, frag_depth);
+    const uint32_t salt[2] = {0x4F505430u /* 'OPT0' */, kOptimizerVersion};
+    return base + "-o" + hex64(fnv(salt, sizeof salt, fnv(base.data(), base.size())));
+}
+
+std::string convert_cached_optimized(const std::filesystem::path& dir,
+                                     const std::vector<uint32_t>& pre_opt_spirv,
+                                     Stage stage, uint32_t sampler_count,
+                                     bool frag_depth, OptimizeFn optimize,
+                                     bool* optimized) {
+    if (optimized != nullptr) *optimized = false;
+    std::string key;
+    if (!dir.empty()) {
+        key = opt_cache_key(pre_opt_spirv, stage, sampler_count, frag_depth);
+        if (auto hit = load_cached(dir, key)) return *hit;
+    }
+    std::vector<uint32_t> opt = optimize != nullptr ? optimize(pre_opt_spirv) : pre_opt_spirv;
+    if (optimized != nullptr) *optimized = optimize != nullptr;
+    auto text = spirv_to_msl(opt, stage, sampler_count, frag_depth);
+    if (!dir.empty()) store_cached(dir, key, text);
+    return text;
+}
+
 }  // namespace nwii::runtime::msl

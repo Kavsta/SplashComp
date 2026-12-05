@@ -107,6 +107,28 @@ int main() {
     test::require(convert_cached(dir, vs, Stage::vertex, 0) == vmsl, "convert_cached");
     test::require(load_cached(dir, k).has_value(), "repaired");
     test::require(convert_cached({}, ps, Stage::fragment, 2) == pmsl, "no-dir convert");
+    // csshaderlist S3: optimizer result cache. The optimizer runs only on an MSL
+    // miss; the key is the pre-optimizer SPIR-V + optimizer salt (never the plain key).
+    {
+        static int calls = 0;
+        const OptimizeFn fake = [](const std::vector<uint32_t>& in) {
+            ++calls;
+            return in;  // identity: the MSL equals the plain conversion
+        };
+        const auto ok = opt_cache_key(ps, Stage::fragment, 2);
+        test::require(ok != cache_key(ps, Stage::fragment, 2),
+                      "opt key differs from the plain key (optimizer flag salts)");
+        test::require(ok == opt_cache_key(ps, Stage::fragment, 2), "opt key stable");
+        test::require(ok != opt_cache_key(vs, Stage::fragment, 2), "opt key follows the spirv");
+        bool ran = false;
+        const auto a = convert_cached_optimized(dir, ps, Stage::fragment, 2, true, fake, &ran);
+        test::require(ran && calls == 1 && a == pmsl, "miss: optimizer runs, MSL stored");
+        const auto b = convert_cached_optimized(dir, ps, Stage::fragment, 2, true, fake, &ran);
+        test::require(!ran && calls == 1 && b == a, "hit: optimizer skipped");
+        test::require(load_cached(dir, ok).has_value(), "stored under the opt key");
+        convert_cached_optimized({}, ps, Stage::fragment, 2, true, fake, &ran);
+        test::require(ran && calls == 2, "no dir: optimizer runs every time");
+    }
     std::filesystem::remove_all(dir);
     // invariant gl_Position survives into the MSL position attribute.
     {

@@ -130,4 +130,23 @@ std::string convert_cached(const std::filesystem::path& dir,
                            const std::vector<uint32_t>& spirv, Stage stage,
                            uint32_t sampler_count, bool frag_depth = true);
 
+// csshaderlist S3 (NWIIU_SHADER_OPT_CACHE=1, default off): the SPIR-V optimizer
+// (NWIIU_SHADER_OPTIMIZE) ran on every pipeline build before the MSL lookup
+// (warm held prewarm 16.2 s for 386 pipelines). With the opt cache the MSL entry
+// is keyed on the PRE-optimizer SPIR-V plus kOptimizerVersion, so `optimize`
+// runs only on an MSL miss. Bump kOptimizerVersion whenever the optimizer
+// passes/hints change (shader_optimizer.cpp).
+inline constexpr uint32_t kOptimizerVersion = 1;
+bool opt_cache_enabled();
+std::string opt_cache_key(const std::vector<uint32_t>& pre_opt_spirv, Stage stage,
+                          uint32_t sampler_count, bool frag_depth = true);
+using OptimizeFn = std::vector<uint32_t> (*)(const std::vector<uint32_t>&);
+// load_cached(opt key), else convert(optimize(spirv)) and store. `optimized`
+// (optional) receives true when the optimizer ran. `dir` empty = no cache.
+std::string convert_cached_optimized(const std::filesystem::path& dir,
+                                     const std::vector<uint32_t>& pre_opt_spirv,
+                                     Stage stage, uint32_t sampler_count,
+                                     bool frag_depth, OptimizeFn optimize,
+                                     bool* optimized = nullptr);
+
 }  // namespace nwii::runtime::msl

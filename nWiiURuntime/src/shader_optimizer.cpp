@@ -1,5 +1,6 @@
 #include "runtime/shader_optimizer.h"
 
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 
@@ -27,7 +28,14 @@ bool enabled() {
     return value;
 }
 
+namespace {
+std::atomic<uint64_t> g_runs{0};
+}
+
+uint64_t runs() { return g_runs.load(std::memory_order_relaxed); }
+
 std::vector<uint32_t> optimize_fragment(const std::vector<uint32_t>& input) {
+    g_runs.fetch_add(1, std::memory_order_relaxed);
 #ifdef NWIIU_HAVE_SPIRV_OPTIMIZER
     // Translations are much smaller than this. Bound work on corrupt modules
     // and reject growth instead of retaining a huge unrolled driver shader.

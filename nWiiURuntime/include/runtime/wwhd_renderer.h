@@ -2871,12 +2871,14 @@ private:
         const auto done = prewarm_job_->wait();
         std::fprintf(stderr,
                      "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
-                     "failed=%llu hold=%d ms=%llu\n",
+                     "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d\n",
                      static_cast<unsigned long long>(done.entries),
                      static_cast<unsigned long long>(done.built),
                      static_cast<unsigned long long>(done.skipped),
                      static_cast<unsigned long long>(done.failed), hold ? 1 : 0,
-                     static_cast<unsigned long long>(SDL_GetTicks() - start));
+                     static_cast<unsigned long long>(SDL_GetTicks() - start),
+                     static_cast<unsigned long long>(spirvopt::runs()),
+                     msl::opt_cache_enabled() ? 1 : 0);
     }
 
     // Progress card / badge on top of the presented frame.
