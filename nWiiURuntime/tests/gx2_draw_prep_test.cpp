@@ -976,6 +976,38 @@ void test_content_memo_get() {
                   "an unstored key builds again");
 }
 
+// csshaderlist task 4: the shared content memo returns exactly what the copying memo does,
+// without copying: a hit is the stored object itself.
+void test_content_memo_get_shared() {
+    const auto translation = [](uint32_t seed) {
+        LatteTranslation t;
+        for (uint32_t i = 0; i < 1000; ++i) t.vertex_spirv.push_back(seed * 7919u + i);
+        t.fragment_spirv = {seed, seed + 1, seed + 2};
+        t.vertex_fetch_blocks = {seed};
+        t.cache_key = {seed, ~uint64_t{seed}};
+        t.vertex_glsl = "vs" + std::to_string(seed);
+        return t;
+    };
+    std::unordered_map<uint64_t, LatteTranslation> copy_memo;
+    std::unordered_map<uint64_t, std::shared_ptr<const LatteTranslation>> share_memo;
+    int builds_copy = 0, builds_share = 0;
+    const uint64_t contents[] = {0xAA, 0xBB, 0xAA, 0xCC, 0xBB, 0xAA, 0xCC, 0xDD};
+    for (const uint64_t c : contents) {
+        const auto want = content_memo_get(copy_memo, c, 3, [&] { ++builds_copy; return translation(static_cast<uint32_t>(c)); });
+        const auto got = content_memo_get_shared(share_memo, c, 3, [&] { ++builds_share; return translation(static_cast<uint32_t>(c)); });
+        test::require(*got == want, "shared memo returns the same translation as the copying memo");
+    }
+    test::require(builds_copy == builds_share && share_memo.size() == copy_memo.size() && share_memo.size() == 3,
+                  "same builds and same stored set (cap 3)");
+    const auto a = content_memo_get_shared(share_memo, 0xAA, 3, [&] { ++builds_share; return translation(0); });
+    const auto b = content_memo_get_shared(share_memo, 0xAA, 3, [&] { ++builds_share; return translation(0); });
+    test::require(a == b && a.get() == share_memo.at(0xAA).get() && a->vertex_glsl == "vs170",
+                  "a hit shares the stored object (no copy) and never rebuilds");
+    const auto over = content_memo_get_shared(share_memo, 0xEE, 3, [&] { return translation(5); });
+    test::require(share_memo.count(0xEE) == 0 && over->cache_key[0] == 5,
+                  "at cap: built and returned, not stored");
+}
+
 void test_memo_get_capped() {
     std::map<int, int> memo;
     int overflow = -1, built = 0;
@@ -1176,6 +1208,7 @@ void test_deinstance_helpers() {
 
 int main() {
     test_content_memo_get();
+    test_content_memo_get_shared();
     test_deinstance_helpers();
     test_stream_cache_view();
     test_span_signature_and_memo();

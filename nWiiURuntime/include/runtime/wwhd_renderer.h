@@ -3916,18 +3916,19 @@ private:
         const auto key = std::tuple{
             state.vertex_shader_address, state.pixel_shader_address,
             state.fetch_shader_address, content};
-        return drawprep::memo_get_capped(
+        return *drawprep::memo_get_capped(
             shader_translations_, key, translation_cap(), uncached_shader_,
-            [&] {
+            [&]() -> SharedTranslation {
                 framecost::Scope miss_cost(framecost::XlateMiss);
                 // pmspike NWIIU_SHADER_CONTENT_MEMO=1: the same shader bytes
                 // at new descriptor addresses (scene loads) reuse the
                 // translation instead of a disk-cache load / translate. The
                 // content hash covers both programs' registers and bytes, the
                 // fetch shader and the cube mask = everything translate reads.
+                // The memo shares the stored translation (csshaderlist task 4).
                 if (shader_content_memo_on()) {
                     const bool stored = shader_content_memo_.count(content) != 0;
-                    auto t = drawprep::content_memo_get(
+                    const auto t = drawprep::content_memo_get_shared(
                         shader_content_memo_, content, kShaderContentMemoCap,
                         [&] {
                             framecost::Scope disk_cost(framecost::XlateDisk);
@@ -3940,23 +3941,23 @@ private:
                     if (verify && stored) {
                         static uint64_t checked = 0, bad = 0;
                         const auto fresh = translate_shader(state);
-                        const bool same = fresh == t;
-                        const int spirv_same = fresh.vertex_spirv == t.vertex_spirv &&
-                                               fresh.fragment_spirv == t.fragment_spirv;
+                        const bool same = fresh == *t;
+                        const int spirv_same = fresh.vertex_spirv == t->vertex_spirv &&
+                                               fresh.fragment_spirv == t->fragment_spirv;
                         // bit per differing field (declaration order of LatteTranslation)
                         const unsigned diff =
-                            (fresh.vertex_spirv != t.vertex_spirv) << 0 |
-                            (fresh.fragment_spirv != t.fragment_spirv) << 1 |
-                            (fresh.vertex_inputs != t.vertex_inputs) << 2 |
-                            (fresh.vs_sampler_slots != t.vs_sampler_slots) << 3 |
-                            (fresh.ps_sampler_slots != t.ps_sampler_slots) << 4 |
-                            (fresh.vertex_uniform_blocks != t.vertex_uniform_blocks) << 5 |
-                            (fresh.fragment_uniform_blocks != t.fragment_uniform_blocks) << 6 |
-                            (fresh.vertex_fetch_blocks != t.vertex_fetch_blocks) << 7 |
-                            (fresh.fragment_fetch_blocks != t.fragment_fetch_blocks) << 8 |
-                            (fresh.cache_key != t.cache_key) << 9 |
-                            (fresh.vertex_glsl != t.vertex_glsl) << 10 |
-                            (fresh.fragment_glsl != t.fragment_glsl) << 11;
+                            (fresh.vertex_spirv != t->vertex_spirv) << 0 |
+                            (fresh.fragment_spirv != t->fragment_spirv) << 1 |
+                            (fresh.vertex_inputs != t->vertex_inputs) << 2 |
+                            (fresh.vs_sampler_slots != t->vs_sampler_slots) << 3 |
+                            (fresh.ps_sampler_slots != t->ps_sampler_slots) << 4 |
+                            (fresh.vertex_uniform_blocks != t->vertex_uniform_blocks) << 5 |
+                            (fresh.fragment_uniform_blocks != t->fragment_uniform_blocks) << 6 |
+                            (fresh.vertex_fetch_blocks != t->vertex_fetch_blocks) << 7 |
+                            (fresh.fragment_fetch_blocks != t->fragment_fetch_blocks) << 8 |
+                            (fresh.cache_key != t->cache_key) << 9 |
+                            (fresh.vertex_glsl != t->vertex_glsl) << 10 |
+                            (fresh.fragment_glsl != t->fragment_glsl) << 11;
                         ++checked;
                         bad += !same;
                         if (!same || (checked & (checked - 1)) == 0) {
@@ -3972,7 +3973,7 @@ private:
                     return t;
                 }
                 framecost::Scope disk_cost(framecost::XlateDisk);
-                return translate_shader(state);
+                return std::make_shared<const LatteTranslation>(translate_shader(state));
             });
     }
     static bool shader_content_memo_on() {
@@ -4003,7 +4004,7 @@ private:
             state.fetch_shader_address, content};
         if (const auto found = shader_translations_.find(key);
             found != shader_translations_.end()) {
-            return &found->second;
+            return found->second.get();
         }
         const auto adopt = [&]() -> const LatteTranslation* {
             std::lock_guard lock(ready_translations_mutex_);
@@ -4012,13 +4013,12 @@ private:
                 return nullptr;
             }
             const LatteTranslation* result;
+            auto adopted = std::make_shared<const LatteTranslation>(std::move(ready->second));
             if (shader_translations_.size() >= kAsyncMemoCap) {
-                uncached_shader_ = std::move(ready->second);
-                result = &uncached_shader_;
+                uncached_shader_ = std::move(adopted);
+                result = uncached_shader_.get();
             } else {
-                result = &shader_translations_
-                              .emplace(key, std::move(ready->second))
-                              .first->second;
+                result = shader_translations_.emplace(key, std::move(adopted)).first->second.get();
             }
             ready_translations_.erase(ready);
             return result;
@@ -9214,8 +9214,10 @@ private:
     std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;
-    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
-             LatteTranslation>
+    // csshaderlist task 4: translations are immutable once built and shared between
+    // this map and the content memo (a memo hit shares, it does not deep-copy).
+    using SharedTranslation = std::shared_ptr<const LatteTranslation>;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>, SharedTranslation>
         shader_translations_;
     uint64_t current_shader_hash_{};
     // pmrender2 B gates (default off, gate off = legacy path bit for bit).
@@ -9258,8 +9260,8 @@ private:
     uint64_t prep_stats_swap_{};
     uint64_t prep_verts_decoded_{}, prep_verts_legacy_{}, prep_draws_{},
         prep_fallback_draws_{};
-    LatteTranslation uncached_shader_;
-    std::unordered_map<uint64_t, LatteTranslation> shader_content_memo_;  // pmspike
+    SharedTranslation uncached_shader_;
+    std::unordered_map<uint64_t, SharedTranslation> shader_content_memo_;  // pmspike
     std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
              LatteTranslation>

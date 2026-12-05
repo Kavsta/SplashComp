@@ -1261,6 +1261,26 @@ typename Map::mapped_type content_memo_get(Map& map, uint64_t content, size_t ca
     return value;
 }
 
+// csshaderlist task 4: the same content memo, sharing instead of copying. The memo
+// and the (address-keyed) translation map hold one immutable value behind a
+// shared_ptr: a content hit hands out another reference (no deep copy of the
+// SPIR-V / block vectors), a miss builds once and stores that same object.
+// Exactly the value content_memo_get would have returned. Never evicts; a miss
+// at or above `cap` returns the freshly built value without storing it.
+template <class Map, class Make>
+typename Map::mapped_type content_memo_get_shared(Map& map, uint64_t content, size_t cap,
+                                                  Make&& make) {
+    if (const auto found = map.find(content); found != map.end()) {
+        return found->second;
+    }
+    auto value = typename Map::mapped_type(
+        std::make_shared<typename Map::mapped_type::element_type>(make()));
+    if (map.size() < cap) {
+        map.emplace(content, value);
+    }
+    return value;
+}
+
 // ---- pmstreak NWIIU_INSTANCING: CPU de-instancing ---------------------------
 // Gates (repo convention, envparse::flag: unset / empty / leading '0' = off).
 // NWIIU_INSTANCE_FETCH is set by the color-splash profiles, so an explicit
