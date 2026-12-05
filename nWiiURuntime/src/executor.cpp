@@ -1282,15 +1282,26 @@ ExecutionSlice Executor::run_slice(
     // per block would bounce a cache line between host core threads.
     struct CountFlush {
         Executor& self;
+        const CPUContext& cpu;
+        uint32_t thread;
+        uint64_t start_instructions;
         uint64_t dispatches{};
         uint64_t fallbacks{};
+        uint64_t hle_calls{};   // cshotspot NWIIU_GUEST_CENSUS
+        uint64_t interp_steps{};
         ~CountFlush() {
             self.native_dispatch_count_.fetch_add(dispatches,
                                                   std::memory_order_relaxed);
             self.native_fallback_count_.fetch_add(fallbacks,
                                                   std::memory_order_relaxed);
+            if (framecost::guest_census_on()) {
+                framecost::guest_census().add(
+                    thread, {cpu.instruction_count - start_instructions,
+                             dispatches, fallbacks, hle_calls, interp_steps,
+                             1});
+            }
         }
-    } counts{*this};
+    } counts{*this, cpu, active_thread, cpu.instruction_count};
     framecost::PcSampleScope sample_scope;
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
@@ -1589,6 +1600,7 @@ ExecutionSlice Executor::run_slice(
                     }
                 }
             } gate_scope{hle_gate_, cpu.pc, active_thread, import->second};
+            ++counts.hle_calls;
             framecost::census_hit(cpu.lr);  // NWIIU_IMPORT_CENSUS (off: one compare)
             // NWIIU_IMPORT_TRACE=1 logs the first call of every import
             // (thread, lr) and a per-import call count table at exit.
@@ -1640,6 +1652,7 @@ ExecutionSlice Executor::run_slice(
         }
 
 
+        ++counts.interp_steps;
         try {
             step(cpu);
         } catch (const GuestFault& fault) {

@@ -284,6 +284,66 @@ inline std::string take_pc_samples(size_t top = pc_sample_top()) {
     return out;
 }
 
+// cshotspot NWIIU_GUEST_CENSUS=1 (diagnostic, with NWIIU_FRAME_COST=2): per
+// guest thread, counts of what Executor::run_slice did: guest instructions,
+// native dispatches (run_slice -> generated dispatcher entries), native
+// fallbacks, HLE import calls, interpreter steps and slices. Printed as
+// " gc=THREAD:ins/disp/fb/hle/interp/slices,..." (per frame) at the end of each
+// FRAME-COST-WIN line. Flushed once per slice; off costs one cached bool.
+struct GuestCounts {
+    uint64_t ins = 0, disp = 0, fallback = 0, hle = 0, interp = 0, slices = 0;
+    void add(const GuestCounts& o) {
+        ins += o.ins; disp += o.disp; fallback += o.fallback;
+        hle += o.hle; interp += o.interp; slices += o.slices;
+    }
+};
+inline bool guest_census_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("NWIIU_GUEST_CENSUS");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
+struct GuestCensus {
+    std::mutex m;
+    std::map<uint32_t, GuestCounts> threads;
+    void add(uint32_t thread, const GuestCounts& c) {
+        std::lock_guard<std::mutex> lock(m);
+        threads[thread].add(c);
+    }
+    // Per-frame averages, threads sorted by instructions (at most 6); resets.
+    std::string take(uint32_t frames) {
+        std::vector<std::pair<uint32_t, GuestCounts>> v;
+        {
+            std::lock_guard<std::mutex> lock(m);
+            v.assign(threads.begin(), threads.end());
+            threads.clear();
+        }
+        std::sort(v.begin(), v.end(), [](const auto& a, const auto& b) {
+            return a.second.ins != b.second.ins ? a.second.ins > b.second.ins : a.first < b.first;
+        });
+        const uint64_t f = frames != 0 ? frames : 1;
+        std::string out;
+        char buf[160];
+        for (size_t i = 0; i < v.size() && i < 6; ++i) {
+            const GuestCounts& c = v[i].second;
+            std::snprintf(buf, sizeof(buf), "%s%08X:%llu/%llu/%llu/%llu/%llu/%llu", i == 0 ? " gc=" : ",",
+                          v[i].first, static_cast<unsigned long long>(c.ins / f),
+                          static_cast<unsigned long long>(c.disp / f),
+                          static_cast<unsigned long long>(c.fallback / f),
+                          static_cast<unsigned long long>(c.hle / f),
+                          static_cast<unsigned long long>(c.interp / f),
+                          static_cast<unsigned long long>(c.slices / f));
+            out += buf;
+        }
+        return out;
+    }
+};
+inline GuestCensus& guest_census() {
+    static GuestCensus c;
+    return c;
+}
+
 // "draw=12.3ms/1500 tex=4.0ms/3 ..." for the frame so far; resets the totals.
 // cscemu NWIIU_FRAME_COST=2 (diagnostic): also average every bucket and
 // every guest thread's slice time over windows of 30 frames, one
@@ -328,6 +388,7 @@ struct WindowAgg {
                           static_cast<double>(v[i].first) / 1e6 / f);
             out += buf;
         }
+        if (guest_census_on()) out += guest_census().take(frames);
         return out;
     }
     void clear() { *this = WindowAgg{}; }

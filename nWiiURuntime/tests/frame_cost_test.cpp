@@ -37,8 +37,22 @@ static void test_window() {
     test::require(w.frames == 0 && w.thread_ns.empty(), "clear");
 }
 
+// cshotspot NWIIU_GUEST_CENSUS: per-thread run_slice counts, per-frame averages
+static void test_guest_census() {
+    fc::GuestCensus g;
+    for (int f = 0; f < 30; ++f) {
+        g.add(0x01000000, {3'000'000, 40'000, 2, 5'000, 10, 20});
+        g.add(0x4DEA5D30, {600'000, 9'000, 0, 300, 0, 4});
+    }
+    const std::string r = g.take(30);
+    test::require(r == " gc=01000000:3000000/40000/2/5000/10/20,4DEA5D30:600000/9000/0/300/0/4",
+                  "guest census per-frame averages, sorted by instructions");
+    test::require(g.take(30).empty(), "guest census take resets");
+}
+
 int main() {
     test_window();
+    test_guest_census();
     test::require(fc::frame_times_mode(nullptr) == 0, "unset NWIIU_FRAME_TIMES is off");
     test::require(fc::frame_times_mode("") == 0 && fc::frame_times_mode("0") == 0, "empty / 0 are off");
     test::require(fc::frame_times_mode("1") == 1, "1 = spikes + summary");
