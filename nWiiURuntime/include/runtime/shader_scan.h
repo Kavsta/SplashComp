@@ -31,7 +31,12 @@
 namespace nwii::runtime::scan {
 
 struct Profile {
-    std::vector<std::string> containers;   // "nw4f_bfsha"
+    std::vector<std::string> containers;   // "nw4f_bfsha" | "gfd" ("rpx_gfd" not implemented)
+    // gfd: file extensions (without dot, optionally wrapped in .lz) whose bytes
+    // are searched for embedded "Gfx2" shader containers (default gsh, ptcl).
+    // gfd shaders always key from the GX2 struct words (the runtime's
+    // GX2SetVertexShader path), whatever key_path says for display-list archives.
+    std::vector<std::string> extensions;
     std::vector<std::string> roots;        // relative to the title root
     std::vector<std::string> compression;  // "lz11_wrapped", "none"
     std::string key_path = "pm4_dl";       // "pm4_dl" | "gx2_struct"
@@ -89,6 +94,7 @@ struct Report {
     std::string refusal;
     size_t files_seen = 0;
     size_t archives = 0, archives_failed = 0, archives_duplicate = 0;
+    size_t gfd_files = 0, gfd_shaders = 0;  // gfd container: files read, shaders found
     size_t vs_stages = 0, ps_stages = 0, other_stages = 0;
     size_t unique_vs = 0, unique_ps = 0, programs = 0;
     size_t streamout_archives = 0, streamout_skipped = 0;
@@ -99,6 +105,7 @@ struct Report {
     size_t blobs_harvested = 0, blobs_failed = 0;
     size_t sig_records = 0, sig_matched = 0, index_entries = 0;  // pmprep
     size_t ps_catalog = 0;  // csshaderlist S2: PS variants collected (not translated)
+    std::vector<std::string> verify_misses;  // journal blobs whose VS or PS program is not in the scanned containers (program ids)
     size_t verify_blobs = 0, verify_pair_hit = 0, verify_vs_hit = 0, verify_ps_hit = 0;
     bool interrupted = false;  // test hook fired
     std::vector<Failure> failures;

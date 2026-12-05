@@ -23,7 +23,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/patch_guard.cpp src/block_chain.cpp src/flightrec.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
-                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp
+                                  src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp)
@@ -430,6 +430,11 @@ add_executable(shader_stage_test tests/shader_stage_test.cpp)
 target_link_libraries(shader_stage_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_stage_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_stage_test COMMAND shader_stage_test)
+
+add_executable(gfd_test tests/gfd_test.cpp)
+target_link_libraries(gfd_test PRIVATE nwiiu_runtime)
+target_include_directories(gfd_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gfd_test COMMAND gfd_test)
 
 add_executable(shader_scan_test tests/shader_scan_test.cpp)
 target_link_libraries(shader_scan_test PRIVATE nwiiu_runtime)

@@ -1,6 +1,7 @@
 #include "runtime/shader_scan.h"
 #include "runtime/pipeline_list.h"
 
+#include "runtime/gfd.h"
 #include "runtime/lz.h"
 #include "runtime/nw4f_bfsha.h"
 #include "runtime/latte_shader.h"
@@ -144,6 +145,7 @@ ProfileResult parse_profile(std::string_view text) {
         return false;
     };
     while (std::getline(in, line)) {
+        if (const auto first = line.find_first_not_of(" \t"); first != std::string::npos && line[first] == '#') continue;
         const auto hash = line.find('#');
         // '#' inside quotes is not used by this section; strip comments simply
         if (hash != std::string::npos && line.find('"') == std::string::npos) {
@@ -187,6 +189,7 @@ ProfileResult parse_profile(std::string_view text) {
         if (key == "containers") ok = parse_array(p.containers);
         else if (key == "roots") ok = parse_array(p.roots);
         else if (key == "compression") ok = parse_array(p.compression);
+        else if (key == "extensions") ok = parse_array(p.extensions);
         else if (key == "key_path") ok = parse_string(val, p.key_path);
         else if (key == "skip_streamout") {
             ok = val == "true" || val == "false";
@@ -230,7 +233,7 @@ std::string validate_profile(const Profile& p) {
         if (c != "nw4f_bfsha" && c != "gfd" && c != "rpx_gfd") {
             return "unknown container kind '" + c + "'";
         }
-        if (c != "nw4f_bfsha") {
+        if (c == "rpx_gfd") {
             return "container kind '" + c + "' is not implemented yet";
         }
     }
@@ -292,6 +295,9 @@ std::string Report::text() const {
     std::ostringstream o;
     o << "files=" << files_seen << " archives=" << archives << " archive_errors="
       << archives_failed << " duplicate_archives=" << archives_duplicate << "\n";
+    if (gfd_files != 0 || gfd_shaders != 0) {
+        o << "gfd files=" << gfd_files << " shaders=" << gfd_shaders << "\n";
+    }
     o << "stages vs=" << vs_stages << " ps=" << ps_stages << " other=" << other_stages
       << " unique_vs=" << unique_vs << " unique_ps=" << unique_ps
       << " programs=" << programs << "\n";
@@ -306,6 +312,7 @@ std::string Report::text() const {
     if (verify_blobs != 0) {
         o << "verify blobs=" << verify_blobs << " pair_hit=" << verify_pair_hit
           << " vs_stage_hit=" << verify_vs_hit << " ps_stage_hit=" << verify_ps_hit << "\n";
+        for (const auto& m : verify_misses) o << "  verify miss " << m << "\n";
     }
     o << "failures=" << failures.size() << "\n";
     for (const auto& [group, count] : failure_groups) {
@@ -382,7 +389,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                            contains(opt.profile.compression, "none");
 
     // ---- container walk (sorted)
-    std::vector<std::filesystem::path> files;
+    std::vector<std::filesystem::path> files, gfd_files;
+    const bool want_gfd = contains(opt.profile.containers, "gfd");
+    const bool want_bfsha = contains(opt.profile.containers, "nw4f_bfsha");
+    const std::vector<std::string> gfd_exts =
+        opt.profile.extensions.empty() ? std::vector<std::string>{"gsh", "ptcl"} : opt.profile.extensions;
     for (const auto& root : opt.profile.roots) {
         std::error_code ec;
         const auto dir = opt.title_root / root;
@@ -393,9 +404,22 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             const std::string name = it->path().filename().string();
             const bool lz = name.size() > 9 && name.compare(name.size() - 9, 9, ".bfsha.lz") == 0;
             const bool raw = name.size() > 6 && name.compare(name.size() - 6, 6, ".bfsha") == 0;
-            if ((lz && allow_lz) || (raw && allow_raw)) files.push_back(it->path());
+            if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(it->path());
+            if (want_gfd) {
+                std::string base = name;
+                bool wrapped = false;
+                if (base.size() > 3 && base.compare(base.size() - 3, 3, ".lz") == 0) {
+                    base.resize(base.size() - 3);
+                    wrapped = true;
+                }
+                const auto dot = base.rfind('.');
+                if (dot == std::string::npos) continue;
+                if (wrapped ? !allow_lz : !allow_raw) continue;
+                if (contains(gfd_exts, base.substr(dot + 1))) gfd_files.push_back(it->path());
+            }
         }
     }
+    std::sort(gfd_files.begin(), gfd_files.end());
     if (opt.test_reverse_listing) std::reverse(files.begin(), files.end());
     std::sort(files.begin(), files.end());
     rep.files_seen = files.size();
@@ -403,7 +427,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         if (opt.progress_total != nullptr && total != 0) opt.progress_total->fetch_add(total);
         if (opt.progress_done != nullptr && done != 0) opt.progress_done->fetch_add(done);
     };
-    progress_add(0, files.size());
+    progress_add(0, files.size() + gfd_files.size());
 
     // ---- parse archives (dedupe by content)
     struct ArchiveInfo {
@@ -532,6 +556,82 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             if (v >= 0 && s >= 0) pair_set.insert({static_cast<size_t>(v), static_cast<size_t>(s)});
         }
     }
+
+    // ---- gfd container: shaders embedded in other files (key words = the GX2 struct)
+    if (!gfd_files.empty()) {
+        struct GfdFile { std::string name; std::vector<gfd::Shader> shaders; bool failed = false; shcache::ShaderKey key; };
+        std::vector<GfdFile> found(gfd_files.size());
+        parallel_for(gfd_files.size(), opt.threads, [&](size_t i) {
+            const auto& f = gfd_files[i];
+            auto& g = found[i];
+            g.name = f.filename().string();
+            std::vector<uint8_t> bytes;
+            if (!read_file(f, bytes)) { g.failed = true; return; }
+            if (f.extension() == ".lz") {
+                auto d = lz::decompress_wrapped(bytes);
+                if (!d) { g.failed = true; return; }
+                bytes = std::move(*d);
+            }
+            g.key = bytes_key(bytes);
+            g.shaders = gfd::find_shaders(bytes);
+        });
+        std::set<shcache::ShaderKey> gfd_seen;
+        for (auto& g : found) {
+            progress_add(1, 0);
+            if (g.failed) {
+                ++rep.archives_failed;
+                rep.archive_errors.push_back(g.name + ": cannot read or decompress");
+                continue;
+            }
+            if (!gfd_seen.insert(g.key).second) { ++rep.archives_duplicate; continue; }
+            if (g.shaders.empty()) continue;
+            ++rep.gfd_files;
+            std::string stem = g.name;
+            for (const char* suffix : {".lz"}) {
+                const std::string sfx = suffix;
+                if (stem.size() > sfx.size() && stem.compare(stem.size() - sfx.size(), sfx.size(), sfx) == 0)
+                    stem.resize(stem.size() - sfx.size());
+            }
+            for (size_t si = 0; si < g.shaders.size(); ++si) {
+                auto& sh = g.shaders[si];
+                ++rep.gfd_shaders;
+                (sh.pixel ? rep.ps_stages : rep.vs_stages) += 1;
+                pm4::ShaderObject obj;
+                obj.words = sh.words;
+                obj.size_word = sh.size_word;
+                obj.ptr_word = sh.ptr_word;
+                StageId id{obj.words, sh.program};
+                auto& index = sh.pixel ? ps_index : vs_index;
+                auto& list = sh.pixel ? ps_list : vs_list;
+                auto [it, inserted] = index.emplace(std::move(id), list.size());
+                if (inserted) {
+                    UniqueStage u;
+                    u.obj = std::move(obj);
+                    u.program = std::move(sh.program);
+                    u.archive = stem;
+                    u.index = static_cast<uint32_t>(si);
+                    u.streamout_only = false;
+                    list.push_back(std::move(u));
+                }
+                auto& u = list[it->second];
+                if (!inserted) ++u.sources;
+                else u.sources = 1;
+            }
+        }
+    }
+    if (const char* all = std::getenv("NWIIU_SCAN_DUMP_ALL"); all != nullptr && *all != 0) {
+        // Debug aid: NWIIU_SCAN_DUMP_ALL=dir writes every unique stage's program (file name: kind, archive, index, size, id).
+        const auto dump = [&](const std::vector<UniqueStage>& list, const char* kind) {
+            for (const auto& u : list) {
+                std::ofstream f(std::string(all) + "/" + kind + "_" + u.archive + "_" + std::to_string(u.index) + "_" +
+                                    std::to_string(u.program.size()) + "_" + shcache::program_id(u.program).hex() + ".bin",
+                                std::ios::binary);
+                f.write(reinterpret_cast<const char*>(u.program.data()), static_cast<std::streamsize>(u.program.size()));
+            }
+        };
+        dump(vs_list, "vs");
+        dump(ps_list, "ps");
+    }
     rep.unique_vs = vs_list.size();
     rep.unique_ps = ps_list.size();
 
@@ -640,6 +740,28 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 }
             }
             if (pit != ps_by_prog.end()) phit = true;
+            if (vit == vs_by_prog.end() || pit == ps_by_prog.end()) {
+                if (vit == vs_by_prog.end()) dump_failed_program("miss_vs_" + shcache::program_id(blob.vs_program).hex(), blob.vs_program);
+                if (pit == ps_by_prog.end()) dump_failed_program("miss_ps_" + shcache::program_id(blob.ps_program).hex(), blob.ps_program);
+                // near miss: a scanned program with the same first 32 bytes (size / patched-tail differences)
+                std::string near;
+                const auto probe = [&](const std::vector<UniqueStage>& list, const std::vector<uint8_t>& want, const char* tag) {
+                    for (const auto& u : list) {
+                        if (u.program.size() < 32 || want.size() < 32 ||
+                            !std::equal(want.begin(), want.begin() + 32, u.program.begin())) continue;
+                        size_t common = 0;
+                        while (common < want.size() && common < u.program.size() && want[common] == u.program[common]) ++common;
+                        near += std::string(" ") + tag + "~" + u.archive + "#" + std::to_string(u.index) + " scanned=" +
+                                std::to_string(u.program.size()) + " journal=" + std::to_string(want.size()) +
+                                " common=" + std::to_string(common);
+                        return;
+                    }
+                };
+                if (vit == vs_by_prog.end()) probe(vs_list, blob.vs_program, "vs");
+                if (pit == ps_by_prog.end()) probe(ps_list, blob.ps_program, "ps");
+                rep.verify_misses.push_back((vit == vs_by_prog.end() ? "vs=" : "vs+ ") + shcache::program_id(blob.vs_program).hex() +
+                                        (pit == ps_by_prog.end() ? " ps=" : " ps+ ") + shcache::program_id(blob.ps_program).hex() + near);
+            }
             rep.verify_vs_hit += vhit ? 1 : 0;
             rep.verify_ps_hit += phit ? 1 : 0;
             rep.verify_pair_hit += pair ? 1 : 0;

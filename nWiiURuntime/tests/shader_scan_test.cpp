@@ -1,6 +1,7 @@
 // Static shader scanner: determinism (D), profile gating (G), report and
 // robustness (R), harvest/verify (H). Synthetic archives only.
 #include "runtime/nw4f_bfsha.h"
+#include "support/gfd_builder.h"
 #include "runtime/pipeline_list.h"
 #include "runtime/pm4_shader.h"
 #include "runtime/shader_cache.h"
@@ -283,8 +284,12 @@ void G2_unknown_container() {
     auto p = profile();
     p.containers = {"nw4f_bfsh"};
     check(validate_profile(p).find("unknown container") != std::string::npos, "G2 unknown container kind");
+    p.containers = {"rpx_gfd"};
+    check(validate_profile(p).find("not implemented") != std::string::npos, "G2 rpx_gfd recognised but not implemented");
     p.containers = {"gfd"};
-    check(validate_profile(p).find("not implemented") != std::string::npos, "G2 gfd recognised but not implemented");
+    check(validate_profile(p).empty(), "G2 gfd container accepted");
+    p.containers = {"gfd", "nw4f_bfsha"};
+    check(validate_profile(p).empty(), "G2 gfd and bfsha together accepted");
     p = profile();
     p.compression = {"yaz0"};
     check(validate_profile(p).find("unknown compression") != std::string::npos, "G2 unknown compression");
@@ -320,6 +325,14 @@ void G4_key_path() {
     check(validate_profile(p).empty(), "G4 pm4_dl accepted");
     p.key_path = "wat";
     check(validate_profile(p).find("unknown key_path") != std::string::npos, "G4 unknown key_path");
+}
+
+void G5b_comment_lines_with_quotes() {
+    const auto r = parse_profile("[shader_scan]\n# a comment with \"quotes\" and ; punctuation\ncontainers = [\"gfd\"]\n"
+                                 "roots = [\"r\"]\nextensions = [\"ptcl\", \"gsh\"]\n");
+    check(r.profile && r.profile->containers == std::vector<std::string>{"gfd"} &&
+              r.profile->extensions == std::vector<std::string>{"ptcl", "gsh"},
+          "G5b a full-line comment containing quotes is skipped; extensions parsed");
 }
 
 void G5_profile_parser() {
@@ -699,6 +712,67 @@ void P2_list_from_another_box_prewarms_from_scan_stages() {
     check(got_vs == want.vertex_spirv && got_ps == want.fragment_spirv, "P2 assembled translation equals the live one");
 }
 
+
+// ----------------------------------------------------------- gfd container
+
+// A particle-pack style file (*.ptcl.lz) with GX2 shader structs embedded: stages are keyed
+// from the struct words, deduped across files, and the PS lands in the catalog / st cache.
+void C1_gfd_container() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program(), pp2 = fx::sample_program();
+    const std::vector<uint32_t> vregs{0x108, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 1, 0x100};
+    const std::vector<uint32_t> pregs{2, 2, 0x14000002, 0, 1, 0x100};
+    const auto c1 = gfd_fx::container({vp}, {vregs}, {pp, pp2}, {pregs, pregs});
+    auto file = std::vector<uint8_t>(0x40, 0x77);
+    file.insert(file.end(), c1.begin(), c1.end());
+    write_bytes(tmp.path() / "content/Effect/a.ptcl.lz", fsha::lz11_wrap(file));
+    write_bytes(tmp.path() / "content/Effect/dup.ptcl.lz", fsha::lz11_wrap(file));  // same content
+    write_bytes(tmp.path() / "content/Effect/raw.gsh", c1);                          // same shaders, raw file
+    write_bytes(tmp.path() / "content/Effect/skip.bin", c1);                         // extension not listed
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.profile.containers = {"gfd"};
+    o.profile.roots = {"content/Effect"};
+    const auto rep = run_scan(o);
+    check(!rep.refused && rep.failures.empty(), "C1 gfd scan succeeds");
+    check(rep.gfd_files == 2 && rep.archives_duplicate == 1, "C1 two distinct gfd files, one duplicate by content");
+    check(rep.unique_vs == 1 && rep.unique_ps == 2 && rep.ps_translated == 2, "C1 stages deduped, PS translated and stored");
+    // the stored PS stage is the one the runtime's struct path asks for: key = program hash + stamp
+    LatteStage st;
+    shcache::ShaderDiskCache disk(tmp.path() / "c");
+    check(disk.load_stage(shcache::ps_stage_key(pp, "scanstamp"), st) == shcache::ShaderDiskCache::Load::hit,
+          "C1 PS stage under the exact stage key");
+    // catalog: the PS regs words are the struct words (41), not display-list synth words
+    plist::PsCatalog cat;
+    auto o2 = options(tmp.path(), tmp.path() / "c2");
+    o2.profile = o.profile;
+    o2.ps_catalog = &cat;
+    check(run_scan(o2).ps_catalog == 2, "C1 catalog collects the PS variants");
+    const auto& vars = cat.by_id.at(shcache::ps_stage_id(pp));
+    check(vars.size() == 1 && vars[0].program == pp && vars[0].regs.size() == pm4::kPsRegWords &&
+              vars[0].regs[2] == 0x14000002 && vars[0].regs[1] == 2,
+          "C1 catalog regs are the GX2 struct words");
+    auto c1b = c1;  // same shaders, other program pointer in the structs
+    for (size_t i = 0; i + 4 <= c1b.size(); ++i) {
+        if (c1b[i] == 0x30 && c1b[i + 1] == 0x00 && c1b[i + 2] == 0x10 && c1b[i + 3] == 0) c1b[i] = 0x31;
+    }
+    auto o3 = options(tmp.path(), tmp.path() / "c3");
+    o3.profile = o.profile;
+    o3.profile.roots = {"content/Effect2"};
+    o3.profile.extensions = {"gsh"};
+    write_bytes(tmp.path() / "content/Effect2/b.gsh", c1b);
+    write_bytes(tmp.path() / "content/Effect2/c.ptcl.lz", fsha::lz11_wrap(c1));
+    const auto r3 = run_scan(o3);
+    check(r3.gfd_files == 1 && r3.unique_vs == 1 && r3.unique_ps == 2,
+          "C1 extension list honoured; a different program pointer is the same stage");
+    // both containers in one profile
+    make_title(tmp.path());
+    auto o4 = options(tmp.path(), tmp.path() / "c4");
+    o4.profile.containers = {"nw4f_bfsha", "gfd"};
+    o4.profile.roots = {"content/shaders", "content/Effect"};
+    const auto r4 = run_scan(o4);
+    check(r4.archives == 2 && r4.gfd_files == 2 && r4.unique_ps == 4, "C1 bfsha and gfd together");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -718,6 +792,7 @@ int main(int argc, char** argv) {
     G3_container_filtering();
     G4_key_path();
     G5_profile_parser();
+    G5b_comment_lines_with_quotes();
     G6_streamout();
     R1_failure_does_not_stop_the_scan();
     R2_failures_grouped();
@@ -733,6 +808,7 @@ int main(int argc, char** argv) {
     H6_stub_translators_are_used();
     P1_signature_file_and_stage_index();
     P2_list_from_another_box_prewarms_from_scan_stages();
+    C1_gfd_container();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);
     return 0;
 }

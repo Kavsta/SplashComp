@@ -152,14 +152,17 @@ batch_accounting = true
 #                          30.0 fps, idle 16.9 ms/flip (copy path 14.3), MetalFX 1.40 ms (copy 2.69).
 #                          NWIIU_UPSCALE_ZEROCOPY=0 / NWIIU_UPSCALE_SHARPEN=0 turn them off.
 
-# Static shader scanner (nwiiu_shader_scan). Without this section the scanner
+# Static shader scanner (nwiiu_shader_scan; csshaderlist task 1 adds the gfd container). Without this section the scanner
 # refuses to run for a title. Color Splash ships NW4F 3.5 shader archives
 # (LZ11-wrapped *.bfsha.lz) whose stages are PM4 display lists, i.e. the same
 # decode path the runtime uses (NWIIU_DL_PATCH_SHADERS=1) -> key_path "pm4_dl".
 [shader_scan]
-containers = ["nw4f_bfsha"]
-roots = ["content/shaders"]
+containers = ["nw4f_bfsha", "gfd"]
+roots = ["content/shaders", "content/Effect"]
 compression = ["lz11_wrapped", "none"]
+# gfd: the particle packs embed GX2 shader structs ("Gfx2" blocks); their key words
+# are the struct words (the runtime's GX2SetVertexShader path), not display lists.
+extensions = ["ptcl"]
 key_path = "pm4_dl"
 skip_streamout = true
 max_vs_signatures_per_program = 8
