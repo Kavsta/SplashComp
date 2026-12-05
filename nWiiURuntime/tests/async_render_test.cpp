@@ -371,7 +371,52 @@ void check_capture_traffic(uint32_t shift) {
                   "exclusive classes plus overlap and unknown equal total copied bytes");
 }
 
+// csrender stage 2c: a live RenderMemory with a SnapView overlay serves reads
+// inside a copied range from the copy (bytes at queue time) and everything
+// else live, for every read form the renderer uses.
+void check_live_overlay() {
+    GuestMemory memory;
+    memory.map(0x30000, 0x2000, {true, true, false});
+    for (uint32_t i = 0; i < 0x2000; i += 4) memory.write32(0x30000 + i, 0x01000000u + i, 0);
+    // queue time: copy [0x30100, 0x30140) (a "uniform block")
+    rthread::SnapArena arena(4096);
+    uint64_t offset = 0;
+    uint8_t* to = arena.alloc(0x40, 1, [] { return uint64_t{0}; },
+                              [](uint64_t) { return true; }, &offset);
+    test::require(to != nullptr, "copy fits");
+    memory.read_bytes(0x30100, std::span<uint8_t>(to, 0x40), 0);
+    const std::array<rthread::SnapRange, 1> ranges{{{0x30100, 0x40, offset}}};
+    // the guest overwrites the block and its neighbour after queuing
+    memory.fill(0x30000, 0x2000, std::array<uint8_t, 1>{0xEE}, 0);
+    RenderMemory view(memory);
+    const rthread::SnapView snap(ranges.data(), ranges.size(), arena.base());
+    view.overlay(&snap);
+    test::require(view.read32(0x30104, 0) == 0x01000104u, "read32 from the copy");
+    test::require(view.read16(0x30106, 0) == 0x0104u, "read16 from the copy");
+    test::require(view.read8(0x30107, 0) == 0x04u, "read8 from the copy");
+    std::array<uint8_t, 8> bytes{};
+    view.read_bytes(0x30138, bytes, 0);
+    test::require(bytes[0] == 0x01 && bytes[3] == 0x38 && bytes[7] == 0x3C,
+                  "read_bytes inside the copy");
+    const uint8_t* span = view.flat_span(0x30100, 0x40);
+    test::require(span == to, "flat_span of the copied range is the copy");
+    bool visited = false;
+    view.visit_bytes(0x30120, 0x10, 0, [&](const uint8_t* data, size_t size) {
+        visited = size == 0x10 && data == to + 0x20;
+    });
+    test::require(visited, "visit_bytes over the copy");
+    test::require(view.read32(0x30140, 0) == 0xEEEEEEEEu, "past the copy: live");
+    view.read_bytes(0x3013C, bytes, 0);
+    test::require(bytes[0] == 0xEE, "a read crossing the copy's end is live as a whole");
+    view.overlay(nullptr);
+    test::require(view.read32(0x30104, 0) == 0xEEEEEEEEu, "unbound: live");
+    const rthread::SnapView empty;
+    view.overlay(&empty);
+    test::require(view.read32(0x30104, 0) == 0xEEEEEEEEu, "empty view: live");
+}
+
 int main() {
+    check_live_overlay();
     check_capture_traffic(8);
     check_capture_traffic(12);
     check_compacted_capture_runs(8);
