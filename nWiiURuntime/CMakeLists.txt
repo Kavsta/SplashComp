@@ -25,7 +25,8 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp
-                                  src/metalfx_upscale.cpp src/card_text.cpp)
+                                  src/metalfx_upscale.cpp src/card_text.cpp
+                                  src/gpu_time_metal.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Shader cache translator stamp: a hash of the translator sources, so a changed
 # translator invalidates every cached translation (re-configure is triggered
@@ -65,6 +66,9 @@ if(APPLE)
                                                "-framework CoreText" "-framework CoreGraphics")
     # pmload: MetalFX spatial scaler (Objective-C++ in a .cpp, see metalfx_upscale.h)
     set_source_files_properties(src/metalfx_upscale.cpp PROPERTIES
+        COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
+    # cscombo3: NWIIU_GPU_TIME command-buffer GPU time (diagnostic)
+    set_source_files_properties(src/gpu_time_metal.cpp PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework Metal" "-weak_framework MetalFX" "-framework Foundation")
 endif()
@@ -223,6 +227,11 @@ add_executable(cafe_heap_test tests/cafe_heap_test.cpp)
 target_link_libraries(cafe_heap_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_heap_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_heap_test COMMAND cafe_heap_test)
+
+add_executable(gpu_time_test tests/gpu_time_test.cpp)
+target_link_libraries(gpu_time_test PRIVATE nwiiu_runtime)
+target_include_directories(gpu_time_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gpu_time_test COMMAND gpu_time_test)
 
 add_executable(scan_copy_fast_test tests/scan_copy_fast_test.cpp)
 target_link_libraries(scan_copy_fast_test PRIVATE nwiiu_runtime)

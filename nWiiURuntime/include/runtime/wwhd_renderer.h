@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/native_movie.h"
+#include "runtime/gpu_time.h"
 #include "runtime/env_cache.h"
 #include "runtime/env_parse.h"
 #include "runtime/cafe_runtime.h"
@@ -8744,6 +8745,8 @@ private:
         static const int frame_times =
             framecost::frame_times_mode(NWII_CACHED_GETENV("NWIIU_FRAME_TIMES"));
         hostpc::on_swap(swap);  // cshotspot NWIIU_HOSTPC_SAMPLE (off: one cached bool)
+        // cscombo3 NWIIU_GPU_TIME: frame tags + GT / GPU-TIME-WIN lines
+        if (const int gt = gputime::mode(); gt != 0) gputime::on_swap(swap, gt);
         if (frame_times != 0) {
             const uint64_t ns = SDL_GetTicksNS();
             if (frame_prev_ns_ != 0) {

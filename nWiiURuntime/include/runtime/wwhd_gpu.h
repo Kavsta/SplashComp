@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/frame_cost.h"
+#include "runtime/gpu_time.h"
 #include "runtime/compile_progress.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_mrt.h"
@@ -257,6 +258,8 @@ public:
             std::fprintf(stderr, "SDL-METAL-HANDLES patched=%d sdl=%d\n", patched ? 1 : 0,
                          SDL_GetVersion());
         }
+        // cscombo3 NWIIU_GPU_TIME (diagnostic): per-frame Metal GPU time
+        if (gputime::mode() != 0) gputime::install_metal_hook();
         SDL_GPUSamplerCreateInfo info{};
         info.min_filter = SDL_GPU_FILTER_LINEAR;
         info.mag_filter = SDL_GPU_FILTER_LINEAR;
