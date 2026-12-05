@@ -369,15 +369,23 @@ public:
         uint64_t overflow{};    // ranges that did not fit (read live instead)
     };
 
-    // capacity in bytes, rounded up to 64.
-    explicit SnapArena(size_t capacity)
+    // capacity in bytes, rounded up to 64. `extra` bytes after the circular
+    // part are not managed by the arena (stage 2e: DescCache slots), so a
+    // SnapRange can point there with offset >= capacity() and one SnapView
+    // base serves both.
+    explicit SnapArena(size_t capacity, size_t extra = 0)
         : capacity_(capacity < 64 ? 64 : (capacity + 63) & ~size_t{63}),
-          storage_(std::make_unique<uint8_t[]>(capacity_)) {}
+          extra_(extra),
+          storage_(std::make_unique<uint8_t[]>(capacity_ + extra_)) {}
     SnapArena(const SnapArena&) = delete;
     SnapArena& operator=(const SnapArena&) = delete;
 
     size_t capacity() const { return capacity_; }
     const uint8_t* base() const { return storage_.get(); }
+    // the unmanaged tail: [extra_offset(), extra_offset() + extra_size())
+    uint8_t* extra() { return extra_ != 0 ? storage_.get() + capacity_ : nullptr; }
+    uint64_t extra_offset() const { return capacity_; }
+    size_t extra_size() const { return extra_; }
     uint64_t in_use() const { return head_ - tail_; }
 
     // Producer: room for `size` bytes owned by the command that will be
@@ -470,11 +478,209 @@ private:
     }
 
     size_t capacity_;
+    size_t extra_{};
     std::unique_ptr<uint8_t[]> storage_;
     uint64_t head_{};  // monotonic: next byte to hand out
     uint64_t tail_{};  // monotonic: first byte still owned
     std::unique_ptr<Owner[]> owners_;
     size_t owner_cap_{}, first_{}, count_{};
+    Stats stats_;
+};
+
+// csrender stage 2e NWIIU_RENDER_THREAD_SNAP_DESC=1 (with SNAP=2, default
+// off): texture / sampler / colour / depth descriptors (<= 0xB0 bytes) are
+// copied once and shared by every later command whose bytes at queue time are
+// equal, instead of one arena copy per command (~19 k per frame at the
+// fountain, a few hundred distinct).
+//
+// Guest-write-safe rule. A command may reference a slot only if the slot's
+// bytes equal the live guest bytes at the moment the command is queued
+// (checked with memcmp on every use, or the slot was just filled from them).
+// So a command sees exactly what a stage 2d copy taken at the same point would
+// hold, whatever the guest wrote before. A guest rewrite of a descriptor in
+// the middle of a frame makes the next use compare unequal: that use gets a
+// NEW slot with the new bytes and the address maps to it; the old slot keeps
+// its bytes for the commands already queued. A slot is written only when it
+// is free, and it becomes free only when (a) no address maps to it any more
+// (no new references) and (b) the consumer completed the last ticket that
+// referenced it (tickets are monotonic, so no queued command still reads it).
+// The ring's completed count is an acquire load after the consumer's release,
+// and slot bytes are written before the command is committed (release), so
+// the render thread never reads a slot while the guest writes it.
+//
+// Per frame (end_frame at the swap) addresses not used in that frame are
+// unmapped, so the table holds what the current scene binds. Producer
+// (guest thread) only; the render thread just reads slot bytes through its
+// SnapView. Table full / no free slot -> miss (the caller copies as stage 2d).
+class DescCache {
+public:
+    static constexpr uint32_t kStride = 0xB0;  // largest descriptor (GX2DepthBuffer 0xAC)
+    static constexpr uint64_t kMiss = ~uint64_t{0};
+    struct Stats {
+        uint64_t hits{};      // equal bytes: shared slot
+        uint64_t fills{};     // new address: slot filled
+        uint64_t rewrites{};  // same address, different bytes: new slot
+        uint64_t misses{};    // no slot / table full / too large: caller copies
+    };
+
+    // `storage` = slots * kStride bytes, `base_offset` = its offset from the
+    // SnapView base (SnapArena::extra_offset()).
+    DescCache(uint8_t* storage, uint64_t base_offset, uint32_t slots)
+        : storage_(storage), base_offset_(base_offset), meta_(slots) {
+        uint32_t cap = 16;
+        while (cap < slots * 2u) cap *= 2;
+        table_.assign(cap, Entry{});
+        free_.reserve(slots);
+        for (uint32_t i = slots; i-- > 0;) free_.push_back(i);
+    }
+    static size_t storage_bytes(uint32_t slots) { return size_t{slots} * kStride; }
+
+    // Offset (from the view base) of a slot holding exactly `live[0, size)`
+    // for guest `address`, referenced by the command with `ticket`, or kMiss.
+    // `completed` = the consumer's completed count (read once per command).
+    uint64_t get(uint32_t address, uint32_t size, const uint8_t* live, uint64_t ticket,
+                 uint64_t completed) {
+        if (size == 0 || size > kStride || address == 0) {
+            ++stats_.misses;
+            return kMiss;
+        }
+        const uint64_t key = (uint64_t{size} << 32) | address;
+        Entry* e = find(key);
+        if (e != nullptr && e->slot != kNone) {
+            Meta& m = meta_[e->slot];
+            if (std::memcmp(slot(e->slot), live, size) == 0) {
+                m.last_ticket = ticket;
+                m.frame = frame_;
+                ++stats_.hits;
+                return offset(e->slot);
+            }
+            // the guest rewrote it: queued commands keep the old slot
+            retire(e->slot);
+            e->slot = kNone;
+            ++stats_.rewrites;
+            const uint32_t n = take(completed);
+            if (n == kNone) {
+                ++stats_.misses;
+                return kMiss;
+            }
+            fill(n, live, size, ticket);
+            e->slot = n;
+            return offset(n);
+        }
+        if (e == nullptr) {
+            if ((used_ + 1) * 2 > table_.size()) {
+                ++stats_.misses;
+                return kMiss;
+            }
+            e = insert(key);
+        }
+        const uint32_t n = take(completed);
+        if (n == kNone) {
+            ++stats_.misses;
+            return kMiss;
+        }
+        fill(n, live, size, ticket);
+        e->slot = n;
+        ++stats_.fills;
+        return offset(n);
+    }
+
+    // Frame boundary: unmap addresses not used since the last call (their
+    // slots free once their last command completes) and start a new frame.
+    void end_frame() {
+        std::vector<Entry> keep;
+        keep.reserve(used_);
+        for (auto& e : table_) {
+            if (e.key == 0) continue;
+            if (e.slot != kNone && meta_[e.slot].frame == frame_) {
+                keep.push_back(e);
+            } else if (e.slot != kNone) {
+                retire(e.slot);
+            }
+            e = Entry{};
+        }
+        used_ = 0;
+        for (const auto& e : keep) insert(e.key)->slot = e.slot;
+        ++frame_;
+    }
+
+    const uint8_t* slot_bytes_at(uint64_t view_offset) const {
+        return storage_ + (view_offset - base_offset_);
+    }
+    size_t mapped() const { return used_; }
+    size_t free_slots() const { return free_.size(); }
+    size_t retired_slots() const { return retired_.size(); }
+    Stats take_stats() {
+        const Stats out = stats_;
+        stats_ = {};
+        return out;
+    }
+
+private:
+    static constexpr uint32_t kNone = ~uint32_t{0};
+    struct Entry {
+        uint64_t key{};  // 0 = empty (address 0 is never cached)
+        uint32_t slot{kNone};
+    };
+    struct Meta {
+        uint64_t last_ticket{};
+        uint64_t frame{~uint64_t{0}};
+    };
+    uint8_t* slot(uint32_t i) { return storage_ + size_t{i} * kStride; }
+    uint64_t offset(uint32_t i) const { return base_offset_ + uint64_t{i} * kStride; }
+    static uint64_t mix(uint64_t k) {
+        k ^= k >> 29;
+        k *= 0xBF58476D1CE4E5B9ull;
+        return k ^ (k >> 32);
+    }
+    Entry* find(uint64_t key) {
+        const size_t mask = table_.size() - 1;
+        for (size_t i = mix(key) & mask;; i = (i + 1) & mask) {
+            if (table_[i].key == key) return &table_[i];
+            if (table_[i].key == 0) return nullptr;
+        }
+    }
+    Entry* insert(uint64_t key) {
+        const size_t mask = table_.size() - 1;
+        size_t i = mix(key) & mask;
+        while (table_[i].key != 0) i = (i + 1) & mask;
+        table_[i] = {key, kNone};
+        ++used_;
+        return &table_[i];
+    }
+    void fill(uint32_t n, const uint8_t* live, uint32_t size, uint64_t ticket) {
+        std::memcpy(slot(n), live, size);
+        meta_[n].last_ticket = ticket;
+        meta_[n].frame = frame_;
+    }
+    void retire(uint32_t n) { retired_.push_back(n); }
+    // a free slot: from the free list, else every retired slot whose last
+    // command has completed
+    uint32_t take(uint64_t completed) {
+        if (free_.empty()) {
+            for (size_t i = 0; i < retired_.size();) {
+                if (meta_[retired_[i]].last_ticket <= completed) {
+                    free_.push_back(retired_[i]);
+                    retired_[i] = retired_.back();
+                    retired_.pop_back();
+                } else {
+                    ++i;
+                }
+            }
+        }
+        if (free_.empty()) return kNone;
+        const uint32_t n = free_.back();
+        free_.pop_back();
+        return n;
+    }
+
+    uint8_t* storage_;
+    uint64_t base_offset_;
+    std::vector<Meta> meta_;
+    std::vector<Entry> table_;
+    std::vector<uint32_t> free_, retired_;
+    size_t used_{};
+    uint64_t frame_{};
     Stats stats_;
 };
 

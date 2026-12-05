@@ -1194,6 +1194,173 @@ static void test_verify_equivalence(bool copies, bool hold) {
     }
 }
 
+
+// ---------------------------------------------------------------- stage 2e
+// DescCache rules on one thread: shared slot for equal bytes, a new slot when
+// the guest rewrote the descriptor (the old slot keeps the old bytes), a
+// retired slot is reused only after its last command completed, per-frame
+// unmapping, misses (too large, address 0, no slot, table full).
+static void test_desc_cache_single() {
+    constexpr uint32_t kSlots = 2;
+    rt::SnapArena arena(256, rt::DescCache::storage_bytes(kSlots));
+    test::require(arena.extra() != nullptr && arena.extra_offset() == 256 &&
+                      arena.extra_size() == kSlots * rt::DescCache::kStride,
+                  "extra region after the circular part");
+    rt::DescCache cache(arena.extra(), arena.extra_offset(), kSlots);
+    std::array<uint8_t, 0x9C> a{}, b{};
+    for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(i), b[i] = static_cast<uint8_t>(i * 3);
+    const auto at = [&](uint64_t off) { return arena.base() + off; };
+    // first use fills, second use with equal bytes shares
+    const uint64_t o1 = cache.get(0x1000, 0x9C, a.data(), 1, 0);
+    test::require(o1 != rt::DescCache::kMiss && o1 >= arena.extra_offset(), "fill");
+    test::require(std::memcmp(at(o1), a.data(), a.size()) == 0, "slot holds the bytes");
+    test::require(cache.get(0x1000, 0x9C, a.data(), 2, 0) == o1, "equal bytes: same slot");
+    // a different size at the same address is a different key
+    const uint64_t o4 = cache.get(0x1000, 4, a.data(), 2, 0);
+    test::require(o4 != rt::DescCache::kMiss && o4 != o1, "size is part of the key");
+    // guest rewrote the descriptor: no free slot left (2 slots, both mapped or
+    // retired with ticket 2 not completed) -> miss, never the old slot
+    test::require(cache.get(0x1000, 0x9C, b.data(), 3, 1) == rt::DescCache::kMiss,
+                  "rewrite while the old slot is in flight and no slot is free: miss");
+    test::require(std::memcmp(at(o1), a.data(), a.size()) == 0, "queued commands keep the old bytes");
+    // ticket 2 completed: the retired slot is free again and takes the new bytes
+    const uint64_t o2 = cache.get(0x1000, 0x9C, b.data(), 3, 2);
+    test::require(o2 == o1, "retired slot reused only after its last ticket completed");
+    test::require(std::memcmp(at(o2), b.data(), b.size()) == 0, "new bytes");
+    test::require(cache.get(0x1000, 0x9C, b.data(), 4, 2) == o2, "new bytes shared");
+    auto st = cache.take_stats();
+    test::require(st.fills == 3 && st.hits == 2 && st.rewrites == 1 && st.misses == 1, "stats");
+    // misses: too large, address 0
+    test::require(cache.get(0x2000, rt::DescCache::kStride + 1, a.data(), 5, 4) == rt::DescCache::kMiss,
+                  "larger than a slot");
+    test::require(cache.get(0, 0x9C, a.data(), 5, 4) == rt::DescCache::kMiss, "address 0");
+    // frame boundary: everything used this frame stays mapped
+    cache.end_frame();
+    test::require(cache.mapped() == 2, "used addresses stay mapped");
+    cache.end_frame();  // nothing used in this frame
+    test::require(cache.mapped() == 0, "unused addresses are unmapped");
+    // their slots (last tickets 4 and 2) free only once completed
+    test::require(cache.get(0x3000, 0x9C, a.data(), 6, 3) != rt::DescCache::kMiss,
+                  "slot of ticket 2 freed");
+    test::require(cache.get(0x4000, 0x9C, a.data(), 6, 3) == rt::DescCache::kMiss,
+                  "slot of ticket 4 still in flight");
+    test::require(cache.get(0x4000, 0x9C, a.data(), 6, 4) != rt::DescCache::kMiss,
+                  "free once ticket 4 completed");
+    // every slot mapped: misses; the table stays at most half full
+    rt::SnapArena one(64, rt::DescCache::storage_bytes(1));
+    rt::DescCache tiny(one.extra(), one.extra_offset(), 1);
+    uint32_t misses = 0;
+    for (uint32_t i = 1; i <= 20; ++i) misses += tiny.get(i * 0x100, 0x0C, a.data(), i, i) == rt::DescCache::kMiss;
+    test::require(misses == 19 && tiny.mapped() == 8, "no free slot: misses; table bounded");
+}
+
+// Two threads, a synthetic stream of draws that each bind 3 of 24 descriptors
+// (0x9C, 0xAC or 0x0C bytes). The guest rewrites a random descriptor after
+// most draws, i.e. in the middle of a frame while earlier draws are queued.
+// The render thread reads each bound descriptor through the command's view
+// (shared DescCache slot, or the arena copy on a miss) and checks it against
+// the bytes at queue time. Few slots + a small ring force slot reuse, waits
+// and misses; `hold` queues everything before the render thread starts.
+static void test_desc_cache_stream(uint32_t slots, size_t ring_slots, bool hold) {
+    constexpr uint32_t kDraws = 20000, kDescs = 24, kFrame = 500;
+    using SRing = rt::Ring<SnapCmd>;
+    SRing ring(ring_slots, 0);
+    rt::SnapArena arena(hold ? (16u << 20) : (1u << 20), rt::DescCache::storage_bytes(slots));
+    rt::DescCache cache(arena.extra(), arena.extra_offset(), slots);
+    std::vector<std::atomic<uint8_t>> guest(kDescs * 0x100);
+    for (size_t i = 0; i < guest.size(); ++i) guest[i].store(static_cast<uint8_t>(i * 13));
+    const auto size_of = [](uint32_t d) { return d % 3 == 0 ? 0xACu : d % 3 == 1 ? 0x9Cu : 0x0Cu; };
+    const auto read_guest = [&](uint32_t address, uint32_t size, uint8_t* out) {
+        for (uint32_t i = 0; i < size; ++i) out[i] = guest[address + i].load(std::memory_order_relaxed);
+    };
+    // the command carries what it binds (3 descriptors) in ublock/vertex/id
+    struct Bind { std::array<uint32_t, 3> d; std::array<uint64_t, 3> want; };
+    std::vector<Bind> binds(kDraws);
+    std::atomic<uint32_t> bad{0}, unserved{0};
+    std::atomic<bool> held{hold};
+    std::thread consumer([&] {
+        while (held.load()) std::this_thread::yield();
+        for (;;) {
+            SnapCmd* c = ring.peek();
+            if (c == nullptr) {
+                ring.wait_work(Clock::now() + std::chrono::milliseconds(50));
+                continue;
+            }
+            if (c->stop) {
+                ring.complete();
+                return;
+            }
+            const rt::SnapView view(c->snaps.data(), c->snaps.size(), arena.base());
+            const Bind& b = binds[c->id];
+            for (size_t k = 0; k < 3; ++k) {
+                const uint32_t address = b.d[k] * 0x100;
+                const uint8_t* p = view.find(address, size_of(b.d[k]));
+                if (p == nullptr) {
+                    ++unserved;
+                    continue;
+                }
+                rt::RangeHash h;
+                h.add(p, size_of(b.d[k]));
+                bad += h.value != b.want[k];
+            }
+            if (c->id % 997 == 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ring.complete();
+        }
+    });
+    uint32_t seed = 4242;
+    const auto next = [&] { seed = seed * 1103515245u + 12345u; return (seed >> 16) & 0x7FFF; };
+    uint8_t scratch[0x100];
+    uint64_t arena_copies = 0;
+    for (uint32_t id = 0; id < kDraws; ++id) {
+        if (id % kFrame == 0 && id != 0) cache.end_frame();
+        SnapCmd& c = ring.begin();
+        const uint64_t ticket = ring.submitted() + 1;
+        const uint64_t done = ring.completed();
+        c.id = id;
+        c.stop = false;
+        c.snaps.clear();
+        Bind& b = binds[id];
+        for (size_t k = 0; k < 3; ++k) {
+            b.d[k] = next() % kDescs;
+            const uint32_t address = b.d[k] * 0x100, size = size_of(b.d[k]);
+            read_guest(address, size, scratch);  // queue-time bytes (synchronous reference)
+            rt::RangeHash h;
+            h.add(scratch, size);
+            b.want[k] = h.value;
+            bool dup = false;
+            for (const auto& r : c.snaps) dup |= r.address == address;
+            if (dup) continue;
+            uint64_t off = cache.get(address, size, scratch, ticket, done);
+            if (off == rt::DescCache::kMiss) {
+                uint8_t* to = arena.alloc(size, ticket, [&] { return ring.completed(); },
+                                          [&](uint64_t t) { return ring.wait(t); }, &off);
+                test::require(to != nullptr, "arena fallback fits");
+                std::memcpy(to, scratch, size);
+                ++arena_copies;
+            }
+            c.snaps.push_back({address, size, off});
+        }
+        ring.commit();
+        // the guest rewrites a descriptor mid-frame (often one just queued)
+        if (next() % 4 != 0) {
+            const uint32_t d = next() % 4 == 0 ? b.d[0] : next() % kDescs;
+            guest[d * 0x100 + next() % size_of(d)].fetch_add(1);
+        }
+    }
+    held.store(false);
+    auto& stop = ring.begin();
+    stop.stop = true;
+    stop.snaps.clear();
+    ring.commit();
+    consumer.join();
+    const auto st = cache.take_stats();
+    test::require(bad.load() == 0, "every descriptor read equals its queue-time bytes");
+    test::require(unserved.load() == 0, "every bound descriptor was served by the view");
+    test::require(st.hits > kDraws / 2, "most uses shared a slot");
+    test::require(st.rewrites > 1000, "mid-frame rewrites took new slots");
+    if (slots <= 32) test::require(st.misses > 0 && arena_copies > 0, "few slots: misses fell back to copies");
+}
+
 int main() {
     test_parse_mode();
     test_parse_ring_slots();
@@ -1231,5 +1398,10 @@ int main() {
     test_verify_equivalence(true, true);    // everything queued first
     test_verify_equivalence(true, false);   // ring + arenas wrap while running
     test_verify_equivalence(false, true);   // sensitivity: no copies
+    // stage 2e
+    test_desc_cache_single();
+    test_desc_cache_stream(4096, 32768, true);  // everything queued first
+    test_desc_cache_stream(4096, 64, false);    // ring wraps while running
+    test_desc_cache_stream(16, 64, false);      // slots scarce: reuse + misses
     return 0;
 }
