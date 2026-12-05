@@ -164,6 +164,13 @@ inline Vars profile_vars(std::string_view name) {
         v.emplace_back("NWIIU_NATIVE_CHAIN", "2");
         v.emplace_back("NWIIU_BLOCK_CHAIN", "1");
         v.emplace_back("NWIIU_GX2_LEAN", "1");
+        // csc3pair 2026-12-05 (b2, quiet box, A-B-A + B-A-B, 3 runs/arm):
+        // MetalFX input prepared on the GPU without a main-thread wait and the
+        // in-place banded scan copy. Main guest thread 12.25 -> 11.10 ms/frame,
+        // render thread 11.3 -> 10.4 ms, fountain >34 ms 3.7 -> 0.7 %, GPU busy
+        // unchanged (13.5 ms); frames within A-A noise. Env-overridable (=0).
+        v.emplace_back("NWIIU_UPSCALE_GPU_INPUT", "1");
+        v.emplace_back("NWIIU_SCAN_COPY_FAST", "1");
     }
     return v;
 }

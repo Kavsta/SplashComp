@@ -291,10 +291,15 @@ void test_combo_rows() {
             }
         }
     }
-    // Pending a clean b2 pair: still opt-in, not profile rows.
-    for (const auto& [key, val] : profile_vars("color-splash-fast")) {
-        test::require(key != "NWIIU_UPSCALE_GPU_INPUT" && key != "NWIIU_SCAN_COPY_FAST",
-                      "GPU_INPUT / SCAN_COPY_FAST stay opt-in");
+    // csc3pair: GPU_INPUT / SCAN_COPY_FAST are fast-profile rows, and only there.
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_UPSCALE_GPU_INPUT", "1") &&
+                      has(profile_vars("color-splash-fast"), "NWIIU_SCAN_COPY_FAST", "1"),
+                  "color-splash-fast sets GPU_INPUT / SCAN_COPY_FAST");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_UPSCALE_GPU_INPUT" && key != "NWIIU_SCAN_COPY_FAST",
+                          "other profiles leave GPU_INPUT / SCAN_COPY_FAST unset");
+        }
     }
     Env e;
     e.set("NWIIU_RENDER_THREAD", "0");

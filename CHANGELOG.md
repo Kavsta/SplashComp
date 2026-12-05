@@ -16,8 +16,12 @@
   Regenerate existing exports. A plain runner still works with every profile.
 - New, default off: `NWIIU_UPSCALE_GPU_INPUT` now honours `NWIIU_UPSCALE_DEFER`,
   `NWIIU_SCAN_COPY_FAST` (in-place guest scan copy + banded encode), diagnostics
-  `NWIIU_GPU_TIME=1|2` (Metal GPU time per frame) and `NWIIU_HLE_CENSUS`. The
-  first two are pending a clean pair before joining the profile.
+  `NWIIU_GPU_TIME=1|2` (Metal GPU time per frame) and `NWIIU_HLE_CENSUS`.
+- `NWIIU_UPSCALE_GPU_INPUT=1` and `NWIIU_SCAN_COPY_FAST=1` joined
+  `NWIIU_PROFILE=color-splash-fast` after a clean pair on the M6 (quiet machine,
+  3 runs per arm): main guest thread 12.25 -> 11.10 ms/frame, render thread
+  11.3 -> 10.4 ms, fountain frames over 34 ms 3.7 -> 0.7 %, GPU busy unchanged.
+  Each opts out with `=0`.
 
 - `NWIIU_TEX_UPLOAD_BATCH=1` (staged texture uploads submitted as one batch) is now
   part of `NWIIU_PROFILE=color-splash-fast` (USER-approved). Plaza max 76 vs 83-87 ms,

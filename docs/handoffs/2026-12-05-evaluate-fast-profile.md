@@ -28,8 +28,10 @@ command now produces what `--chain-blocks --batch-accounting` produced.
 generated without it still works with the profile (`NATIVE_CHAIN` then acts as
 `1`, `BLOCK_CHAIN` does nothing).
 
-Pushed but still opt-in (default off, not in the profile; a clean pair on the
-M6 machine is pending): `NWIIU_UPSCALE_GPU_INPUT=1`, `NWIIU_SCAN_COPY_FAST=1`.
+Also in the profile since the clean M6 pair (2026-12-05):
+`NWIIU_UPSCALE_GPU_INPUT=1`, `NWIIU_SCAN_COPY_FAST=1` (main guest thread a further
+12.25 -> 11.10 ms/frame on the M6, GPU busy unchanged). `NWIIU_UPSCALE_GPU_INPUT`
+needs the vendored `tools/sdl-patched` SDL; without it the old present path is used.
 Diagnostic: `NWIIU_GPU_TIME=1|2` (Metal GPU time per frame, `GT` / `GPU-TIME-WIN`
 lines). See `docs/env.md`.
 
@@ -100,5 +102,5 @@ few swaps earlier). Canal and walk sections stay at the 30 fps cap.
 - On the M5 Pro the GPU is now the largest per-frame cost (22-23 ms busy of the
   33.3 ms frame, ~1.55x the M6). Both CPU threads are near 14 ms, so above 30
   fps or on a slower GPU the GPU is the next limit.
-- `NWIIU_UPSCALE_GPU_INPUT` / `NWIIU_SCAN_COPY_FAST` are in the code but not in
-  the profile yet (see above).
+- On the M5 Pro, `NWIIU_UPSCALE_GPU_INPUT` moves MetalFX input preparation onto
+  the GPU (+1.1-1.5 ms GPU busy there; not visible on the M6).
