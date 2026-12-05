@@ -24,7 +24,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
-                                  src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp
+                                  src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -436,7 +436,7 @@ target_link_libraries(shader_scan_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_scan_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_scan_test COMMAND shader_scan_test $<TARGET_FILE:nwiiu_shader_scan>)
 
-# csshaderlist S1: shipped list wiring (S2 adds the first-launch scan + exact PS resolve).
+# csshaderlist S1/S2: shipped list wiring + first-launch scan + exact PS resolve.
 add_executable(shader_list_test tests/shader_list_test.cpp)
 target_link_libraries(shader_list_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_list_test PRIVATE ../nWiiUAnalyzer/tests)

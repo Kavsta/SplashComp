@@ -26,6 +26,8 @@ namespace {
 constexpr uint32_t kTrMagic = 0x43535754u;   // "TWSC"
 constexpr uint32_t kSrcMagic = 0x43535357u;  // "WSSC"
 constexpr uint32_t kStMagic = 0x54535357u;   // "WSST"
+constexpr uint32_t kPsFullTag = 0x31465350u; // "PSF1": record tail with ps_full + cube
+constexpr uint32_t kCubeMagic = 0x4D435357u; // "WSCM": src/ cube-mask sidecar
 constexpr uint32_t kJrMagic = 0x524A574Eu;   // "NWJR"
 constexpr uint32_t kJr2Magic = 0x324A574Eu;  // "NWJ2" extended records
 constexpr size_t kMaxVector = 1u << 26;      // sanity bound for a stored vector
@@ -246,12 +248,14 @@ ShaderSource ShaderSource::from(const LatteShaderInput& in) {
     s.vs_program.assign(in.vs_program.begin(), in.vs_program.end());
     s.ps_program.assign(in.ps_program.begin(), in.ps_program.end());
     s.fetch_program.assign(in.fetch_program.begin(), in.fetch_program.end());
+    s.ps_cube_mask = in.ps_cube_mask;
+    s.has_cube = true;
     return s;
 }
 
 LatteShaderInput ShaderSource::input() const {
     return LatteShaderInput{vs_regs, vs_program, ps_regs, ps_program,
-                            fetch_program};
+                            fetch_program, ps_cube_mask};
 }
 
 ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
@@ -453,10 +457,34 @@ std::vector<VertexSigEntry> vertex_signature(std::span<const LatteVertexInput> i
     return sig;
 }
 
+namespace {
+void feed_ps_body(KeyHasher& h, std::span<const uint8_t> ps_program,
+                  std::span<const uint32_t> ps_regs, uint32_t cube_mask);
+}  // namespace
+
 ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view stamp,
                        std::span<const uint32_t> ps_regs, uint32_t cube_mask) {
     KeyHasher h;
     h.header(stamp, "PS");
+    feed_ps_body(h, ps_program, ps_regs, cube_mask);
+    return h.key();
+}
+
+ShaderKey ps_stage_full_id(std::span<const uint8_t> ps_program,
+                           std::span<const uint32_t> ps_regs, uint32_t cube_mask) {
+    KeyHasher h;
+    h.header_id("PSF");
+    feed_ps_body(h, ps_program, ps_regs, cube_mask);
+    return h.key();
+}
+
+bool ps_stage_needs_regs() {
+    return latte_cube_enabled() || latte_shader_mask_enabled() || latte_spi_map_enabled();
+}
+
+namespace {
+void feed_ps_body(KeyHasher& h, std::span<const uint8_t> ps_program,
+                  std::span<const uint32_t> ps_regs, uint32_t cube_mask) {
     h.field(ps_program.data(), ps_program.size_bytes());
     if (latte_cube_enabled()) {
         h.u32(0x43554245u);
@@ -478,8 +506,8 @@ ShaderKey ps_stage_key(std::span<const uint8_t> ps_program, std::string_view sta
             h.u32(def[i]);
         }
     }
-    return h.key();
 }
+}  // namespace
 
 namespace {
 void feed_vs_body(KeyHasher& h, std::span<const uint8_t> vs_program,
@@ -559,6 +587,12 @@ std::vector<uint8_t> serialize_record_ext(const PipelineRecord& r) {
     for (const uint32_t word : r.mrt_blend) {
         w.put<uint32_t>(word);
     }
+    if (r.ps_full.lo != 0 || r.ps_full.hi != 0) {  // csshaderlist tail (only when known)
+        w.put<uint32_t>(kPsFullTag);
+        w.put<uint64_t>(r.ps_full.lo);
+        w.put<uint64_t>(r.ps_full.hi);
+        w.put<uint32_t>(r.ps_cube);
+    }
     return std::move(w.out);
 }
 
@@ -566,7 +600,8 @@ bool parse_record_ext(std::span<const uint8_t> bytes, PipelineRecord& r) {
     // Newest layout first (ids + mrt tail), then the pre-wwhd7 one (ids only).
     constexpr size_t kIdTail = 6 * 8;
     constexpr size_t kMrtTail = 8 * 4;
-    for (const size_t tail : {kIdTail + kMrtTail, kIdTail}) {
+    constexpr size_t kPsTail = 4 + 16 + 4;
+    for (const size_t tail : {kIdTail + kMrtTail + kPsTail, kIdTail + kMrtTail, kIdTail}) {
         if (bytes.size() < tail) {
             continue;
         }
@@ -581,11 +616,19 @@ bool parse_record_ext(std::span<const uint8_t> bytes, PipelineRecord& r) {
         candidate.vs_id.hi = rd.get<uint64_t>();
         candidate.ps_id.lo = rd.get<uint64_t>();
         candidate.ps_id.hi = rd.get<uint64_t>();
-        if (tail == kIdTail + kMrtTail) {
+        if (tail >= kIdTail + kMrtTail) {
             candidate.mrt_masks = rd.get<uint32_t>();
             for (auto& word : candidate.mrt_blend) {
                 word = rd.get<uint32_t>();
             }
+        }
+        if (tail == kIdTail + kMrtTail + kPsTail) {
+            if (rd.get<uint32_t>() != kPsFullTag) {
+                continue;
+            }
+            candidate.ps_full.lo = rd.get<uint64_t>();
+            candidate.ps_full.hi = rd.get<uint64_t>();
+            candidate.ps_cube = rd.get<uint32_t>();
         }
         if (rd.at_end()) {
             r = std::move(candidate);
@@ -853,8 +896,17 @@ bool ShaderDiskCache::has_source(const ShaderKey& key) const {
 }
 
 bool ShaderDiskCache::store_source(const ShaderKey& key, const ShaderSource& s) {
+    if (s.has_cube) {
+        std::vector<uint8_t> cube(4);
+        std::memcpy(cube.data(), &s.ps_cube_mask, 4);
+        write_file_atomic(path("src", key, ".nwcm"), wrap(kCubeMagic, key, cube));
+    }
     return write_file_atomic(path("src", key, ".nwsrc"),
                              wrap(kSrcMagic, key, serialize_source(s)));
+}
+
+bool ShaderDiskCache::has_source_cube(const ShaderKey& key) const {
+    return std::filesystem::exists(path("src", key, ".nwcm"));
 }
 
 bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {
@@ -866,6 +918,15 @@ bool ShaderDiskCache::load_source(const ShaderKey& key, ShaderSource& out) {
     }
     if (unwrap(kSrcMagic, key, bytes, payload) &&
         deserialize_source(payload, out)) {
+        std::vector<uint8_t> cube_bytes;
+        std::span<const uint8_t> cube;
+        out.has_cube = false;
+        out.ps_cube_mask = 0;
+        if (read_file(path("src", key, ".nwcm"), cube_bytes) &&
+            unwrap(kCubeMagic, key, cube_bytes, cube) && cube.size() == 4) {
+            std::memcpy(&out.ps_cube_mask, cube.data(), 4);
+            out.has_cube = true;
+        }
         return true;
     }
     std::error_code ec;
@@ -1118,8 +1179,8 @@ LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
     LatteTranslation t;
     const auto loaded = disk_.load(key, t);
     if (loaded == ShaderDiskCache::Load::hit) {
-        if (!read_only_ && !disk_.has_source(key)) {
-            disk_.store_source(key, ShaderSource::from(input));
+        if (!read_only_ && (!disk_.has_source(key) || !disk_.has_source_cube(key))) {
+            disk_.store_source(key, ShaderSource::from(input));  // incl. a legacy blob's cube sidecar
         }
         return t;
     }
@@ -1228,6 +1289,11 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         return result;
     }
     std::atomic<uint64_t> rekeyed{0};
+    std::atomic<uint64_t> ps_exact{0}, unresolved_vs{0}, unresolved_ps{0},
+        unresolved_legacy{0};
+    std::mutex index_mutex;
+    bool index_dirty = false;
+    const plist::PsCatalog* catalog = ps_catalog_.get();
     const uint64_t start = progress::now_ms();
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> built{0}, skipped{0}, failed{0};
@@ -1247,7 +1313,11 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 try {
                     LatteTranslation t;
                     ShaderSource src;
-                    const bool have_src = disk_.load_source(r.key, src);
+                    // A legacy src blob (no cube sidecar) under NWIIU_CUBE does not
+                    // know its cube mask: rekeying or translating from it could build
+                    // the wrong PS for this pipeline, so it only counts when exact.
+                    const bool have_src = disk_.load_source(r.key, src) &&
+                                          (src.has_cube || !latte_cube_enabled());
                     const auto plan = plan_prewarm_record(
                         r.key, have_src,
                         have_src ? content_key(src.input(), stamp_) : ShaderKey{});
@@ -1266,17 +1336,55 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     if (!have && have_index && !(r.vs_id == ShaderKey{}) &&
                         !(r.ps_id == ShaderKey{})) {
                         // No translation and no source blob (e.g. a journal from
-                        // another box): assemble the pair from the scan's stages.
-                        const auto vk = stage_index.vs(r.vs_id);
-                        const auto pk = stage_index.ps(r.ps_id);
+                        // another box, a shipped list): assemble the pair from the
+                        // scan's stages. The VS is exact by vs_id. The PS is exact
+                        // by ps_full (program + gate-relevant regs + cube); a record
+                        // without it resolves by ps_id only when no PS-register gate
+                        // is on (else the stage could be another variant's code).
                         LatteStage vs, ps;
-                        if (vk && pk &&
-                            disk_.load_stage(*vk, vs) == ShaderDiskCache::Load::hit &&
-                            disk_.load_stage(*pk, ps) == ShaderDiskCache::Load::hit) {
+                        const auto vk = stage_index.vs(r.vs_id);
+                        const bool vs_ok =
+                            vk && disk_.load_stage(*vk, vs) == ShaderDiskCache::Load::hit;
+                        std::optional<ShaderKey> pk;
+                        bool exact_new = false;
+                        if (!vs_ok) {
+                            unresolved_vs.fetch_add(1);
+                        } else if (!(r.ps_full == ShaderKey{})) {
+                            {
+                                std::lock_guard lock(index_mutex);
+                                pk = stage_index.psf(r.ps_full);
+                            }
+                            if (!pk && catalog != nullptr) {
+                                if (const auto* v = plist::match_ps(*catalog, r.ps_id,
+                                                                    r.ps_full, r.ps_cube)) {
+                                    const ShaderKey key =
+                                        ps_stage_key(v->program, stamp_, v->regs, r.ps_cube);
+                                    if (disk_.load_stage(key, ps) != ShaderDiskCache::Load::hit) {
+                                        ps = stages_.pixel(v->program, v->regs, r.ps_cube);
+                                        if (!read_only_) disk_.store_stage(key, ps);
+                                    }
+                                    std::lock_guard lock(index_mutex);
+                                    stage_index.set_psf(r.ps_full, key);
+                                    index_dirty = true;
+                                    pk = key;
+                                    exact_new = true;
+                                }
+                            }
+                            if (!pk) unresolved_ps.fetch_add(1);
+                        } else if (!ps_stage_needs_regs()) {
+                            pk = stage_index.ps(r.ps_id);
+                            if (!pk) unresolved_ps.fetch_add(1);
+                        } else {
+                            unresolved_legacy.fetch_add(1);
+                        }
+                        if (vs_ok && pk &&
+                            (exact_new ||
+                             disk_.load_stage(*pk, ps) == ShaderDiskCache::Load::hit)) {
                             t = assemble_latte(std::move(vs), std::move(ps), {});
                             t.cache_key = {r.key.lo, r.key.hi};
                             have = true;
                             staged.fetch_add(1);
+                            if (exact_new) ps_exact.fetch_add(1);
                         }
                     }
                     if (!have) {
@@ -1310,16 +1418,28 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.skipped = skipped;
     result.failed = failed;
     result.staged = staged;
+    result.ps_exact = ps_exact;
+    result.unresolved_vs = unresolved_vs;
+    result.unresolved_ps = unresolved_ps;
+    result.unresolved_legacy = unresolved_legacy;
+    if (index_dirty && !read_only_) {
+        stage_index.save(plist::StageIndex::path(disk_.dir()), stamp_);
+    }
     if (rekeyed.load() != 0) {
         std::fprintf(stderr, "SHADER-PREWARM-REKEY rekeyed=%llu (journal written under other gates)\n",
                      static_cast<unsigned long long>(rekeyed.load()));
     }
     if (!list_status.empty()) {
-        std::fprintf(stderr, "SHADER-PREWARM-LIST built=%llu staged=%llu skipped=%llu failed=%llu\n",
+        std::fprintf(stderr, "SHADER-PREWARM-LIST built=%llu staged=%llu skipped=%llu failed=%llu "
+                     "ps_exact=%llu unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu\n",
                      static_cast<unsigned long long>(result.built),
                      static_cast<unsigned long long>(result.staged),
                      static_cast<unsigned long long>(result.skipped),
-                     static_cast<unsigned long long>(result.failed));
+                     static_cast<unsigned long long>(result.failed),
+                     static_cast<unsigned long long>(result.ps_exact),
+                     static_cast<unsigned long long>(result.unresolved_vs),
+                     static_cast<unsigned long long>(result.unresolved_ps),
+                     static_cast<unsigned long long>(result.unresolved_legacy));
     }
     return result;
 }

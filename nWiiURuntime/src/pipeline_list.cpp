@@ -154,6 +154,8 @@ std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>
             PipelineRecord id = r;
             id.vs_id = {};
             id.ps_id = {};
+            id.ps_full = {};
+            id.ps_cube = 0;
             id.key = {};
             const auto bytes = shcache::serialize_record_ext(id);
             const auto [it, inserted] = index.emplace(bytes, out.size());
@@ -164,6 +166,10 @@ std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>
                 if (zero(have.vs_id) && zero(have.ps_id)) {
                     have.vs_id = r.vs_id;
                     have.ps_id = r.ps_id;
+                }
+                if (zero(have.ps_full) && !zero(r.ps_full)) {  // csshaderlist
+                    have.ps_full = r.ps_full;
+                    have.ps_cube = r.ps_cube;
                 }
             }
         }
@@ -271,7 +277,7 @@ std::string read_list(const std::filesystem::path& file, std::vector<PipelineRec
 // ------------------------------------------------------------- cache dir
 
 bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
-    if (!zero(r.vs_id) && !zero(r.ps_id)) {
+    if (!zero(r.vs_id) && !zero(r.ps_id) && !zero(r.ps_full)) {
         return true;
     }
     try {
@@ -284,6 +290,10 @@ bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
         const auto sig = shcache::vertex_signature(inputs);
         r.vs_id = shcache::vs_stage_id(src.vs_program, src.vs_regs, sig);
         r.ps_id = shcache::ps_stage_id(src.ps_program);
+        if (src.has_cube) {  // legacy blobs: the cube mask is unknown, ps_full stays zero
+            r.ps_full = shcache::ps_stage_full_id(src.ps_program, src.ps_regs, src.ps_cube_mask);
+            r.ps_cube = src.ps_cube_mask;
+        }
         return true;
     } catch (const std::exception&) {
         return false;
@@ -312,6 +322,25 @@ std::optional<ShaderKey> StageIndex::vs(const ShaderKey& id) const {
     const auto it = vs_.find(id);
     return it == vs_.end() ? std::nullopt : std::optional<ShaderKey>(it->second);
 }
+void StageIndex::set_psf(const ShaderKey& id, const ShaderKey& stage) { psf_[id] = stage; }
+std::optional<ShaderKey> StageIndex::psf(const ShaderKey& id) const {
+    const auto it = psf_.find(id);
+    return it == psf_.end() ? std::nullopt : std::optional<ShaderKey>(it->second);
+}
+
+const PsVariant* match_ps(const PsCatalog& c, const ShaderKey& ps_id,
+                          const ShaderKey& full_id, uint32_t cube) {
+    const auto it = c.by_id.find(ps_id);
+    if (it == c.by_id.end() || zero(full_id)) {
+        return nullptr;
+    }
+    for (const auto& v : it->second) {
+        if (shcache::ps_stage_full_id(v.program, v.regs, cube) == full_id) {
+            return &v;
+        }
+    }
+    return nullptr;
+}
 
 std::string StageIndex::serialize(std::string_view stamp) const {
     std::string out = "NWSI " + std::to_string(shcache::kFormatVersion) + " " +
@@ -322,22 +351,26 @@ std::string StageIndex::serialize(std::string_view stamp) const {
     for (const auto& [id, key] : vs_) {
         out += "V " + id.hex() + " " + key.hex() + "\n";
     }
+    for (const auto& [id, key] : psf_) {
+        out += "F " + id.hex() + " " + key.hex() + "\n";
+    }
     return out;
 }
 
 bool StageIndex::parse(std::string_view text, std::string_view stamp) {
     ps_.clear();
     vs_.clear();
+    psf_.clear();
     std::istringstream in{std::string(text)};
     std::string line;
     if (!std::getline(in, line) ||
         line != "NWSI " + std::to_string(shcache::kFormatVersion) + " " + std::string(stamp)) {
         return false;
     }
-    std::map<ShaderKey, ShaderKey> ps, vs;
+    std::map<ShaderKey, ShaderKey> ps, vs, psf;
     while (std::getline(in, line)) {
         if (line.size() != 2 + 32 + 1 + 32 || line[1] != ' ' || line[34] != ' ' ||
-            (line[0] != 'P' && line[0] != 'V')) {
+            (line[0] != 'P' && line[0] != 'V' && line[0] != 'F')) {
             return false;
         }
         ShaderKey id, key;
@@ -345,10 +378,11 @@ bool StageIndex::parse(std::string_view text, std::string_view stamp) {
             !parse_hex_key(std::string_view(line).substr(35, 32), key)) {
             return false;
         }
-        (line[0] == 'P' ? ps : vs)[id] = key;
+        (line[0] == 'P' ? ps : line[0] == 'V' ? vs : psf)[id] = key;
     }
     ps_ = std::move(ps);
     vs_ = std::move(vs);
+    psf_ = std::move(psf);
     return true;
 }
 

@@ -3,6 +3,7 @@
 // Runs with NWIIU_CUBE=1 NWIIU_SPI_MAP=1 (ctest ENVIRONMENT): the PS stage then
 // depends on its registers and cube mask, as under the Color Splash profile.
 #include "runtime/compile_progress.h"
+#include "runtime/first_launch.h"
 #include "runtime/nw4f_bfsha.h"
 #include "runtime/pipeline_list.h"
 #include "runtime/pm4_shader.h"
@@ -128,10 +129,184 @@ void S1_profile_section_and_precedence() {
 #endif
 }
 
+// ------------------------------------------------------- exact PS identity
+
+void X1_record_tail_sidecar_index() {
+    shcache::PipelineRecord r;
+    r.key = {1, 2};
+    r.pipeline_hash = 9;
+    r.streams = {{0, 30, 8}};
+    r.vs_id = {3, 4};
+    r.ps_id = {5, 6};
+    auto legacy = shcache::serialize_record_ext(r);
+    r.ps_full = {7, 8};
+    r.ps_cube = 0x5;
+    shcache::PipelineRecord back, back_legacy;
+    check(shcache::parse_record_ext(shcache::serialize_record_ext(r), back) && back == r,
+          "X1 ps_full + cube survive the record tail");
+    check(shcache::parse_record_ext(legacy, back_legacy) && back_legacy.ps_full == shcache::ShaderKey{} &&
+              back_legacy.vs_id == r.vs_id,
+          "X1 a record without the tail still parses (ps_full unknown)");
+    // merge: a later duplicate fills ps_full into a legacy first entry
+    shcache::PipelineRecord old = r;
+    old.ps_full = {};
+    old.ps_cube = 0;
+    const auto merged = plist::merge({{old}, {r}});
+    check(merged.size() == 1 && merged[0].ps_full == r.ps_full && merged[0].ps_cube == 5,
+          "X1 merge dedupes and fills ps_full");
+    // stage index F lines
+    plist::StageIndex idx;
+    idx.set_psf({7, 8}, {9, 10});
+    plist::StageIndex again;
+    check(again.parse(idx.serialize("s"), "s") && again.psf({7, 8}) == shcache::ShaderKey{9, 10},
+          "X1 stage index keeps the exact PS entries");
+    // src sidecar: cube known for new blobs, unknown for legacy ones
+    test::TempDir tmp;
+    shcache::ShaderDiskCache disk(tmp.path());
+    auto s = blob(1, fx::fetch_program({{.semantic = 0, .format = 30}}), 3);
+    check(disk.store_source({1, 1}, s), "X1 store");
+    shcache::ShaderSource got;
+    check(disk.load_source({1, 1}, got) && got.has_cube && got.ps_cube_mask == 3 &&
+              got.input().ps_cube_mask == 3,
+          "X1 cube mask round trip through the sidecar");
+    s.has_cube = false;
+    check(disk.store_source({2, 2}, s) && disk.load_source({2, 2}, got) && !got.has_cube,
+          "X1 a blob without sidecar reads as cube unknown");
+    // the PS full id separates cube masks and register words; ps_id does not
+    check(shcache::ps_stage_needs_regs(), "X1 test runs with PS-register gates on");
+    const auto a = blob(1, {}, 0), b = blob(1, {}, 1);
+    check(!(shcache::ps_stage_full_id(a.ps_program, a.ps_regs, 0) ==
+            shcache::ps_stage_full_id(b.ps_program, b.ps_regs, 1)) &&
+              shcache::ps_stage_id(a.ps_program) == shcache::ps_stage_id(b.ps_program),
+          "X1 full id differs by cube mask, program id does not");
+}
+
+// ------------------------------------------------------------------- S2
+
+// Box A plays (src blob with cube sidecar -> record with ps_full), ships list +
+// signatures. Box B (the player): first launch scans in-process, prewarm
+// resolves the exact PS, the draw then hits both stages (no live translate).
+void S2_first_launch_resolves_exactly() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    const auto box_a = tmp.path() / "a";
+    const uint32_t cube = 1;  // the draw had a cube map in slot 0
+    const auto played = blob(2, fetch, cube);
+    shcache::ShaderDiskCache disk_a(box_a);
+    const auto key = shcache::content_key(played.input(), "st");
+    disk_a.store_source(key, played);
+    shcache::PipelineRecord rec;
+    rec.key = key;
+    rec.pipeline_hash = 0xABCDull;
+    rec.blend_word = 0x80000000u;
+    rec.streams = {{0, 30, 8}};
+    check(plist::fill_ids(box_a, rec) && !(rec.ps_full == shcache::ShaderKey{}) && rec.ps_cube == cube,
+          "S2 record carries ps_full + cube from the sidecar");
+    // a legacy record (no ps_full) for the other pair: must not be built
+    shcache::PipelineRecord legacy = rec;
+    legacy.pipeline_hash = 0xBEEFull;
+    legacy.key = {0x51, 0x52};
+    legacy.ps_full = {};
+    legacy.ps_cube = 0;
+    const auto list = tmp.path() / "t.nwpl";
+    const auto sigs = tmp.path() / "t.nwsg";
+    check(plist::write_list(list, {rec, legacy}, {}), "S2 list written");
+    check(plist::write_signatures(sigs, plist::signatures_from_cache(box_a)), "S2 signatures written");
+
+    const auto box_b = tmp.path() / "b";
+    firstlaunch::Request req;
+    req.title_root = tmp.path();
+    req.cache_dir = box_b;
+    req.list = list;
+    req.sigs = sigs;
+    req.profile = profile();
+    req.stamp = "st";
+    req.threads = 2;
+    auto& c = progress::counters();
+    const uint64_t done0 = c.scan_done, total0 = c.scan_total;
+    const auto out = firstlaunch::run(req);
+    check(out.ran && out.why.empty() && out.report.failures.empty(), "S2 scan ran clean");
+    check(out.catalog && out.report.ps_catalog == 2 && out.report.ps_translated == 0,
+          "S2 PS programs go to the catalog, none translated by the scan");
+    check(c.scan_total - total0 >= 2 && c.scan_done - done0 == c.scan_total - total0,
+          "S2 scan progress counts up to its total");
+    check(std::filesystem::exists(firstlaunch::marker_path(box_b)), "S2 marker written");
+    check(!firstlaunch::needs_scan(box_b, firstlaunch::marker("st", list, sigs)),
+          "S2 the next launch skips the scan");
+    check(firstlaunch::needs_scan(box_b, firstlaunch::marker("other", list, sigs)),
+          "S2 another build stamp rescans");
+    check(firstlaunch::run(req).skipped, "S2 run() honours the marker");
+
+    setenv("NWIIU_PREWARM_LIST", list.c_str(), 1);
+    {
+        shcache::ShaderCache cache(box_b, "st");
+        cache.set_ps_catalog(out.catalog);
+        std::vector<uint32_t> got_vs, got_ps;
+        uint64_t built_hash = 0;
+        const auto res = cache.prewarm([&](const shcache::PipelineRecord& r, const LatteTranslation& t) {
+            built_hash = r.pipeline_hash;
+            got_vs = t.vertex_spirv;
+            got_ps = t.fragment_spirv;
+            return true;
+        }, 1);
+        check(res.entries == 2 && res.built == 1 && res.staged == 1 && res.ps_exact == 1 &&
+                  res.unresolved_legacy == 1 && built_hash == 0xABCDull,
+              "S2 exact record built, legacy record left to play (not guessed)");
+        shcache::ShaderCache direct(tmp.path() / "x", "st");
+        const auto want = direct.translate(played.input());
+        check(got_vs == want.vertex_spirv && got_ps == want.fragment_spirv,
+              "S2 prewarmed translation equals the live one (cube mask honoured)");
+    }
+    {
+        // second launch: no catalog, the exact PS comes from the index
+        shcache::ShaderCache cache(box_b, "st");
+        const auto res = cache.prewarm({}, 1);
+        check(res.built == 1 && res.staged == 1 && res.ps_exact == 0 && res.unresolved_ps == 0,
+              "S2 warm launch resolves through the index without a scan");
+        // the draw: content-key miss, both stages hit -> no live translate
+        const auto before = progress::read();
+        cache.translate(played.input());
+        check(progress::read().live_translate == before.live_translate,
+              "S2 the draw assembles from stored stages (no live translate)");
+    }
+    unsetenv("NWIIU_PREWARM_LIST");
+}
+
+// The card: scan phase shows the scan counters, the bar never moves back.
+void S2_card_progress_monotonic() {
+    progress::Overlay o;
+    progress::Snapshot s;
+    s.phase = progress::kPhaseScan;
+    s.scan_total = 10;
+    s.scan_done = 5;
+    auto v = o.step(s, 1000);
+    check(v.mode == progress::Mode::Card && v.phase == progress::kPhaseScan && v.fraction == 0.5f,
+          "S2 scan phase card at 50 %");
+    s.scan_total = 40;  // VS jobs became known
+    s.scan_done = 6;
+    v = o.step(s, 1016);
+    check(v.fraction == 0.5f, "S2 bar does not step back when the total grows");
+    s.scan_done = 40;
+    v = o.step(s, 1032);
+    check(v.fraction == 1.0f, "S2 bar completes");
+    check(progress::format_status(v) == "scanning shaders 40/40", "S2 status text");
+    s.phase = progress::kPhaseBuild;
+    s.replay_total = 4;
+    s.replay_done = 1;
+    v = o.step(s, 1048);
+    check(v.mode == progress::Mode::Card && v.fraction == 0.25f &&
+              progress::format_status(v) == "compiling shaders 1/4",
+          "S2 then the build phase card");
+}
+
 }  // namespace
 
 int main() {
     S1_profile_section_and_precedence();
+    X1_record_tail_sidecar_index();
+    S2_first_launch_resolves_exactly();
+    S2_card_progress_monotonic();
     std::printf("shader_list_test: %d checks passed\n", g_checks);
     return 0;
 }

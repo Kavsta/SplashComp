@@ -93,7 +93,11 @@ public:
     void set_vs(const shcache::ShaderKey& id, const shcache::ShaderKey& stage);
     std::optional<shcache::ShaderKey> ps(const shcache::ShaderKey& id) const;
     std::optional<shcache::ShaderKey> vs(const shcache::ShaderKey& id) const;
-    size_t size() const { return ps_.size() + vs_.size(); }
+    // csshaderlist: exact PS stages (ps_stage_full_id -> stamped stage key),
+    // written by the first-launch resolver ("F" lines).
+    void set_psf(const shcache::ShaderKey& full_id, const shcache::ShaderKey& stage);
+    std::optional<shcache::ShaderKey> psf(const shcache::ShaderKey& full_id) const;
+    size_t size() const { return ps_.size() + vs_.size() + psf_.size(); }
     std::string serialize(std::string_view stamp) const;
     // False (index left empty) for a different stamp / format / garbage.
     bool parse(std::string_view text, std::string_view stamp);
@@ -104,8 +108,30 @@ public:
     }
 
 private:
-    std::map<shcache::ShaderKey, shcache::ShaderKey> ps_, vs_;
+    std::map<shcache::ShaderKey, shcache::ShaderKey> ps_, vs_, psf_;
 };
+
+// csshaderlist S2: the PS programs of the player's dump (from the in-process
+// scan), so a list record whose PS needs its registers and cube mask
+// (ps_full) can be translated exactly: stamp-free ps_id -> program + the PS
+// register words the display list sets. Local only (game-derived), never
+// written to disk.
+struct PsVariant {
+    std::vector<uint8_t> program;
+    std::vector<uint32_t> regs;
+};
+struct PsCatalog {
+    std::map<shcache::ShaderKey, std::vector<PsVariant>> by_id;
+    size_t variants() const {
+        size_t n = 0;
+        for (const auto& [id, v] : by_id) n += v.size();
+        return n;
+    }
+};
+// Picks the variant whose ps_stage_full_id(program, regs, cube) equals
+// `full_id`; nullptr when none does (the record then stays unresolved).
+const PsVariant* match_ps(const PsCatalog& c, const shcache::ShaderKey& ps_id,
+                          const shcache::ShaderKey& full_id, uint32_t cube);
 
 // --- vertex signature file (no programs: program hash + fetch input layout) ---
 struct SigRecord {

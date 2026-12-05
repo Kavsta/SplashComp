@@ -38,6 +38,8 @@
 #include "runtime/latte_shader.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
+#include "runtime/first_launch.h"
+#include "runtime/title_config.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/wwhd_gpu.h"
 #include "runtime/async_render.h"
@@ -2835,6 +2837,83 @@ private:
             (max_env != nullptr ? std::strtoull(max_env, nullptr, 10) : 180) *
             1000;
         const uint64_t start = SDL_GetTicks();
+        progress::Overlay overlay;
+        // Card loop: draws the card until done() (window events stay pumped).
+        const auto hold_card = [&](const auto& done, const auto& wait) {
+            while (!done()) {
+                SDL_Event event;
+                while (SDL_PollEvent(&event)) {
+                    handle_audio_button(event);
+                    if (event.type == SDL_EVENT_QUIT) {
+                        SDL_PushEvent(&event);  // pump_events() sees it later
+                        wait();
+                        break;
+                    }
+                }
+                auto view = overlay.step(progress::read(), progress::now_ms());
+                if (view.mode != progress::Mode::Card) {
+                    view.mode = progress::Mode::Card;  // job still starting
+                }
+                SDL_SetRenderTarget(renderer_, nullptr);
+                SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+                SDL_RenderClear(renderer_);
+                if (progress::card_enabled()) {
+                    progress::draw_card(renderer_, view, progress::now_ms());
+                }
+                if (!draw_audio_button()) fail("SDL audio button");
+                SDL_RenderPresent(renderer_);
+                SDL_Delay(16);
+            }
+        };
+        // csshaderlist S2: first launch with a shipped list = scan the
+        // player's dump first (phase "SCANNING SHADERS").
+        uint64_t scan_ms = 0;
+        if (titlecfg::shader_list_enabled() && !cache->read_only()) {
+            const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
+            const char* toml = NWII_CACHED_GETENV("NWIIU_TITLE_CONFIG");
+            const char* scan_env = NWII_CACHED_GETENV("NWIIU_SHADER_SCAN");
+            if (list != nullptr && list[0] != '\0' && list[0] != '0' && toml != nullptr &&
+                (scan_env == nullptr || scan_env[0] != '0')) {
+                const auto prof = scan::load_profile(toml);
+                if (!prof.profile) {
+                    std::fprintf(stderr, "SHADER-PREPARE-SCAN ran=0 why=\"%s\"\n",
+                                 prof.error.c_str());
+                } else {
+                    firstlaunch::Request req;
+                    req.title_root = titlecfg::title_root();
+                    req.cache_dir = cache->disk().dir();
+                    req.list = list;
+                    if (const char* sigs = NWII_CACHED_GETENV("NWIIU_PREWARM_SIGS")) req.sigs = sigs;
+                    req.profile = *prof.profile;
+                    req.stamp = cache->stamp();
+                    if (const char* t = NWII_CACHED_GETENV("NWIIU_SHADER_SCAN_THREADS")) {
+                        req.threads = static_cast<unsigned>(std::strtoul(t, nullptr, 10));
+                    }
+                    firstlaunch::Outcome outcome;
+                    const uint64_t t0 = SDL_GetTicks();
+                    if (!firstlaunch::needs_scan(req.cache_dir, firstlaunch::marker(
+                                                                     req.stamp, req.list, req.sigs))) {
+                        outcome.skipped = true;
+                        outcome.why = "marker";
+                    } else {
+                        progress::counters().phase.store(progress::kPhaseScan);
+                        std::atomic<bool> scan_done{false};
+                        std::thread scan_thread([&] {
+                            outcome = firstlaunch::run(req);
+                            scan_done.store(true, std::memory_order_release);
+                        });
+                        hold_card([&] { return scan_done.load(std::memory_order_acquire); },
+                                  [&] { scan_thread.join(); });
+                        if (scan_thread.joinable()) scan_thread.join();
+                        progress::counters().phase.store(progress::kPhaseBuild);
+                    }
+                    scan_ms = SDL_GetTicks() - t0;
+                    if (outcome.catalog) cache->set_ps_catalog(outcome.catalog);
+                    std::fprintf(stderr, "%s\n", firstlaunch::log_line(outcome).c_str());
+                }
+            }
+        }
+        const uint64_t prewarm_start = SDL_GetTicks();
         prewarm_job_ = cache->prewarm_async(
             [this](const shcache::PipelineRecord& record,
                    const LatteTranslation& translated) {
@@ -2842,7 +2921,6 @@ private:
             },
             0, max_ms);
         if (hold) {
-            progress::Overlay overlay;
             while (!prewarm_job_->done()) {
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
@@ -2879,6 +2957,13 @@ private:
                      static_cast<unsigned long long>(SDL_GetTicks() - start),
                      static_cast<unsigned long long>(spirvopt::runs()),
                      msl::opt_cache_enabled() ? 1 : 0);
+        progress::counters().phase.store(progress::kPhaseNone);
+        // csshaderlist: the whole startup prepare behind the card (scan +
+        // prewarm), the number the cold/warm rehearsals report.
+        std::fprintf(stderr, "SHADER-PREPARE scan_ms=%llu prewarm_ms=%llu total_ms=%llu hold=%d\n",
+                     static_cast<unsigned long long>(scan_ms),
+                     static_cast<unsigned long long>(SDL_GetTicks() - prewarm_start),
+                     static_cast<unsigned long long>(SDL_GetTicks() - start), hold ? 1 : 0);
     }
 
     // Progress card / badge on top of the presented frame.

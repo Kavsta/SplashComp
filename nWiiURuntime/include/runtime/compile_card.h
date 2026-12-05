@@ -179,7 +179,7 @@ inline void draw_card(SDL_Renderer* r, const View& v, uint64_t now) {
         const float scale = std::max(1.0f, std::floor(H / 360.0f));
         const float cx = W / 2, cy = H / 2;
         detail::spinner(r, cx, cy - 70 * scale / 2, 22 * scale, 6 * scale, now);
-        const char* title = "COMPILING SHADERS";
+        const char* title = v.phase == kPhaseScan ? "SCANNING SHADERS" : "COMPILING SHADERS";
         detail::text(r, cx - detail::text_width(2 * scale, title) / 2,
                      cy, 2 * scale, title, 245, 245, 250);
         const float bw = std::min(W * 0.6f, 520.0f * scale), bh = 10 * scale;

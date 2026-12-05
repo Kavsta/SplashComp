@@ -1,3 +1,4 @@
+#include "runtime/title_config.h"
 #include "runtime/frame_cost.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/env_cache.h"
@@ -203,6 +204,10 @@ CafeFilesystem::CafeFilesystem(
     std::optional<std::filesystem::path> save_root)
     : image_(image), memory_(image.memory),
       content_root_(canonical_root(title_root / "content")) {
+    // csshaderlist S2: the renderer's first-launch scan reads the dump's shaders.
+    if (!title_root.empty()) {
+        titlecfg::set_title_root(content_root_.parent_path());
+    }
     if (save_root) {
         save_root_ = canonical_root(*save_root);
     }

@@ -53,6 +53,10 @@
 #include <string>
 #include <vector>
 
+namespace nwii::runtime::plist {
+struct PsCatalog;
+}
+
 namespace nwii::runtime::shcache {
 
 inline constexpr uint32_t kFormatVersion = 1;
@@ -75,6 +79,13 @@ uint64_t fnv64(const void* data, size_t size,
 struct ShaderSource {
     std::vector<uint32_t> vs_regs, ps_regs;
     std::vector<uint8_t> vs_program, ps_program, fetch_program;
+    // csshaderlist: the PS cube mask (NWIIU_CUBE) is part of the translator
+    // input but was never stored in the src/ blob. It lives in a sidecar
+    // (src/<key>.nwcm) so older builds sharing the dir still read the blob;
+    // has_cube = false for a blob written before the sidecar existed (the
+    // mask is then unknown, not zero).
+    uint32_t ps_cube_mask = 0;
+    bool has_cube = false;
     static ShaderSource from(const LatteShaderInput& input);
     LatteShaderInput input() const;
 };
@@ -151,6 +162,15 @@ struct PipelineRecord {
     // translator-stamped key: see shader_id functions below.
     ShaderKey vs_id;
     ShaderKey ps_id;
+    // csshaderlist: the exact stamp-free PS stage identity. ps_id hashes the
+    // program only, but under NWIIU_CUBE / NWIIU_SHADER_MASK / NWIIU_SPI_MAP the
+    // PS stage also depends on the PS registers and the cube mask, so a stage
+    // resolved by ps_id alone may be the wrong translation for this pipeline.
+    // ps_full = ps_stage_full_id(program, ps regs, cube); ps_cube = the mask.
+    // Zero = unknown (older records): such a record resolves through st/ only
+    // when ps_stage_needs_regs() is false.
+    ShaderKey ps_full;
+    uint32_t ps_cube{};
     bool operator==(const PipelineRecord&) const = default;
 };
 
@@ -166,6 +186,13 @@ inline bool same_pipeline(const PipelineRecord& a, const PipelineRecord& b) {
 // --- stamp-free shader ids (kFormatVersion only; no translator stamp, no env) ---
 ShaderKey program_id(std::span<const uint8_t> program);  // plain program hash
 ShaderKey ps_stage_id(std::span<const uint8_t> ps_program);
+// Everything ps_stage_key hashes except the stamp (program + the gate-dependent
+// register words + cube mask): equal ids = the same PS stage translation.
+ShaderKey ps_stage_full_id(std::span<const uint8_t> ps_program,
+                           std::span<const uint32_t> ps_regs, uint32_t cube_mask);
+// True when the PS stage depends on more than the program (cube / shader mask
+// / SPI map gates on): then only ps_full identifies a PS stage.
+bool ps_stage_needs_regs();
 ShaderKey vs_stage_id(std::span<const uint8_t> vs_program,
                       std::span<const uint32_t> vs_regs,
                       std::span<const VertexSigEntry> signature);
@@ -197,6 +224,7 @@ public:
     bool has_stage(const ShaderKey& key) const;
     CacheStats stage_stats() const;
     bool has_source(const ShaderKey& key) const;
+    bool has_source_cube(const ShaderKey& key) const;  // the src/ cube sidecar exists
     bool store_source(const ShaderKey& key, const ShaderSource& s);
     bool load_source(const ShaderKey& key, ShaderSource& out);
     const std::filesystem::path& dir() const { return dir_; }
@@ -251,6 +279,12 @@ struct StageTranslators {
 struct PrewarmResult {
     uint64_t entries = 0, built = 0, skipped = 0, failed = 0;
     uint64_t staged = 0;  // of `built`: assembled from scan stages (no tr/ or src/)
+    // csshaderlist S2: of `staged`, PS stages translated exactly from the
+    // catalog this launch (ps_full matched); skipped records split by why.
+    uint64_t ps_exact = 0;
+    uint64_t unresolved_vs = 0;      // vs_id not in the stage index / st/
+    uint64_t unresolved_ps = 0;      // ps_full not matched by any catalog variant
+    uint64_t unresolved_legacy = 0;  // record without ps_full under PS-register gates
 };
 
 // Callback that builds the GPU pipeline for one record (the translation is
@@ -328,6 +362,9 @@ public:
     LatteTranslation build(const LatteShaderInput& input, const ShaderKey& key,
                            int* stage_hits = nullptr);
 
+    // csshaderlist S2: PS programs of the player's dump (in-process scan), so
+    // list records with ps_full resolve their PS stage exactly. Optional.
+    void set_ps_catalog(std::shared_ptr<const plist::PsCatalog> c) { ps_catalog_ = std::move(c); }
     ShaderDiskCache& disk() { return disk_; }
     PipelineJournal& journal() { return journal_; }
     PipelineJournal& journal_ext() { return journal_ext_; }
@@ -342,6 +379,7 @@ private:
     bool read_only_;
     StageTranslators stages_;
     bool use_stages_ = false;
+    std::shared_ptr<const plist::PsCatalog> ps_catalog_;
 };
 
 // Translator stamp compiled into the build (hash of latte_shader.cpp).

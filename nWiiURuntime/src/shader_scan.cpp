@@ -7,6 +7,7 @@
 #include "runtime/pm4_shader.h"
 
 #include <algorithm>
+#include <functional>
 #include <atomic>
 #include <cctype>
 #include <cstdio>
@@ -398,6 +399,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     if (opt.test_reverse_listing) std::reverse(files.begin(), files.end());
     std::sort(files.begin(), files.end());
     rep.files_seen = files.size();
+    const auto progress_add = [&](uint64_t done, uint64_t total) {
+        if (opt.progress_total != nullptr && total != 0) opt.progress_total->fetch_add(total);
+        if (opt.progress_done != nullptr && done != 0) opt.progress_done->fetch_add(done);
+    };
+    progress_add(0, files.size());
 
     // ---- parse archives (dedupe by content)
     struct ArchiveInfo {
@@ -408,6 +414,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     std::vector<ArchiveInfo> archives;
     std::map<shcache::ShaderKey, size_t> seen;
     for (const auto& f : files) {
+        progress_add(1, 0);
         std::vector<uint8_t> bytes;
         std::string stem = f.filename().string();
         for (const char* suffix : {".lz", ".bfsha"}) {
@@ -668,7 +675,23 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     // PS stages
     struct PsResult { std::string key, status; };
     std::vector<PsResult> ps_res(ps_list.size());
-    parallel_for(ps_list.size(), opt.threads, [&](size_t i) {
+    if (opt.ps_catalog != nullptr) {
+        for (size_t i = 0; i < ps_list.size(); ++i) {
+            const auto regs = pm4::ps_regs(ps_list[i].obj);
+            plist::PsVariant v{ps_list[i].program, std::vector<uint32_t>(regs.begin(), regs.end())};
+            auto& vec = opt.ps_catalog->by_id[shcache::ps_stage_id(ps_list[i].program)];
+            bool dup = false;
+            for (const auto& have : vec) {
+                dup = dup || (have.program == v.program && have.regs == v.regs);
+            }
+            if (!dup) {
+                vec.push_back(std::move(v));
+                ++rep.ps_catalog;
+            }
+            ps_res[i] = {"-", "catalog"};
+        }
+    }
+    parallel_for(opt.ps_catalog != nullptr ? 0 : ps_list.size(), opt.threads, [&](size_t i) {
         if (stop) { ps_res[i] = {"-", "interrupted"}; return; }
         const auto key = shcache::ps_stage_key(ps_list[i].program, stamp);
         ps_res[i].key = key.hex();
@@ -699,14 +722,20 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             if (taken++ >= opt.profile.max_vs_signatures_per_program) break;
             vs_jobs.push_back({i, inputs, sig, false});
         }
-        if (taken == 0) vs_jobs.push_back({i, {}, {}, true});
+        if (taken == 0 && opt.conformance) vs_jobs.push_back({i, {}, {}, true});
     }
+    progress_add(0, vs_jobs.size());
+    const std::function<void(uint64_t, uint64_t)> progress_fn = progress_add;
     struct VsResult { std::string key, status; };
     std::vector<VsResult> vs_res(vs_jobs.size());
     std::atomic<size_t> vs_translated{0}, vs_cached{0}, vs_conf{0};
     parallel_for(vs_jobs.size(), opt.threads, [&](size_t j) {
         const auto& job = vs_jobs[j];
         const auto& u = vs_list[job.vs];
+        struct Tick {
+            const std::function<void(uint64_t, uint64_t)>& f;
+            ~Tick() { f(1, 0); }
+        } tick{progress_fn};
         if (stop) { vs_res[j] = {"-", "interrupted"}; return; }
         const auto regs = pm4::vs_regs(u.obj);
         const auto key = shcache::vs_stage_key(u.program, regs, job.sig, stamp);
@@ -843,8 +872,10 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         return std::tie(a.kind, a.archive, a.index, a.key) <
                std::tie(b.kind, b.archive, b.index, b.key);
     });
-    write_text_atomic(opt.cache_dir / "scan" / "manifest.nwsm", write_manifest(manifest));
-    write_text_atomic(opt.cache_dir / "scan" / "report.txt", rep.text());
+    if (opt.write_reports) {
+        write_text_atomic(opt.cache_dir / "scan" / "manifest.nwsm", write_manifest(manifest));
+        write_text_atomic(opt.cache_dir / "scan" / "report.txt", rep.text());
+    }
     if (manifest_out != nullptr) *manifest_out = std::move(manifest);
     return rep;
 }

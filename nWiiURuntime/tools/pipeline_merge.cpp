@@ -103,24 +103,36 @@ int main(int argc, char** argv) {
         for (auto& l : from_lists) sources.push_back(std::move(l));
         const auto merged = plist::merge(sources);
         const auto kept = plist::filter(merged, gates);
-        size_t with_ids = 0, raster = 0, fmt = 0;
+        size_t with_ids = 0, raster = 0, fmt = 0, with_full = 0;
         for (const auto& r : kept) {
             with_ids += (r.vs_id.lo | r.vs_id.hi | r.ps_id.lo | r.ps_id.hi) != 0;
+            with_full += (r.ps_full.lo | r.ps_full.hi) != 0;
             raster += r.raster_key != 0;
             fmt += r.format_pack != 0;
         }
         if (!plist::write_list(out, kept, gates)) { std::fprintf(stderr, "write failed\n"); return 1; }
-        std::printf("merged raw=%zu unique=%zu kept=%zu (gates raster=%d formats=%d) with_ids=%zu raster=%zu formats=%zu -> %s\n",
-                    raw, merged.size(), kept.size(), gates.raster, gates.formats, with_ids, raster, fmt, out.c_str());
+        std::printf("merged raw=%zu unique=%zu kept=%zu pruned_by_gates=%zu (gates raster=%d formats=%d) with_ids=%zu "
+                    "with_ps_full=%zu raster=%zu formats=%zu -> %s\n",
+                    raw, merged.size(), kept.size(), merged.size() - kept.size(), gates.raster, gates.formats,
+                    with_ids, with_full, raster, fmt, out.c_str());
         return 0;
     }
     if (cmd == "info" && argc == 3) {
         std::vector<shcache::PipelineRecord> recs;
         plist::ListInfo info;
         const auto why = plist::read_list(argv[2], recs, &info);
-        std::printf("list_version=%u key_version=%u format=%u gates=%u count=%llu %s\n", info.list_version,
+        size_t with_ids = 0, with_full = 0, raster = 0, fmt = 0;
+        for (const auto& r : recs) {
+            with_ids += (r.vs_id.lo | r.vs_id.hi | r.ps_id.lo | r.ps_id.hi) != 0;
+            with_full += (r.ps_full.lo | r.ps_full.hi) != 0;
+            raster += r.raster_key != 0;
+            fmt += r.format_pack != 0;
+        }
+        std::printf("list_version=%u key_version=%u format=%u gates=%u count=%llu with_ids=%zu with_ps_full=%zu "
+                    "raster=%zu formats=%zu %s\n", info.list_version,
                     info.key_version, info.format_version, info.gate_bits,
-                    static_cast<unsigned long long>(info.count), why.empty() ? "ok" : why.c_str());
+                    static_cast<unsigned long long>(info.count), with_ids, with_full, raster, fmt,
+                    why.empty() ? "ok" : why.c_str());
         return why.empty() ? 0 : 1;
     }
     if (cmd == "coverage" && argc >= 4) {

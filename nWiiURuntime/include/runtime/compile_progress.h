@@ -46,7 +46,14 @@ struct Counters {
     // builds a draw handed to the NWIIU_SHADER_ASYNC workers (the draw was
     // skipped: pop-in, not a stall, but still a compile the list missed).
     std::atomic<uint64_t> live_translate{0}, live_pipeline{0}, live_async{0};
+    // csshaderlist S2: first-launch card phases. phase 1 = scanning the
+    // player's shader archives (scan_done / scan_total), 2 = building
+    // pipelines (the replay counters above). 0 = no phase card.
+    std::atomic<uint32_t> phase{0};
+    std::atomic<uint64_t> scan_done{0}, scan_total{0};
 };
+
+inline constexpr uint32_t kPhaseNone = 0, kPhaseScan = 1, kPhaseBuild = 2;
 
 // What a LiveScope compiles (S0 split of the total live counter).
 enum class LiveKind : uint8_t { other, translate, pipeline };
@@ -122,6 +129,8 @@ struct Snapshot {
     int32_t live = 0;
     uint64_t stalls = 0, stall_ms = 0, last_stall_end_ms = 0;
     uint64_t live_translate = 0, live_pipeline = 0, live_async = 0;
+    uint32_t phase = 0;
+    uint64_t scan_done = 0, scan_total = 0;
 };
 
 inline Snapshot read(const Counters& c = counters()) {
@@ -136,6 +145,9 @@ inline Snapshot read(const Counters& c = counters()) {
     s.live_translate = c.live_translate.load(std::memory_order_relaxed);
     s.live_pipeline = c.live_pipeline.load(std::memory_order_relaxed);
     s.live_async = c.live_async.load(std::memory_order_relaxed);
+    s.phase = c.phase.load(std::memory_order_relaxed);
+    s.scan_total = c.scan_total.load(std::memory_order_relaxed);
+    s.scan_done = std::min(c.scan_done.load(std::memory_order_relaxed), s.scan_total);
     return s;
 }
 
@@ -170,6 +182,7 @@ struct View {
     uint64_t done = 0, total = 0;
     int32_t live = 0;
     uint64_t stalls = 0;
+    uint32_t phase = 0;  // kPhaseScan: "SCANNING SHADERS" card
 };
 
 // Pure decision: Card while the prewarm replay has work left (or finished
@@ -185,6 +198,21 @@ public:
         v.total = s.replay_total;
         v.live = s.live;
         v.stalls = s.stalls;
+        v.phase = s.phase;
+        if (s.phase == kPhaseScan) {
+            // The scan learns its total as it goes (files, then VS jobs), so
+            // its raw fraction can step back: the bar never does.
+            v.mode = Mode::Card;
+            v.done = s.scan_done;
+            v.total = s.scan_total;
+            const float f = s.scan_total == 0 ? 0.0f
+                                              : static_cast<float>(s.scan_done) /
+                                                    static_cast<float>(s.scan_total);
+            scan_fraction_ = std::max(scan_fraction_, f);
+            v.fraction = scan_fraction_;
+            card_until_ = now + kCardHoldMs;
+            return v;
+        }
         const bool replaying = s.replay_total != 0 && s.replay_done < s.replay_total;
         if (replaying) {
             card_until_ = now + kCardHoldMs;
@@ -209,13 +237,14 @@ public:
 
 private:
     uint64_t card_until_ = 0, badge_until_ = 0, seen_stall_end_ = 0;
+    float scan_fraction_ = 0.0f;
 };
 
 // "compiling shaders 312/510", "compiling shader (live) 3", "" when idle.
 inline std::string format_status(const View& v) {
     if (v.mode == Mode::Card) {
-        return "compiling shaders " + std::to_string(v.done) + "/" +
-               std::to_string(v.total);
+        return std::string(v.phase == kPhaseScan ? "scanning shaders " : "compiling shaders ") +
+               std::to_string(v.done) + "/" + std::to_string(v.total);
     }
     if (v.mode == Mode::Badge) {
         return "compiling shader (live) " + std::to_string(v.stalls);

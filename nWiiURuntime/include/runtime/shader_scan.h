@@ -16,8 +16,10 @@
 // Caches are local only (game-derived); never commit them.
 
 #include "runtime/latte_shader.h"
+#include "runtime/pipeline_list.h"
 #include "runtime/shader_cache.h"
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <map>
@@ -62,6 +64,17 @@ struct Options {
     bool write_index = true;                // pmprep: write <cache>/st_index.nwsi (stamp-free id -> stage key)
     std::filesystem::path verify_journal;   // cache dir whose src/ blobs are checked (K5)
     shcache::StageTranslators stages;     // replaceable for tests
+    // csshaderlist S2 (in-process first-launch scan): collect the PS programs
+    // and their display-list register words here instead of translating PS
+    // stages (a PS stage depends on draw state, the cube mask, under the
+    // Color Splash gates; the prewarm resolver translates the exact variant a
+    // list record names). nullptr = translate PS stages as before.
+    plist::PsCatalog* ps_catalog = nullptr;
+    // Progress for the card (optional): done/total units (files, then VS jobs).
+    std::atomic<uint64_t>* progress_done = nullptr;
+    std::atomic<uint64_t>* progress_total = nullptr;
+    bool write_reports = true;            // scan/manifest.nwsm + scan/report.txt
+    bool conformance = true;              // translate signature-less VS too (test only, not stored)
     bool test_reverse_listing = false;    // test hook: reverse directory listing before sorting
     uint64_t test_stop_after_stage_writes = 0;  // test hook: simulate a kill (0 = off)
 };
@@ -85,6 +98,7 @@ struct Report {
     size_t stage_writes = 0;    // st/ files written by this run
     size_t blobs_harvested = 0, blobs_failed = 0;
     size_t sig_records = 0, sig_matched = 0, index_entries = 0;  // pmprep
+    size_t ps_catalog = 0;  // csshaderlist S2: PS variants collected (not translated)
     size_t verify_blobs = 0, verify_pair_hit = 0, verify_vs_hit = 0, verify_ps_hit = 0;
     bool interrupted = false;  // test hook fired
     std::vector<Failure> failures;
