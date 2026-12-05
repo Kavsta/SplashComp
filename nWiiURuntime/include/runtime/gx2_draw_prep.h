@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <list>
 #include <map>
 #include <optional>
 #include <set>
@@ -746,6 +747,8 @@ public:
     explicit StreamCache(size_t max_entries = 4096,
                          size_t max_bytes = 96u << 20)
         : max_entries_(max_entries), max_bytes_(max_bytes) {}
+    StreamCache(const StreamCache&) = delete;  // lru_ points into map_
+    StreamCache& operator=(const StreamCache&) = delete;
 
     // `signature` is called only when the entry was last verified in an
     // earlier swap. Returns the decoded bytes or null.
@@ -777,14 +780,14 @@ public:
                 ++stats_.stale;
                 ++stats_.misses;
                 dynamic_.insert(key);
-                bytes_ -= e.data->size();
-                map_.erase(it);
+                drop(it);
                 return nullptr;
             }
             e.verified_swap = swap;
         }
         e.used_swap = swap;
         e.tick = ++tick_;
+        lru_.splice(lru_.end(), lru_, e.pos);  // O(1) touch
         ++stats_.hits;
         return e.data.get();
     }
@@ -857,6 +860,7 @@ public:
             const ByteRange r = source_range(it->first);
             if (r.begin < end && begin < r.end) {
                 bytes_ -= it->second.data->size();
+                lru_.erase(it->second.pos);
                 it = map_.erase(it);
                 ++stats_.invalidated;
             } else {
@@ -886,8 +890,7 @@ private:
             return;  // never let one stream flush the cache
         }
         if (const auto old = map_.find(key); old != map_.end()) {
-            bytes_ -= old->second.data->size();
-            map_.erase(old);
+            drop(old);
         }
         bytes_ += data->size();
         Entry e;
@@ -896,7 +899,8 @@ private:
         e.verified_swap = swap;
         e.used_swap = swap;
         e.tick = ++tick_;
-        map_.emplace(key, std::move(e));
+        const auto ins = map_.emplace(key, std::move(e)).first;
+        ins->second.pos = lru_.insert(lru_.end(), &ins->first);
         while (map_.size() > max_entries_ || bytes_ > max_bytes_) {
             evict_one();
         }
@@ -907,8 +911,12 @@ public:
         memo_.clear();
         stats_.invalidated += map_.size();
         map_.clear();
+        lru_.clear();
         bytes_ = 0;
     }
+    // Test / A-B hook: false = the legacy O(n) scan for the victim.
+    void set_lru(bool on) { lru_on_ = on; }
+    bool contains(const StreamKey& key) const { return map_.count(key) != 0; }
 
     size_t size() const { return map_.size(); }
     size_t bytes() const { return bytes_; }
@@ -921,17 +929,29 @@ private:
         uint64_t verified_swap{};
         uint64_t used_swap{};
         uint64_t tick{};
+        std::list<const StreamKey*>::iterator pos;  // node in lru_
     };
+    void drop(std::map<StreamKey, Entry>::iterator it) {
+        bytes_ -= it->second.data->size();
+        lru_.erase(it->second.pos);
+        map_.erase(it);
+    }
+    // Victim = least (used_swap, tick). Both are set together on every touch
+    // and the swap argument never decreases, so that order is the touch order:
+    // the front of lru_. The scan is kept as the NWIIU_STREAM_LRU=0 fallback.
     void evict_one() {
         auto victim = map_.begin();
-        for (auto it = map_.begin(); it != map_.end(); ++it) {
-            if (std::tie(it->second.used_swap, it->second.tick) <
-                std::tie(victim->second.used_swap, victim->second.tick)) {
-                victim = it;
+        if (lru_on_) {
+            victim = map_.find(*lru_.front());
+        } else {
+            for (auto it = map_.begin(); it != map_.end(); ++it) {
+                if (std::tie(it->second.used_swap, it->second.tick) <
+                    std::tie(victim->second.used_swap, victim->second.tick)) {
+                    victim = it;
+                }
             }
         }
-        bytes_ -= victim->second.data->size();
-        map_.erase(victim);
+        drop(victim);
         ++stats_.evicted;
     }
     size_t max_entries_;
@@ -939,6 +959,11 @@ private:
     size_t bytes_{};
     uint64_t tick_{};
     std::map<StreamKey, Entry> map_;
+    std::list<const StreamKey*> lru_;  // oldest touch first; keys live in map_
+    bool lru_on_ = [] {
+        const char* v = std::getenv("NWIIU_STREAM_LRU");
+        return !(v != nullptr && v[0] == '0');
+    }();
     std::set<StreamKey> dynamic_;  // keys that went stale at least once
     std::map<std::pair<uint64_t, uint64_t>, uint64_t> memo_;
     uint64_t memo_swap_{~uint64_t{0}};

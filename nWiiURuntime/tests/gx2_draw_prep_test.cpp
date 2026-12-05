@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <random>
+#include <set>
 #include <span>
 #include <stdexcept>
 #include <tuple>
@@ -609,6 +610,116 @@ void test_invalidate_log_drain() {
     drain();
     test::require(ranges == 1, "back to ranged after the overflow");
 }
+
+// Reference: the pre-LRU StreamCache bookkeeping (linear scan for the least
+// (used_swap, tick)), kept test-only to prove the O(1) list picks the same victim.
+struct RefCache {
+    struct E { size_t size; uint64_t sig, verified, used, tick; };
+    size_t max_entries, max_bytes, bytes = 0;
+    uint64_t tick = 0, evicted = 0;
+    std::map<StreamKey, E> m;
+    std::set<StreamKey> dynamic;
+    RefCache(size_t e, size_t b) : max_entries(e), max_bytes(b) {}
+    bool find(const StreamKey& k, uint64_t swap, uint64_t cur_sig) {
+        auto it = m.find(k);
+        if (it == m.end()) return false;
+        if (dynamic.count(k) || it->second.verified != swap) {
+            if (cur_sig != it->second.sig) { dynamic.insert(k); bytes -= it->second.size; m.erase(it); return false; }
+            it->second.verified = swap;
+        }
+        it->second.used = swap;
+        it->second.tick = ++tick;
+        return true;
+    }
+    void insert(const StreamKey& k, size_t size, uint64_t sig, uint64_t swap) {
+        if (size > max_bytes / 4) return;
+        if (auto o = m.find(k); o != m.end()) { bytes -= o->second.size; m.erase(o); }
+        bytes += size;
+        m.emplace(k, E{size, sig, swap, swap, ++tick});
+        while (m.size() > max_entries || bytes > max_bytes) {
+            auto v = m.begin();
+            for (auto it = m.begin(); it != m.end(); ++it)
+                if (std::tie(it->second.used, it->second.tick) < std::tie(v->second.used, v->second.tick)) v = it;
+            bytes -= v->second.size;
+            m.erase(v);
+            ++evicted;
+        }
+    }
+    void invalidate_range(uint32_t b, uint32_t e) {
+        for (auto it = m.begin(); it != m.end();) {
+            const ByteRange r = StreamCache::source_range(it->first);
+            if (r.begin < e && b < r.end) { bytes -= it->second.size; it = m.erase(it); }
+            else ++it;
+        }
+    }
+};
+
+static void run_lru_equivalence(size_t max_entries, size_t max_bytes, uint32_t seed, int ops) {
+    constexpr uint32_t kKeys = 40;
+    const auto key = [](uint32_t i) { return StreamKey{0x1000 + i * 0x100, 16, 0, 34, 2, 0, 0, 0, 4, 100}; };
+    StreamCache lru(max_entries, max_bytes), scan(max_entries, max_bytes);
+    scan.set_lru(false);
+    lru.set_lru(true);
+    RefCache ref(max_entries, max_bytes);
+    std::mt19937 rng(seed);
+    uint64_t swap = 1;
+    std::array<uint64_t, kKeys> sig{};
+    for (int op = 0; op < ops; ++op) {
+        if (rng() % 7 == 0) swap += rng() % 3;  // rises, never falls
+        const uint32_t k = rng() % kKeys;
+        switch (rng() % 8) {
+        case 0: case 1: case 2: {  // find; sometimes the bytes changed (stale)
+            const uint64_t cur = (rng() % 10 == 0) ? sig[k] + 1 : sig[k];
+            const bool r = ref.find(key(k), swap, cur);
+            const bool a = lru.find(key(k), swap, [&] { return cur; }) != nullptr;
+            const bool b = scan.find(key(k), swap, [&] { return cur; }) != nullptr;
+            test::require(r == a && r == b, "find result identical");
+            break;
+        }
+        case 7:
+            if (rng() % 4 == 0) {
+                const uint32_t lo = 0x1000 + (rng() % kKeys) * 0x100;
+                ref.invalidate_range(lo, lo + 0x180);
+                lru.invalidate_range(lo, lo + 0x180);
+                scan.invalidate_range(lo, lo + 0x180);
+                break;
+            }
+            [[fallthrough]];
+        default: {  // insert / replace with a random size
+            sig[k] = rng();
+            const size_t size = 1 + rng() % (max_bytes / 3 + 1);
+            ref.insert(key(k), size, sig[k], swap);
+            lru.insert(key(k), std::vector<uint8_t>(size), sig[k], swap);
+            scan.insert(key(k), std::vector<uint8_t>(size), sig[k], swap);
+            break;
+        }
+        }
+        test::require(lru.size() == ref.m.size() && scan.size() == ref.m.size(), "size identical");
+        test::require(lru.bytes() == ref.bytes && scan.bytes() == ref.bytes, "bytes identical");
+        test::require(lru.stats().evicted == ref.evicted && scan.stats().evicted == ref.evicted,
+                      "eviction count identical");
+        for (uint32_t i = 0; i < kKeys; ++i) {
+            const bool in = ref.m.count(key(i)) != 0;
+            test::require(lru.contains(key(i)) == in && scan.contains(key(i)) == in,
+                          "contents (so every victim) identical");
+        }
+    }
+    test::require(ref.evicted > 0, "sequence reached eviction");
+}
+
+void test_stream_cache_lru_matches_scan() {
+    for (uint32_t seed = 1; seed <= 20; ++seed) {
+        run_lru_equivalence(8, 1u << 20, seed, 3000);   // entry cap binds
+        run_lru_equivalence(1000, 3000, seed, 3000);    // byte cap binds (evicts several per insert)
+        run_lru_equivalence(5, 1500, seed, 3000);       // both
+    }
+    run_lru_equivalence(1, 1u << 20, 99, 2000);         // cap of one entry
+    // an entry above max_bytes/4 is refused and evicts nothing
+    StreamCache c(4, 400);
+    const StreamKey k{0x1000, 16, 0, 34, 2, 0, 0, 0, 4, 100};
+    c.insert(k, std::vector<uint8_t>(101), 1, 1);
+    test::require(c.size() == 0 && c.stats().evicted == 0, "oversize refused");
+}
 }  // namespace
 
 static void test_stream_cache_dynamic_reverify() {
@@ -1089,6 +1200,7 @@ int main() {
     test_shader_memo();
     test_cache_invalidate_range_and_working_set();
     test_cache_byte_cap_evicts_least_recently_used_first();
+    test_stream_cache_lru_matches_scan();
     test_invalidate_log_drain();
     return 0;
 }
