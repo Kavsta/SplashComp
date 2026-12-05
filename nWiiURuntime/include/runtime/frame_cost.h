@@ -58,7 +58,14 @@ inline uint64_t now_ns() {
     return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
+// Monotonic draw-bucket total (never reset): the per-frame totals are reset at
+// the swap, which can happen inside an import handler (gx2lean HLE census).
+inline std::atomic<uint64_t>& draw_ns_monotonic() {
+    static std::atomic<uint64_t> v{0};
+    return v;
+}
 inline void add(Cat c, uint64_t ns) {
+    if (c == Draw) draw_ns_monotonic().fetch_add(ns, std::memory_order_relaxed);
     totals().ns[c].fetch_add(ns, std::memory_order_relaxed);
     totals().n[c].fetch_add(1, std::memory_order_relaxed);
 }
@@ -351,6 +358,105 @@ inline GuestCensus& guest_census() {
     return c;
 }
 
+// gx2lean NWIIU_HLE_CENSUS=1 (diagnostic, default off): wall time per import
+// handler (keyed by guest thread + import address) and the FRAME_COST draw
+// bucket time that accrued inside it, so "wall - draw" is the handler's
+// non-draw cost (state, display-list record / replay, scan copy). Two clock
+// reads and two atomic loads per import call while on. Appended as
+// " hc=NAME@THR:calls/wall/draw,..." (ms) to each FRAME-SPIKE line (that
+// frame, top 8 by non-draw) and as " hcw=..." (ms per frame, top 16) to each
+// FRAME-COST-WIN line, plus " hcsum=wall/draw" over all imports.
+inline bool hle_census_on() {
+    static const bool v = [] {
+        const char* e = std::getenv("NWIIU_HLE_CENSUS");
+        return e != nullptr && e[0] == '1' && e[1] == '\0';
+    }();
+    return v;
+}
+struct HleCensus {
+    struct Entry {
+        const char* name = "";
+        uint64_t calls = 0, wall_ns = 0, draw_ns = 0;
+    };
+    // Cooperative scheduler: one host thread calls add(); the mutex covers
+    // HOST_THREADS != 0 (several guest host threads).
+    std::mutex m;
+    std::map<uint64_t, Entry> frame, window;
+    static uint64_t key(uint32_t thread, uint32_t pc) {
+        return (static_cast<uint64_t>(thread) << 32) | pc;
+    }
+    void add(uint32_t thread, uint32_t pc, const char* name, uint64_t wall_ns,
+             uint64_t draw_ns) {
+        std::lock_guard<std::mutex> lock(m);
+        for (auto* t : {&frame, &window}) {
+            Entry& e = (*t)[key(thread, pc)];
+            e.name = name;
+            ++e.calls;
+            e.wall_ns += wall_ns;
+            e.draw_ns += draw_ns;
+        }
+    }
+    // Top `top` entries by non-draw time (wall - draw), values divided by
+    // `frames`; resets the table. Format " TAG=NAME@THR:calls/wall/draw,...
+    // TAGsum=wall/draw" with THR the low 16 bits of the guest thread.
+    static std::string format(std::map<uint64_t, Entry>& t, const char* tag,
+                              size_t top, uint32_t frames) {
+        std::vector<std::pair<uint64_t, Entry>> v(t.begin(), t.end());
+        t.clear();
+        const auto nondraw = [](const Entry& e) {
+            return e.wall_ns > e.draw_ns ? e.wall_ns - e.draw_ns : 0;
+        };
+        std::sort(v.begin(), v.end(), [&](const auto& a, const auto& b) {
+            return nondraw(a.second) != nondraw(b.second)
+                       ? nondraw(a.second) > nondraw(b.second)
+                       : a.first < b.first;
+        });
+        const double f = frames != 0 ? static_cast<double>(frames) : 1.0;
+        std::string out;
+        char buf[192];
+        uint64_t wall = 0, draw = 0;
+        for (const auto& [k, e] : v) {
+            wall += e.wall_ns;
+            draw += e.draw_ns;
+        }
+        for (size_t i = 0; i < v.size() && i < top; ++i) {
+            const Entry& e = v[i].second;
+            const unsigned thr = static_cast<unsigned>((v[i].first >> 32) & 0xFFFF);
+            const double calls = static_cast<double>(e.calls) / f;
+            const double wall_ms = static_cast<double>(e.wall_ns) / 1e6 / f;
+            const double draw_ms = static_cast<double>(e.draw_ns) / 1e6 / f;
+            if (i == 0)
+                std::snprintf(buf, sizeof(buf), " %s=%s@%04X:%.1f/%.3f/%.3f", tag, e.name, thr,
+                              calls, wall_ms, draw_ms);
+            else
+                std::snprintf(buf, sizeof(buf), ",%s@%04X:%.1f/%.3f/%.3f", e.name, thr, calls,
+                              wall_ms, draw_ms);
+            out += buf;
+        }
+        std::snprintf(buf, sizeof(buf), " %ssum=%.3f/%.3f", tag,
+                      static_cast<double>(wall) / 1e6 / f,
+                      static_cast<double>(draw) / 1e6 / f);
+        out += buf;
+        return out;
+    }
+    std::string take_frame() {
+        std::lock_guard<std::mutex> lock(m);
+        return format(frame, "hc", 8, 1);
+    }
+    std::string take_window(uint32_t frames) {
+        std::lock_guard<std::mutex> lock(m);
+        return format(window, "hcw", 16, frames);
+    }
+};
+inline HleCensus& hle_census() {
+    static HleCensus c;
+    return c;
+}
+// Draw-bucket time so far (for "draw inside this handler" deltas).
+inline uint64_t draw_ns_now() {
+    return draw_ns_monotonic().load(std::memory_order_relaxed);
+}
+
 // "draw=12.3ms/1500 tex=4.0ms/3 ..." for the frame so far; resets the totals.
 // cscemu NWIIU_FRAME_COST=2 (diagnostic): also average every bucket and
 // every guest thread's slice time over windows of 30 frames, one
@@ -396,6 +502,7 @@ struct WindowAgg {
             out += buf;
         }
         if (guest_census_on()) out += guest_census().take(frames);
+        if (hle_census_on()) out += hle_census().take_window(frames);
         return out;
     }
     void clear() { *this = WindowAgg{}; }
@@ -436,6 +543,7 @@ inline std::string take_and_reset() {
     t.thread.fill(0);
     t.thread_ns.fill(0);
     out += take_census();
+    if (hle_census_on()) out += hle_census().take_frame();
     out += take_pc_samples();
     return out;
 }

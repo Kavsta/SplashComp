@@ -51,6 +51,30 @@ static void test_guest_census() {
     test::require(g.take(30).empty(), "guest census take resets");
 }
 
+// gx2lean NWIIU_HLE_CENSUS: per-import wall / draw, sorted by non-draw time
+static void test_hle_census() {
+    fc::HleCensus h;
+    for (int f = 0; f < 10; ++f) {
+        // replay: 3 ms wall of which 2 ms draw -> 1 ms non-draw
+        h.add(0x01000000, 0x1000, "GX2CallDisplayList", 3'000'000, 2'000'000);
+        // two state calls: 2 x 1 ms, no draw -> 2 ms non-draw
+        h.add(0x01000000, 0x2000, "GX2SetShader", 1'000'000, 0);
+        h.add(0x01000000, 0x2000, "GX2SetShader", 1'000'000, 0);
+        // same import on another thread is its own row
+        h.add(0x4DEA5D30, 0x2000, "GX2SetShader", 500'000, 0);
+    }
+    const std::string w = h.take_window(10);
+    test::require(w == " hcw=GX2SetShader@0000:2.0/2.000/0.000,GX2CallDisplayList@0000:1.0/3.000/2.000,"
+                       "GX2SetShader@5D30:1.0/0.500/0.000 hcwsum=5.500/2.000",
+                  "hle census window: per frame, sorted by wall - draw");
+    test::require(h.take_window(10) == " hcwsum=0.000/0.000", "hle census window resets");
+    const std::string f = h.take_frame();
+    test::require(f.rfind(" hc=GX2SetShader@0000:20.0/20.000/0.000,", 0) == 0 &&
+                      f.find(" hcsum=55.000/20.000") != std::string::npos,
+                  "hle census frame table is separate from the window table");
+    test::require(h.take_frame() == " hcsum=0.000/0.000", "hle census frame resets");
+}
+
 // cshotspot NWIIU_HOSTPC_SAMPLE: window parse + histogram (unslid pcs, main flag)
 static void test_hostpc() {
     namespace hp = nwii::runtime::hostpc;
@@ -78,6 +102,7 @@ static void test_hostpc() {
 int main() {
     test_window();
     test_hostpc();
+    test_hle_census();
     test_guest_census();
     test::require(fc::frame_times_mode(nullptr) == 0, "unset NWIIU_FRAME_TIMES is off");
     test::require(fc::frame_times_mode("") == 0 && fc::frame_times_mode("0") == 0, "empty / 0 are off");
