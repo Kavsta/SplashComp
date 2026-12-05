@@ -1,6 +1,7 @@
 // csrender NWIIU_RENDER_THREAD: ring / ticket fence / ordering rules
 // (render_thread.h) on synthetic command streams. No SDL, no GX2.
 #include "runtime/render_thread.h"
+#include "runtime/snap_plan.h"
 #include "test_support.h"
 
 #include <array>
@@ -11,6 +12,10 @@
 #include <vector>
 
 namespace rt = nwii::runtime::rthread;
+namespace drawprep = nwii::runtime::drawprep;
+using nwii::runtime::LatteUniformBlockRef;
+using nwii::runtime::LatteVertexInput;
+using nwii::runtime::kLatteFetchBlockVectors;
 using Clock = std::chrono::steady_clock;
 
 namespace {
@@ -501,7 +506,8 @@ static void test_parse_snap() {
     test::require(rt::parse_snap("") == 0, "empty is off");
     test::require(rt::parse_snap("0") == 0, "0 is off");
     test::require(rt::parse_snap("1") == 1, "1 is on");
-    test::require(rt::parse_snap("2") == 0, "unknown level is off");
+    test::require(rt::parse_snap("2") == 2, "2 = only what the shaders read");
+    test::require(rt::parse_snap("3") == 0, "unknown level is off");
     test::require(rt::parse_snap("10") == 0, "junk is off");
     test::require(rt::parse_size(nullptr, 64, 4, 1024) == 64, "unset size keeps the default");
     test::require(rt::parse_size("128", 64, 4, 1024) == 128, "size taken");
@@ -743,6 +749,451 @@ static void test_snap_stream(size_t ring_slots, size_t arena_bytes, bool snap, b
     }
 }
 
+// ---------------------------------------------------------------- stage 2d
+// Synthetic stand-in for Gx2State (the planner only needs these fields).
+namespace {
+struct TBlock { bool valid{}; uint32_t address{}; uint32_t size{}; };
+struct TBuf { bool valid{}; uint32_t address{}; uint32_t size{}; uint32_t stride{}; };
+struct TState {
+    std::array<uint32_t, 32> vertex_texture_addresses{};
+    std::array<uint32_t, 32> pixel_texture_addresses{};
+    std::array<uint32_t, 18> pixel_sampler_addresses{};
+    std::array<TBlock, 16> vertex_uniform_blocks{};
+    std::array<TBlock, 16> pixel_uniform_blocks{};
+    std::array<TBuf, 16> attribute_buffers{};
+};
+struct Planned { uint32_t kind, address; uint64_t size; };
+std::vector<Planned> plan_all(const TState& s, const rt::DrawUse& use, const rt::PlanOptions& o,
+                              const drawprep::IndexRange& ir) {
+    std::vector<Planned> out;
+    const auto add = [&](uint32_t kind, uint32_t address, uint64_t size) {
+        out.push_back({kind, address, size});
+    };
+    rt::plan_textures(s, use, o, add);
+    rt::plan_blocks(s, use, o, add);
+    rt::plan_vertices(s, use, o, ir, add);
+    return out;
+}
+bool has(const std::vector<Planned>& p, uint32_t kind, uint32_t address, uint64_t size) {
+    for (const auto& r : p)
+        if (r.kind == kind && r.address == address && r.size == size) return true;
+    return false;
+}
+LatteVertexInput vin(uint32_t semantic, uint32_t buffer, uint32_t offset, uint32_t format) {
+    LatteVertexInput v;
+    v.semantic = semantic;
+    v.buffer = buffer;
+    v.offset = offset;
+    v.data_format = format;
+    return v;
+}
+}  // namespace
+
+static void test_make_draw_use() {
+    const std::vector<LatteVertexInput> inputs{vin(0, 0, 0, 47), vin(1, 0, 12, 29), vin(2, 3, 0, 26)};
+    const std::vector<uint8_t> instance{0, 0, 1};
+    const std::vector<uint32_t> vs_slots{1}, ps_slots{0, 5};
+    const std::vector<LatteUniformBlockRef> vrefs{{2, 9}, {2, 0}, {2, 3}, {2, 40}, {4, 1}};
+    const std::vector<LatteUniformBlockRef> prefs{{2, 0}};
+    const std::vector<uint32_t> vfb{6}, pfb{};
+    const auto use = rt::make_draw_use(77, inputs, instance, vs_slots, ps_slots, vrefs, prefs, vfb, pfb);
+    test::require(use.content == 77 && !use.full, "content key, not full");
+    test::require(use.inputs.size() == 3 && use.inputs[0].bytes == drawprep::element_bytes(47) &&
+                      use.inputs[1].offset == 12 && use.inputs[2].instance &&
+                      !use.inputs[0].instance,
+                  "inputs carry buffer, offset, element bytes and the instance rate");
+    test::require(use.vs_slots == 0x2u && use.ps_slots == 0x21u, "slot masks");
+    test::require(use.fetch_blocks[0] == (1u << 6) && use.fetch_blocks[1] == 0, "fetch blocks");
+    // vertex block 2: vectors 0, 3, 9 cluster (gaps <= 8), 40 alone; block 4; pixel block 2
+    test::require(use.blocks.size() == 4, "clusters");
+    test::require(use.blocks[0] == rt::UseBlock{0, 2, 0, 10}, "cluster 0..9");
+    test::require(use.blocks[1] == rt::UseBlock{0, 2, 40, 41}, "far vector alone");
+    test::require(use.blocks[2] == rt::UseBlock{0, 4, 1, 2}, "second block");
+    test::require(use.blocks[3] == rt::UseBlock{1, 2, 0, 1}, "pixel stage kept apart");
+}
+
+static void test_scan_index_range() {
+    uint32_t seed = 4242;
+    const auto next = [&] { seed = seed * 1103515245u + 12345u; return seed >> 8; };
+    std::vector<uint32_t> scratch;
+    for (int round = 0; round < 400; ++round) {
+        drawprep::DrawDesc d;
+        d.indexed = true;
+        const uint32_t types[] = {0, 1, 4, 2};
+        d.index_type = types[round % 4];
+        d.count = 1 + next() % 300;
+        d.offset = round % 7 == 0 ? 0xFFFFFF00u + next() % 0x100 : next() % 5000;
+        d.indices = 0x1000;
+        std::vector<uint8_t> bytes(d.count * drawprep::index_size(d));
+        for (auto& b : bytes) b = static_cast<uint8_t>(next());
+        const drawprep::BulkView view{bytes.data(), d.indices};
+        const auto want = drawprep::read_indices_impl(view, d, scratch);
+        const auto got = rt::scan_index_range(d, bytes.data());
+        test::require(got.empty == want.empty && got.min_index == want.min_index &&
+                          got.max_index == want.max_index,
+                      "index range equals the renderer's (all index types, base vertex wrap)");
+    }
+    for (const uint32_t offset : {0u, 17u, 0xFFFFFFF0u}) {
+        drawprep::DrawDesc d;
+        d.count = 40;
+        d.offset = offset;
+        const drawprep::BulkView none{nullptr, 0};
+        const auto want = drawprep::read_indices_impl(none, d, scratch);
+        const auto got = rt::scan_index_range(d, nullptr);
+        test::require(got.min_index == want.min_index && got.max_index == want.max_index &&
+                          !got.empty,
+                      "non-indexed range (with wrap)");
+    }
+    drawprep::DrawDesc empty;
+    empty.indexed = true;
+    test::require(rt::scan_index_range(empty, nullptr).empty, "no indices: empty");
+}
+
+// Partial ranges: exactly the drawn stride span, referenced vectors, sampled
+// slots; stage 2c would copy every bound byte.
+static void test_plan_partial() {
+    TState s;
+    s.attribute_buffers[0] = {true, 0x10000, 32 * 1000, 32};  // 1000 vertices
+    s.attribute_buffers[3] = {true, 0x40000, 16 * 50, 16};     // instance data
+    s.attribute_buffers[5] = {true, 0x50000, 4096, 16};         // bound, unused
+    s.vertex_uniform_blocks[2] = {true, 0x20000, 0x800};       // 128 vectors
+    s.vertex_uniform_blocks[4] = {true, 0x21000, 0x40};        // 4 vectors
+    s.vertex_uniform_blocks[6] = {true, 0x22000, 0x10000};     // fetch block
+    s.pixel_uniform_blocks[2] = {true, 0x23000, 0x100};
+    s.pixel_uniform_blocks[9] = {true, 0x24000, 0x100};        // bound, unused
+    s.pixel_texture_addresses[0] = 0x30000;
+    s.pixel_texture_addresses[5] = 0x30100;
+    s.pixel_texture_addresses[7] = 0x30200;  // stale slot
+    s.pixel_sampler_addresses[0] = 0x31000;
+    s.pixel_sampler_addresses[7] = 0x31100;
+    s.vertex_texture_addresses[1] = 0x32000;
+    s.vertex_texture_addresses[2] = 0x32100;  // stale slot
+    const std::vector<LatteVertexInput> inputs{vin(0, 0, 0, 47), vin(1, 0, 12, 29), vin(2, 3, 4, 26)};
+    const std::vector<uint8_t> instance{0, 0, 1};
+    const std::vector<uint32_t> vs_slots{1}, ps_slots{0, 5};
+    const std::vector<LatteUniformBlockRef> vrefs{{2, 9}, {2, 0}, {2, 3}, {2, 40}, {4, 1}, {4, 7}};
+    const std::vector<LatteUniformBlockRef> prefs{{2, 0}};
+    const std::vector<uint32_t> vfb{6}, pfb{};
+    const auto use = rt::make_draw_use(1, inputs, instance, vs_slots, ps_slots, vrefs, prefs, vfb, pfb);
+    drawprep::IndexRange ir;
+    ir.empty = false;
+    ir.min_index = 100;
+    ir.max_index = 149;
+    const rt::PlanOptions on{true, false, true};
+    const auto p = plan_all(s, use, on, ir);
+    // vertex: buffer 0 vertices 100..149, whole strides (span signature)
+    test::require(has(p, rt::kSnapVertex, 0x10000 + 100 * 32, 50 * 32), "drawn stride span only");
+    test::require(has(p, rt::kSnapVertex, 0x40000 + 4, 4), "instance-rate input: one element");
+    for (const auto& r : p)
+        test::require(!(r.kind == rt::kSnapVertex && r.address >= 0x50000 && r.address < 0x51000),
+                      "unused buffer not copied");
+    // blocks: cluster 0..9 and 40, block 4 vectors 1..3 (the cluster 1..7 is
+    // clipped at the 4-vector size: vector 7 reads as zero, not from memory),
+    // fetch block prefix 24 KB
+    test::require(has(p, rt::kSnapBlock, 0x20000, 10 * 16), "vector cluster");
+    test::require(has(p, rt::kSnapBlock, 0x20000 + 40 * 16, 16), "lone vector");
+    test::require(has(p, rt::kSnapBlock, 0x21000 + 16, 3 * 16), "clipped to the block size");
+    test::require(has(p, rt::kSnapBlock, 0x22000, kLatteFetchBlockVectors * 16), "fetch prefix");
+    test::require(has(p, rt::kSnapBlock, 0x23000, 16), "pixel stage block");
+    for (const auto& r : p)
+        test::require(!(r.kind == rt::kSnapBlock && r.address == 0x24000), "unused block skipped");
+    // textures: sampled slots whole (+ sampler), the stale pixel slot only its
+    // dim word (cube mask), the stale vertex slot not at all
+    test::require(has(p, rt::kSnapTex, 0x30000, 0x9C) && has(p, rt::kSnapTex, 0x30100, 0x9C),
+                  "sampled pixel slots");
+    test::require(has(p, rt::kSnapSampler, 0x31000, 0x0C), "sampler of a sampled slot");
+    test::require(has(p, rt::kSnapTex, 0x30200, 4), "stale pixel slot: dim word");
+    test::require(!has(p, rt::kSnapSampler, 0x31100, 0x0C), "stale sampler skipped");
+    test::require(has(p, rt::kSnapTex, 0x32000, 0x9C) && !has(p, rt::kSnapTex, 0x32100, 0x9C),
+                  "vertex slots");
+    uint64_t total = 0;
+    for (const auto& r : p) total += r.size;
+    uint64_t bound = 0;  // the stage 2c set
+    for (const auto& b : s.attribute_buffers) bound += b.valid ? b.size : 0;
+    for (const auto& b : s.vertex_uniform_blocks) bound += b.valid ? b.size : 0;
+    for (const auto& b : s.pixel_uniform_blocks) bound += b.valid ? b.size : 0;
+    for (const uint32_t a : s.pixel_texture_addresses) bound += a != 0 ? 0x9C : 0;
+    for (const uint32_t a : s.vertex_texture_addresses) bound += a != 0 ? 0x9C : 0;
+    for (const uint32_t a : s.pixel_sampler_addresses) bound += a != 0 ? 0x0C : 0;
+    test::require(total * 3 < bound, "far fewer bytes than the bound ranges");
+    // options: no cube words; out-of-range reads; whole buffers without VTX_RANGE
+    const auto q = plan_all(s, use, rt::PlanOptions{false, true, false}, ir);
+    test::require(!has(q, rt::kSnapTex, 0x30200, 4), "no cube mask: stale slot skipped");
+    test::require(has(q, rt::kSnapBlock, 0x21000 + 16, 7 * 16), "UB_OOR: vectors past the size");
+    test::require(has(q, rt::kSnapVertex, 0x10000, 32 * 1000), "no VTX_RANGE: whole buffer");
+    drawprep::IndexRange huge;
+    huge.empty = false;
+    huge.min_index = 0;
+    huge.max_index = drawprep::max_range_vertices + 5;
+    test::require(has(plan_all(s, use, on, huge), rt::kSnapVertex, 0x10000, 32 * 1000),
+                  "pathological range: whole buffer (legacy decode)");
+    drawprep::IndexRange past;
+    past.empty = false;
+    past.min_index = 990;
+    past.max_index = 1200;  // clamped to the 1000 available vertices
+    test::require(has(plan_all(s, use, on, past), rt::kSnapVertex, 0x10000 + 990 * 32, 10 * 32),
+                  "range clamped to the available vertices");
+}
+
+static void test_use_table() {
+    rt::UseTable table;
+    const rt::UseTable::Key a{1, 2, 3}, b{1, 2, 4};
+    test::require(table.find(a) == nullptr, "unknown key");
+    const uint64_t r0 = table.refreshes();
+    test::require(table.find(a) == nullptr && table.refreshes() == r0,
+                  "an unknown key is not looked up again while nothing is published");
+    auto use = std::make_shared<rt::DrawUse>();
+    use->content = 5;
+    table.publish(a, use);
+    test::require(table.find(a) == use && table.find(b) == nullptr, "published key");
+    const uint64_t r1 = table.refreshes();
+    for (int i = 0; i < 100; ++i) table.find(a);
+    test::require(table.refreshes() == r1, "steady state: no lock");
+    auto full = std::make_shared<rt::DrawUse>();
+    full->full = true;
+    table.publish(a, full);
+    test::require(table.find(a)->full, "republished key is seen");
+    table.publish(a, nullptr);
+    test::require(table.find(a) == nullptr, "withdrawn");
+    // two threads: a publisher and a reader, the reader never sees a torn use
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (uint32_t i = 0; i < 2000; ++i) {
+            auto u = std::make_shared<rt::DrawUse>();
+            u->content = i;
+            u->inputs.assign(i % 7, rt::UseInput{i, i, i, false});
+            table.publish({i % 13, 0, 0}, std::move(u));
+        }
+        stop.store(true);
+    });
+    while (!stop.load()) {
+        for (uint32_t k = 0; k < 13; ++k)
+            if (const auto u = table.find({k, 0, 0}))
+                for (const auto& in : u->inputs)
+                    test::require(in.buffer == u->content, "use consistent");
+    }
+    writer.join();
+}
+
+// The renderer's reads of one draw (independent of the planner): the stream
+// span of every input over the drawn range (drawprep::stream_span, which also
+// covers the decode), each referenced vector, the fetch-block prefix, the
+// descriptors of sampled slots + samplers, word 0 of every bound pixel slot.
+namespace {
+std::vector<std::pair<uint32_t, uint32_t>> renderer_reads(const TState& s,
+                                                          const std::vector<LatteVertexInput>& in,
+                                                          const std::vector<uint8_t>& instance,
+                                                          const std::vector<uint32_t>& vs_slots,
+                                                          const std::vector<uint32_t>& ps_slots,
+                                                          const std::vector<LatteUniformBlockRef>& vrefs,
+                                                          const std::vector<uint32_t>& vfb,
+                                                          const drawprep::IndexRange& ir) {
+    std::vector<std::pair<uint32_t, uint32_t>> r;
+    for (size_t i = 0; i < in.size(); ++i) {
+        const auto& b = s.attribute_buffers[in[i].buffer];
+        if (!b.valid) continue;
+        const uint32_t stride = instance[i] ? 0 : b.stride;
+        const drawprep::StreamKey key{b.address, stride, in[i].offset, in[i].data_format, 0, 0, 0,
+                                      ir.min_index, ir.max_index - ir.min_index + 1,
+                                      stride == 0 ? 0u : b.size / stride};
+        uint64_t lo = 0, hi = 0;
+        if (drawprep::stream_span(key, lo, hi))
+            r.emplace_back(static_cast<uint32_t>(lo), static_cast<uint32_t>(hi - lo));
+    }
+    for (const auto& ref : vrefs) {
+        const auto& b = s.vertex_uniform_blocks[ref.block];
+        if (b.valid && b.size >= 16 && ref.vector <= (b.size - 16) / 16)
+            for (uint32_t c = 0; c < 4; ++c) r.emplace_back(b.address + ref.vector * 16 + c * 4, 4);
+    }
+    for (const uint32_t block : vfb) {
+        const auto& b = s.vertex_uniform_blocks[block];
+        if (!b.valid) continue;
+        const uint32_t words = std::min<uint32_t>(b.size / 4, kLatteFetchBlockVectors * 4);
+        for (uint32_t w = 0; w < words; w += 64) r.emplace_back(b.address + w * 4, 4);
+    }
+    for (const uint32_t slot : ps_slots) {
+        if (s.pixel_texture_addresses[slot] == 0) continue;
+        for (const uint32_t off : {0x04u, 0x08u, 0x14u, 0x24u, 0x84u, 0x98u})
+            r.emplace_back(s.pixel_texture_addresses[slot] + off, 4);
+        if (slot < 18 && s.pixel_sampler_addresses[slot] != 0)
+            r.emplace_back(s.pixel_sampler_addresses[slot], 0x0C);
+    }
+    for (const uint32_t slot : vs_slots)
+        if (s.vertex_texture_addresses[slot] != 0) r.emplace_back(s.vertex_texture_addresses[slot], 0x9C);
+    for (const uint32_t a : s.pixel_texture_addresses)
+        if (a != 0) r.emplace_back(a, 4);  // cube mask word
+    return r;
+}
+}  // namespace
+
+// VERIFY-equivalence property: random draws over a shared fake guest memory.
+// The guest rewrites every byte of each draw's bound ranges right after
+// queuing it; the render thread performs the renderer's reads through the
+// narrowed copies, checked by ReadCheck against a whole-range shadow. With
+// the stage 2d plan: no read differs from the record-time bytes and none
+// misses the copies. With the plan withheld (no copies): the overtaken reads
+// differ (the check is sensitive).
+static void test_verify_equivalence(bool copies, bool hold) {
+    constexpr uint32_t kDraws = 3000;
+    constexpr uint32_t kMem = 1u << 20;
+    struct Cmd {
+        uint32_t id{};
+        bool stop{};
+        std::vector<std::pair<uint32_t, uint32_t>> reads;
+        std::vector<rt::SnapRange> snaps, shadow;
+        std::vector<uint8_t> kinds;
+    };
+    rt::Ring<Cmd> ring(hold ? 4096 : 64, 0);
+    rt::SnapArena arena(hold ? (64u << 20) : (1u << 20)), shadow(hold ? (256u << 20) : (8u << 20));
+    std::vector<std::atomic<uint8_t>> guest(kMem);
+    for (size_t i = 0; i < guest.size(); ++i) guest[i].store(static_cast<uint8_t>(i * 13));
+    const auto read_guest = [&](uint32_t address, uint64_t size, uint8_t* out) {
+        for (uint64_t i = 0; i < size; ++i) out[i] = guest[address + i].load(std::memory_order_relaxed);
+    };
+    rt::ReadCheck check;
+    std::atomic<bool> held{hold};
+    std::thread consumer([&] {
+        std::vector<rt::SnapView::Sorted> s1, s2;
+        std::vector<uint8_t> live;
+        while (held.load()) std::this_thread::yield();
+        for (;;) {
+            Cmd* c = ring.peek();
+            if (c == nullptr) {
+                ring.wait_work(Clock::now() + std::chrono::milliseconds(50));
+                continue;
+            }
+            if (c->stop) {
+                ring.complete();
+                return;
+            }
+            const rt::SnapView view(c->snaps.data(), c->snaps.size(), arena.base(), &s1);
+            const rt::SnapView sh(c->shadow.data(), c->shadow.size(), shadow.base(), &s2);
+            check.begin(&sh, c->kinds.data());
+            for (const auto& [address, size] : c->reads) {
+                // RenderMemory: served by a copy when wholly inside, else live
+                if (const uint8_t* p = view.find(address, size)) {
+                    check.read(address, size, p, true);
+                } else {
+                    live.resize(size);
+                    read_guest(address, size, live.data());
+                    check.read(address, size, live.data(), false);
+                }
+            }
+            check.end();
+            if (c->id % 400 == 399) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            ring.complete();
+        }
+    });
+    uint32_t seed = copies ? 31337 : 4711;
+    const auto next = [&] { seed = seed * 1103515245u + 12345u; return seed >> 8; };
+    const int formats[] = {1, 7, 13, 26, 29, 32, 47, 48};
+    for (uint32_t id = 0; id < kDraws; ++id) {
+        TState s;
+        // regions: buffers 0x00000-0x7FFFF, blocks 0x80000-0xBFFFF, textures 0xC0000-
+        for (uint32_t b = 0; b < 4; ++b) {
+            const uint32_t stride = (1 + next() % 8) * 4;
+            const uint32_t verts = 16 + next() % 400;
+            s.attribute_buffers[b] = {true, (b * 0x20000) + (next() % 64) * 16, stride * verts, stride};
+        }
+        for (uint32_t b = 0; b < 8; ++b)
+            s.vertex_uniform_blocks[b] = {true, 0x80000 + b * 0x8000, 16 * (1 + next() % 512)};
+        for (uint32_t t = 0; t < 32; ++t)
+            if (next() % 3 == 0) s.pixel_texture_addresses[t] = 0xC0000 + t * 0x100;
+        for (uint32_t t = 0; t < 18; ++t)
+            if (s.pixel_texture_addresses[t] != 0) s.pixel_sampler_addresses[t] = 0xC4000 + t * 0x10;
+        for (uint32_t t = 0; t < 4; ++t) s.vertex_texture_addresses[t] = 0xC6000 + t * 0x100;
+        std::vector<LatteVertexInput> in;
+        std::vector<uint8_t> inst;
+        for (uint32_t i = 0, n = 1 + next() % 5; i < n; ++i) {
+            const uint32_t b = next() % 4;
+            const int f = formats[next() % 8];
+            const uint32_t eb = drawprep::element_bytes(static_cast<uint32_t>(f));
+            const uint32_t stride = s.attribute_buffers[b].stride;
+            in.push_back(vin(i, b, eb >= stride ? 0 : (next() % (stride - eb + 1)), static_cast<uint32_t>(f)));
+            inst.push_back(next() % 6 == 0 ? 1 : 0);
+        }
+        std::vector<uint32_t> vs_slots{next() % 4}, ps_slots;
+        for (uint32_t t = 0; t < 18; ++t)
+            if (s.pixel_texture_addresses[t] != 0 && next() % 3 == 0) ps_slots.push_back(t);
+        std::vector<LatteUniformBlockRef> vrefs;
+        for (uint32_t i = 0, n = next() % 12; i < n; ++i) vrefs.push_back({next() % 8, next() % 600});
+        std::vector<uint32_t> vfb;
+        if (next() % 4 == 0) vfb.push_back(next() % 8);
+        const auto use = rt::make_draw_use(id + 1, in, inst, vs_slots, ps_slots, vrefs, {}, vfb, {});
+        drawprep::IndexRange ir;
+        ir.empty = false;
+        ir.min_index = next() % 200;
+        ir.max_index = ir.min_index + next() % 300;
+        Cmd& c = ring.begin();
+        const uint64_t ticket = ring.submitted() + 1;
+        c.id = id;
+        c.stop = false;
+        c.snaps.clear();
+        c.shadow.clear();
+        c.kinds.clear();
+        c.reads = renderer_reads(s, in, inst, vs_slots, ps_slots, vrefs, vfb, ir);
+        const auto alloc = [&](rt::SnapArena& a, uint64_t size, uint64_t* off) {
+            return a.alloc(static_cast<size_t>(size), ticket, [&] { return ring.completed(); },
+                           [&](uint64_t t) { return ring.wait(t); }, off);
+        };
+        if (copies) {
+            const rt::PlanOptions o{true, false, true};
+            const auto add = [&](uint32_t, uint32_t address, uint64_t size) {
+                uint64_t off = 0;
+                uint8_t* to = alloc(arena, size, &off);
+                test::require(to != nullptr, "plan fits the arena");
+                read_guest(address, size, to);
+                c.snaps.push_back({address, static_cast<uint32_t>(size), off});
+            };
+            rt::plan_textures(s, use, o, add);
+            rt::plan_blocks(s, use, o, add);
+            rt::plan_vertices(s, use, o, ir, add);
+        }
+        // shadow: every bound range whole (the stage 2c set), by class
+        const auto shadow_add = [&](uint32_t kind, uint32_t address, uint64_t size) {
+            uint64_t off = 0;
+            uint8_t* to = alloc(shadow, size, &off);
+            test::require(to != nullptr, "shadow fits");
+            read_guest(address, size, to);
+            c.shadow.push_back({address, static_cast<uint32_t>(size), off});
+            c.kinds.push_back(static_cast<uint8_t>(kind));
+        };
+        std::vector<std::pair<uint32_t, uint64_t>> bound;
+        for (const auto& b : s.attribute_buffers)
+            if (b.valid) shadow_add(rt::kSnapVertex, b.address, b.size), bound.emplace_back(b.address, b.size);
+        for (const auto& b : s.vertex_uniform_blocks)
+            if (b.valid) shadow_add(rt::kSnapBlock, b.address, b.size), bound.emplace_back(b.address, b.size);
+        for (const uint32_t a : s.pixel_texture_addresses)
+            if (a != 0) shadow_add(rt::kSnapTex, a, 0x9C), bound.emplace_back(a, 0x9C);
+        for (const uint32_t a : s.vertex_texture_addresses)
+            if (a != 0) shadow_add(rt::kSnapTex, a, 0x9C), bound.emplace_back(a, 0x9C);
+        for (const uint32_t a : s.pixel_sampler_addresses)
+            if (a != 0) shadow_add(rt::kSnapSampler, a, 0x0C), bound.emplace_back(a, 0x0C);
+        ring.commit();
+        // the guest rewrites everything it just bound, without a fence
+        for (const auto& [address, size] : bound)
+            for (uint64_t i = 0; i < size; i += 4) guest[address + i].fetch_add(1);
+    }
+    held.store(false);
+    auto& stop = ring.begin();
+    stop.stop = true;
+    ring.commit();
+    consumer.join();
+    uint64_t bad = 0, miss = 0;
+    for (size_t k = 0; k < rt::ReadCheck::kKinds; ++k) {
+        bad += check.bad(k);
+        miss += check.miss(k);
+    }
+    test::require(check.draws() == kDraws && check.checked() > kDraws, "every read checked");
+    if (copies) {
+        test::require(bad == 0, "narrowed copies: every read equals the record-time bytes");
+        test::require(miss == 0, "narrowed copies cover every renderer read");
+    } else {
+        test::require(miss > kDraws / 2, "no copies: reads go live");
+        if (hold) test::require(bad > kDraws / 2, "no copies: overtaken reads differ (check is sensitive)");
+    }
+}
+
 int main() {
     test_parse_mode();
     test_parse_ring_slots();
@@ -772,5 +1223,13 @@ int main() {
     // render thread runs; producer waits on the arena
     test_snap_stream(64, 8 << 10, true, false, 0);
     test_snap_stream(64, 8 << 10, true, false, 2000);
+    // stage 2d
+    test_make_draw_use();
+    test_scan_index_range();
+    test_plan_partial();
+    test_use_table();
+    test_verify_equivalence(true, true);    // everything queued first
+    test_verify_equivalence(true, false);   // ring + arenas wrap while running
+    test_verify_equivalence(false, true);   // sensitivity: no copies
     return 0;
 }

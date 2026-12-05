@@ -14,6 +14,7 @@
 // tested on synthetic command streams (tests/render_thread_test.cpp).
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -510,6 +511,8 @@ public:
         sorted_ = scratch->data();
     }
     bool empty() const { return count_ == 0; }
+    // index of the range that served the last successful find()
+    size_t last() const { return last_; }
     const uint8_t* find(uint32_t address, uint64_t size) const {
         if (count_ == 0) return nullptr;
         // sequential word reads hit the same range: try the last hit first
@@ -554,10 +557,72 @@ private:
     mutable size_t last_{};
 };
 
-// NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 on.
+// NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 every bound
+// range (stage 2c), 2 only what the shaders read (stage 2d, snap_plan.h).
 inline uint32_t parse_snap(const char* value) {
-    return value != nullptr && value[0] == '1' && value[1] == 0 ? 1 : 0;
+    if (value == nullptr || value[1] != 0) return 0;
+    return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
 }
+
+// csrender stage 2d VERIFY (NWIIU_RENDER_THREAD_VERIFY=1 with SNAP=2): every
+// renderer read of a queued draw is compared with a record-time copy of the
+// draw's whole by-reference ranges (the stage 2c set, the "shadow"). A read
+// lying inside a shadow range whose bytes differ = the render thread saw a
+// byte the synchronous renderer would not have seen (counted per class). A
+// read inside a shadow range not served by the narrowed copies = a coverage
+// miss (the narrowing missed a range the renderer reads; harmless while the
+// bytes are unchanged, but it means the copy plan is incomplete).
+class ReadCheck {
+public:
+    static constexpr size_t kKinds = 5;
+    // `shadow` ranges with one kind per range (SnapKind order).
+    void begin(const SnapView* shadow, const uint8_t* kinds) {
+        shadow_ = shadow;
+        kinds_ = kinds;
+        bad_ = 0;
+        miss_ = 0;
+        ++draws_;
+    }
+    void end() {
+        for (size_t k = 0; k < kKinds; ++k) {
+            bad_draws_[k] += (bad_ >> k) & 1u;
+            miss_draws_[k] += (miss_ >> k) & 1u;
+        }
+        shadow_ = nullptr;
+    }
+    bool active() const { return shadow_ != nullptr; }
+    // One renderer read: `bytes` are what it got, `from_copy` = served by the
+    // command's narrowed copies.
+    void read(uint32_t address, uint64_t size, const uint8_t* bytes, bool from_copy) {
+        if (shadow_ == nullptr || size == 0) return;
+        const uint8_t* want = shadow_->find(address, size);
+        if (want == nullptr) return;  // not a by-reference range of the draw
+        const uint32_t kind = kinds_[shadow_->last()];
+        ++checked_;
+        if (!from_copy) miss_ |= 1u << kind;
+        if (std::memcmp(want, bytes, static_cast<size_t>(size)) != 0) {
+            bad_ |= 1u << kind;
+            if (first_bad_ == 0) first_bad_ = address;
+        }
+    }
+    uint64_t draws() const { return draws_; }
+    uint64_t checked() const { return checked_; }
+    uint64_t bad(size_t kind) const { return bad_draws_[kind]; }
+    uint64_t miss(size_t kind) const { return miss_draws_[kind]; }
+    uint32_t first_bad_address() const { return first_bad_; }
+    void reset_counts() {
+        draws_ = checked_ = 0;
+        bad_draws_ = {};
+        miss_draws_ = {};
+    }
+
+private:
+    const SnapView* shadow_{};
+    const uint8_t* kinds_{};
+    uint32_t bad_{}, miss_{}, first_bad_{};
+    uint64_t draws_{}, checked_{};
+    std::array<uint64_t, kKinds> bad_draws_{}, miss_draws_{};
+};
 
 // Positive decimal size with a fallback (NWIIU_RENDER_THREAD_SNAP_MB /
 // _VTX_KB); clamped to [lo, hi].
