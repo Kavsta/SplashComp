@@ -698,6 +698,9 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     struct VsWork {
         std::vector<std::vector<uint8_t>> fetches;
         std::map<std::vector<shcache::VertexSigEntry>, std::vector<LatteVertexInput>, SigLess> sigs;
+        // layouts that came from the harvested signature file: never cut by max_vs_signatures_per_program
+        // (the cap bounds the guessed layouts; a harvested one is a layout the game really used)
+        std::set<std::vector<shcache::VertexSigEntry>, SigLess> pinned;
     };
     std::vector<VsWork> vs_work(vs_list.size());
     if (!harvested.empty()) {
@@ -741,7 +744,9 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             if (it == by_id.end()) continue;
             ++rep.sig_matched;
             for (const size_t vi : it->second) {
-                vs_work[vi].sigs.emplace(shcache::vertex_signature(rec.inputs), rec.inputs);
+                auto sig = shcache::vertex_signature(rec.inputs);
+                vs_work[vi].pinned.insert(sig);
+                vs_work[vi].sigs.emplace(std::move(sig), rec.inputs);
             }
         }
     }
@@ -975,12 +980,13 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
     std::vector<VsJob> vs_jobs;
     for (size_t i = 0; i < vs_list.size(); ++i) {
         if (opt.profile.skip_streamout && vs_list[i].streamout_only) continue;
-        size_t taken = 0;
+        size_t taken = 0, pushed = 0;
         for (const auto& [sig, inputs] : vs_work[i].sigs) {
-            if (taken++ >= opt.profile.max_vs_signatures_per_program) break;
+            if (vs_work[i].pinned.count(sig) == 0 && taken++ >= opt.profile.max_vs_signatures_per_program) continue;
             vs_jobs.push_back({i, inputs, sig, false});
+            ++pushed;
         }
-        if (taken == 0 && opt.conformance) vs_jobs.push_back({i, {}, {}, true});
+        if (pushed == 0 && opt.conformance) vs_jobs.push_back({i, {}, {}, true});
     }
     progress_add(0, vs_jobs.size());
     const std::function<void(uint64_t, uint64_t)> progress_fn = progress_add;

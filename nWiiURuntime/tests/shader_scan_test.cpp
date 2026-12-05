@@ -636,6 +636,39 @@ void H6_stub_translators_are_used() {
     check(ps_calls == 2 && vs_calls == 3 && rep.failures.empty(), "H6 injected stage translators drive the scan");
 }
 
+void P1b_harvested_layouts_survive_the_cap() {
+    // Two harvests each saw a different vertex-fetch layout of the same VS program; the merged signature
+    // file holds all of them and the scan must resolve every one, even above max_vs_signatures_per_program.
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto j1 = tmp.path() / "j1", j2 = tmp.path() / "j2";
+    make_journal(j1, {fx::fetch_program({{.semantic = 0, .format = 22}}), fx::fetch_program({{.semantic = 0, .format = 30}})});
+    make_journal(j2, {fx::fetch_program({{.semantic = 0, .format = 31}}), fx::fetch_program({{.semantic = 0, .format = 30}})});
+    auto merged = plist::signatures_from_cache(j1);
+    const auto more = plist::signatures_from_cache(j2);
+    merged.insert(merged.end(), more.begin(), more.end());
+    std::vector<plist::SigRecord> uniq;  // same dedupe as nwiiu_pipeline_merge sigs: (program, signature)
+    for (const auto& r : merged) {
+        bool dup = false;
+        for (const auto& u : uniq) {
+            dup = dup || (u.vs_program == r.vs_program && shcache::vertex_signature(u.inputs) == shcache::vertex_signature(r.inputs));
+        }
+        if (!dup) uniq.push_back(r);
+    }
+    check(uniq.size() == 3, "P1b three distinct layouts after the merge");
+    const auto sig_file = tmp.path() / "m.nwsg";
+    check(plist::write_signatures(sig_file, uniq), "P1b merged signature file written");
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.signatures_file = sig_file;
+    o.profile.max_vs_signatures_per_program = 1;
+    const auto rep = run_scan(o);
+    check(rep.sig_matched == 3 && rep.vs_translated == 3, "P1b every harvested layout resolves above the per-program cap");
+    auto o2 = options(tmp.path(), tmp.path() / "d");
+    o2.signatures_from = j1;  // guessed layouts stay capped
+    o2.profile.max_vs_signatures_per_program = 1;
+    check(run_scan(o2).vs_translated == 1, "P1b the cap still bounds layouts that were not harvested into a file");
+}
+
 void P1_signature_file_and_stage_index() {
     test::TempDir tmp;
     make_title(tmp.path());
@@ -962,6 +995,7 @@ int main(int argc, char** argv) {
     H2_runtime_hits_scanner_output();
     H3_verify_journal();
     H4_signature_cap();
+    P1b_harvested_layouts_survive_the_cap();
     H5_unsupported_vertex_format_reported();
     H6_stub_translators_are_used();
     P1_signature_file_and_stage_index();
