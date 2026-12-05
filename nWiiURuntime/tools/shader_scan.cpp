@@ -7,6 +7,7 @@
 //
 // Exit codes: 0 ok, 2 refused (profile without [shader_scan], bad profile, debug
 // env set), 3 usage.
+#include "runtime/env_profile.h"
 #include "runtime/shader_scan.h"
 
 #include <cstdio>
@@ -15,6 +16,10 @@
 
 int main(int argc, char** argv) {
     using namespace nwii::runtime;
+    // NWIIU_PROFILE=<title profile>: stage ids and keys follow the title's gates (NWIIU_SPI_MAP, ...) exactly as the
+    // game computes them; needed for --emit-variants so harvested ids match a player's run.
+    envprofile::apply(std::getenv("NWIIU_PROFILE"), [](const char* k) { return std::getenv(k); },
+                      [](const char* k, const char* v) { setenv(k, v, 0); });
     scan::Options opt;
     std::filesystem::path profile_path;
     bool print_report = false;
