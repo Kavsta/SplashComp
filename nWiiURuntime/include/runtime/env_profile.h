@@ -171,6 +171,16 @@ inline Vars profile_vars(std::string_view name) {
         // unchanged (13.5 ms); frames within A-A noise. Env-overridable (=0).
         v.emplace_back("NWIIU_UPSCALE_GPU_INPUT", "1");
         v.emplace_back("NWIIU_SCAN_COPY_FAST", "1");
+        // csshaderlist round 3 (b2, prisma route to swap 5450, empty cache dir +
+        // NWIIU_METAL_COLD_SALT): the shipped pipeline list + the first-launch
+        // scan of the player's own dump. Cold first launch live compiles
+        // 82 translates / 190 pipelines -> 0 / 0 (stalls 149 = 11.8 s -> 0),
+        // plaza max 378 -> 71 ms, shader card ~6.9 s cold (Metal cache missed) /
+        // ~0.07 s warm; both release gates PASS with an empty allowlist. Areas no
+        // harvested session played can still compile once. Needs
+        // NWIIU_TITLE_CONFIG (the launcher sets it); `=0` opts out.
+        v.emplace_back("NWIIU_SHADER_LIST", "1");
+        v.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
     }
     return v;
 }

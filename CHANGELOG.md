@@ -2,6 +2,14 @@
 
 ## 2026-12-05
 
+- `NWIIU_SHADER_LIST=1` and `NWIIU_SHADER_OPT_CACHE=1` joined `NWIIU_PROFILE=color-splash-fast`
+  (`=0` opts out). The shipped pipeline list (442 records, `configs/color-splash/`) is built
+  behind the loading card; the first launch also scans the player's own dump for the shader
+  programs. Cold first launch on the measured route (Port Prisma pad route, empty cache dir,
+  Metal compiler cache missed): live compiles 82 translates / 190 pipelines -> 0 / 0, 149
+  stalls (11.8 s) -> 0, plaza-entry max 378 -> 71 ms; the card takes ~6.9 s cold and
+  ~0.07 s warm. Limit: areas no harvested session played may still compile once.
+  How it works for an evaluator: [docs/handoffs/2026-12-05-evaluate-fast-profile.md](docs/handoffs/2026-12-05-evaluate-fast-profile.md).
 - `NWIIU_PROFILE=color-splash-fast` now enables the combined main-thread stack:
   `NWIIU_RENDER_THREAD=1`, `NWIIU_RENDER_THREAD_RING=2048`,
   `NWIIU_RENDER_THREAD_SURF_ASYNC=2`, `NWIIU_RENDER_THREAD_SNAP=2`,

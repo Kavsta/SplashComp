@@ -35,6 +35,32 @@ needs the vendored `tools/sdl-patched` SDL; without it the old present path is u
 Diagnostic: `NWIIU_GPU_TIME=1|2` (Metal GPU time per frame, `GT` / `GPU-TIME-WIN`
 lines). See `docs/env.md`.
 
+## Shipped shader list (`NWIIU_SHADER_LIST=1`, `NWIIU_SHADER_OPT_CACHE=1`)
+
+Both rows are in the profile (`=0` opts out). Needs `NWIIU_TITLE_CONFIG`, which
+`tools/run-color-splash-macos.sh` sets. What an evaluator sees:
+
+- The repo ships `configs/color-splash/color-splash.nwpl` (pipeline records: hashes
+  and register state only, no game bytes), `.nwsg` (signatures) and `.nwvr`
+  (register variants). A record names a shader pair by id; it carries no shader code.
+- **First launch** (shader cache dir empty): the loading card shows "SCANNING SHADERS"
+  and reads the player's **own dump** (`[shader_scan]`: the bfsha archives, particle
+  packs and the static shaders in `code/*.rpx`; about 0.3 s), keys every program the
+  way the runtime does, then "COMPILING SHADERS" translates and builds the list's
+  pipelines. Card about 6.9 s with Apple's compiler cache cold. Records whose shader
+  is not in the dump are skipped; nothing is downloaded or copied from the dump.
+- **Later launches**: assembled translations are cached, the card is about 0.07 s.
+- Log lines: `SHADER-LIST-CONFIG`, `SHADER-PREPARE-SCAN`, `SHADER-PREWARM-LIST`,
+  `SHADER-PREPARE scan_ms= prewarm_ms=`, `SHADER-LIVE-COUNT translate= pipeline=`.
+  `NWIIU_SHADER_LIVE_ALL=1` names every compile that still happens live.
+- Measured (b2, Port Prisma route to swap 5450, cold = empty cache dir +
+  a fresh `NWIIU_METAL_COLD_SALT`, so Metal's compiler cache misses): live 82 / 190 ->
+  0 / 0, stalls 149 (11.8 s) -> 0, plaza max 378 -> 71 ms (warm 65 ms).
+- **Honest limit**: the list is the union of the harvested play sessions. An area or
+  effect none of them reached can still translate/compile once on first sight;
+  re-harvest with `pm_harvest_pipelines.sh` after new play and gate with
+  `pm_shadergate.sh prepare|game`.
+
 ## Build
 
 Toolchain and tests as in `docs/building/macos.md` section 3, then regenerate

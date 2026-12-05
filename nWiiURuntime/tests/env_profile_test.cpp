@@ -301,6 +301,16 @@ void test_combo_rows() {
                           "other profiles leave GPU_INPUT / SCAN_COPY_FAST unset");
         }
     }
+    // csshaderlist: the shipped shader list rows are fast-profile rows, and only there.
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_SHADER_LIST", "1") &&
+                      has(profile_vars("color-splash-fast"), "NWIIU_SHADER_OPT_CACHE", "1"),
+                  "color-splash-fast sets SHADER_LIST / SHADER_OPT_CACHE");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_SHADER_LIST" && key != "NWIIU_SHADER_OPT_CACHE",
+                          "other profiles leave SHADER_LIST / SHADER_OPT_CACHE unset");
+        }
+    }
     Env e;
     e.set("NWIIU_RENDER_THREAD", "0");
     e.set("NWIIU_BLOCK_CHAIN", "0");

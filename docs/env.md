@@ -76,6 +76,8 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_RESIDENT_GEOMETRY` | `1` | `color-splash-fast` | Resident immutable vertex buffers (csperf 2026-12-03). See the optional-gate row below. |
 | `NWIIU_UPSCALE_DEFER` | `1` | `color-splash-fast` | Present the previous MetalFX image; +1 frame of present latency (USER-approved 2026-12-03). |
 | `NWIIU_VSYNC_GRACE_US` | `4000` | `color-splash-fast` | A vsync wait within 4 ms after a vblank counts that vblank (csperf R3). |
+| `NWIIU_SHADER_LIST` | `1` | `color-splash-fast` | Shipped pipeline list + first-launch scan of the player's dump (csshaderlist round 3): cold first launch 82 / 190 live translates / pipelines -> 0 / 0 on the measured route; card ~6.9 s cold, ~0.07 s warm. Needs `NWIIU_TITLE_CONFIG`. Details in the optional-gate row below. |
+| `NWIIU_SHADER_OPT_CACHE` | `1` | `color-splash-fast` | Optimizer result cached on the pre-optimizer SPIR-V (warm prewarm skips the optimizer). |
 | `NWIIU_TEX_UPLOAD_BATCH` | `1` | `color-splash-fast` | Staged texture uploads submitted as one batch (cspresent, 2026-12-05). |
 | `NWIIU_RENDER_THREAD` | `1` | `color-splash-fast` | Live-read render thread (cscombo 2026-12-05). Needs `NWIIU_HOST_THREADS` unset/0 and `NWIIU_ASYNC_RENDER` off (both default). |
 | `NWIIU_RENDER_THREAD_RING` | `2048` | `color-splash-fast` | Render-thread command ring slots. |
