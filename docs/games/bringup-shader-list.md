@@ -203,3 +203,16 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
 - Staged pairs are cached (`staged_pair_key`): warm card 0.29 s (was 1.09 s). The translation memo shares instead of copying.
 - Rehearsal: cold 5 translates / 9 pipelines (was 15 / 20), warm 0 / 0 (game gate PASS). Remaining cold residue = 18 records whose VS/PS are runtime-patched or
   size-variant programs of archive shaders, plus one program found in no container; allowlist stays empty (needs the USER). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 6.
+
+### Round 3 status (2026-12-05 night)
+
+- Cold first launch: 0 live translates / 0 live pipelines / 0 stalls with an EMPTY allowlist on the prisma route (b2: card 0.28 + 6.58 s, warm 72 ms, game and prepare
+  gate PASS both). Plaza first visit 184 -> 71 ms.
+- Scanner container `rpx_gfd` (profile `containers`): static GX2 shader structs in `code/*.rpx` data (Color Splash: 5 VS + 6 PS, including the 336-byte VS and the PS
+  that looked like a variant). The scanner also emits each stage's program at the record's own size when the display list's SQ_PGM_SIZE disagrees.
+- Register variants `<title>.nwvr` (next to the `.nwsg`): scanned vertex program + word edits + the stage id they must produce; rebuilt and verified by the first-launch
+  scan. Harvest: `nwiiu_shader_scan --verify-journal DIR --emit-variants FILE` under `NWIIU_PROFILE` (the VS id hashes gated words); `pm_harvest_pipelines.sh` does it when
+  `PM_TITLE_ROOT` and `PM_SCAN_PROFILE` are set. Color Splash needs 3 (trimmed semantic table). `--verify-journal` names differing register words
+  (`verify miss pair ... vs[16]=8/a`).
+- Profile switches still off by decision (USER). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 7.
+
