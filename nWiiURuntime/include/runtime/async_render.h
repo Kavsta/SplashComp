@@ -335,10 +335,23 @@ public:
         overlay_ = view != nullptr && !view->empty() ? view : nullptr;
     }
 
+    // csrender stage 2d VERIFY: every read made while an overlay is set is
+    // reported (bytes as returned, served by the copies or not); nullptr = off.
+    void check(rthread::ReadCheck* c) { check_ = c; }
+
     uint8_t read8(uint32_t address, uint32_t pc) const {
         if (overlay_ != nullptr) {
-            if (const uint8_t* p = overlay_->find(address, 1)) return p[0];
+            const uint8_t* p = overlay_->find(address, 1);
+            if (check_ != nullptr) [[unlikely]] {
+                const uint8_t v = p != nullptr ? p[0] : base_read8(address, pc);
+                check_->read(address, 1, &v, p != nullptr);
+                return v;
+            }
+            if (p != nullptr) return p[0];
         }
+        return base_read8(address, pc);
+    }
+    uint8_t base_read8(uint32_t address, uint32_t pc) const {
         if (const uint8_t* page = lookup(address)) {
             return page[address & block_mask()];
         }
@@ -346,9 +359,19 @@ public:
     }
     uint16_t read16(uint32_t address, uint32_t pc) const {
         if (overlay_ != nullptr) {
-            if (const uint8_t* p = overlay_->find(address, 2))
-                return static_cast<uint16_t>((p[0] << 8) | p[1]);
+            const uint8_t* p = overlay_->find(address, 2);
+            if (check_ != nullptr) [[unlikely]] {
+                const uint16_t v = p != nullptr ? static_cast<uint16_t>((p[0] << 8) | p[1])
+                                                : base_read16(address, pc);
+                const uint8_t b[2] = {static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)};
+                check_->read(address, 2, b, p != nullptr);
+                return v;
+            }
+            if (p != nullptr) return static_cast<uint16_t>((p[0] << 8) | p[1]);
         }
+        return base_read16(address, pc);
+    }
+    uint16_t base_read16(uint32_t address, uint32_t pc) const {
         if (snapshot_ != nullptr && (address & block_mask()) < block_mask()) {
             if (const uint8_t* page = lookup(address)) {
                 const uint8_t* p = page + (address & block_mask());
@@ -363,10 +386,23 @@ public:
     }
     uint32_t read32(uint32_t address, uint32_t pc) const {
         if (overlay_ != nullptr) {
-            if (const uint8_t* p = overlay_->find(address, 4))
+            const uint8_t* p = overlay_->find(address, 4);
+            if (check_ != nullptr) [[unlikely]] {
+                const uint32_t v = p != nullptr ? (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
+                                                      (uint32_t{p[2]} << 8) | uint32_t{p[3]}
+                                                : base_read32(address, pc);
+                const uint8_t b[4] = {static_cast<uint8_t>(v >> 24), static_cast<uint8_t>(v >> 16),
+                                      static_cast<uint8_t>(v >> 8), static_cast<uint8_t>(v)};
+                check_->read(address, 4, b, p != nullptr);
+                return v;
+            }
+            if (p != nullptr)
                 return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
                        (uint32_t{p[2]} << 8) | uint32_t{p[3]};
         }
+        return base_read32(address, pc);
+    }
+    uint32_t base_read32(uint32_t address, uint32_t pc) const {
         if (snapshot_ != nullptr && (address & block_mask()) <= block_mask() - 3) {
             if (const uint8_t* page = lookup(address)) {
                 const uint8_t* p = page + (address & block_mask());
@@ -386,8 +422,17 @@ public:
     // Signatures can hash it directly without copying the draw data again.
     const uint8_t* flat_span(uint32_t address, uint64_t size) const {
         if (overlay_ != nullptr) {
-            if (const uint8_t* p = overlay_->find(address, size)) return p;
+            const uint8_t* p = overlay_->find(address, size);
+            if (check_ != nullptr) [[unlikely]] {
+                const uint8_t* q = p != nullptr ? p : base_flat_span(address, size);
+                if (q != nullptr) check_->read(address, size, q, p != nullptr);
+                return q;
+            }
+            if (p != nullptr) return p;
         }
+        return base_flat_span(address, size);
+    }
+    const uint8_t* base_flat_span(uint32_t address, uint64_t size) const {
         return snapshot_ == nullptr ? live_.flat_span(address, size)
                                     : snapshot_->flat_span(address, size);
     }
@@ -396,8 +441,18 @@ public:
                      Fn&& fn) const {
         if (overlay_ != nullptr) {
             if (const uint8_t* p = overlay_->find(address, size)) {
+                if (check_ != nullptr) [[unlikely]] check_->read(address, size, p, true);
                 fn(p, static_cast<size_t>(size));
                 return true;
+            }
+            if (check_ != nullptr && snapshot_ == nullptr) [[unlikely]] {
+                uint32_t at = address;
+                return live_.visit_bytes(address, size, pc,
+                    [&](const uint8_t* data, size_t count) {
+                        check_->read(at, count, data, false);
+                        at += static_cast<uint32_t>(count);
+                        fn(data, count);
+                    });
             }
         }
         if (snapshot_ == nullptr) {
@@ -422,6 +477,13 @@ public:
         if (overlay_ != nullptr && !output.empty()) {
             if (const uint8_t* p = overlay_->find(address, output.size())) {
                 std::copy_n(p, output.size(), output.data());
+                if (check_ != nullptr) [[unlikely]]
+                    check_->read(address, output.size(), output.data(), true);
+                return;
+            }
+            if (check_ != nullptr && snapshot_ == nullptr) [[unlikely]] {
+                live_.read_bytes(address, output, pc);
+                check_->read(address, output.size(), output.data(), false);
                 return;
             }
         }
@@ -503,6 +565,7 @@ private:
     const GuestMemory& live_;
     const RenderSnapshot* snapshot_{};
     const rthread::SnapView* overlay_{};
+    rthread::ReadCheck* check_{};
     mutable uint32_t last_page_{0xFFFFFFFFu};
     mutable const uint8_t* last_data_{};
     const bool lookup_cache_enabled_{
