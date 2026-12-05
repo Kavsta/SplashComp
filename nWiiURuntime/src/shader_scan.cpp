@@ -306,6 +306,9 @@ std::string Report::text() const {
     o << "blobs harvested=" << blobs_harvested << " failed=" << blobs_failed << "\n";
     o << "signatures file records=" << sig_records << " matched=" << sig_matched
       << " stage_index_entries=" << index_entries << "\n";
+    if (variants_loaded != 0 || variants_emitted != 0) {
+        o << "variants loaded=" << variants_loaded << " built=" << variants_built << " emitted=" << variants_emitted << "\n";
+    }
     if (verify_blobs != 0) {
         o << "verify blobs=" << verify_blobs << " pair_hit=" << verify_pair_hit
           << " vs_stage_hit=" << verify_vs_hit << " ps_stage_hit=" << verify_ps_hit << "\n";
@@ -770,6 +773,29 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 }
             }
             if (pit != ps_by_prog.end()) phit = true;
+            if (vit != vs_by_prog.end() && pit != ps_by_prog.end() && !pair) {
+                // both programs are known but the key differs: say which register words disagree (numbers only)
+                std::string diff;
+                const auto cmp = [&](const char* tag, std::span<const uint32_t> want, std::span<const uint32_t> have) {
+                    if (want.size() != have.size()) {
+                        diff += std::string(" ") + tag + "-regs-size " + std::to_string(want.size()) + "/" + std::to_string(have.size());
+                        return;
+                    }
+                    size_t shown = 0;
+                    for (size_t i = 0; i < want.size() && shown < 6; ++i) {
+                        if (want[i] == have[i]) continue;
+                        char buf[64];
+                        std::snprintf(buf, sizeof buf, " %s[%zu]=%x/%x", tag, i, want[i], have[i]);
+                        diff += buf;
+                        ++shown;
+                    }
+                };
+                cmp("vs", blob.vs_regs, pm4::vs_regs(vs_list[vit->second.front()].obj));
+                cmp("ps", blob.ps_regs, pm4::ps_regs(ps_list[pit->second.front()].obj));
+                if (diff.empty()) diff = " regs equal (fetch program or key stamp differs)";
+                rep.verify_misses.push_back("pair vs=" + shcache::program_id(blob.vs_program).hex() + " ps=" +
+                                            shcache::program_id(blob.ps_program).hex() + " journal/scanned:" + diff);
+            }
             if (vit == vs_by_prog.end() || pit == ps_by_prog.end()) {
                 if (vit == vs_by_prog.end()) dump_failed_program("miss_vs_" + shcache::program_id(blob.vs_program).hex(), blob.vs_program);
                 if (pit == ps_by_prog.end()) dump_failed_program("miss_ps_" + shcache::program_id(blob.ps_program).hex(), blob.ps_program);
@@ -796,6 +822,86 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             rep.verify_ps_hit += phit ? 1 : 0;
             rep.verify_pair_hit += pair ? 1 : 0;
         }
+    }
+
+    // ---- register variants: scanned vertex stages the game submits with a few register words changed
+    if (!opt.emit_variants.empty() && !opt.verify_journal.empty()) {
+        std::vector<shcache::ShaderSource> blobs;
+        harvest(opt.verify_journal, blobs);
+        std::map<shcache::ShaderKey, std::vector<size_t>> by_id;
+        for (size_t i = 0; i < vs_list.size(); ++i) by_id[shcache::program_id(vs_list[i].program)].push_back(i);
+        std::vector<plist::VariantRecord> have;
+        (void)plist::read_variants(opt.emit_variants, have);
+        for (const auto& blob : blobs) {
+            const auto it = by_id.find(shcache::program_id(blob.vs_program));
+            if (it == by_id.end()) continue;
+            try {
+                const auto sig = shcache::vertex_signature(latte_vertex_inputs(blob.fetch_program, blob.vs_regs));
+                const auto want = shcache::vs_stage_id(blob.vs_program, blob.vs_regs, sig);
+                bool exact = false;
+                std::optional<std::vector<std::pair<uint32_t, uint32_t>>> best;
+                for (const size_t vi : it->second) {
+                    const auto regs = pm4::vs_regs(vs_list[vi].obj);
+                    exact |= shcache::vs_stage_id(vs_list[vi].program, regs, sig) == want;
+                    const auto d = plist::diff_words(regs, blob.vs_regs, opt.variant_max_words);
+                    if (d && (!best || d->size() < best->size())) best = d;
+                }
+                if (exact || !best || best->empty()) continue;
+                have.push_back({want, shcache::program_id(blob.vs_program), std::move(*best)});
+                ++rep.variants_emitted;
+            } catch (const std::exception&) {
+            }
+        }
+        plist::write_variants(opt.emit_variants, have);
+        return rep;  // harvest mode: no translation, no cache writes
+    }
+    if (!opt.variants_file.empty()) {
+        std::vector<plist::VariantRecord> variants;
+        if (const auto why = plist::read_variants(opt.variants_file, variants); !why.empty()) {
+            note_failure("variants-file", first_line(why.c_str()));
+            variants.clear();
+        }
+        rep.variants_loaded = variants.size();
+        std::map<shcache::ShaderKey, std::vector<size_t>> by_id;
+        const size_t base_count = vs_list.size();
+        for (size_t i = 0; i < base_count; ++i) by_id[shcache::program_id(vs_list[i].program)].push_back(i);
+        if (vs_work.size() < vs_list.size()) vs_work.resize(vs_list.size());
+        for (const auto& rec : variants) {
+            const auto it = by_id.find(rec.base_program);
+            if (it == by_id.end()) continue;
+            bool built = false;
+            for (const size_t vi : it->second) {
+                for (const auto& [sig, inputs] : vs_work[vi].sigs) {
+                    pm4::ShaderObject obj = vs_list[vi].obj;
+                    bool in_range = true;
+                    for (const auto& [idx, value] : rec.edits) {
+                        if (idx >= pm4::kVsRegWords) { in_range = false; break; }
+                        obj.words[idx] = value;
+                    }
+                    if (!in_range) continue;
+                    if (!(shcache::vs_stage_id(vs_list[vi].program, pm4::vs_regs(obj), sig) == rec.vs_id)) continue;
+                    StageId id{obj.words, vs_list[vi].program};
+                    id.words[obj.ptr_word] = 0;
+                    if (!vs_index.emplace(std::move(id), vs_list.size()).second) { built = true; break; }
+                    UniqueStage u;
+                    u.obj = std::move(obj);
+                    u.program = vs_list[vi].program;
+                    u.archive = "variant";
+                    u.index = static_cast<uint32_t>(vs_list.size());
+                    u.streamout_only = false;
+                    u.sources = 1;
+                    vs_list.push_back(std::move(u));
+                    VsWork w;
+                    w.sigs.emplace(sig, inputs);
+                    vs_work.push_back(std::move(w));
+                    built = true;
+                    ++rep.variants_built;
+                    break;
+                }
+                if (built) break;
+            }
+        }
+        rep.unique_vs = vs_list.size();
     }
 
     // ---- translation jobs

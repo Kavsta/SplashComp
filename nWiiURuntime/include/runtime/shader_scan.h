@@ -68,6 +68,14 @@ struct Options {
     std::filesystem::path signatures_file;  // pmprep: .nwsg from nwiiu_pipeline_merge sigs (no src/ blobs needed)
     bool write_index = true;                // pmprep: write <cache>/st_index.nwsi (stamp-free id -> stage key)
     std::filesystem::path verify_journal;   // cache dir whose src/ blobs are checked (K5)
+    // Vertex register variants (.nwvr, plist::VariantRecord): scanned vertex stages rebuilt with the named register
+    // word edits are added when their stage id matches the record exactly (needs signatures). Empty = none.
+    std::filesystem::path variants_file;
+    // Harvest: write a variant record for every verify_journal blob whose vertex program is scanned but whose
+    // registers match no scanned stage (diff <= variant_max_words) into this file (merged with its contents);
+    // the scan then returns without translating anything.
+    std::filesystem::path emit_variants;
+    size_t variant_max_words = 32;
     shcache::StageTranslators stages;     // replaceable for tests
     // csshaderlist S2 (in-process first-launch scan): collect the PS programs
     // and their display-list register words here instead of translating PS
@@ -105,6 +113,7 @@ struct Report {
     size_t blobs_harvested = 0, blobs_failed = 0;
     size_t sig_records = 0, sig_matched = 0, index_entries = 0;  // pmprep
     size_t ps_catalog = 0;  // csshaderlist S2: PS variants collected (not translated)
+    size_t variants_loaded = 0, variants_built = 0, variants_emitted = 0;  // register variants (.nwvr)
     std::vector<std::string> verify_misses;  // journal blobs whose VS or PS program is not in the scanned containers (program ids)
     size_t verify_blobs = 0, verify_pair_hit = 0, verify_vs_hit = 0, verify_ps_hit = 0;
     bool interrupted = false;  // test hook fired

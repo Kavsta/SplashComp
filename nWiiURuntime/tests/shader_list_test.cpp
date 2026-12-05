@@ -374,6 +374,18 @@ void S2_first_launch_resolves_exactly() {
     check(firstlaunch::needs_scan(box_b, firstlaunch::marker("other", list, sigs)),
           "S2 another build stamp rescans");
     check(firstlaunch::run(req).skipped, "S2 run() honours the marker");
+    // a register-variant file next to the signatures (<sigs>.nwvr) is part of the marker and is loaded by the scan
+    check(firstlaunch::variants_path(sigs) == tmp.path() / "t.nwvr" && firstlaunch::variants_path({}).empty(),
+          "S2 variants file sits next to the signatures");
+    {
+        const auto before = firstlaunch::marker("st", list, sigs);
+        check(plist::write_variants(firstlaunch::variants_path(sigs),
+                                    {{{1, 2}, {3, 4}, {{16, 3}}}}),
+              "S2 variants file written");
+        check(firstlaunch::marker("st", list, sigs) != before && firstlaunch::needs_scan(box_b, firstlaunch::marker("st", list, sigs)),
+              "S2 a new variants file rescans");
+        check(firstlaunch::run(req).report.variants_loaded == 1, "S2 the scan loads the variants file");
+    }
 
     setenv("NWIIU_PREWARM_LIST", list.c_str(), 1);
     std::vector<uint32_t> want_vs, want_ps;

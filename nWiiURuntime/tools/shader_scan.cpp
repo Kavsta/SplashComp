@@ -3,6 +3,7 @@
 //   nwiiu_shader_scan --title-root DIR --profile configs/<game>.toml
 //       [--cache DIR] [--threads N] [--dry-run] [--report]
 //       [--signatures-from CACHE_DIR] [--verify-journal CACHE_DIR] [--no-pairs]
+//       [--variants F.nwvr] [--emit-variants F.nwvr (with --verify-journal)]
 //
 // Exit codes: 0 ok, 2 refused (profile without [shader_scan], bad profile, debug
 // env set), 3 usage.
@@ -30,12 +31,15 @@ int main(int argc, char** argv) {
         else if (a == "--signatures-from") opt.signatures_from = next();
         else if (a == "--verify-journal") opt.verify_journal = next();
         else if (a == "--signatures-file") opt.signatures_file = next();
+        else if (a == "--variants") opt.variants_file = next();
+        else if (a == "--emit-variants") opt.emit_variants = next();
+        else if (a == "--variant-max") opt.variant_max_words = std::strtoul(next(), nullptr, 10);
         else if (a == "--no-index") opt.write_index = false;
         else {
             std::fprintf(stderr,
                          "usage: nwiiu_shader_scan --title-root DIR --profile TOML [--cache DIR] "
                          "[--threads N] [--dry-run] [--report] [--signatures-from DIR] "
-                         "[--verify-journal DIR] [--no-pairs] [--signatures-file F.nwsg] [--no-index]\n");
+                         "[--verify-journal DIR] [--no-pairs] [--signatures-file F.nwsg] [--no-index] [--variants F.nwvr] [--emit-variants F.nwvr --verify-journal DIR [--variant-max N]]\n");
             return 3;
         }
     }

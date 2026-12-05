@@ -7,6 +7,7 @@
 #include <cstring>
 #include <fstream>
 #include <set>
+#include <tuple>
 #include <sstream>
 #include <unistd.h>
 
@@ -655,6 +656,100 @@ std::string read_signatures(const std::filesystem::path& file, std::vector<SigRe
         return "cannot read " + file.string();
     }
     return parse_signatures(bytes, out);
+}
+
+// ---------------------------------------------------------------- variants
+
+namespace {
+bool parse_key_hex(std::string_view s, shcache::ShaderKey& k) {
+    if (s.size() != 32) return false;
+    for (const char ch : s) {
+        if (!std::isxdigit(static_cast<unsigned char>(ch))) return false;
+    }
+    const std::string t(s);
+    k.hi = std::strtoull(t.substr(0, 16).c_str(), nullptr, 16);
+    k.lo = std::strtoull(t.substr(16).c_str(), nullptr, 16);
+    return true;
+}
+}  // namespace
+
+std::string serialize_variants(std::vector<VariantRecord> records) {
+    std::sort(records.begin(), records.end());
+    records.erase(std::unique(records.begin(), records.end()), records.end());
+    std::string out = "# nWiiU shader register variants: V <vs_id> <base program> <word>=<hex>,... (numbers only)\n";
+    for (const auto& r : records) {
+        out += "V " + r.vs_id.hex() + " " + r.base_program.hex() + " ";
+        for (size_t i = 0; i < r.edits.size(); ++i) {
+            char buf[32];
+            std::snprintf(buf, sizeof buf, "%s%u=%x", i == 0 ? "" : ",", r.edits[i].first, r.edits[i].second);
+            out += buf;
+        }
+        out += "\n";
+    }
+    return out;
+}
+
+std::string parse_variants(std::string_view text, std::vector<VariantRecord>& out) {
+    std::vector<VariantRecord> recs;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        const std::string line(text.substr(pos, end - pos));
+        pos = end + 1;
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        std::string tag, id, base, edits;
+        if (!(ls >> tag >> id >> base >> edits) || tag != "V") return "malformed variant line";
+        VariantRecord r;
+        if (!parse_key_hex(id, r.vs_id) || !parse_key_hex(base, r.base_program)) return "bad variant key";
+        size_t p = 0;
+        while (p < edits.size()) {
+            size_t comma = edits.find(',', p);
+            if (comma == std::string::npos) comma = edits.size();
+            const std::string item = edits.substr(p, comma - p);
+            const auto eq = item.find('=');
+            if (eq == std::string::npos || eq == 0 || eq + 1 >= item.size()) return "bad variant edit";
+            char* e1 = nullptr;
+            char* e2 = nullptr;
+            const unsigned long idx = std::strtoul(item.c_str(), &e1, 10);
+            const unsigned long long val = std::strtoull(item.c_str() + eq + 1, &e2, 16);
+            if (e1 != item.c_str() + eq || *e2 != 0 || idx > 0xFFFF || val > 0xFFFFFFFFull) return "bad variant edit";
+            if (!r.edits.empty() && r.edits.back().first >= idx) return "variant edits not ascending";
+            r.edits.emplace_back(static_cast<uint32_t>(idx), static_cast<uint32_t>(val));
+            p = comma + 1;
+        }
+        if (r.edits.empty() || r.edits.size() > 64) return "variant without edits";
+        recs.push_back(std::move(r));
+    }
+    out = std::move(recs);
+    return {};
+}
+
+std::string read_variants(const std::filesystem::path& file, std::vector<VariantRecord>& out) {
+    std::ifstream in(file, std::ios::binary);
+    if (!in) return "cannot read " + file.string();
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return parse_variants(ss.str(), out);
+}
+
+bool write_variants(const std::filesystem::path& file, const std::vector<VariantRecord>& records) {
+    const std::string text = serialize_variants(records);
+    return write_atomic(file, std::vector<uint8_t>(text.begin(), text.end()));
+}
+
+std::optional<std::vector<std::pair<uint32_t, uint32_t>>> diff_words(std::span<const uint32_t> base,
+                                                                      std::span<const uint32_t> target,
+                                                                      size_t max_words) {
+    if (base.size() != target.size()) return std::nullopt;
+    std::vector<std::pair<uint32_t, uint32_t>> edits;
+    for (size_t i = 0; i < base.size(); ++i) {
+        if (base[i] == target[i]) continue;
+        if (edits.size() >= max_words) return std::nullopt;
+        edits.emplace_back(static_cast<uint32_t>(i), target[i]);
+    }
+    return edits;
 }
 
 // ---------------------------------------------------------------- coverage

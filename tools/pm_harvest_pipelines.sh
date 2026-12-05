@@ -17,6 +17,11 @@
 #     (vs_id, ps_full) are computed under the profile's gates (NWIIU_SPI_MAP,
 #     NWIIU_CUBE, NWIIU_SHADER_MASK) exactly as the game computes them; ids
 #     harvested under other gates do not resolve on a player's machine.
+#   PM_TITLE_ROOT=<dump root> PM_SCAN_PROFILE=<toml with [shader_scan]> [PM_SCAN=<nwiiu_shader_scan>]
+#     also write <list>.nwvr: for every cache dir with src/ blobs, a vertex program the dump
+#     contains but the game submitted with other register words (semantic table, ...) becomes a
+#     register-variant record (ids + word edits, numbers only; the first-launch scan rebuilds it
+#     from the player's own bytes and checks the id). Existing records are kept.
 #   Unresolvable records are skipped: a journal record with no src/ blob in any
 #     input dir keeps only the ids its run stored (that run's gates, an older
 #     translator), which can never match a player's pipelines. The merge prints
@@ -40,3 +45,14 @@ mv "$TMP" "$OUT"
 "$M" sigs --out "$SIG.new.$$" ${SADD[@]+"${SADD[@]}"} "$@"
 mv "$SIG.new.$$" "$SIG"
 "$M" info "$OUT"
+if [ -n "${PM_TITLE_ROOT:-}" ] && [ -n "${PM_SCAN_PROFILE:-}" ]; then
+  SCAN=${PM_SCAN:-$HERE/build/nWiiURuntime/nwiiu_shader_scan}
+  [ -x "$SCAN" ] || { echo "no scanner at $SCAN (set PM_SCAN)"; exit 4; }
+  VAR=${OUT%.nwpl}.nwvr
+  for d in "$@"; do
+    [ -d "$d/src" ] || continue
+    "$SCAN" --title-root "$PM_TITLE_ROOT" --profile "$PM_SCAN_PROFILE" --cache "$(mktemp -d)" --threads 4 \
+      --verify-journal "$d" --emit-variants "$VAR" --report | grep -E '^variants' | sed "s|\$| $d|" || true
+  done
+  [ -f "$VAR" ] && echo "variants: $(grep -c '^V ' "$VAR") records in $VAR"
+fi

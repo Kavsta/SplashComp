@@ -20,6 +20,13 @@ uint64_t file_fnv(const std::filesystem::path& p) {
 
 }  // namespace
 
+std::filesystem::path variants_path(const std::filesystem::path& sigs) {
+    if (sigs.empty()) return {};
+    auto p = sigs;
+    p.replace_extension(".nwvr");
+    return p;
+}
+
 std::string marker(std::string_view stamp, const std::filesystem::path& list,
                    const std::filesystem::path& sigs) {
     // Gate salt: the stage keys of a fixed dummy program carry every
@@ -28,10 +35,11 @@ std::string marker(std::string_view stamp, const std::filesystem::path& list,
     const auto ps = shcache::ps_stage_key(dummy, stamp);
     const auto vs = shcache::vs_stage_key(dummy, {}, {}, stamp);
     char buf[512];
-    std::snprintf(buf, sizeof buf, "NWSK 1 stamp=%.*s list=%016llx sigs=%016llx salt=%s%s\n",
+    std::snprintf(buf, sizeof buf, "NWSK 1 stamp=%.*s list=%016llx sigs=%016llx vars=%016llx salt=%s%s\n",
                   static_cast<int>(stamp.size()), stamp.data(),
                   static_cast<unsigned long long>(file_fnv(list)),
-                  static_cast<unsigned long long>(file_fnv(sigs)), ps.hex().c_str(),
+                  static_cast<unsigned long long>(file_fnv(sigs)),
+                  static_cast<unsigned long long>(file_fnv(variants_path(sigs))), ps.hex().c_str(),
                   vs.hex().c_str());
     return buf;
 }
@@ -70,6 +78,7 @@ Outcome run(const Request& req) {
     opt.threads = req.threads != 0 ? req.threads : std::max(1u, std::min(4u, hw > 2 ? hw - 2 : 1u));
     opt.write_pairs = false;
     opt.signatures_file = req.sigs;
+    if (const auto vp = variants_path(req.sigs); !vp.empty() && std::filesystem::exists(vp)) opt.variants_file = vp;
     opt.ps_catalog = o.catalog.get();
     opt.progress_done = &c.scan_done;
     opt.progress_total = &c.scan_total;
@@ -101,6 +110,7 @@ std::string log_line(const Outcome& o) {
       << " archive_errors=" << r.archives_failed << " ps_catalog=" << r.ps_catalog
       << " vs_translated=" << r.vs_translated << " vs_cached=" << r.vs_cached
       << " sig_records=" << r.sig_records << " sig_matched=" << r.sig_matched
+      << " variants=" << r.variants_built << "/" << r.variants_loaded
       << " index=" << r.index_entries << " failures=" << r.failures.size();
     if (!o.why.empty()) s << " why=\"" << o.why << "\"";
     return s.str();

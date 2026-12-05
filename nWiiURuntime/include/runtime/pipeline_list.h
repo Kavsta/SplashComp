@@ -31,7 +31,11 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace nwii::runtime::plist {
@@ -174,6 +178,33 @@ std::vector<uint8_t> serialize_signatures(const std::vector<SigRecord>& s);
 std::string parse_signatures(std::span<const uint8_t> bytes, std::vector<SigRecord>& out);
 bool write_signatures(const std::filesystem::path& file, const std::vector<SigRecord>& s);
 std::string read_signatures(const std::filesystem::path& file, std::vector<SigRecord>& out);
+
+// --- vertex register variants (no programs: numbers only) ---
+// The game sometimes submits a scanned vertex program with a few register words
+// changed (Color Splash: the semantic table trimmed to the bound attributes, the
+// GPR count). A variant names the scanned base program (program_id), the register
+// word edits (index in the 52 vertex register words, 32-bit value) and the stamp-
+// free stage id the edited stage must have; the scan rebuilds it from the
+// player's own bytes and keeps it only when the id matches exactly.
+struct VariantRecord {
+    shcache::ShaderKey vs_id;       // vs_stage_id(program, edited regs, signature)
+    shcache::ShaderKey base_program;  // program_id of the scanned vertex program
+    std::vector<std::pair<uint32_t, uint32_t>> edits;  // (register word index, value), ascending
+    bool operator==(const VariantRecord&) const = default;
+    bool operator<(const VariantRecord& o) const {
+        return std::tie(vs_id.hi, vs_id.lo, base_program.hi, base_program.lo, edits) <
+               std::tie(o.vs_id.hi, o.vs_id.lo, o.base_program.hi, o.base_program.lo, o.edits);
+    }
+};
+// Text: one record per line, `V <vs_id hex> <base program hex> <idx>=<hex>,<idx>=<hex>...`.
+std::string serialize_variants(std::vector<VariantRecord> records);  // sorted, deduplicated
+std::string parse_variants(std::string_view text, std::vector<VariantRecord>& out);
+std::string read_variants(const std::filesystem::path& file, std::vector<VariantRecord>& out);
+bool write_variants(const std::filesystem::path& file, const std::vector<VariantRecord>& records);
+// Edits that turn `base` into `target` (same length), or nullopt when more than `max_words` differ.
+std::optional<std::vector<std::pair<uint32_t, uint32_t>>> diff_words(std::span<const uint32_t> base,
+                                                                      std::span<const uint32_t> target,
+                                                                      size_t max_words);
 
 // --- coverage of SHADER-LIVE log lines ---
 struct LiveLine {

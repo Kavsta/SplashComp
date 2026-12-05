@@ -28,6 +28,9 @@
 
 namespace nwii::runtime::firstlaunch {
 
+// The register-variant file that sits next to the signatures (<sigs>.nwvr, optional).
+std::filesystem::path variants_path(const std::filesystem::path& sigs);
+
 // Marker text for this build + list + signatures + gate configuration.
 std::string marker(std::string_view stamp, const std::filesystem::path& list,
                    const std::filesystem::path& sigs);

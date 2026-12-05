@@ -846,6 +846,91 @@ void C3_record_size_sibling() {
     check(r2.unique_vs == 1 && r2.unique_ps == 1, "C3 no sibling when the sizes agree");
 }
 
+// --------------------------------------------------------- register variants
+
+void V1_register_variants() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    // the game submits archive A's first VS with a longer semantic table (words 16, 17+n): the stage id changes
+    auto blob = blob_for(archive_a(), 0, 2, fetch);
+    const uint32_t n_old = blob.vs_regs[16];
+    blob.vs_regs[16] = n_old + 1;
+    blob.vs_regs[17 + n_old] = 5;
+    const auto sig = shcache::vertex_signature(latte_vertex_inputs(blob.fetch_program, blob.vs_regs));
+    const auto target = shcache::vs_stage_id(blob.vs_program, blob.vs_regs, sig);
+    const auto base_id = shcache::program_id(blob.vs_program);
+    const auto plain_blob = blob_for(archive_a(), 0, 2, fetch);
+    check(!(shcache::vs_stage_id(plain_blob.vs_program, plain_blob.vs_regs, sig) == target), "V1 the edit changes the stage id");
+    const auto journal = tmp.path() / "journal";  // what the harvest saw: the edited blob
+    {
+        shcache::ShaderDiskCache disk(journal);
+        disk.store_source(shcache::content_key(blob.input(), "scanstamp"), blob);
+    }
+    const auto sig_file = tmp.path() / "pm.nwsg";
+    check(plist::write_signatures(sig_file, plist::signatures_from_cache(journal)), "V1 signatures written");
+
+    // text round trip
+    plist::VariantRecord rec{target, base_id, {{16, n_old + 1}, {17 + n_old, 5}}};
+    const auto text = plist::serialize_variants({rec, rec});
+    std::vector<plist::VariantRecord> back;
+    check(plist::parse_variants(text, back).empty() && back.size() == 1 && back[0] == rec,
+          "V1 variant text round trip, duplicates dropped");
+    check(!plist::parse_variants("V zz yy 0=1\n", back).empty(), "V1 bad key refused");
+    check(!plist::parse_variants("V " + target.hex() + " " + base_id.hex() + " 5=1,3=2\n", back).empty(),
+          "V1 non-ascending edits refused");
+    check(!plist::parse_variants("V " + target.hex() + " " + base_id.hex() + " 3=\n", back).empty(), "V1 empty value refused");
+    check(!plist::diff_words(std::vector<uint32_t>{1, 2, 3}, std::vector<uint32_t>{9, 8, 7}, 2) &&
+              plist::diff_words(std::vector<uint32_t>{1, 2, 3}, std::vector<uint32_t>{1, 9, 3}, 2)->size() == 1,
+          "V1 diff_words honours its cap");
+
+    // without variants the edited id is unknown to the scan; with the variant it is rebuilt from the scanned
+    // base, verified by its id, translated and added to the stage index
+    auto o = options(tmp.path(), tmp.path() / "c0");
+    o.signatures_file = sig_file;
+    const auto r0 = run_scan(o);
+    check(plist::write_variants(tmp.path() / "pm.nwvr", {rec}), "V1 variant file written");
+    auto o1 = options(tmp.path(), tmp.path() / "c1");
+    o1.signatures_file = sig_file;
+    o1.variants_file = tmp.path() / "pm.nwvr";
+    const auto r1 = run_scan(o1);
+    check(r1.failures.empty() && r1.variants_loaded == 1 && r1.variants_built == 1 && r1.unique_vs == r0.unique_vs + 1 &&
+              r1.index_entries == r0.index_entries + 1,
+          "V1 the edited stage is built and indexed");
+    plist::StageIndex idx;
+    check(idx.load(plist::StageIndex::path(tmp.path() / "c1"), "scanstamp") && idx.vs(target).has_value() &&
+              *idx.vs(target) == shcache::vs_stage_key(blob.vs_program, blob.vs_regs, sig, "scanstamp"),
+          "V1 the index maps the variant id to the stage key the runtime asks for");
+    // a record whose id does not match the edits is rejected, an out-of-range edit too
+    plist::VariantRecord wrong = rec;
+    wrong.edits = {{16, n_old + 1}, {17 + n_old, 6}};
+    plist::VariantRecord far = rec;
+    far.edits = {{500, 1}};
+    check(plist::write_variants(tmp.path() / "bad.nwvr", {wrong, far}), "V1 bad variants written");
+    auto o2 = options(tmp.path(), tmp.path() / "c2");
+    o2.signatures_file = sig_file;
+    o2.variants_file = tmp.path() / "bad.nwvr";
+    const auto r2 = run_scan(o2);
+    check(r2.variants_loaded == 2 && r2.variants_built == 0 && r2.unique_vs == r0.unique_vs,
+          "V1 variants whose id does not verify are not built");
+
+    // harvest: a journal with the edited blob and the plain one yields the variant (and only that one)
+    const auto edited = tmp.path() / "edited";
+    {
+        shcache::ShaderDiskCache disk(edited);
+        disk.store_source(shcache::content_key(blob.input(), "scanstamp"), blob);
+        disk.store_source(shcache::content_key(plain_blob.input(), "scanstamp"), plain_blob);
+    }
+    auto o3 = options(tmp.path(), tmp.path() / "c3");
+    o3.verify_journal = edited;
+    o3.emit_variants = tmp.path() / "emit.nwvr";
+    const auto r3 = run_scan(o3);
+    std::vector<plist::VariantRecord> emitted;
+    check(plist::read_variants(o3.emit_variants, emitted).empty() && emitted.size() == 1 && r3.variants_emitted == 1 &&
+              emitted[0] == rec,
+          "V1 harvest emits the one edited blob as a variant with the exact id and edit list");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -884,6 +969,7 @@ int main(int argc, char** argv) {
     C1_gfd_container();
     C2_rpx_gfd_container();
     C3_record_size_sibling();
+    V1_register_variants();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);
     return 0;
 }
