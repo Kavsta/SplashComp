@@ -287,6 +287,22 @@ void S2_first_launch_resolves_exactly() {
                   copied.ps_cube == cube && copied.vs_id == rec.vs_id,
               "H ps_full filled from another dir holding the key");
     }
+    {  // H: harvest recomputes stored ids (they follow the journal run's gates)
+        shcache::PipelineRecord stale = rec;
+        stale.vs_id = {0x11, 0x22};
+        stale.ps_full = {0x33, 0x44};
+        auto kept = stale;
+        check(plist::fill_ids(box_a, kept) && kept.vs_id == stale.vs_id,
+              "H without recompute the stored ids stay");
+        check(plist::fill_ids(box_a, stale, true) && stale.vs_id == rec.vs_id && stale.ps_full == rec.ps_full,
+              "H recompute replaces stored ids from the src blob");
+        auto far = rec;
+        far.vs_id = {0x11, 0x22};
+        const auto empty_dir = tmp.path() / "nosrc";
+        std::filesystem::create_directories(empty_dir);
+        check(plist::fill_ids_any({empty_dir, box_a}, far, true) && far.vs_id == rec.vs_id,
+              "H recompute through another dir");
+    }
     // a legacy record (no ps_full) for the other pair: must not be built
     shcache::PipelineRecord legacy = rec;
     legacy.pipeline_hash = 0xBEEFull;

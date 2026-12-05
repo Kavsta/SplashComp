@@ -326,8 +326,8 @@ std::optional<uint32_t> recover_cube(const shcache::ShaderSource& src, uint64_t 
     return std::nullopt;
 }
 
-bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
-    if (!zero(r.vs_id) && !zero(r.ps_id) && !zero(r.ps_full)) {
+bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r, bool recompute) {
+    if (!recompute && !zero(r.vs_id) && !zero(r.ps_id) && !zero(r.ps_full)) {
         return true;
     }
     try {
@@ -356,25 +356,29 @@ bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r) {
     }
 }
 
-bool fill_ids_any(const std::vector<std::filesystem::path>& dirs, PipelineRecord& r) {
+bool fill_ids_any(const std::vector<std::filesystem::path>& dirs, PipelineRecord& r,
+                  bool recompute) {
     for (const auto& d : dirs) {
-        if (!zero(r.ps_full)) {
+        if (!recompute && !zero(r.ps_full)) {
             break;
         }
         PipelineRecord probe = r;
-        if (fill_ids(d, probe) && !zero(probe.ps_full)) {
+        if (fill_ids(d, probe, recompute) && !zero(probe.ps_full)) {
             r = std::move(probe);
+            if (recompute) {
+                break;
+            }
         }
     }
     return !zero(r.ps_full);
 }
 
-std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir) {
+std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir, bool recompute) {
     shcache::PipelineJournal legacy(dir / "pipelines.nwj");
     shcache::PipelineJournal ext(dir / "pipelines2.nwj", true);
     auto records = merge({legacy.read(), ext.read()});
     for (auto& r : records) {
-        fill_ids(dir, r);
+        fill_ids(dir, r, recompute);
     }
     return records;
 }

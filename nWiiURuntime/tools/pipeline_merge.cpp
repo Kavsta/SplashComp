@@ -13,10 +13,15 @@
 // A CACHE_DIR contributes pipelines.nwj + pipelines2.nwj (ids filled from its
 // src/ blobs when present); a *.nwj file argument is read as one journal (ids
 // stay empty unless the file sits in a cache dir that has the src/ blob).
+#include "runtime/env_profile.h"
 #include "runtime/pipeline_list.h"
+#include "runtime/latte_shader.h"
+#include "runtime/shader_cache.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <array>
+#include <map>
 #include <fstream>
 #include <set>
 #include <sstream>
@@ -30,13 +35,20 @@ int usage() {
                  "usage: nwiiu_pipeline_merge merge --out LIST [--gates G] [--add LIST]... SRC...\n"
                  "       nwiiu_pipeline_merge sigs --out FILE CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge info LIST\n"
-                 "       nwiiu_pipeline_merge coverage LIST LOG...\n");
+                 "       nwiiu_pipeline_merge coverage LIST LOG...\n"
+                 "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n");
     return 3;
 }
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc < 2) return usage();
+    // csshaderlist H: the stage ids (vs_id, ps_full) depend on the title's
+    // gates (NWIIU_SPI_MAP, NWIIU_CUBE, NWIIU_SHADER_MASK). Apply the title
+    // profile exactly as the game does, so harvested ids match the runtime's.
+    nwii::runtime::envprofile::apply(
+        std::getenv("NWIIU_PROFILE"), [](const char* k) { return std::getenv(k); },
+        [](const char* k, const char* v) { setenv(k, v, 0); });
     const std::string cmd = argv[1];
     if (cmd == "merge" || cmd == "sigs") {
         std::filesystem::path out;
@@ -86,33 +98,37 @@ int main(int argc, char** argv) {
             if (!why.empty()) { std::fprintf(stderr, "%s: %s (skipped)\n", l.c_str(), why.c_str()); continue; }
             from_lists.push_back(std::move(recs));
         }
-        size_t raw = 0;
-        for (const auto& in : inputs) {
+        std::printf("ids under profile=%s cube=%d shader_mask=%d spi_map=%d\n",
+                    std::getenv("NWIIU_PROFILE") ? std::getenv("NWIIU_PROFILE") : "(none)",
+                    latte_cube_enabled() ? 1 : 0, latte_shader_mask_enabled() ? 1 : 0,
+                    latte_spi_map_enabled() ? 1 : 0);
+        std::vector<std::filesystem::path> dirs;
+        for (const auto& in : inputs)
+            dirs.push_back(std::filesystem::is_directory(in) ? std::filesystem::path(in)
+                                                             : std::filesystem::path(in).parent_path());
+        size_t raw = 0, cross = 0, no_src = 0;
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            const std::filesystem::path in = inputs[i];
             std::vector<shcache::PipelineRecord> recs;
             if (std::filesystem::is_directory(in)) {
-                recs = plist::read_cache_dir(in);
+                recs = plist::merge({shcache::PipelineJournal(in / "pipelines.nwj").read(),
+                                     shcache::PipelineJournal(in / "pipelines2.nwj", true).read()});
             } else {
-                const bool ext = in.filename() == "pipelines2.nwj";
-                recs = shcache::PipelineJournal(in, ext).read();
-                for (auto& r : recs) plist::fill_ids(in.parent_path(), r);
+                recs = shcache::PipelineJournal(in, in.filename() == "pipelines2.nwj").read();
+            }
+            // ids always recomputed under the profile: own dir first, then any
+            // input dir holding the same translation key (box 3 journal copies)
+            for (auto& r : recs) {
+                if (plist::fill_ids(dirs[i], r, true)) continue;
+                if (plist::fill_ids_any(dirs, r, true)) ++cross;
+                else ++no_src;
             }
             raw += recs.size();
             sources.push_back(std::move(recs));
         }
         // local cache dirs first: their translation keys resolve on this box
         for (auto& l : from_lists) sources.push_back(std::move(l));
-        // csshaderlist H: records whose own dir lacks the src blob (journals
-        // copied from another box, older lists) take ps_full from any input
-        // cache dir holding the same translation key.
-        std::vector<std::filesystem::path> dirs;
-        for (const auto& in : inputs)
-            dirs.push_back(std::filesystem::is_directory(in) ? std::filesystem::path(in)
-                                                             : std::filesystem::path(in).parent_path());
-        size_t cross = 0;
-        for (auto& src : sources)
-            for (auto& r : src)
-                if ((r.ps_full.lo | r.ps_full.hi) == 0 && plist::fill_ids_any(dirs, r)) ++cross;
-        std::printf("ps_full filled from other dirs: %zu\n", cross);
+        std::printf("ids from another dir's src: %zu, no src anywhere (stored ids kept): %zu\n", cross, no_src);
         const auto merged = plist::merge(sources);
         const auto kept = plist::filter(merged, gates);
         size_t with_ids = 0, raster = 0, fmt = 0, with_full = 0;
@@ -146,6 +162,66 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(info.count), with_ids, with_full, raster, fmt,
                     why.empty() ? "ok" : why.c_str());
         return why.empty() ? 0 : 1;
+    }
+    // csshaderlist R: why list records do not resolve their VS through the
+    // first-launch scan's stage index (keys and counts only).
+    if (cmd == "vsdiag" && argc == 6) {
+        std::vector<shcache::PipelineRecord> recs;
+        if (const auto why = plist::read_list(argv[2], recs); !why.empty()) {
+            std::fprintf(stderr, "%s\n", why.c_str());
+            return 1;
+        }
+        std::set<std::string> index_vs;
+        {
+            std::ifstream in(argv[3]);
+            std::string tag, id, key;
+            std::string line;
+            while (std::getline(in, line)) {
+                std::istringstream ls(line);
+                if (ls >> tag >> id >> key && tag == "V") index_vs.insert(id);
+            }
+        }
+        std::vector<plist::SigRecord> sigs;
+        plist::read_signatures(argv[4], sigs);
+        std::set<shcache::ShaderKey> sig_programs;
+        for (const auto& r : sigs) sig_programs.insert(r.vs_program);
+        shcache::ShaderDiskCache disk(argv[5]);
+        struct Miss { size_t records = 0; bool in_sigs = false; uint32_t semantics = 0; size_t sig = 0; };
+        std::map<shcache::ShaderKey, Miss> by_program;
+        size_t current = 0, found = 0, missing = 0, no_src = 0, id_differs = 0;
+        std::set<shcache::ShaderKey> distinct, distinct_found;
+        for (const auto& r : recs) {
+            if ((r.ps_full.lo | r.ps_full.hi) == 0) continue;
+            ++current;
+            distinct.insert(r.vs_id);
+            if (index_vs.count(r.vs_id.hex())) {
+                ++found;
+                distinct_found.insert(r.vs_id);
+                continue;
+            }
+            ++missing;
+            shcache::ShaderSource src;
+            if (!disk.load_source(r.key, src)) {
+                ++no_src;
+                continue;
+            }
+            const auto inputs = latte_vertex_inputs(src.fetch_program, src.vs_regs);
+            const auto sig = shcache::vertex_signature(inputs);
+            if (!(shcache::vs_stage_id(src.vs_program, src.vs_regs, sig) == r.vs_id)) ++id_differs;
+            auto& m = by_program[shcache::program_id(src.vs_program)];
+            ++m.records;
+            m.in_sigs = sig_programs.count(shcache::program_id(src.vs_program)) != 0;
+            m.semantics = src.vs_regs.size() > 16 ? src.vs_regs[16] : 0;
+            m.sig = sig.size();
+        }
+        std::printf("records with ps_full=%zu vs found=%zu missing=%zu (no src here=%zu, stored id differs=%zu) "
+                    "distinct vs ids=%zu found=%zu index V=%zu sig records=%zu sig programs=%zu\n",
+                    current, found, missing, no_src, id_differs, distinct.size(), distinct_found.size(),
+                    index_vs.size(), sigs.size(), sig_programs.size());
+        for (const auto& [prog, m] : by_program)
+            std::printf("  missing vs program %s records=%zu in_sigs=%d semantics=%u fetch_inputs=%zu\n",
+                        prog.hex().c_str(), m.records, m.in_sigs ? 1 : 0, m.semantics, m.sig);
+        return 0;
     }
     if (cmd == "coverage" && argc >= 4) {
         std::vector<shcache::PipelineRecord> recs;

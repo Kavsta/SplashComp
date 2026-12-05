@@ -82,7 +82,11 @@ std::string read_list(const std::filesystem::path& file,
 
 // Records of a cache dir: pipelines.nwj + pipelines2.nwj. Legacy records get
 // their ids filled from the dir's src/ blobs when present.
-std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir);
+// recompute: ids are computed again from the src blob even when the record
+// carries them (harvest: ids must follow the title profile's gates, which the
+// tool applies from NWIIU_PROFILE; a journal's stored ids follow whatever
+// gates its run had).
+std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir, bool recompute = false);
 // csshaderlist: the cube mask of a legacy src blob (written before the cube
 // sidecar) recovered from the record's pipeline hash, which the renderer
 // computes over exactly the blob's words plus the cube mask (shader memo form:
@@ -91,12 +95,14 @@ std::vector<PipelineRecord> read_cache_dir(const std::filesystem::path& dir);
 // neither form reproduces the hash (the mask then stays unknown).
 std::optional<uint32_t> recover_cube(const shcache::ShaderSource& src, uint64_t pipeline_hash);
 // Fill vs_id/ps_id of a record from its src blob (false when none/unreadable).
-bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r);
+bool fill_ids(const std::filesystem::path& cache_dir, PipelineRecord& r, bool recompute = false);
 // csshaderlist H: a record still without ps_full (its own dir had no src blob,
 // e.g. a journal copied from another box) is filled from any of `dirs` that
 // holds the src blob of its translation key (same key = same shader inputs).
-// True when ps_full is known afterwards.
-bool fill_ids_any(const std::vector<std::filesystem::path>& dirs, PipelineRecord& r);
+// True when ps_full is known afterwards. recompute: take the ids of the first
+// dir holding the src blob even when the record has a ps_full already.
+bool fill_ids_any(const std::vector<std::filesystem::path>& dirs, PipelineRecord& r,
+                  bool recompute = false);
 
 // --- stage index: stamp-free id -> stamped stage key ---
 class StageIndex {

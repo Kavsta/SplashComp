@@ -13,12 +13,18 @@
 #
 #   PM_MERGE=<path to nwiiu_pipeline_merge>   (default: next to this repo's build)
 #   PM_GATES=all|raster|formats|none          (default all: the loader filters by the run's gates)
+#   PM_PROFILE=<title profile, e.g. color-splash-fast>  REQUIRED: the stage ids
+#     (vs_id, ps_full) are computed under the profile's gates (NWIIU_SPI_MAP,
+#     NWIIU_CUBE, NWIIU_SHADER_MASK) exactly as the game computes them; ids
+#     harvested under other gates do not resolve on a player's machine.
 set -eu
 [ $# -ge 2 ] || { sed -n 2,14p "$0"; exit 3; }
 OUT=$1; shift
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 M=${PM_MERGE:-$HERE/build/nWiiURuntime/nwiiu_pipeline_merge}
 [ -x "$M" ] || { echo "no merge tool at $M (set PM_MERGE)"; exit 4; }
+[ -n "${PM_PROFILE:-}" ] || { echo "set PM_PROFILE=<title profile> (ids follow its gates)"; exit 5; }
+export NWIIU_PROFILE=$PM_PROFILE
 ADD=(); [ -s "$OUT" ] && ADD=(--add "$OUT")
 SIG=${OUT%.nwpl}.nwsg; SADD=(); [ -s "$SIG" ] && SADD=(--add "$SIG")
 TMP=$OUT.new.$$
