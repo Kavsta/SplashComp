@@ -24,7 +24,7 @@ add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
                                   src/shader_cache.cpp src/pipeline_list.cpp src/lz.cpp
                                   src/shader_optimizer.cpp
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp
-                                  src/shader_scan.cpp src/msl_convert.cpp
+                                  src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
                                   src/gpu_time_metal.cpp)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -435,6 +435,14 @@ add_executable(shader_scan_test tests/shader_scan_test.cpp)
 target_link_libraries(shader_scan_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_scan_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_scan_test COMMAND shader_scan_test $<TARGET_FILE:nwiiu_shader_scan>)
+
+# csshaderlist S1: shipped list wiring (S2 adds the first-launch scan + exact PS resolve).
+add_executable(shader_list_test tests/shader_list_test.cpp)
+target_link_libraries(shader_list_test PRIVATE nwiiu_runtime)
+target_include_directories(shader_list_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME shader_list_test COMMAND shader_list_test)
+set_tests_properties(shader_list_test PROPERTIES ENVIRONMENT "NWIIU_CUBE=1;NWIIU_SPI_MAP=1")
+target_compile_definitions(shader_list_test PRIVATE NWIIU_REPO_DIR="${CMAKE_SOURCE_DIR}")
 
 # Offline shader cache prepare (journal replay without the game).
 find_package(SDL3 CONFIG QUIET)

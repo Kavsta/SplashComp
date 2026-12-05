@@ -26,6 +26,9 @@ export NWIIU_SHADER_CACHE=${NWIIU_SHADER_CACHE:-1}
 export NWIIU_SHADER_CACHE_DIR=${NWIIU_SHADER_CACHE_DIR:-$HOME/Library/Caches/nWiiURecomp/color-splash/shaders}
 export NWIIU_SHADER_PREWARM=${NWIIU_SHADER_PREWARM:-1}
 export NWIIU_SHADER_PREWARM_HOLD=${NWIIU_SHADER_PREWARM_HOLD:-1}
+# csshaderlist: the title profile file (its [shader_list] / [shader_scan]
+# sections drive the shipped list and the first-launch scan).
+export NWIIU_TITLE_CONFIG=${NWIIU_TITLE_CONFIG:-$root/configs/color-splash.toml}
 args=()
 font=${NWIIU_SHARED_FONT:-/Applications/Cemu.app/Contents/SharedSupport/resources/sharedFonts/CafeStd.ttf}
 if [[ -f "$font" ]]; then args+=(--shared-font "$font"); fi

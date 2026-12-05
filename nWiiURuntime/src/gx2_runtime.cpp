@@ -1,3 +1,4 @@
+#include "runtime/title_config.h"
 #include <cstdio>
 #include <cstdlib>
 #include "runtime/gx2_lean.h"
@@ -5612,5 +5613,7 @@ __attribute__((constructor)) void nwiiu_apply_env_profile() {
     nwii::runtime::envprofile::apply(
         std::getenv("NWIIU_PROFILE"), [](const char* k) { return std::getenv(k); },
         [](const char* k, const char* v) { setenv(k, v, 0); });
+    // csshaderlist S1: the profile's [shader_list] (NWIIU_SHADER_LIST=1).
+    nwii::runtime::titlecfg::apply_env();
 }
 }  // namespace
