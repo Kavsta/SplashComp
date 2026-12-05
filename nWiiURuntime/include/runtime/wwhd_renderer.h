@@ -8154,7 +8154,7 @@ private:
                     } else {
                         const rthread::SnapView view(
                             command->snaps.data(), command->snaps.size(),
-                            live_snap_ ? live_snap_->base() : nullptr);
+                            live_snap_ ? live_snap_->base() : nullptr, &live_snap_sorted_);
                         if (command->verified) {
                             const auto now_hash = live_ranges_hash(
                                 command->state, view.empty() ? nullptr : &view);
@@ -8286,6 +8286,7 @@ private:
     // stage 2c (NWIIU_RENDER_THREAD_SNAP=1): arena of by-value draw inputs
     // (allocated by the guest thread, read by the render thread).
     std::unique_ptr<rthread::SnapArena> live_snap_;
+    std::vector<rthread::SnapView::Sorted> live_snap_sorted_;  // render thread only
     uint32_t live_snap_vtx_max_{1u << 20};
     std::array<std::atomic<uint64_t>, 5> live_snap_bytes_{};
     std::atomic<uint64_t> live_snap_vtx_skipped_{}, live_snap_vtx_skipped_bytes_{};

@@ -13,6 +13,7 @@
 // Pure C++ (no SDL, no GX2) so the queue / fence / ordering rules are unit
 // tested on synthetic command streams (tests/render_thread_test.cpp).
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -23,6 +24,7 @@
 #include <mutex>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace nwii::runtime::rthread {
 
@@ -480,14 +482,56 @@ private:
 // anything else reads live memory (exactly as without the copy).
 class SnapView {
 public:
+    // Sorted lookup entry (render-thread scratch, see the constructor).
+    struct Sorted {
+        uint64_t start{}, end{};  // [start, end) guest bytes
+        uint64_t max_end{};       // largest end of this and every earlier entry
+        uint32_t index{};
+    };
     SnapView() = default;
-    SnapView(const SnapRange* ranges, size_t count, const uint8_t* base)
-        : ranges_(ranges), count_(count), base_(base) {}
+    // With `scratch`, more than a few ranges are sorted by start so a read
+    // outside every copy (shader words, live textures) is answered with one
+    // binary search instead of a scan over every range of the draw.
+    SnapView(const SnapRange* ranges, size_t count, const uint8_t* base,
+             std::vector<Sorted>* scratch = nullptr)
+        : ranges_(ranges), count_(count), base_(base) {
+        if (scratch == nullptr || count <= 4) return;
+        scratch->resize(count);
+        for (size_t i = 0; i < count; ++i)
+            (*scratch)[i] = {ranges[i].address, uint64_t{ranges[i].address} + ranges[i].size, 0,
+                             static_cast<uint32_t>(i)};
+        std::sort(scratch->begin(), scratch->end(),
+                  [](const Sorted& a, const Sorted& b) { return a.start < b.start; });
+        uint64_t max_end = 0;
+        for (auto& e : *scratch) {
+            max_end = std::max(max_end, e.end);
+            e.max_end = max_end;
+        }
+        sorted_ = scratch->data();
+    }
     bool empty() const { return count_ == 0; }
     const uint8_t* find(uint32_t address, uint64_t size) const {
         if (count_ == 0) return nullptr;
         // sequential word reads hit the same range: try the last hit first
         if (const uint8_t* p = in(ranges_[last_], address, size)) return p;
+        if (sorted_ != nullptr) {
+            // last entry starting at or below the address, then back while
+            // an earlier entry may still reach past it
+            size_t lo = 0, hi = count_;
+            while (lo < hi) {
+                const size_t mid = (lo + hi) / 2;
+                if (sorted_[mid].start <= address) lo = mid + 1; else hi = mid;
+            }
+            const uint64_t end = uint64_t{address} + size;
+            for (size_t i = lo; i-- > 0;) {
+                if (sorted_[i].max_end < end) return nullptr;
+                if (sorted_[i].end >= end) {
+                    last_ = sorted_[i].index;
+                    return in(ranges_[last_], address, size);
+                }
+            }
+            return nullptr;
+        }
         for (size_t i = 0; i < count_; ++i) {
             if (const uint8_t* p = in(ranges_[i], address, size)) {
                 last_ = i;
@@ -506,6 +550,7 @@ private:
     const SnapRange* ranges_{};
     size_t count_{};
     const uint8_t* base_{};
+    const Sorted* sorted_{};
     mutable size_t last_{};
 };
 

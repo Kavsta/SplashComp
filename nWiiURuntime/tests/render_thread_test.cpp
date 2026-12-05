@@ -527,6 +527,36 @@ static void test_snap_view() {
     test::require(view.find(0x3000, 4) == nullptr, "unrelated: live");
     const rt::SnapView none;
     test::require(none.empty() && none.find(0x1000, 4) == nullptr, "empty view: live");
+    // sorted lookup (render-thread scratch) answers exactly like the scan,
+    // with overlapping and nested ranges in any order
+    uint32_t seed = 99;
+    const auto next = [&] { seed = seed * 1103515245u + 12345u; return (seed >> 8) & 0xFFFF; };
+    std::vector<uint8_t> big(1 << 16);
+    std::vector<rt::SnapView::Sorted> scratch;
+    for (int round = 0; round < 50; ++round) {
+        std::vector<rt::SnapRange> rs;
+        const size_t n = 1 + next() % 60;
+        for (size_t i = 0; i < n; ++i)
+            rs.push_back({0x10000u + (next() % 0x4000), 1u + next() % 0x800,
+                          static_cast<uint64_t>(next() % 0x8000)});
+        const rt::SnapView scan(rs.data(), rs.size(), big.data());
+        const rt::SnapView sorted(rs.data(), rs.size(), big.data(), &scratch);
+        for (int q = 0; q < 400; ++q) {
+            const uint32_t a = 0x0FF00u + next() % 0x4A00;
+            const uint64_t sz = 1 + next() % 0x100;
+            const uint8_t* x = scan.find(a, sz);
+            const uint8_t* y = sorted.find(a, sz);
+            test::require((x == nullptr) == (y == nullptr), "sorted: same hit / miss");
+            if (y != nullptr) {
+                // a hit must be inside some range that contains the read
+                bool ok = false;
+                for (const auto& r : rs)
+                    ok |= a >= r.address && a + sz <= uint64_t{r.address} + r.size &&
+                          y == big.data() + r.offset + (a - r.address);
+                test::require(ok, "sorted: hit maps into a containing range");
+            }
+        }
+    }
 }
 
 // One thread: ticket ownership, wrap with padding, waits, overflow.
