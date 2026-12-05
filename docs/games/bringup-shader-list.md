@@ -1,9 +1,9 @@
 # Bring-up step: shipped shader list and startup precompile (every title profile)
 
-Status 2026-12-05: design and procedure. Most of the machinery exists already
-(see "What exists"). The missing parts are a list shipped with the profile, a
-first-launch path that resolves it on a player's machine, a total live-compile
-counter and a release gate. Those are the stages under "Plan".
+Status 2026-12-05 (csshaderlist, branch pm/shaderlist-impl-2026-12-05): stages
+S0-S5 are implemented, unit tested and env/profile-gated (default off), and
+Color Splash has a harvested list in `configs/color-splash/`. The rehearsal
+results (R) and the profile switch are recorded at the end of this file.
 
 Goal: a player's first launch builds every shader pipeline the title is known to
 use behind the progress card. After that, play shows **zero live compiles**.
@@ -145,3 +145,51 @@ Color Splash reference data (M6 test box, 2026-12-04): a route run whose
 prewarmed 325 records (the journal later grew to 408) stalled 6.1 s (29 pipelines ~176 ms each, 17
 translates ~55 ms; only compiles over 16 ms are logged). With all 408 records
 warm, the 407 buildable ones prewarm in 66-143 ms and play shows 0 live compiles.
+
+## Implementation and Color Splash rehearsal (2026-12-05, csshaderlist)
+
+Branch `pm/shaderlist-impl-2026-12-05` (from wiiu/main 7d9e4dc). Everything is
+generic and default off; a title opts in through its profile.
+
+| stage | what shipped | switch |
+|---|---|---|
+| S0 | `SHADER-LIVE-COUNT translate= pipeline= async= stalls= stall_ms= swap= at=` every 600 swaps, before `NWIIU_EXIT_SWAP` and at exit; `SHADER-PREPARE scan_ms= prewarm_ms= total_ms= hold=` | always |
+| S1 | `[shader_list]` in `configs/<title>.toml` (list, signatures, gates, allow); `NWIIU_TITLE_CONFIG` names the toml (the launcher sets it); `NWIIU_PREWARM_LIST` set by hand wins, `=0` opts out; `SHADER-LIST-CONFIG` line | `NWIIU_SHADER_LIST=1` |
+| S2 | first launch: in-process scan of the player's dump behind the card ("SCANNING SHADERS", monotonic bar), marker `scan/inproc.nwsk` (stamp + list + signatures), then the list resolves exactly: VS through the scan's stage index, PS through the dump's PS catalog + the record's `ps_full` id (program + registers + cube mask), stored under the runtime's own stage key | `NWIIU_SHADER_LIST=1`, `NWIIU_SHADER_SCAN=0` skips the scan |
+| S3 | MSL cache keyed on the pre-optimizer SPIR-V + `kOptimizerVersion`: the SPIR-V optimizer runs only on an MSL miss (`opt_runs=` on the prewarm line) | `NWIIU_SHADER_OPT_CACHE=1` |
+| S4 | `tools/pm_shadergate.sh prepare\|game <title> <logs>`, allowlist `configs/<title>/live-allow.tsv` (kind, max, reason, date; printed every run) | - |
+| S5 | re-keyed / id-less journal records written back once into `pipelines2.nwj` | `NWIIU_JOURNAL_REWRITE` (default = `NWIIU_SHADER_LIST`) |
+| H | `pm_harvest_pipelines.sh` needs `PM_PROFILE=<title profile>`: ids follow the profile's gates (NWIIU_SPI_MAP / NWIIU_CUBE / NWIIU_SHADER_MASK) exactly as the game computes them; legacy src blobs get their cube mask back from the pipeline hash; journals copied from another box take ids from any input dir holding the key; `nwiiu_pipeline_merge vsdiag` explains unresolved VS | - |
+| diag | `NWIIU_METAL_COLD_SALT=<text>` (Metal compiler cache miss without deleting the shared per-user cache), `NWIIU_SHADER_LIVE_ALL=1` (log every live compile) | default off |
+
+Color Splash list: `configs/color-splash/color-splash.nwpl` = 636 records
+(443 current pipeline identities, 442 resolvable; 193 from 11-24 journals that
+match no current identity and have no src blob anywhere), `.nwsg` 89 vertex
+signatures. Coverage: every live pipeline/translate of the cold runs below is
+in the list.
+
+Rehearsal on b2 (M6, pad6 prisma route to swap 5450, color-splash-fast, cache
+dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`):
+
+| run | list | card (scan + prewarm) | first frame | live translate / pipeline | stalls > 16 ms | plaza max (swap) |
+|---|---|---|---|---|---|---|
+| slH1 cold | no | 42 ms (nothing to build) | 0.36 s | 82 / 190 | 149 = 11.75 s | 378 ms (3436: pipe 242, xlate 71) |
+| slR3 cold | yes | 0.16 + 5.53 = 5.7 s (398 built from scan stages) | 5.9 s | 15 / 20 | 29 = 2.45 s | 184 ms (3448: pipe 77, xlate 70) |
+| slR4 warm | yes | 1.09 s (426 built) | 1.2 s | 0 / 0 | 0 | 71 ms (3435: pipe 0.1, xlate 5.5) |
+
+- The cold card (5.7 s with Metal cold) is far below the 20 s that would justify
+  S6 (MTLBinaryArchive): S6 is not needed.
+- Gate today: warm `game` PASS; cold `game` FAIL (15 translates + 20 pipelines)
+  and `prepare` FAIL (237 unresolved records). The allowlist is left empty on
+  purpose: the residue is real and its rows need the USER's OK.
+- The cold residue is not a harvest gap. The 48 `nw4f_bfsha` archives hold 119 of
+  the route's 137 VS programs and 125 of 137 PS programs (`nwiiu_shader_scan
+  --verify-journal`); the other 18 VS / 12 PS come from another container (the
+  profile validator already names `gfd` / `rpx_gfd`, not implemented). Their 44
+  current records (20 VS ids) stay unresolved until the scan reads that container.
+- Warm launch: the card holds 1.09 s because every launch also builds the ~170
+  list records the route did not play from stages (the union across areas);
+  without a list the warm prewarm was 66-143 ms (pzA runs, 408 journal records).
+- Plaza: the warm plaza xlate (5.5 ms, of which xmiss 4.6 ms over 824 misses) is
+  the in-memory translation memo (scene load = new descriptor addresses), not a
+  compile; the list does not change it.
