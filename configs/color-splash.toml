@@ -10,6 +10,18 @@ target_prefix = "paper-mario-color-splash"
 sha256   = ""
 title_id = "000500001F600B00"
 
+[generator]
+# Defaults for nwiiu-recompile code flavours (cschain F2/F3, 2026-12-05). The
+# normal generate command (`nwiiu-recompile --config configs/color-splash.toml`)
+# picks these up; `--no-chain-blocks` / `--no-batch-accounting` generate the
+# plain output for comparisons. chain_blocks adds guarded block-to-block tail
+# calls, used only with NWIIU_BLOCK_CHAIN=1 / NWIIU_NATIVE_CHAIN=2 (both set by
+# NWIIU_PROFILE=color-splash-fast); batch_accounting adds the pc/instruction
+# count once per block (exact on faults). A runner generated without them works
+# with every profile: the two env switches then do nothing.
+chain_blocks     = true
+batch_accounting = true
+
 [hle_hooks]
 # Inlined LZ11 decode loop of the resource loader. Installed with NWIIU_HLE_LZ11=1
 # (native; set by NWIIU_PROFILE=color-splash-fast since hookcov 2026-11-30) or =verify

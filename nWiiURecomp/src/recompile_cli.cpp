@@ -11,6 +11,7 @@
 #include <iomanip>
 #include <locale>
 #include <ostream>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -130,7 +131,9 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
 
     std::vector<std::string_view> positional;
     std::string_view config_path;
-    ProjectOptions project_options;
+    // Unset = take the profile's [generator] default; the flags force on/off.
+    std::optional<bool> chain_blocks;
+    std::optional<bool> batch_accounting;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -139,9 +142,13 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             }
             config_path = arguments[index];
         } else if (arguments[index] == "--chain-blocks") {
-            project_options.chain_blocks = true;
+            chain_blocks = true;
+        } else if (arguments[index] == "--no-chain-blocks") {
+            chain_blocks = false;
         } else if (arguments[index] == "--batch-accounting") {
-            project_options.batch_accounting = true;
+            batch_accounting = true;
+        } else if (arguments[index] == "--no-batch-accounting") {
+            batch_accounting = false;
         } else {
             positional.push_back(arguments[index]);
         }
@@ -149,8 +156,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
 
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
-                 "[--chain-blocks] [--batch-accounting] <game.rpx> "
-                 "<output-directory>\n"
+                 "[--[no-]chain-blocks] [--[no-]batch-accounting] "
+                 "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
               << "       nwiiu-recompile shader-inspect --in <file.raw> "
@@ -162,6 +169,11 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         const analyzer::GameConfig config =
             config_path.empty() ? fallback
                                 : analyzer::load_game_config(config_path);
+        ProjectOptions project_options;
+        project_options.chain_blocks =
+            chain_blocks.value_or(config.generator_chain_blocks);
+        project_options.batch_accounting =
+            batch_accounting.value_or(config.generator_batch_accounting);
         const auto image = analyzer::load_rpx(positional[0], config.target);
         const auto analysis = analyzer::analyze(image);
         const auto summary =
@@ -178,7 +190,11 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << config.target_prefix() << "-module\n"
              << "Blocks: " << summary.block_count << '\n'
              << "Instructions: " << summary.instruction_count << '\n'
-             << "Shards: " << summary.shard_count << '\n';
+             << "Shards: " << summary.shard_count << '\n'
+             << "Options: chain-blocks="
+             << (project_options.chain_blocks ? "on" : "off")
+             << " batch-accounting="
+             << (project_options.batch_accounting ? "on" : "off") << '\n';
         for (const uint32_t hook : summary.uncovered_hooks) {
             text << "WARNING: hook " << std::hex << std::uppercase
                  << std::setw(8) << std::setfill('0') << hook << std::dec

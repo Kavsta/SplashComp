@@ -23,6 +23,10 @@ namespace nwiiu::analyzer {
 //     [hle_hooks]
 //     "0275F480" = "Yaz0Decode"    # guest address -> native replacement
 //
+//     [generator]
+//     chain_blocks     = true      # default for --chain-blocks
+//     batch_accounting = true      # default for --batch-accounting
+//
 // Only `project_name` is required. Anything absent keeps the default below,
 // which is the loosest profile that still parses an RPX.
 struct GameConfig {
@@ -49,6 +53,12 @@ struct GameConfig {
     // patch look for `libwwhd-module.so` by that exact name.
     std::string target_prefix_override;
     std::filesystem::path source_path;
+    // [generator] table: the profile's defaults for the nwiiu-recompile
+    // options --chain-blocks / --batch-accounting (generation-time code
+    // flavours, see project_generator.h). The command line can force either on
+    // (--chain-blocks) or off (--no-chain-blocks). Absent = off.
+    bool generator_chain_blocks{false};
+    bool generator_batch_accounting{false};
 
     // `target_prefix_override` if set, else `project_name` reduced to the
     // characters CMake targets and C++ prefixes tolerate: lowercase

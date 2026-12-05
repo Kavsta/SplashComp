@@ -262,7 +262,8 @@ GameConfig parse_game_config(std::string_view text,
             }
             table = decode_key(trim(line.substr(1, line.size() - 2)), number);
             if (table != "target" && table != "hle_hooks" &&
-                table != "system" && table != "shader_scan") {
+                table != "system" && table != "shader_scan" &&
+                table != "generator") {
                 config_error(number, "unknown table '" + table + "'");
             }
             if (break_at == std::string_view::npos) {
@@ -288,6 +289,14 @@ GameConfig parse_game_config(std::string_view text,
             assign_root(config, key, value, number);
         } else if (table == "target") {
             assign_target(config.target, key, value, number);
+        } else if (table == "generator") {
+            if (key == "chain_blocks") {
+                config.generator_chain_blocks = decode_bool(value, number);
+            } else if (key == "batch_accounting") {
+                config.generator_batch_accounting = decode_bool(value, number);
+            } else {
+                config_error(number, "unknown [generator] key '" + key + "'");
+            }
         } else if (table == "system") {
             if (key != "platform") {
                 config_error(number, "unknown [system] key '" + key + "'");

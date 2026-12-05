@@ -205,6 +205,35 @@ void test_checked_in_color_splash_profile_loads() {
                           "Lz11Loop(src=r4,skip=8,cur=r30,dst=r29,len=r31,"
                           "exit=0233CB44)",
                   "color splash names the LZ11 loop hook with its parameters");
+    // The standard generate command builds the chained, batch-accounted
+    // flavour the color-splash-fast profile uses (cscombo 2026-12-05).
+    test::require(config.generator_chain_blocks &&
+                      config.generator_batch_accounting,
+                  "color splash generates --chain-blocks --batch-accounting");
+}
+
+void test_generator_table_sets_option_defaults() {
+    const GameConfig plain = parse_game_config("project_name = \"p\"\n");
+    test::require(!plain.generator_chain_blocks &&
+                      !plain.generator_batch_accounting,
+                  "generator options default off");
+    const GameConfig on = parse_game_config(
+        "project_name = \"p\"\n[generator]\nchain_blocks = true\n"
+        "batch_accounting = false\n");
+    test::require(on.generator_chain_blocks, "chain_blocks parses");
+    test::require(!on.generator_batch_accounting, "batch_accounting parses");
+    test::require_throws(
+        [] {
+            parse_game_config(
+                "project_name = \"p\"\n[generator]\nchain = true\n");
+        },
+        "unknown [generator] key", "unknown generator keys are rejected");
+    test::require_throws(
+        [] {
+            parse_game_config(
+                "project_name = \"p\"\n[generator]\nchain_blocks = 1\n");
+        },
+        "expected true or false", "generator options are booleans");
 }
 // The checked-in Wind Waker HD profile must stay equal to the built-in default
 // (kWwhdEuV0 + default_hle_hooks), which the Cemu port scripts rely on.
@@ -223,6 +252,9 @@ void test_checked_in_wwhd_profile_matches_builtin_target() {
     test::require(config.hle_hooks.size() == 1 &&
                       config.hle_hooks.at(0x0275F480u) == "Yaz0Decode",
                   "wwhd Yaz0Decode hook");
+    test::require(!config.generator_chain_blocks &&
+                      !config.generator_batch_accounting,
+                  "wwhd keeps the plain generator output");
 }
 } // namespace
 
@@ -238,4 +270,5 @@ int main() {
     test_load_reads_a_file_and_records_its_path();
     test_checked_in_color_splash_profile_loads();
     test_checked_in_wwhd_profile_matches_builtin_target();
+    test_generator_table_sets_option_defaults();
 }

@@ -9,14 +9,17 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
-    "[--chain-blocks] [--batch-accounting] "
+    "[--[no-]chain-blocks] [--[no-]batch-accounting] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
     "       nwiiu-recompile shader-inspect --in <file.raw> [--id <hex>]\n";
@@ -43,6 +46,20 @@ int configure(const std::filesystem::path& build,
     }
     command += " >" + quote(log) + " 2>&1";
     return std::system(command.c_str());
+}
+
+// Every regular file under `root`, by relative path, with its bytes.
+std::map<std::string, std::string> tree_bytes(
+    const std::filesystem::path& root) {
+    std::map<std::string, std::string> files;
+    for (const auto& entry :
+         std::filesystem::recursive_directory_iterator(root)) {
+        if (entry.is_regular_file()) {
+            files[std::filesystem::relative(entry.path(), root).string()] =
+                read_text(entry.path());
+        }
+    }
+    return files;
 }
 
 void require_unchanged(const std::filesystem::path& output) {
@@ -153,11 +170,66 @@ int main() {
         test::require(out.str() ==
                           "Title: fixture title\nRPX: " + hash +
                               "\nTargets: wwhd-native, wwhd-module"
-                              "\nBlocks: 6\nInstructions: 6\nShards: 1\n",
+                              "\nBlocks: 6\nInstructions: 6\nShards: 1\n"
+                              "Options: chain-blocks=off batch-accounting=off\n",
                       "valid fixture deterministic summary: " + out.str());
         test::require(std::filesystem::is_regular_file(generated /
                                                        "program.cmake"),
                       "valid fixture emits project");
+    }
+
+    // The profile's [generator] table sets the defaults of --chain-blocks /
+    // --batch-accounting: the same bytes as the flags, and --no-* restores
+    // the plain output.
+    {
+        const auto run = [&](const nwiiu::analyzer::GameConfig& profile,
+                             std::vector<std::string_view> flags,
+                             const std::filesystem::path& output) {
+            const std::string output_argument = output.string();
+            flags.push_back(fixture_argument);
+            flags.push_back(output_argument);
+            std::ostringstream out;
+            std::ostringstream error;
+            const int code =
+                nwiiu::recomp::run_recompile_cli(flags, profile, out, error);
+            return std::pair{code, out.str()};
+        };
+        nwiiu::analyzer::GameConfig chained_profile = fixture_profile;
+        chained_profile.generator_chain_blocks = true;
+        chained_profile.generator_batch_accounting = true;
+
+        const auto by_flags = temp.path() / "by-flags";
+        const auto [flags_code, flags_out] =
+            run(fixture_profile, {"--chain-blocks", "--batch-accounting"},
+                by_flags);
+        test::require(flags_code == 0, "flags recompile");
+        test::require(flags_out.find("Options: chain-blocks=on "
+                                     "batch-accounting=on\n") !=
+                          std::string::npos,
+                      "flags reported: " + flags_out);
+
+        const auto by_profile = temp.path() / "by-profile";
+        const auto [profile_code, profile_out] =
+            run(chained_profile, {}, by_profile);
+        test::require(profile_code == 0, "profile defaults recompile");
+        test::require(profile_out == flags_out,
+                      "profile defaults report the same options");
+        test::require(tree_bytes(by_profile) == tree_bytes(by_flags),
+                      "profile defaults generate the flags' bytes");
+        test::require(tree_bytes(by_profile) != tree_bytes(generated),
+                      "chained output differs from the plain output");
+
+        const auto forced_off = temp.path() / "forced-off";
+        const auto [off_code, off_out] =
+            run(chained_profile, {"--no-chain-blocks", "--no-batch-accounting"},
+                forced_off);
+        test::require(off_code == 0, "--no-* recompile");
+        test::require(off_out.find("Options: chain-blocks=off "
+                                   "batch-accounting=off\n") !=
+                          std::string::npos,
+                      "--no-* reported: " + off_out);
+        test::require(tree_bytes(forced_off) == tree_bytes(generated),
+                      "--no-* overrides the profile back to the plain output");
     }
 
     std::filesystem::path log;
