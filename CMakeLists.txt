@@ -20,6 +20,8 @@ if(Python3_Interpreter_FOUND)
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/run_log_tools_test.py")
     add_test(NAME launcher_env_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/launcher_env_test.py")
+    add_test(NAME pm_shadergate_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_shadergate_test.py")
 endif()
 
 # Studio clones raylib, ImGui and four more projects at configure time, so a

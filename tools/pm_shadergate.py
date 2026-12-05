@@ -1,0 +1,178 @@
+#!/usr/bin/env python3
+"""pm_shadergate: shipped-shader-list release gates for nWiiU titles (csshaderlist S4,
+mirrors the nativeps5 scripts/nps5lib/shadergate.py model). Standard library only.
+
+  pm_shadergate.py prepare LOG... [--allow FILE]   judge the startup prepare (scan + list prewarm)
+  pm_shadergate.py game    LOG... [--allow FILE]   judge play: any live compile = FAIL
+
+prepare FAILS unless
+  * the list loaded: "SHADER-PREWARM-LIST list ok entries=N" (a refused or missing list = FAIL),
+  * "SHADER-PREWARM ... failed=0" and the list line "failed=0",
+  * the card completed: a "SHADER-PREPARE ... total_ms=" line (the prewarm returned) with hold=1,
+  * skipped list entries (deadline or nothing to build from) and unresolved records
+    (unresolved_vs / unresolved_ps / unresolved_legacy) are within the allowlist,
+  * the in-process scan did not refuse ("SHADER-PREPARE-SCAN ... why=" other than the marker).
+game FAILS on ANY live compile in the last "SHADER-LIVE-COUNT" line (translate / pipeline /
+  async), unless the per-title allowlist covers it; no count line at all = FAIL (nothing proves 0).
+
+Allowlist (configs/<title>/live-allow.tsv): kind<TAB>max<TAB>reason<TAB>date, every row needs
+a reason and a date; kinds: game_translate, game_pipeline, game_async, prepare_skipped,
+prepare_unresolved. The gate prints the entry count and the allowed total on every run, so the
+list cannot grow silently. Exit 0 pass, 1 FAIL, 2 usage / bad allowlist."""
+import os, re, sys
+
+KINDS = {"game_translate", "game_pipeline", "game_async", "prepare_skipped", "prepare_unresolved"}
+
+LIST_OK = re.compile(r"SHADER-PREWARM-LIST list ok entries=(\d+) merged=(\d+) active=(\d+)")
+LIST_REFUSED = re.compile(r"SHADER-PREWARM-LIST list refused: (.*)")
+LIST_DONE = re.compile(r"SHADER-PREWARM-LIST built=(\d+) staged=(\d+) skipped=(\d+) failed=(\d+)"
+                       r"(?: ps_exact=(\d+) unresolved_vs=(\d+) unresolved_ps=(\d+) unresolved_legacy=(\d+))?")
+PREWARM = re.compile(r"SHADER-PREWARM entries=(\d+) built=(\d+) skipped=(\d+) failed=(\d+) hold=(\d) ms=(\d+)")
+PREPARE = re.compile(r"SHADER-PREPARE scan_ms=(\d+) prewarm_ms=(\d+) total_ms=(\d+) hold=(\d)")
+SCAN = re.compile(r"SHADER-PREPARE-SCAN ran=(\d)(.*)")
+LIVE_COUNT = re.compile(r"SHADER-LIVE-COUNT translate=(\d+) pipeline=(\d+) async=(\d+) stalls=(\d+) stall_ms=(\d+) swap=(\d+) at=(\S*)")
+LIVE_LINE = re.compile(r"^SHADER-LIVE (translate|pipeline) ", re.M)
+FIRST = re.compile(r"SHADER-FIRSTFRAME ms=(\d+)")
+
+
+def read_allow(path):
+    """-> {kind: (max, reason, date)}; ValueError on a bad row."""
+    out = {}
+    if not path or not os.path.exists(path):
+        return out
+    for n, line in enumerate(open(path, errors="replace"), 1):
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        f = line.rstrip("\n").split("\t")
+        if len(f) < 4 or f[0] not in KINDS or not f[1].isdigit() or not f[2].strip() or not f[3].strip():
+            raise ValueError("%s:%d: need kind<TAB>max<TAB>reason<TAB>date, kind in %s" % (path, n, sorted(KINDS)))
+        if f[0] in out:
+            raise ValueError("%s:%d: kind %s listed twice" % (path, n, f[0]))
+        out[f[0]] = (int(f[1]), f[2].strip(), f[3].strip())
+    return out
+
+
+def last(rx, text):
+    m = None
+    for m in rx.finditer(text):
+        pass
+    return m
+
+
+def allow_lines(allow):
+    total = sum(v[0] for v in allow.values())
+    lines = ["allowlist: %d entr%s, allowed total %d" % (len(allow), "y" if len(allow) == 1 else "ies", total)]
+    for k in sorted(allow):
+        lines.append("  allow %s <= %d (%s; %s)" % (k, allow[k][0], allow[k][1], allow[k][2]))
+    return lines
+
+
+def judge_prepare(text, allow=None):
+    """-> (ok, lines). Pure."""
+    allow = allow or {}
+    cap = lambda k: allow.get(k, (0, "", ""))[0]
+    bad, info = [], []
+    ok_m, ref_m = last(LIST_OK, text), last(LIST_REFUSED, text)
+    if ref_m:
+        bad.append("list refused: %s (re-harvest for this build)" % ref_m.group(1).strip())
+    elif not ok_m:
+        bad.append("no 'SHADER-PREWARM-LIST list ok' line (no list loaded: NWIIU_SHADER_LIST / NWIIU_PREWARM_LIST?)")
+    else:
+        info.append("list loaded: %s entries, %s merged with the journals, %s active under the run's gates" % ok_m.groups())
+    d = last(LIST_DONE, text)
+    if ok_m and not d:
+        bad.append("no list result line (prewarm never finished?)")
+    if d:
+        built, staged, skipped, failed = map(int, d.groups()[:4])
+        unres = [int(x) for x in d.groups()[5:8]] if d.group(5) is not None else [0, 0, 0]
+        info.append("list prewarm: built %d (%d from scan stages), skipped %d, failed %d" % (built, staged, skipped, failed))
+        if d.group(5) is not None:
+            info.append("resolve: ps_exact %s, unresolved vs %s / ps %s / legacy %s" % d.groups()[4:8])
+        if failed:
+            bad.append("%d list pipelines failed to build" % failed)
+        if skipped > cap("prepare_skipped"):
+            bad.append("%d list entries skipped (allowed %d)" % (skipped, cap("prepare_skipped")))
+        if d.group(5) is not None:
+            u = sum(unres)
+            if u > cap("prepare_unresolved"):
+                bad.append("%d list records unresolved (allowed %d)" % (u, cap("prepare_unresolved")))
+    p = last(PREWARM, text)
+    if not p:
+        bad.append("no 'SHADER-PREWARM entries=' line")
+    else:
+        info.append("prewarm: %s entries, %s built, %s skipped, %s failed, hold=%s, %s ms" % p.groups())
+        if int(p.group(4)):
+            bad.append("%s prewarm entries failed" % p.group(4))
+    pr = last(PREPARE, text)
+    if not pr:
+        bad.append("no 'SHADER-PREPARE' line (the card never completed)")
+    else:
+        info.append("card: scan %s ms + prewarm %s ms = %s ms (hold=%s)" % pr.groups())
+        if pr.group(4) != "1":
+            bad.append("prepare ran without the hold (hold=0): the game started before the card completed")
+    s = last(SCAN, text)
+    if s:
+        why = re.search(r'why="([^"]*)"', s.group(2))
+        info.append("scan: ran=%s%s" % (s.group(1), s.group(2)))
+        if why and why.group(1) != "marker":
+            bad.append("first-launch scan did not run cleanly: %s" % why.group(1))
+    f = last(FIRST, text)
+    if f:
+        info.append("first frame at %s ms" % f.group(1))
+    return not bad, ["FAIL: " + b for b in bad] + info + allow_lines(allow)
+
+
+def judge_game(text, allow=None):
+    """-> (ok, lines). Pure."""
+    allow = allow or {}
+    cap = lambda k: allow.get(k, (0, "", ""))[0]
+    bad, info = [], []
+    c = last(LIVE_COUNT, text)
+    slow = len(LIVE_LINE.findall(text))
+    if not c:
+        bad.append("no SHADER-LIVE-COUNT line (build without the counter, or the run ended before swap 600)")
+    else:
+        tr, pl, asy, stalls, stall_ms, swap, at = c.groups()
+        info.append("live compiles (last count, swap %s, %s): translate %s, pipeline %s, async %s; stalls %s = %s ms; "
+                    "%d SHADER-LIVE lines (> 16 ms)" % (swap, at, tr, pl, asy, stalls, stall_ms, slow))
+        for kind, n in (("game_translate", int(tr)), ("game_pipeline", int(pl)), ("game_async", int(asy))):
+            if n > cap(kind):
+                bad.append("%d live %s compiles (allowed %d)" % (n, kind[5:], cap(kind)))
+    return not bad, ["FAIL: " + b for b in bad] + info + allow_lines(allow)
+
+
+def main(argv):
+    if len(argv) < 3 or argv[1] not in ("prepare", "game"):
+        print(__doc__)
+        return 2
+    mode, files, allow_path = argv[1], [], None
+    i = 2
+    while i < len(argv):
+        if argv[i] == "--allow" and i + 1 < len(argv):
+            allow_path = argv[i + 1]
+            i += 2
+            continue
+        a = argv[i]
+        if os.path.isdir(a):
+            files += [os.path.join(a, f) for f in sorted(os.listdir(a)) if f.endswith((".log", ".out", ".err"))]
+        else:
+            files.append(a)
+        i += 1
+    if not files:
+        print("pm_shadergate: no log files")
+        return 2
+    try:
+        allow = read_allow(allow_path)
+    except ValueError as e:
+        print("pm_shadergate: bad allowlist: %s" % e)
+        return 2
+    text = "".join(open(f, errors="replace").read() for f in files)
+    ok, lines = (judge_prepare if mode == "prepare" else judge_game)(text, allow)
+    print("pm_shadergate %s: %s (%s)" % (mode, "PASS" if ok else "FAIL", ", ".join(os.path.basename(f) for f in files)))
+    for line in lines:
+        print("  " + line)
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

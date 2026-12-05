@@ -1,0 +1,5 @@
+# Color Splash live-compile allowlist for tools/pm_shadergate.sh (csshaderlist S4).
+# kind<TAB>max<TAB>reason<TAB>date. Every row needs a reason and a date; the gate prints this list and the
+# allowed total on every run. Remove a row when its cause is fixed; never raise a number without the USER.
+# Kinds: game_translate, game_pipeline, game_async, prepare_skipped, prepare_unresolved.
+# No rows: zero live compiles is the gate.
