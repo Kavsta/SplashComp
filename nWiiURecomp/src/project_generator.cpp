@@ -662,6 +662,7 @@ ProjectSummary generate_native_project(
     // except imports (HLE entry points) and hookable addresses (a patch there
     // must stay visible to the dispatcher's is_patched test).
     NativeBlockOptions block_options;
+    block_options.batch_accounting = options.batch_accounting;
     if (options.chain_blocks) {
         block_options.chain = true;
         for (const auto& block : blocks) {
@@ -714,7 +715,7 @@ ProjectSummary generate_native_project(
                  external_safe && !overrides.contains(block.start),
                  hook_addresses.contains(block.start),
                  std::move(relocated_words),
-                 options.chain_blocks
+                 options.chain_blocks || options.batch_accounting
                      ? generate_native_block(symbol, block.start,
                                              instructions, overrides,
                                              block_options)

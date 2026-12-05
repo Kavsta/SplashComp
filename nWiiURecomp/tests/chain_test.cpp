@@ -12,12 +12,22 @@
 // the interpreter exactly: pre-emption points do not move.
 //
 // Regenerate the fixture: NWIIU_REGEN_FIXTURE=1 ./chain_test, then rebuild.
+//
+// cschain F3: chain_batch_test compiles this file with NWIIU_CHAIN_BATCH=1
+// against the same program generated with --chain-blocks --batch-accounting
+// (pc/count added once per block, materialised on faults), so the whole suite
+// - every quantum, every endpoint, runtime patch, import call, faulting load -
+// checks pc and count at every slice boundary and on faults with batched
+// blocks. It also runs a synthetic block that faults at each memory
+// instruction index (loads and stores, unmapped and read-only) against the
+// unbatched block and the interpreter.
 #include "nwiiu/analyzer/analysis.h"
 #include "nwiiu/analyzer/rpx.h"
 #include "nwiiu/recomp/project_generator.h"
 #include "runtime/block_chain.h"
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
+#include "nwiiu/recomp/native_generator.h"
 #include "test_support.h"
 
 #include <array>
@@ -48,8 +58,18 @@ void register_recompiled_blocks_0004(Executor&);
 extern "C" void dispatch_recompiled_blocks_0002(CPUContext&, GuestMemory&);
 extern "C" void dispatch_recompiled_blocks_0004(CPUContext&, GuestMemory&);
 extern "C" void recomp_02000024(CPUContext&, GuestMemory&);
+#if NWIIU_CHAIN_BATCH
+// Defined by tests/generated/batch_fault_fixture.cpp.
+extern "C" void batch_fault_plain(CPUContext&, GuestMemory&);
+extern "C" void batch_fault_batched(CPUContext&, GuestMemory&);
+#endif
 
 namespace {
+#if NWIIU_CHAIN_BATCH
+constexpr bool kBatch = true;
+#else
+constexpr bool kBatch = false;
+#endif
 constexpr uint32_t kText = 0x02000000;
 constexpr uint32_t kImport = 0x02000100;  // returns to lr
 constexpr uint32_t kExit = 0x02000104;    // guest exit
@@ -71,6 +91,9 @@ uint32_t bc(uint32_t bo, uint32_t bi, uint32_t from, uint32_t to) {
 }
 uint32_t lwz(uint32_t d, uint32_t a, int16_t imm) {
     return (32u << 26) | (d << 21) | (a << 16) | static_cast<uint16_t>(imm);
+}
+uint32_t stw(uint32_t s, uint32_t a, int16_t imm) {
+    return (36u << 26) | (s << 21) | (a << 16) | static_cast<uint16_t>(imm);
 }
 constexpr uint32_t kNop = 0x60000000;
 constexpr uint32_t kBlr = 0x4E800020;
@@ -164,12 +187,14 @@ std::string read_file(const std::filesystem::path& path) {
             std::istreambuf_iterator<char>()};
 }
 
-std::string generate_shards(bool chain_blocks) {
+std::string generate_shards(bool chain_blocks, bool batch = false) {
     const auto root = std::filesystem::temp_directory_path() /
-                      ("nwiiu_chain_test_" + std::to_string(chain_blocks));
+                      ("nwiiu_chain_test_" + std::to_string(chain_blocks) +
+                       std::to_string(batch));
     std::filesystem::remove_all(root);
     nwiiu::recomp::ProjectOptions options;
     options.chain_blocks = chain_blocks;
+    options.batch_accounting = batch;
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -193,10 +218,40 @@ size_t count_of(const std::string& text, const std::string& needle) {
     return n;
 }
 
+#if NWIIU_CHAIN_BATCH
+// Synthetic block for the per-index fault test (its own text range):
+//   00 addi r3,r3,1   04 lwz r4,0(r20)  08 addi r5,r5,1  0C lwz r6,0(r21)
+//   10 stw r3,4(r22)  14 addi r7,r7,1   18 lwz r8,0(r23)  1C bl EXIT
+constexpr uint32_t kFaultText = 0x02100000;
+constexpr uint32_t kFaultExit = kFaultText + 0x100;
+constexpr uint32_t kReadOnly = 0x10001000;
+std::vector<uint32_t> fault_block() {
+    return {addi(3, 3, 1), lwz(4, 20, 0), addi(5, 5, 1), lwz(6, 21, 0),
+            stw(3, 22, 4), addi(7, 7, 1), lwz(8, 23, 0),
+            b(kFaultText + 0x1C, kFaultExit, true)};
+}
+
+std::string generate_fault_fixture() {
+    const auto words = fault_block();
+    nwiiu::recomp::NativeBlockOptions batched;
+    batched.batch_accounting = true;
+    return nwiiu::recomp::generate_native_block("batch_fault_plain",
+                                                kFaultText, words, {}) +
+           "\n" +
+           nwiiu::recomp::generate_native_block("batch_fault_batched",
+                                                kFaultText, words, {},
+                                                batched);
+}
+#endif
+
 void test_generator_output() {
-    const std::string chained = generate_shards(true);
+    const std::string chained = generate_shards(true, kBatch);
     if (std::getenv("NWIIU_REGEN_FIXTURE") != nullptr) {
         std::ofstream(NWIIU_CHAIN_FIXTURE_PATH, std::ios::binary) << chained;
+#if NWIIU_CHAIN_BATCH
+        std::ofstream(NWIIU_BATCH_FAULT_FIXTURE_PATH, std::ios::binary)
+            << generate_fault_fixture();
+#endif
         std::fprintf(stderr, "fixture written: rebuild and rerun\n");
         std::exit(0);
     }
@@ -221,6 +276,32 @@ void test_generator_output() {
                   "every tail is behind the runtime gate");
     test::require(chained.find("&recomp_02000024);") != std::string::npos,
                   "blocks are registered with their own function");
+#if NWIIU_CHAIN_BATCH
+    test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) ==
+                      generate_fault_fixture(),
+                  "batch fault fixture matches the generator output");
+    // Batched: no per-instruction count, one add and one fault handler per
+    // block (ten blocks), a literal pc per instruction (18 instructions).
+    test::require(chained.find("++cpu.instruction_count") == std::string::npos,
+                  "batched blocks do not count per instruction");
+    test::require(count_of(chained, "    cpu.instruction_count += ") == 10,
+                  "one count update per block");
+    test::require(count_of(chained, "nwii::runtime::batch_fault(cpu, ") == 10,
+                  "one fault handler per block");
+    test::require(chained.find("    cpu.instruction_count += 2;\n#if "
+                               "NWII_CAN_CHAIN") != std::string::npos,
+                  "the count is final before the chain tails test the budget");
+    test::require(chained.find("        nwii::runtime::batch_fault(cpu, "
+                               "0x02000024);") != std::string::npos,
+                  "the handler names its block start");
+    const std::string unbatched = generate_shards(true, false);
+    test::require(count_of(unbatched, "++cpu.instruction_count") == 18 &&
+                      unbatched.find("batch_fault") == std::string::npos,
+                  "default output counts every instruction, no handler");
+#else
+    test::require(chained.find("batch_fault") == std::string::npos,
+                  "no batching without the option");
+#endif
     // Dispatchers are untouched by the option.
     const std::string plain = generate_shards(false);
     test::require(plain.find("block_chain.h") == std::string::npos &&
@@ -385,6 +466,122 @@ void test_parity() {
     }
 }
 
+#if NWIIU_CHAIN_BATCH
+struct FaultRun {
+    CPUContext cpu;
+    bool faulted{};
+    uint32_t fault_pc{};
+    uint32_t fault_address{};
+};
+
+void fault_setup(CPUContext& cpu, int faulting_register, bool read_only) {
+    cpu.pc = kFaultText;
+    cpu.instruction_count = 1000;  // the handler adds to the entry count
+    for (const uint32_t reg : {20u, 21u, 22u, 23u}) {
+        cpu.gpr[reg] = kData;
+    }
+    if (faulting_register != 0) {
+        cpu.gpr[faulting_register] = read_only ? kReadOnly : kUnmapped;
+    }
+}
+
+// Faults at instruction index 1, 3 (loads), 4 (store, unmapped and read-only)
+// and 6 (load); none. pc, count, every GPR, lr and the fault pc must equal
+// the unbatched block and the interpreter.
+void test_fault_every_index() {
+    static ExecutionImage image = [] {
+        nwiiu::analyzer::RpxImage rpx;
+        rpx.entry_point = kFaultText;
+        rpx.file_info = nwiiu::analyzer::RpxFileInfo{};
+        rpx.file_info->core_stack_size = 0x1000;
+        nwiiu::analyzer::Section text;
+        text.name = ".text";
+        text.type = nwiiu::analyzer::kShtProgbits;
+        text.flags = nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfExec;
+        text.address = kFaultText;
+        for (const uint32_t word : fault_block()) {
+            for (int shift = 24; shift >= 0; shift -= 8) {
+                text.data.push_back(static_cast<uint8_t>(word >> shift));
+            }
+        }
+        text.stored_size = static_cast<uint32_t>(text.data.size());
+        text.decompressed_size = text.stored_size;
+        rpx.sections.push_back(std::move(text));
+        auto made = nwii::runtime::make_execution_image(rpx);
+        made.imports[kFaultExit] = {"coreinit", "ChainTestExit"};
+        made.memory.map(kData, 0x100, {true, true, false});
+        made.memory.write32(kData, 0x12345678, 0);
+        made.memory.map(kReadOnly, 0x1000, {true, false, false});
+        return made;
+    }();
+    struct Case {
+        int reg;
+        bool read_only;
+        uint32_t index;  // faulting instruction, 8 = none
+    };
+    constexpr std::array<Case, 6> cases{{{0, false, 8},
+                                         {20, false, 1},
+                                         {21, false, 3},
+                                         {22, false, 4},
+                                         {22, true, 4},
+                                         {23, false, 6}}};
+    for (const Case& c : cases) {
+        // Interpreter.
+        Executor executor(image);
+        executor.register_hle(kFaultExit, [](CPUContext&, GuestMemory&) {
+            return HleAction::exit;
+        });
+        CPUContext reference;
+        fault_setup(reference, c.reg, c.read_only);
+        const ExecutionSlice slice = executor.run_slice(reference, 2000);
+        test::require(slice.terminal.has_value(), "interpreter stops");
+        const auto native = [&](void (*block)(CPUContext&, GuestMemory&)) {
+            FaultRun run;
+            fault_setup(run.cpu, c.reg, c.read_only);
+            try {
+                block(run.cpu, image.memory);
+            } catch (const nwii::runtime::GuestFault& fault) {
+                run.faulted = true;
+                run.fault_pc = fault.pc;
+                run.fault_address = fault.address;
+            }
+            return run;
+        };
+        const FaultRun plain = native(&batch_fault_plain);
+        const FaultRun batched = native(&batch_fault_batched);
+        const std::string where =
+            " (fault index " + std::to_string(c.index) +
+            (c.read_only ? ", read-only)" : ")");
+        const uint32_t expected_pc =
+            c.index == 8 ? kFaultExit : kFaultText + c.index * 4;
+        const uint64_t expected_count = 1000 + std::min(c.index + 1, 8u);
+        for (const FaultRun* run : {&plain, &batched}) {
+            test::require(run->faulted == (c.index != 8),
+                          "faults exactly when expected" + where);
+            test::require(run->cpu.pc == expected_pc &&
+                              run->cpu.instruction_count == expected_count,
+                          "pc and count at the fault" + where);
+            test::require(run->cpu.pc == reference.pc &&
+                              run->cpu.instruction_count ==
+                                  reference.instruction_count &&
+                              run->cpu.gpr == reference.gpr &&
+                              run->cpu.lr == reference.lr &&
+                              run->cpu.cr == reference.cr,
+                          "native state equals the interpreter" + where);
+            if (run->faulted) {
+                test::require(run->fault_pc == expected_pc &&
+                                  slice.terminal->pc == expected_pc &&
+                                  slice.terminal->instruction_count ==
+                                      expected_count,
+                              "fault pc equals the interpreter stop" + where);
+            }
+        }
+        test::require(plain.fault_address == batched.fault_address,
+                      "same faulting address" + where);
+    }
+}
+#endif
+
 void test_dispatch_accounting() {
     // The census counts executor dispatches. The lean loop counts every
     // dispatch the full loop would have made; chained edges are not
@@ -467,8 +664,11 @@ void test_tail_needs_executor_and_flag() {
 int main() {
     test_generator_output();
     test_parity();
+#if NWIIU_CHAIN_BATCH
+    test_fault_every_index();
+#endif
     test_dispatch_accounting();
     test_tail_needs_executor_and_flag();
-    std::puts("chain_test ok");
+    std::puts(kBatch ? "chain_batch_test ok" : "chain_test ok");
     return 0;
 }

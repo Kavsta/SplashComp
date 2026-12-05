@@ -140,6 +140,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             config_path = arguments[index];
         } else if (arguments[index] == "--chain-blocks") {
             project_options.chain_blocks = true;
+        } else if (arguments[index] == "--batch-accounting") {
+            project_options.batch_accounting = true;
         } else {
             positional.push_back(arguments[index]);
         }
@@ -147,7 +149,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
 
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
-                 "[--chain-blocks] <game.rpx> <output-directory>\n"
+                 "[--chain-blocks] [--batch-accounting] <game.rpx> "
+                 "<output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
               << "       nwiiu-recompile shader-inspect --in <file.raw> "

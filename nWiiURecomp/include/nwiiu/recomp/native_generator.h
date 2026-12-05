@@ -21,6 +21,11 @@ struct NativeBlockOptions {
     // patch, executor tests). Needs clang musttail; elsewhere it compiles out.
     bool chain{false};
     std::map<uint32_t, ChainTarget> chain_targets;
+    // Recompiler option --batch-accounting (cschain F3): no per-instruction
+    // pc/instruction_count update. The pc is a literal per instruction (dead
+    // stores fold away), the count is added once at the block end, and a
+    // fault inside the block materialises both exactly (batch_accounting.h).
+    bool batch_accounting{false};
 };
 
 std::string generate_native_block(

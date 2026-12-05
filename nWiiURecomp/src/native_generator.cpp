@@ -465,16 +465,27 @@ case 599:
 void emit_instruction(std::ostringstream& output,
                       const PpcInstruction& instruction, uint32_t address,
                       bool final,
-                      const std::map<uint32_t, uint32_t>& branch_overrides) {
+                      const std::map<uint32_t, uint32_t>& branch_overrides,
+                      bool batch_accounting = false) {
     validate_instruction(instruction);
     output << "    // " << hex32(address) << ": " << hex32(instruction.raw())
            << '\n';
-    // Recompiled blocks only need the instruction count, which the host uses
-    // to charge the quantum. trace_instruction also maintains a 32-entry PC
-    // ring with a modulo and an optional store on every guest instruction,
-    // which only the headless runner ever reads back; on this path it is pure
-    // overhead and the module has to keep pace with a JIT.
-    output << "    ++cpu.instruction_count;\n";
+    if (batch_accounting) {
+        // --batch-accounting (cschain F3): the block adds its instruction
+        // count once at its end, and the pc becomes a literal here, so every
+        // helper (memory slow paths, faults, branch targets) sees the exact
+        // pc as a constant; the compiler drops the stores that nothing can
+        // observe. A fault materialises the count in the block's handler.
+        output << "    cpu.pc = " << hex32(address) << ";\n";
+    } else {
+        // Recompiled blocks only need the instruction count, which the host
+        // uses to charge the quantum. trace_instruction also maintains a
+        // 32-entry PC ring with a modulo and an optional store on every guest
+        // instruction, which only the headless runner ever reads back; on
+        // this path it is pure overhead and the module has to keep pace with
+        // a JIT.
+        output << "    ++cpu.instruction_count;\n";
+    }
 
     const uint32_t opcode = instruction.opcode();
     const uint32_t xo = instruction.extended_opcode();
@@ -1201,10 +1212,14 @@ std::string generate_native(
             }
         }
     }
+    const bool batch = options != nullptr && options->batch_accounting;
     std::ostringstream output;
     output << "#include \"runtime/cpu_context.h\"\n"
               "#include \"runtime/memory.h\"\n"
               "#include \"runtime/ppc_semantics.h\"\n";
+    if (batch) {
+        output << "#include \"runtime/batch_accounting.h\"\n";
+    }
     if (!chain.empty()) {
         output << "#include \"runtime/block_chain.h\"\n"
                   "#if NWII_CAN_CHAIN\n";
@@ -1222,18 +1237,35 @@ std::string generate_native(
            << "(nwii::runtime::CPUContext& cpu,\n"
               "                               nwii::runtime::GuestMemory& memory) {\n"
               "    (void)memory;\n";
+    if (batch) {
+        output << "    try {\n";
+    }
     for (size_t index = 0; index < instructions.size(); ++index) {
         const uint32_t address =
             start_address + static_cast<uint32_t>(index * sizeof(uint32_t));
         try {
             emit_instruction(output, PpcInstruction{instructions[index]},
                              address, index + 1 == instructions.size(),
-                             branch_overrides);
+                             branch_overrides, batch);
         } catch (const std::invalid_argument& error) {
             throw std::invalid_argument("instruction " + hex32(address) +
                                         " (" + hex32(instructions[index]) +
                                         "): " + error.what());
         }
+    }
+    if (batch) {
+        // Anything thrown inside the body (GuestFault from a memory slow path,
+        // an unaligned branch target, tw, ...) leaves cpu.pc at the literal of
+        // the instruction that threw; the handler adds the instructions up to
+        // and including it, exactly what the per-instruction count held.
+        output << "    } catch (...) {\n"
+                  "        nwii::runtime::batch_fault(cpu, "
+               << hex32(start_address)
+               << ");\n"
+                  "        throw;\n"
+                  "    }\n"
+                  "    cpu.instruction_count += "
+               << instructions.size() << ";\n";
     }
     if (!valid_terminator) {
         output << "    cpu.pc = "

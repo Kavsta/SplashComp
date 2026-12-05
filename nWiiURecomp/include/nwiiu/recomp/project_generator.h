@@ -28,6 +28,10 @@ struct ProjectOptions {
     // block is registered with its own function so NWIIU_NATIVE_CHAIN=2 can
     // enter it without the shard dispatcher. Off = unchanged output.
     bool chain_blocks{false};
+    // --batch-accounting (cschain F3): blocks add pc/instruction count once
+    // per block instead of per instruction; faults still see the exact pc and
+    // count. Off = unchanged output.
+    bool batch_accounting{false};
     // Blocks per block_NNNN.cpp shard. Tests use small shards to get
     // cross-shard edges from a handful of blocks.
     size_t blocks_per_shard{128};
