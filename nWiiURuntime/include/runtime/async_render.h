@@ -14,6 +14,7 @@
 
 #include "runtime/memory.h"
 #include "runtime/env_cache.h"
+#include "runtime/render_thread.h"
 
 #include <algorithm>
 #include <array>
@@ -326,14 +327,28 @@ public:
         if (lookup_cache_enabled_) lookup_pages_.fill(0xFFFFFFFFu);
     }
     uint64_t misses() const { return misses_; }
+    // csrender stage 2c (NWIIU_RENDER_THREAD_SNAP): by-value copies of the
+    // current live command's draw inputs. Reads wholly inside a copied range
+    // are served from it; everything else stays live. Only used without a
+    // snapshot (live render-thread mode); nullptr = none.
+    void overlay(const rthread::SnapView* view) {
+        overlay_ = view != nullptr && !view->empty() ? view : nullptr;
+    }
 
     uint8_t read8(uint32_t address, uint32_t pc) const {
+        if (overlay_ != nullptr) {
+            if (const uint8_t* p = overlay_->find(address, 1)) return p[0];
+        }
         if (const uint8_t* page = lookup(address)) {
             return page[address & block_mask()];
         }
         return live_.read8(address, pc);
     }
     uint16_t read16(uint32_t address, uint32_t pc) const {
+        if (overlay_ != nullptr) {
+            if (const uint8_t* p = overlay_->find(address, 2))
+                return static_cast<uint16_t>((p[0] << 8) | p[1]);
+        }
         if (snapshot_ != nullptr && (address & block_mask()) < block_mask()) {
             if (const uint8_t* page = lookup(address)) {
                 const uint8_t* p = page + (address & block_mask());
@@ -347,6 +362,11 @@ public:
         return live_.read16(address, pc);
     }
     uint32_t read32(uint32_t address, uint32_t pc) const {
+        if (overlay_ != nullptr) {
+            if (const uint8_t* p = overlay_->find(address, 4))
+                return (uint32_t{p[0]} << 24) | (uint32_t{p[1]} << 16) |
+                       (uint32_t{p[2]} << 8) | uint32_t{p[3]};
+        }
         if (snapshot_ != nullptr && (address & block_mask()) <= block_mask() - 3) {
             if (const uint8_t* page = lookup(address)) {
                 const uint8_t* p = page + (address & block_mask());
@@ -365,12 +385,21 @@ public:
     // A captured contiguous span is immutable for this command's lifetime.
     // Signatures can hash it directly without copying the draw data again.
     const uint8_t* flat_span(uint32_t address, uint64_t size) const {
+        if (overlay_ != nullptr) {
+            if (const uint8_t* p = overlay_->find(address, size)) return p;
+        }
         return snapshot_ == nullptr ? live_.flat_span(address, size)
                                     : snapshot_->flat_span(address, size);
     }
     template <class Fn>
     bool visit_bytes(uint32_t address, uint64_t size, uint32_t pc,
                      Fn&& fn) const {
+        if (overlay_ != nullptr) {
+            if (const uint8_t* p = overlay_->find(address, size)) {
+                fn(p, static_cast<size_t>(size));
+                return true;
+            }
+        }
         if (snapshot_ == nullptr) {
             return live_.visit_bytes(address, size, pc, static_cast<Fn&&>(fn));
         }
@@ -390,6 +419,12 @@ public:
     bool live_only() const { return snapshot_ == nullptr; }
     void read_bytes(uint32_t address, std::span<uint8_t> output,
                     uint32_t pc) const {
+        if (overlay_ != nullptr && !output.empty()) {
+            if (const uint8_t* p = overlay_->find(address, output.size())) {
+                std::copy_n(p, output.size(), output.data());
+                return;
+            }
+        }
         if (snapshot_ == nullptr) {
             live_.read_bytes(address, output, pc);
             return;
@@ -467,6 +502,7 @@ private:
 
     const GuestMemory& live_;
     const RenderSnapshot* snapshot_{};
+    const rthread::SnapView* overlay_{};
     mutable uint32_t last_page_{0xFFFFFFFFu};
     mutable const uint8_t* last_data_{};
     const bool lookup_cache_enabled_{
