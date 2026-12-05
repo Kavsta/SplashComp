@@ -8,6 +8,7 @@
 // source). Pure logic, no GPU types.
 
 #include "runtime/gx2_format.h"
+#include "runtime/par_bands.h"
 #include "runtime/target_dump.h"
 
 #include <array>
@@ -113,11 +114,11 @@ inline bool scan_rgb10_table_on() {
 
 // Raw host texels (any colour format; floats keep full range up to the clamp)
 // -> RGBA8 with the sRGB encode applied to RGB (alpha = clamped linear alpha).
-inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
-                                                     uint32_t bytes_per_texel,
-                                                     const uint8_t* raw,
-                                                     size_t texels) {
-    std::vector<uint8_t> out(texels * 4);
+// heapscan: texels [begin, end) into out (out[i * 4 .. i * 4 + 3] for texel
+// i); encode_raw_to_srgb_rgba8 is one call over [0, texels).
+inline void encode_raw_to_srgb_rgba8_range(HostFormat f, uint32_t bytes_per_texel,
+                                           const uint8_t* raw, uint8_t* out,
+                                           size_t begin, size_t end) {
     // pmspeed fast paths: the per-texel decode + powf cost ~20 % of the Color
     // Splash harbour main thread. Tables are built from the same scalar
     // functions, so the output is bit-identical to the generic loop below.
@@ -135,15 +136,15 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
             return t;
         }();
         const uint8_t alpha = unorm8(1.0f);
-        for (size_t i = 0; i < texels; ++i) {
+        for (size_t i = begin; i < end; ++i) {
             uint32_t w;
             std::memcpy(&w, raw + i * 4, 4);
-            out[i * 4] = tables.rg[w & 0x7FFu];
-            out[i * 4 + 1] = tables.rg[(w >> 11) & 0x7FFu];
-            out[i * 4 + 2] = tables.b[(w >> 22) & 0x3FFu];
-            out[i * 4 + 3] = alpha;
+            // One 4-byte store, bytes R, G, B, A in memory order.
+            const uint8_t px[4] = {tables.rg[w & 0x7FFu], tables.rg[(w >> 11) & 0x7FFu],
+                                   tables.b[(w >> 22) & 0x3FFu], alpha};
+            std::memcpy(out + i * 4, px, 4);
         }
-        return out;
+        return;
     }
     // wwhd8: WWHD's TV scan target is RGB10A2 (GX2 format 0x19); the generic
     // loop below spent ~15 % of the cutscene main thread in powf for it. The
@@ -164,7 +165,7 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
                 t.a[i] = unorm8(static_cast<float>(i) / 3.0f);
             return t;
         }();
-        for (size_t i = 0; i < texels; ++i) {
+        for (size_t i = begin; i < end; ++i) {
             uint32_t w;
             std::memcpy(&w, raw + i * 4, 4);
             out[i * 4] = tables.c[w & 0x3FFu];
@@ -172,7 +173,7 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
             out[i * 4 + 2] = tables.c[(w >> 20) & 0x3FFu];
             out[i * 4 + 3] = tables.a[(w >> 30) & 3u];
         }
-        return out;
+        return;
     }
     if (f == HostFormat::rgba16f && bytes_per_texel == 8) {
         static const auto table = [] {
@@ -181,7 +182,7 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
                 t[c] = linear_to_srgb8(half_to_float(static_cast<uint16_t>(c)));
             return t;
         }();
-        for (size_t i = 0; i < texels; ++i) {
+        for (size_t i = begin; i < end; ++i) {
             const uint8_t* p = raw + i * 8;
             out[i * 4] = table[p[0] | (p[1] << 8)];
             out[i * 4 + 1] = table[p[2] | (p[3] << 8)];
@@ -189,9 +190,9 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
             out[i * 4 + 3] = unorm8(half_to_float(
                 static_cast<uint16_t>(p[6] | (p[7] << 8))));
         }
-        return out;
+        return;
     }
-    for (size_t i = 0; i < texels; ++i) {
+    for (size_t i = begin; i < end; ++i) {
         float v[4];
         texel_to_float4(f, raw + i * bytes_per_texel, v);
         out[i * 4] = linear_to_srgb8(v[0]);
@@ -199,7 +200,48 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
         out[i * 4 + 2] = linear_to_srgb8(v[2]);
         out[i * 4 + 3] = unorm8(v[3]);
     }
+}
+
+// heapscan NWIIU_SCAN_COPY_FAST=1 (default off): the scan-copy CPU work
+// (renderer readback sRGB encode, guest scan-buffer de-tile) reuses its
+// buffers, writes the guest scan buffer in place and runs in bands on the
+// worker pool. Byte-identical output.
+inline int& scan_copy_fast_override() {
+    static int v = -1;
+    return v;
+}
+inline bool scan_copy_fast_on() {
+    if (scan_copy_fast_override() >= 0) return scan_copy_fast_override() == 1;
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_SCAN_COPY_FAST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+inline constexpr size_t kScanCopyBands = 4;
+
+// Raw host texels (any colour format; floats keep full range up to the clamp)
+// -> RGBA8 with the sRGB encode applied to RGB (alpha = clamped linear alpha).
+inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
+                                                     uint32_t bytes_per_texel,
+                                                     const uint8_t* raw,
+                                                     size_t texels) {
+    std::vector<uint8_t> out(texels * 4);
+    encode_raw_to_srgb_rgba8_range(f, bytes_per_texel, raw, out.data(), 0, texels);
     return out;
+}
+
+// heapscan NWIIU_SCAN_COPY_FAST: the same bytes into `out`, reusing its
+// storage (no per-frame allocation + zero fill of the whole frame), in
+// `bands` slices on the worker pool.
+inline void encode_raw_to_srgb_rgba8_into(HostFormat f, uint32_t bytes_per_texel,
+                                          const uint8_t* raw, size_t texels,
+                                          std::vector<uint8_t>& out, size_t bands) {
+    out.resize(texels * 4);
+    uint8_t* dst = out.data();
+    parallel_bands(texels, bands, [&](size_t b, size_t e) {
+        encode_raw_to_srgb_rgba8_range(f, bytes_per_texel, raw, dst, b, e);
+    });
 }
 
 
@@ -226,6 +268,42 @@ inline void scan_apply_offsets(const uint32_t* table, const uint8_t* src,
             }
         }
     }
+}
+
+// heapscan: rows [y0, y1) of scan_apply_offsets, plus zero fill of the
+// pitch padding (x in [w, dst_pitch_px)), i.e. exactly the bytes a zeroed
+// scratch + scan_apply_offsets leaves in those rows.
+inline void scan_apply_offsets_rows(const uint32_t* table, const uint8_t* src,
+                                    uint8_t* dst, uint32_t w, uint32_t y0, uint32_t y1,
+                                    uint32_t dst_pitch_px, bool bgra) {
+    for (uint32_t y = y0; y < y1; ++y) {
+        uint8_t* d = dst + static_cast<size_t>(y) * dst_pitch_px * 4;
+        const uint32_t* row = table + static_cast<size_t>(y) * w;
+        if (bgra) {
+            for (uint32_t x = 0; x < w; ++x, d += 4) {
+                const uint8_t* q = src + row[x];
+                d[0] = q[2];
+                d[1] = q[1];
+                d[2] = q[0];
+                d[3] = q[3];
+            }
+        } else {
+            for (uint32_t x = 0; x < w; ++x, d += 4) {
+                std::memcpy(d, src + row[x], 4);
+            }
+        }
+        if (dst_pitch_px > w) {
+            std::memset(d, 0, static_cast<size_t>(dst_pitch_px - w) * 4);
+        }
+    }
+}
+inline void scan_apply_offsets_parallel(const uint32_t* table, const uint8_t* src,
+                                        uint8_t* dst, uint32_t w, uint32_t h,
+                                        uint32_t dst_pitch_px, bool bgra, size_t bands) {
+    parallel_bands(h, bands, [&](size_t b, size_t e) {
+        scan_apply_offsets_rows(table, src, dst, w, static_cast<uint32_t>(b),
+                                static_cast<uint32_t>(e), dst_pitch_px, bgra);
+    });
 }
 
 }  // namespace nwii::runtime

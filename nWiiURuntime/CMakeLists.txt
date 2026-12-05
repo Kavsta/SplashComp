@@ -224,6 +224,11 @@ target_link_libraries(cafe_heap_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_heap_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_heap_test COMMAND cafe_heap_test)
 
+add_executable(scan_copy_fast_test tests/scan_copy_fast_test.cpp)
+target_link_libraries(scan_copy_fast_test PRIVATE nwiiu_runtime)
+target_include_directories(scan_copy_fast_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME scan_copy_fast_test COMMAND scan_copy_fast_test)
+
 add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)

@@ -6029,9 +6029,17 @@ private:
                 if (!keep) {
                     return;  // the scan target was resized meanwhile
                 }
-                destination.pixels = encode_raw_to_srgb_rgba8(
-                    slot.format, slot.bytes_per_texel, raw,
-                    static_cast<size_t>(slot.width) * slot.height);
+                if (scan_copy_fast_on()) {
+                    // heapscan: same bytes, reused buffer, row bands in parallel
+                    encode_raw_to_srgb_rgba8_into(
+                        slot.format, slot.bytes_per_texel, raw,
+                        static_cast<size_t>(slot.width) * slot.height,
+                        destination.pixels, kScanCopyBands);
+                } else {
+                    destination.pixels = encode_raw_to_srgb_rgba8(
+                        slot.format, slot.bytes_per_texel, raw,
+                        static_cast<size_t>(slot.width) * slot.height);
+                }
                 destination.present = present_upscale(slot.width, slot.height, slot.up,
                                                        destination.pixels);
             });

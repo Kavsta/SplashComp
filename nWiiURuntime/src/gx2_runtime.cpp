@@ -1812,6 +1812,33 @@ void Gx2Runtime::apply_scan_copy(uint32_t image, uint32_t image_size,
                                  uint32_t pc) {
     const uint64_t scan_size =
         static_cast<uint64_t>(scan.pitch) * scan.height * 4;
+    // heapscan NWIIU_SCAN_COPY_FAST=1: de-tile straight from the guest image
+    // into the guest scan buffer (no read copy, no zeroed scratch, no write
+    // copy), in row bands on the worker pool. Same validation order (read,
+    // then write) and the same bytes; falls back when the two ranges overlap,
+    // the memory has no arena, or a memory write trace is on.
+    static const bool traces = std::getenv("NWIIU_CS_SYNC_TRACE") != nullptr ||
+                               std::getenv("NWIIU_COLOR_TABLE_TRACE") != nullptr ||
+                               std::getenv("NWIIU_FS_TRACE") != nullptr ||
+                               std::getenv("NWIIU_POOL_TRACE") != nullptr ||
+                               std::getenv("NWIIU_MATRIX_TRACE") != nullptr;
+    const bool overlap = uint64_t{image} < uint64_t{scan.address} + scan_size &&
+                         uint64_t{scan.address} < uint64_t{image} + image_size;
+    if (scan_copy_fast_on() && !traces && !overlap && memory_.has_arena() &&
+        scan_size <= 0xFFFFFFFFull) {
+        const uint8_t* src =
+            memory_.checked_span(image, image_size, pc, MemoryAccess::read);
+        uint8_t* dst = memory_.checked_span(
+            scan.address, static_cast<uint32_t>(scan_size), pc, MemoryAccess::write);
+        if (src != nullptr && dst != nullptr) {
+            memory_.mark_written(scan.address, static_cast<uint32_t>(scan_size));
+            scan_apply_offsets_parallel(table.data(), src, dst, scan.width,
+                                        scan.height, scan.pitch, bgra,
+                                        kScanCopyBands);
+            ++scan_copy_fast_count_;
+            return;
+        }
+    }
     surface_scratch_.resize(image_size);
     memory_.read_bytes(image, surface_scratch_, pc);
     scan_scratch_.assign(static_cast<std::size_t>(scan_size), 0);

@@ -378,6 +378,7 @@ public:
     void flush_lazy_scan_all();
     void flush_lazy_scan_overlapping(uint32_t address, uint32_t size);
     uint64_t lazy_scan_deferred() const { return lazy_scan_deferred_; }
+    uint64_t scan_copy_fast_count() const { return scan_copy_fast_count_; }
     uint64_t lazy_scan_flushes() const { return lazy_scan_flushes_; }
     std::vector<std::pair<uint32_t, uint32_t>> take_texture_invalidates() {
         return std::exchange(pending_texture_invalidates_, {});
@@ -527,6 +528,7 @@ private:
     Gx2State state_;
     std::vector<uint8_t> surface_scratch_;
     std::vector<uint8_t> scan_scratch_;
+    uint64_t scan_copy_fast_count_{};  // heapscan: in-place scan copies (tests)
     using ScanKey = std::array<uint32_t, 10>;
     std::array<std::pair<ScanKey, std::shared_ptr<const std::vector<uint32_t>>>, 2>
         scan_tables_{};
