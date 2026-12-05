@@ -187,6 +187,17 @@ struct FastMutexState {
         std::map<uint32_t, uint64_t> timed_wait_deadlines;
     };
 
+    // heapscan: the public expanded-heap entry points wrap these with the
+    // NWIIU_HEAP_OPLOG diagnostic (off: one cached pointer test).
+    uint32_t create_expanded_heap_impl(uint32_t base, uint32_t size,
+                                       uint32_t flags, uint32_t pc);
+    uint32_t destroy_expanded_heap_impl(uint32_t handle, uint32_t pc);
+    uint32_t allocate_expanded_impl(uint32_t handle, uint32_t size,
+                                    int32_t alignment, uint32_t pc);
+    void free_expanded_impl(uint32_t handle, uint32_t address, uint32_t pc);
+    uint32_t resize_expanded_impl(uint32_t handle, uint32_t address,
+                                  uint32_t new_size, uint32_t pc);
+    uint32_t last_alloc_steps_{};
     [[noreturn]] void fault(const char* reason, uint32_t address,
                             uint32_t width, uint32_t pc,
                             MemoryAccess access = MemoryAccess::read) const;

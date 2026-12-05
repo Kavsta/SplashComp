@@ -14,6 +14,7 @@
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/frame_cost.h"
+#include "runtime/heap_oplog.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/latte_surface.h"
 #include "runtime/gx2_mrt.h"
@@ -8958,6 +8959,8 @@ private:
         hostpc::on_swap(swap);  // cshotspot NWIIU_HOSTPC_SAMPLE (off: one cached bool)
         // cscombo3 NWIIU_GPU_TIME: frame tags + GT / GPU-TIME-WIN lines
         if (const int gt = gputime::mode(); gt != 0) gputime::on_swap(swap, gt);
+        oplog::set_swap(swap);  // heapscan NWIIU_HEAP_OPLOG frame tag (one relaxed store)
+        if ((swap & 63u) == 0 && oplog::on()) oplog::flush();
         if (frame_times != 0) {
             const uint64_t ns = SDL_GetTicksNS();
             if (frame_prev_ns_ != 0) {

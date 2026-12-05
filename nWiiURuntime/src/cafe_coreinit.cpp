@@ -1,5 +1,7 @@
 #include "runtime/cafe_coreinit.h"
 #include "runtime/env_cache.h"
+#include "runtime/frame_cost.h"
+#include "runtime/heap_oplog.h"
 
 #include "runtime/cafe_runtime.h"
 #include "runtime/cafe_swkbd.h"
@@ -600,7 +602,7 @@ void CafeCoreinit::mirror_expanded(const ExpandedHeap& heap, uint32_t pc) {
     }
 }
 
-uint32_t CafeCoreinit::create_expanded_heap(uint32_t base, uint32_t size,
+uint32_t CafeCoreinit::create_expanded_heap_impl(uint32_t base, uint32_t size,
                                             uint32_t flags, uint32_t pc) {
     constexpr uint32_t alignment = 4;
     if (base == 0 ||
@@ -642,7 +644,7 @@ uint32_t CafeCoreinit::create_expanded_heap(uint32_t base, uint32_t size,
     return handle;
 }
 
-uint32_t CafeCoreinit::destroy_expanded_heap(uint32_t handle, uint32_t pc) {
+uint32_t CafeCoreinit::destroy_expanded_heap_impl(uint32_t handle, uint32_t pc) {
     const auto& heap = expanded_heap(handle, pc);
     // Cemu MEMDestroyExpHeap (coreinit_MEM_ExpHeap.cpp:439) only
     // validates the handle and unlinks the heap; blocks still allocated die
@@ -1292,7 +1294,7 @@ uint32_t CafeCoreinit::frame_allocatable(uint32_t handle, int32_t alignment,
     return end > begin ? end - begin : 0;
 }
 
-uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
+uint32_t CafeCoreinit::allocate_expanded_impl(uint32_t handle, uint32_t size,
                                          int32_t alignment, uint32_t pc) {
     auto& heap = expanded_heap(handle, pc);
     uint32_t magnitude = alignment_magnitude(alignment, pc, handle);
@@ -1387,12 +1389,14 @@ uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
                          payload[0], payload[1], payload[2], payload[3],
                          payload[4], payload[5], payload[6], payload[7]);
         }
+        last_alloc_steps_ = static_cast<uint32_t>(step) + 1;
         return result;
     }
+    last_alloc_steps_ = static_cast<uint32_t>(heap.free.size());
     return 0;
 }
 
-void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
+void CafeCoreinit::free_expanded_impl(uint32_t handle, uint32_t address,
                                  uint32_t pc) {
     auto& heap = expanded_heap(handle, pc);
     const auto allocation = heap.allocated.find(address);
@@ -1432,7 +1436,7 @@ void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
     mirror_expanded(heap, pc);
 }
 
-uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
+uint32_t CafeCoreinit::resize_expanded_impl(uint32_t handle, uint32_t address,
                                        uint32_t new_size, uint32_t pc) {
     auto& heap = expanded_heap(handle, pc);
     const auto found = heap.allocated.find(address);
@@ -1508,6 +1512,114 @@ uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
         return block.size;
     }
     return 0;
+}
+
+// heapscan NWIIU_HEAP_OPLOG wrappers (diagnostic; off = one cached test).
+namespace {
+template <typename Heaps>
+void oplog_sizes(const Heaps& heaps, uint32_t handle, oplog::Record& r) {
+    const auto found = heaps.find(handle);
+    if (found != heaps.end()) {
+        r.free_n = static_cast<uint32_t>(found->second.free.size());
+        r.used_n = static_cast<uint32_t>(found->second.allocated.size());
+    }
+}
+uint32_t oplog_ns(uint64_t t0) {
+    const uint64_t d = framecost::now_ns() - t0;
+    return d > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<uint32_t>(d);
+}
+} // namespace
+
+uint32_t CafeCoreinit::create_expanded_heap(uint32_t base, uint32_t size,
+                                            uint32_t flags, uint32_t pc) {
+    if (!oplog::on()) {
+        return create_expanded_heap_impl(base, size, flags, pc);
+    }
+    const uint64_t t0 = framecost::now_ns();
+    const uint32_t result = create_expanded_heap_impl(base, size, flags, pc);
+    oplog::Record r{};
+    r.ns = oplog_ns(t0);
+    r.op = static_cast<uint8_t>(oplog::Op::create);
+    r.handle = result;
+    r.a = base;
+    r.b = size;
+    r.c = flags;
+    r.result = result;
+    oplog_sizes(expanded_heaps_, result, r);
+    oplog::write(r);
+    return result;
+}
+
+uint32_t CafeCoreinit::destroy_expanded_heap(uint32_t handle, uint32_t pc) {
+    if (!oplog::on()) {
+        return destroy_expanded_heap_impl(handle, pc);
+    }
+    const uint64_t t0 = framecost::now_ns();
+    const uint32_t result = destroy_expanded_heap_impl(handle, pc);
+    oplog::Record r{};
+    r.ns = oplog_ns(t0);
+    r.op = static_cast<uint8_t>(oplog::Op::destroy);
+    r.handle = handle;
+    r.result = result;
+    oplog::write(r);
+    return result;
+}
+
+uint32_t CafeCoreinit::allocate_expanded(uint32_t handle, uint32_t size,
+                                         int32_t alignment, uint32_t pc) {
+    if (!oplog::on()) {
+        return allocate_expanded_impl(handle, size, alignment, pc);
+    }
+    const uint64_t t0 = framecost::now_ns();
+    last_alloc_steps_ = 0;
+    const uint32_t result = allocate_expanded_impl(handle, size, alignment, pc);
+    oplog::Record r{};
+    r.ns = oplog_ns(t0);
+    r.op = static_cast<uint8_t>(oplog::Op::alloc);
+    r.handle = handle;
+    r.a = size;
+    r.b = static_cast<uint32_t>(alignment);
+    r.result = result;
+    r.steps = last_alloc_steps_;
+    oplog_sizes(expanded_heaps_, handle, r);
+    oplog::write(r);
+    return result;
+}
+
+void CafeCoreinit::free_expanded(uint32_t handle, uint32_t address,
+                                 uint32_t pc) {
+    if (!oplog::on()) {
+        free_expanded_impl(handle, address, pc);
+        return;
+    }
+    const uint64_t t0 = framecost::now_ns();
+    free_expanded_impl(handle, address, pc);
+    oplog::Record r{};
+    r.ns = oplog_ns(t0);
+    r.op = static_cast<uint8_t>(oplog::Op::free);
+    r.handle = handle;
+    r.a = address;
+    oplog_sizes(expanded_heaps_, handle, r);
+    oplog::write(r);
+}
+
+uint32_t CafeCoreinit::resize_expanded(uint32_t handle, uint32_t address,
+                                       uint32_t new_size, uint32_t pc) {
+    if (!oplog::on()) {
+        return resize_expanded_impl(handle, address, new_size, pc);
+    }
+    const uint64_t t0 = framecost::now_ns();
+    const uint32_t result = resize_expanded_impl(handle, address, new_size, pc);
+    oplog::Record r{};
+    r.ns = oplog_ns(t0);
+    r.op = static_cast<uint8_t>(oplog::Op::resize);
+    r.handle = handle;
+    r.a = address;
+    r.b = new_size;
+    r.result = result;
+    oplog_sizes(expanded_heaps_, handle, r);
+    oplog::write(r);
+    return result;
 }
 
 uint32_t CafeCoreinit::expanded_allocatable(uint32_t handle,
