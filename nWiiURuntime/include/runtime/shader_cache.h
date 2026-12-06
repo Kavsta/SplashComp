@@ -234,29 +234,40 @@ uint64_t page_in_dir(const std::filesystem::path& dir, const std::vector<std::st
 // in exactly those. On the b2 route that is 72 translation loads (~9 MB), not
 // the whole directory (692 MB / 4938 files on a shared rig cache). Lines that
 // are not such a path (damage, a cut write, anything with a directory part)
-// are ignored. Local data, never shipped.
+// are ignored. Entries whose file is gone (cache cleared, entry replaced) are
+// dropped when the page-in finds them missing (prune rewrites the journal);
+// when the cap is reached new loads are not recorded and one
+// SHADER-CACHE-PAGEIN-FULL line is printed. Local data, never shipped.
 class PageInJournal {
 public:
-    explicit PageInJournal(std::filesystem::path file);
+    explicit PageInJournal(std::filesystem::path file, size_t cap = kCap);
     // valid entries read at construction, in file order (deduplicated)
     const std::vector<std::string>& entries() const { return entries_; }
     // appends `rel` once; false if already listed, invalid or the cap is hit
     bool record(const std::string& rel);
+    // drops `gone` and rewrites the journal (temp file + rename); returns the
+    // entries dropped
+    size_t prune(const std::vector<std::string>& gone);
     size_t size() const;
+    bool full_logged() const;
     static bool valid(const std::string& rel);
     static constexpr size_t kCap = 65536;
 
 private:
     std::filesystem::path file_;
+    size_t cap_;
     mutable std::mutex mutex_;
     std::set<std::string> seen_;
-    std::vector<std::string> entries_;
+    std::vector<std::string> entries_;  // as read at construction
+    std::vector<std::string> order_;    // every listed entry, in journal order
     bool cut_line_ = false;
+    bool full_logged_ = false;
 };
-// Reads the named cache-relative files whole (missing ones skipped) until
-// `max_bytes`; returns the bytes read.
+// Reads the named cache-relative files whole (missing ones skipped and, with
+// `missing`, returned) until `max_bytes`; returns the bytes read.
 uint64_t page_in_list(const std::filesystem::path& dir, const std::vector<std::string>& rel,
-                      uint64_t max_bytes, uint64_t* files = nullptr);
+                      uint64_t max_bytes, uint64_t* files = nullptr,
+                      std::vector<std::string>* missing = nullptr);
 // NWIIU_SHADER_CACHE_PAGEIN: 0 off, 1 = journal-scoped, 2 = whole dir ("all").
 int parse_page_in_mode(const char* v);
 

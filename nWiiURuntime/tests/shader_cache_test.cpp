@@ -630,6 +630,40 @@ void test_page_in_journal() {
     test::require(fixed.entries().size() == 2, "the new entry is on its own line");
     test::require(page_in_list(d, {"tr/" + std::string(32, '0') + ".nwtr"}, 1ull << 30, &files) == 0 && files == 0,
                   "a listed file that is gone is skipped");
+
+    // review round 1: entries whose file is gone are pruned; the cap logs once
+    {
+        const auto e = [](char c) { return "tr/" + std::string(32, c) + ".nwtr"; };
+        const auto jf = d / "prune.nwpi";
+        {
+            PageInJournal j(jf);
+            for (char c : {'1', '2', '3'}) test::require(j.record(e(c)), "recorded");
+        }
+        const std::vector<uint8_t> bytes(100, 7);
+        test::write_bytes(d / e('1'), std::as_bytes(std::span(bytes)));
+        test::write_bytes(d / e('3'), std::as_bytes(std::span(bytes)));  // e('2') has no file
+        PageInJournal j(jf);
+        std::vector<std::string> missing;
+        test::require(page_in_list(d, j.entries(), 1ull << 30, &files, &missing) == 200 && files == 2 &&
+                          missing == std::vector<std::string>{e('2')},
+                      "page-in reports the listed file that is gone");
+        test::require(j.prune(missing) == 1 && j.size() == 2 && j.prune(missing) == 0, "pruned once");
+        test::require(j.record(e('4')) && j.size() == 3, "records after a prune");
+        test::require(PageInJournal(jf).entries() ==
+                          std::vector<std::string>{e('1'), e('3'), e('4')},
+                      "journal rewritten without the gone entry, order kept, new entry appended");
+        test::require(!std::filesystem::exists(jf.string() + ".tmp"), "no temp file left");
+
+        PageInJournal small(d / "cap.nwpi", 2);
+        test::require(small.record(e('1')) && small.record(e('2')) && !small.full_logged(), "under the cap");
+        test::require(!small.record(e('3')) && small.full_logged() && small.size() == 2,
+                      "at the cap: not recorded, logged");
+        test::require(!small.record(e('4')) && small.size() == 2, "still full (logged once)");
+        test::require(small.prune({e('1')}) == 1 && !small.full_logged() && small.record(e('3')),
+                      "a prune makes room again");
+        test::require(PageInJournal(d / "cap.nwpi", 2).entries() == std::vector<std::string>{e('2'), e('3')},
+                      "cap journal on disk");
+    }
 }
 
 // csshaderlist S0: the live counter split (translate / pipeline / other) and

@@ -4,6 +4,7 @@
 #include "runtime/compile_progress.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -830,7 +831,8 @@ bool PageInJournal::valid(const std::string& rel) {
     return true;
 }
 
-PageInJournal::PageInJournal(std::filesystem::path file) : file_(std::move(file)) {
+PageInJournal::PageInJournal(std::filesystem::path file, size_t cap)
+    : file_(std::move(file)), cap_(cap) {
     std::ifstream in(file_, std::ios::binary);
     if (!in) return;
     const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
@@ -839,18 +841,31 @@ PageInJournal::PageInJournal(std::filesystem::path file) : file_(std::move(file)
         size_t end = text.find('\n', pos);
         if (end == std::string::npos) end = text.size();
         const std::string line = text.substr(pos, end - pos);
-        if (valid(line) && entries_.size() < kCap && seen_.insert(line).second) {
+        if (valid(line) && entries_.size() < cap_ && seen_.insert(line).second) {
             entries_.push_back(line);
         }
         pos = end + 1;
     }
+    order_ = entries_;
     cut_line_ = !text.empty() && text.back() != '\n';
 }
 
 bool PageInJournal::record(const std::string& rel) {
     if (!valid(rel)) return false;
     std::lock_guard lock(mutex_);
-    if (seen_.size() >= kCap || !seen_.insert(rel).second) return false;
+    if (seen_.count(rel) != 0) return false;
+    if (seen_.size() >= cap_) {
+        if (!full_logged_) {
+            full_logged_ = true;
+            std::fprintf(stderr,
+                         "SHADER-CACHE-PAGEIN-FULL journal=%s entries=%zu: new loads are not "
+                         "recorded until missing entries are pruned\n",
+                         file_.string().c_str(), seen_.size());
+        }
+        return false;
+    }
+    seen_.insert(rel);
+    order_.push_back(rel);
     if (FILE* f = std::fopen(file_.string().c_str(), "a")) {
         if (cut_line_) std::fputc('\n', f);
         std::fprintf(f, "%s\n", rel.c_str());
@@ -860,20 +875,51 @@ bool PageInJournal::record(const std::string& rel) {
     return true;
 }
 
+size_t PageInJournal::prune(const std::vector<std::string>& gone) {
+    std::lock_guard lock(mutex_);
+    size_t dropped = 0;
+    for (const auto& g : gone) dropped += seen_.erase(g);
+    if (dropped == 0) return 0;
+    order_.erase(std::remove_if(order_.begin(), order_.end(),
+                                [&](const std::string& e) { return seen_.count(e) == 0; }),
+                 order_.end());
+    // rewrite: temp file + rename, so a crash leaves the old or the new list
+    const auto tmp = file_.string() + ".tmp";
+    if (FILE* f = std::fopen(tmp.c_str(), "w")) {
+        for (const auto& e : order_) std::fprintf(f, "%s\n", e.c_str());
+        const bool ok = std::fflush(f) == 0;
+        std::fclose(f);
+        std::error_code ec;
+        if (ok) std::filesystem::rename(tmp, file_, ec);
+        if (!ok || ec) std::filesystem::remove(tmp, ec);
+    }
+    cut_line_ = false;
+    full_logged_ = false;
+    return dropped;
+}
+
 size_t PageInJournal::size() const {
     std::lock_guard lock(mutex_);
     return seen_.size();
 }
 
+bool PageInJournal::full_logged() const {
+    std::lock_guard lock(mutex_);
+    return full_logged_;
+}
+
 uint64_t page_in_list(const std::filesystem::path& dir, const std::vector<std::string>& rel,
-                      uint64_t max_bytes, uint64_t* files) {
+                      uint64_t max_bytes, uint64_t* files, std::vector<std::string>* missing) {
     uint64_t total = 0, n = 0;
     std::vector<char> buf(1 << 20);
     for (const auto& r : rel) {
         if (total >= max_bytes) break;
         if (!PageInJournal::valid(r)) continue;
         FILE* f = std::fopen((dir / r).string().c_str(), "rb");
-        if (f == nullptr) continue;
+        if (f == nullptr) {
+            if (missing != nullptr && errno == ENOENT) missing->push_back(r);
+            continue;
+        }
         size_t got = 0;
         while (total < max_bytes && (got = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
             total += got;
@@ -1301,22 +1347,28 @@ ShaderCache* ShaderCache::instance() {
                 const unsigned long m = mb != nullptr ? std::strtoul(mb, nullptr, 10) : 0;
                 const uint64_t cap = uint64_t{m >= 1 && m <= 8192 ? m : 512} << 20;
                 std::vector<std::string> listed;
+                std::shared_ptr<PageInJournal> journal;
                 if (mode == 1) {  // hitches: scoped to what play loaded before
-                    auto journal = std::make_shared<PageInJournal>(default_dir() / "pagein.nwpi");
+                    journal = std::make_shared<PageInJournal>(default_dir() / "pagein.nwpi");
                     listed = journal->entries();
-                    c->disk().set_page_in_journal(std::move(journal));
+                    c->disk().set_page_in_journal(journal);
                 }
-                std::thread([dir = default_dir(), cap, mode, listed = std::move(listed)] {
+                std::thread([dir = default_dir(), cap, mode, listed = std::move(listed), journal] {
                     const auto t0 = std::chrono::steady_clock::now();
                     uint64_t files = 0;
-                    const uint64_t bytes = mode == 1 ? page_in_list(dir, listed, cap, &files)
+                    std::vector<std::string> missing;
+                    const uint64_t bytes = mode == 1 ? page_in_list(dir, listed, cap, &files, &missing)
                                                      : page_in_dir(dir, {"tr", "st", "msl"}, cap, &files);
+                    const size_t pruned = journal ? journal->prune(missing) : 0;  // files gone
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - t0).count();
-                    std::fprintf(stderr, "SHADER-CACHE-PAGEIN mode=%s listed=%zu files=%llu mb=%.1f ms=%lld\n",
+                    std::fprintf(stderr,
+                                 "SHADER-CACHE-PAGEIN mode=%s listed=%zu files=%llu mb=%.1f ms=%lld "
+                                 "pruned=%zu\n",
                                  mode == 1 ? "journal" : "all", listed.size(),
                                  static_cast<unsigned long long>(files),
-                                 static_cast<double>(bytes) / (1 << 20), static_cast<long long>(ms));
+                                 static_cast<double>(bytes) / (1 << 20), static_cast<long long>(ms),
+                                 pruned);
                 }).detach();
             }
             return c;
