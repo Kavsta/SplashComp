@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -55,20 +56,23 @@ struct Cursor {
 bool write_atomic(const std::filesystem::path& file, const std::vector<uint8_t>& bytes) {
     std::error_code ec;
     std::filesystem::create_directories(file.parent_path(), ec);
-    const auto tmp = file.string() + ".tmp" + std::to_string(::getpid());
+    // unique per writer (two threads saving the same index must not share a temp file)
+    static std::atomic<uint64_t> counter{0};
+    const auto tmp = file.string() + ".tmp" + std::to_string(::getpid()) + "_" + std::to_string(counter.fetch_add(1));
+    bool ok = false;
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return false;
-        }
-        out.write(reinterpret_cast<const char*>(bytes.data()),
-                  static_cast<std::streamsize>(bytes.size()));
-        if (!out) {
-            return false;
+        if (out) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            ok = static_cast<bool>(out.flush());
         }
     }
-    std::filesystem::rename(tmp, file, ec);
-    return !ec;
+    if (ok) {
+        std::filesystem::rename(tmp, file, ec);
+        ok = !ec;
+    }
+    if (!ok) std::filesystem::remove(tmp, ec);  // a full disk leaves no partial temp files behind
+    return ok;
 }
 
 bool read_all(const std::filesystem::path& file, std::vector<uint8_t>& out) {
@@ -233,11 +237,8 @@ std::string read_priority(const std::filesystem::path& file, PriorityTags& out) 
 }
 
 bool write_priority(const std::filesystem::path& file, const PriorityTags& tags) {
-    std::ofstream f(file, std::ios::binary | std::ios::trunc);
-    if (!f) return false;
-    const auto text = serialize_priority(tags);
-    f.write(text.data(), static_cast<std::streamsize>(text.size()));
-    return static_cast<bool>(f);
+    const auto text = serialize_priority(tags);  // no checksum: a cut file could lose whole tags, so replace atomically
+    return write_atomic(file, std::vector<uint8_t>(text.begin(), text.end()));
 }
 
 std::string save_key_value(std::string_view text, std::string_view key) {

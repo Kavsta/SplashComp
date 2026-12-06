@@ -796,6 +796,46 @@ void test_tiered_prewarm() {
                   "finished: no background badge");
 }
 
+// review-shader: list / index / signature / variant / priority writes replace the file atomically, from several
+// threads at once, and leave no temp file behind when they fail
+void test_atomic_writes() {
+    test::TempDir tmp;
+    const auto f = tmp.path() / "st_index.nwsi";
+    std::atomic<int> ok{0};
+    std::vector<std::thread> ts;
+    for (uint64_t t = 0; t < 8; ++t) {
+        ts.emplace_back([&, t] {
+            for (uint64_t i = 0; i < 40; ++i) {
+                plist::StageIndex x;
+                for (uint64_t k = 0; k < 20; ++k) x.set_vs({t, k}, {1, i});
+                if (x.save(f, "s")) ok.fetch_add(1);
+            }
+        });
+    }
+    for (auto& t : ts) t.join();
+    plist::StageIndex back;
+    test::require(ok.load() == 320 && back.load(f, "s") && back.size() == 20,
+                  "concurrent saves of one index all succeed and leave a whole index");
+    const auto leftovers = [&] {
+        size_t n = 0;
+        for (const auto& e : std::filesystem::directory_iterator(tmp.path()))
+            n += e.path().filename().string().find(".tmp") != std::string::npos;
+        return n;
+    };
+    test::require(leftovers() == 0, "no temp files after concurrent saves");
+    std::filesystem::create_directories(tmp.path() / "taken.nwpl");  // a directory where the file should go
+    test::require(!plist::write_list(tmp.path() / "taken.nwpl", {rec(1)}, {}), "a failed rename is reported");
+    plist::PriorityTags tags;
+    tags["R"] = {1};
+    std::filesystem::create_directories(tmp.path() / "taken.nwpr");
+    test::require(!plist::write_priority(tmp.path() / "taken.nwpr", tags), "priority write reports failure");
+    test::require(leftovers() == 0, "a failed write leaves no temp file");
+    test::require(plist::write_priority(tmp.path() / "ok.nwpr", tags), "priority file written");
+    plist::PriorityTags rd;
+    test::require(plist::read_priority(tmp.path() / "ok.nwpr", rd).empty() && rd == tags && leftovers() == 0,
+                  "priority file round-trips through the atomic write");
+}
+
 // review-shader: the text formats against malformed, truncated, other-version and CRLF input
 void test_text_formats_edge_cases() {
     plist::StageIndex idx;
@@ -978,6 +1018,7 @@ int main() {
     test_prewarm_cancel_and_deadline();
     test_priority_selection();
     test_text_formats_edge_cases();
+    test_atomic_writes();
     std::puts("pipeline_list_test ok");
     return 0;
 }

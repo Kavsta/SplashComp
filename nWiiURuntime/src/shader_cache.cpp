@@ -125,23 +125,23 @@ bool write_file_atomic(const std::filesystem::path& p,
     auto tmp = p;
     tmp += ".tmp" + std::to_string(::getpid()) + "_" +
            std::to_string(counter.fetch_add(1));
+    bool ok = false;
     {
         std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) {
-            return false;
-        }
-        out.write(reinterpret_cast<const char*>(bytes.data()),
-                  static_cast<std::streamsize>(bytes.size()));
-        if (!out) {
-            return false;
+        if (out) {
+            out.write(reinterpret_cast<const char*>(bytes.data()),
+                      static_cast<std::streamsize>(bytes.size()));
+            ok = static_cast<bool>(out.flush());
         }
     }
-    std::filesystem::rename(tmp, p, ec);
-    if (ec) {
-        std::filesystem::remove(tmp, ec);
-        return false;
+    if (ok) {
+        std::filesystem::rename(tmp, p, ec);
+        ok = !ec;
     }
-    return true;
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);  // a failed write (full disk) leaves no partial temp file
+    }
+    return ok;
 }
 
 // File = magic, format, key, payload size, payload checksum, payload.
