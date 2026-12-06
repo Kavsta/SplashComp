@@ -224,6 +224,14 @@ inline Vars profile_vars(std::string_view name) {
         // ms, the plaza guest frame 44.8 -> 43.6 ms (3 runs per arm). Env-
         // overridable (=0).
         v.emplace_back("NWIIU_HEAP_FAST", "1");
+        // hitch2 2026-12-06, USER-approved: display-list replay arena merges
+        // free blocks when returned, so the arena-exhaustion GC (5-23 ms inside
+        // one GX2CallDisplayList, once per ~100 swaps at the fountain) is gone.
+        // b2 A-B-A-B-A-B x3: frames > 34 ms 35.7 -> 15.7, fountain > 34 ms
+        // 23.7 -> 4.7, fountain max 48 -> 37 ms, 0 live compiles. Only places
+        // replay payload bytes in a scratch window: pixel-identical by
+        // construction. Env-overridable (=0). HEAP_FREE_FAST is not set (~1 ms).
+        v.emplace_back("NWIIU_DL_ARENA_FAST", "1");
     }
     return v;
 }

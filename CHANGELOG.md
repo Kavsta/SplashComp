@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-12-06 (display-list arena fast path on by default)
+
+- `NWIIU_DL_ARENA_FAST=1` joined `NWIIU_PROFILE=color-splash-fast` (USER-approved; `NWIIU_DL_ARENA_FAST=0`
+  opts out). The display-list replay arena merges free blocks when they are returned, so the
+  arena-exhaustion GC that cost 5-23 ms inside one display-list call every ~100 swaps at the
+  fountain is gone. b2 prisma route, 3 runs/arm: frames over 34 ms 35.7 -> 15.7, fountain frames over
+  34 ms 23.7 -> 4.7, fountain max frame 48 -> 37 ms, no live compiles. Only the staging addresses of
+  payload copies change, so frames are identical. `NWIIU_HEAP_FREE_FAST` stays off (about 1 ms).
+
 ## 2026-12-06 (texture preload on by default)
 
 - `NWIIU_TEX_PRELOAD=1` and `NWIIU_TEX_PRELOAD_MB=8` joined `NWIIU_PROFILE=color-splash-fast`
