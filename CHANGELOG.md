@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-06 (GPU batch flush and copy dedupe)
+
+- `NWIIU_BATCH_PASS_ALIGN=1` and `NWIIU_COPY_DEDUP=1` joined `NWIIU_PROFILE=color-splash-fast`
+  (`=0` opts out; `NWIIU_RT_LOADSTORE` stays off). Batches are submitted at render-pass
+  boundaries instead of in the middle of the long G-buffer pass, and a repeated identical
+  texture copy in the same batch is skipped. M5 Pro fountain with the register fix
+  (`NWIIU_MSL_SCALAR_REGS=1`): GPU busy 7.30 -> 6.51 ms/frame, guest render work -0.9 ms,
+  pacing unchanged; frames and shader gates within run noise. Without the register fix the
+  pass-aligned flush made pacing worse, so a startup line warns about that combination; for an
+  A/B of `NWIIU_MSL_SCALAR_REGS=0` also set `NWIIU_BATCH_PASS_ALIGN=0`.
+
 ## 2026-12-06 (register rewrite for all shaders, profile row)
 
 - `NWIIU_PROFILE=color-splash-fast` sets `NWIIU_MSL_SCALAR_REGS=1` (`=0` opts out; other profiles keep the

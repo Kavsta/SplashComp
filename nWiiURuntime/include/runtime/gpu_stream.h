@@ -98,6 +98,18 @@ private:
     bool due_ = false;
 };
 
+// gbuf: NWIIU_BATCH_PASS_ALIGN was measured with NWIIU_MSL_SCALAR_REGS=1; on
+// Metal without the register rewrite its frame pacing got worse (b2, frames
+// > 34 ms 2.2 -> 9.6 %). Startup log line only (nullptr = none); nothing else
+// is coupled. `pass_align_cap` = parse_pass_align result in stream mode, else 0.
+inline const char* pass_align_regs_warning(size_t pass_align_cap, bool metal,
+                                           bool scalar_regs) {
+    if (pass_align_cap == 0 || !metal || scalar_regs) return nullptr;
+    return "GPU-STREAM warning: NWIIU_BATCH_PASS_ALIGN is on but NWIIU_MSL_SCALAR_REGS is "
+           "off (measured: worse frame pacing without the register rewrite; for an A/B "
+           "set both or neither)";
+}
+
 // Per-draw dynamic pass state. Default = what a fresh pass has (SDL sets the
 // full-target viewport/scissor and stencil reference 0).
 struct DynState {

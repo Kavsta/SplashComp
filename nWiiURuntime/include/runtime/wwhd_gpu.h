@@ -270,6 +270,11 @@ public:
         // proof line: which SDL_GPU driver really runs (vulkan = MoltenVK on macOS)
         std::fprintf(stderr, "GPU-DEVICE driver=%s backend=%s (NWIIU_GPU_BACKEND=metal|vulkan)\n",
                      SDL_GetGPUDeviceDriver(device_), msl::backend_name(backend_));
+        if (const char* warning = stream::pass_align_regs_warning(
+                gpu_batch_mode() == 2 ? pass_align_cap() : 0,
+                backend_ == msl::Backend::metal, msl::scalar_regs_enabled())) {
+            std::fprintf(stderr, "%s\n", warning);
+        }
         // pm-mfx: tools/sdl-patched exposes the Metal handles as device
         // properties; stock SDL has none (proof line for the vendored build).
         {

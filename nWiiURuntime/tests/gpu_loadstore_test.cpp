@@ -657,6 +657,18 @@ void test_batch_gate_frames() {
                   "random frames: no span, hook used, hard cap kept");
 }
 
+void test_pass_align_warning() {
+    test::require(pass_align_regs_warning(2048, true, false) != nullptr,
+                  "pass-align on, scalar regs off, Metal: warn");
+    test::require(pass_align_regs_warning(2048, true, true) == nullptr, "both on: quiet");
+    test::require(pass_align_regs_warning(0, true, false) == nullptr, "pass-align off: quiet");
+    test::require(pass_align_regs_warning(2048, false, false) == nullptr, "not Metal: quiet");
+    const std::string w = pass_align_regs_warning(512, true, false);
+    test::require(w.find('\n') == std::string::npos &&
+                      w.find("NWIIU_BATCH_PASS_ALIGN") != std::string::npos &&
+                      w.find("NWIIU_MSL_SCALAR_REGS") != std::string::npos,
+                  "one line naming both switches");
+}
 }  // namespace
 
 int main() {
@@ -675,5 +687,6 @@ int main() {
     test_copy_dedup_bound();
     test_batch_gate_labels();
     test_batch_gate_frames();
+    test_pass_align_warning();
     return 0;
 }

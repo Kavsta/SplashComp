@@ -349,6 +349,31 @@ void test_combo_rows() {
                   "the other combo rows still apply");
 }
 
+// gbuf, USER decision 12-06: pass-aligned batches + copy dedupe in the fast
+// profile only; the store policy (NWIIU_RT_LOADSTORE) is in no profile.
+void test_gbuf_rows() {
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_BATCH_PASS_ALIGN", "1") &&
+                      has(profile_vars("color-splash-fast"), "NWIIU_COPY_DEDUP", "1"),
+                  "color-splash-fast sets BATCH_PASS_ALIGN / COPY_DEDUP");
+    for (const char* name : {"color-splash", "color-splash-fast", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_RT_LOADSTORE", "no profile sets NWIIU_RT_LOADSTORE");
+            if (std::string_view(name) != "color-splash-fast") {
+                test::require(key != "NWIIU_BATCH_PASS_ALIGN" && key != "NWIIU_COPY_DEDUP",
+                              "other profiles leave the gbuf rows unset");
+            }
+        }
+    }
+    Env e;
+    e.set("NWIIU_BATCH_PASS_ALIGN", "0");
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    test::require(std::string(e.get("NWIIU_BATCH_PASS_ALIGN")) == "0",
+                  "explicit env value overrides the pass-align row");
+    test::require(std::string(e.get("NWIIU_COPY_DEDUP")) == "1", "dedupe row applied when unset");
+    test::require(e.get("NWIIU_RT_LOADSTORE") == nullptr, "store policy stays unset");
+}
+
 // pmsblock: Latte SIN/COS in turns, in both color-splash profiles only.
 void test_trig_turns() {
     for (const char* name : {"color-splash", "color-splash-fast"}) {
@@ -388,6 +413,7 @@ int main() {
     test_csperf_present_rows();
     test_tex_upload_batch_row();
     test_combo_rows();
+    test_gbuf_rows();
     test_unknown_and_empty();
     test_color_splash();
     test_wwhd();

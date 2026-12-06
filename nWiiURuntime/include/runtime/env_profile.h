@@ -192,6 +192,14 @@ inline Vars profile_vars(std::string_view name) {
         // extra routes: see work notes cs-shaders-gpu section 11. Env-overridable
         // (=0); other profiles keep the code default (off).
         v.emplace_back("NWIIU_MSL_SCALAR_REGS", "1");
+        // gbuf 2026-12-06 (b2 route, 2 runs/arm), USER decision 12-06: batches
+        // flush at render-pass boundaries (GPU 7.30 -> 6.51 ms/frame, guest
+        // render -0.9 ms with NWIIU_MSL_SCALAR_REGS=1; without the register
+        // rewrite pacing got worse, see the startup warning) and exact
+        // repeated-copy dedupe (-0.1 ms). Frames and shader gates within run
+        // noise. NWIIU_RT_LOADSTORE stays off (no gain). Env-overridable (=0).
+        v.emplace_back("NWIIU_BATCH_PASS_ALIGN", "1");
+        v.emplace_back("NWIIU_COPY_DEDUP", "1");
     }
     return v;
 }
