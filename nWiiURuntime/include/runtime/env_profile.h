@@ -185,6 +185,13 @@ inline Vars profile_vars(std::string_view name) {
         // Metal-compiler bound, the cold 1297-record card went 16.4 s (4 threads)
         // -> ~10 s on a 12-core machine. Env-overridable (a number, e.g. =4).
         v.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
+        // regall 2026-12-06: translated shaders keep the guest's register file as
+        // plain scalars (every index is constant: 134/134 shaders qualify) instead
+        // of float4 R[128], which Metal cannot keep in registers. Fountain GPU busy
+        // 22.4 -> 9.7 ms/frame, frames > 34 ms 24.6 -> 7.6 %. Framediff on the
+        // extra routes: see work notes cs-shaders-gpu section 11. Env-overridable
+        // (=0); other profiles keep the code default (off).
+        v.emplace_back("NWIIU_MSL_SCALAR_REGS", "1");
     }
     return v;
 }

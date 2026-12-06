@@ -78,6 +78,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_VSYNC_GRACE_US` | `4000` | `color-splash-fast` | A vsync wait within 4 ms after a vblank counts that vblank (csperf R3). |
 | `NWIIU_SHADER_LIST` | `1` | `color-splash-fast` | Shipped pipeline list + first-launch scan of the player's dump (csshaderlist round 3): cold first launch 82 / 190 live translates / pipelines -> 0 / 0 on the measured route; card ~6.9 s cold, ~0.07 s warm. Needs `NWIIU_TITLE_CONFIG`. Details in the optional-gate row below. |
 | `NWIIU_SHADER_OPT_CACHE` | `1` | `color-splash-fast` | Optimizer result cached on the pre-optimizer SPIR-V (warm prewarm skips the optimizer). |
+| `NWIIU_MSL_SCALAR_REGS` | `1` | `color-splash-fast` | Register file as plain scalars in every translated shader (see the `NWIIU_MSL_SCALAR_REGS=1` row below). Fountain GPU busy 22.4 -> 9.7 ms/frame; also fixes shaders the Metal compiler miscompiles with the array (audience silhouettes, port railing band). `=0` opts out. |
 | `NWIIU_TEX_UPLOAD_BATCH` | `1` | `color-splash-fast` | Staged texture uploads submitted as one batch (cspresent, 2026-12-05). |
 | `NWIIU_RENDER_THREAD` | `1` | `color-splash-fast` | Live-read render thread (cscombo 2026-12-05). Needs `NWIIU_HOST_THREADS` unset/0 and `NWIIU_ASYNC_RENDER` off (both default). |
 | `NWIIU_RENDER_THREAD_RING` | `2048` | `color-splash-fast` | Render-thread command ring slots. |

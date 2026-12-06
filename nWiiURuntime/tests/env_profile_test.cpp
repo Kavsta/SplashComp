@@ -320,6 +320,23 @@ void test_combo_rows() {
                           "other profiles leave SHADER_LIST / SHADER_OPT_CACHE unset");
         }
     }
+    // regall: the scalar-register rewrite is a fast-profile row only.
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_MSL_SCALAR_REGS", "1"),
+                  "color-splash-fast sets MSL_SCALAR_REGS");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_MSL_SCALAR_REGS",
+                          "other profiles keep the MSL_SCALAR_REGS code default");
+        }
+    }
+    {
+        Env off;
+        off.set("NWIIU_MSL_SCALAR_REGS", "0");
+        apply("color-splash-fast", [&](const char* k) { return off.get(k); },
+              [&](const char* k, const char* v) { off.set(k, v); });
+        test::require(std::string(off.get("NWIIU_MSL_SCALAR_REGS")) == "0",
+                      "explicit NWIIU_MSL_SCALAR_REGS=0 wins over the profile");
+    }
     Env e;
     e.set("NWIIU_RENDER_THREAD", "0");
     e.set("NWIIU_BLOCK_CHAIN", "0");

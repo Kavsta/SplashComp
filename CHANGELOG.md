@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-12-06 (register rewrite for all shaders, profile row)
+
+- `NWIIU_PROFILE=color-splash-fast` sets `NWIIU_MSL_SCALAR_REGS=1` (`=0` opts out; other profiles keep the
+  code default, off). Frame diff of off vs on on 4 more idle warp rooms (noise pair + on runs): two rooms are
+  noise-only, two render WRONG with the register array (black audience in the arena room, black band under the
+  port railing) and right with the rewrite; no room was found where the rewrite is wrong. Culprit shaders for
+  those two are not pinned. `bmpcmp` gained `mean`, `bmean`, `sys4`.
+
 ## 2026-12-06 (register fix bisect)
 
 - Visual bug in the default path fixed for one shader: the plaza arch columns' bands rendered

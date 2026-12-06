@@ -1,5 +1,8 @@
 // bmpcmp: frame diff tool (stdlib only). BMP 24/32 bit.
 //  bmpcmp pair A.bmp B.bmp [heat.ppm]          -> one line: max mean frac>0 >2 >4 >24 cells24 bbox
+//  bmpcmp mean A.bmp                           -> mean R,G,B of the frame
+//  bmpcmp bmean A.bmp x0 y0 x1 y1              -> mean R,G,B inside a box
+//  bmpcmp sys4 OFF1 OFF2 ON1 ON2 [heat.ppm]    -> pixels stable in both arms (within 2) whose OFF/ON mean differs by more than 8
 //  bmpcmp triple OFF1.bmp OFF2.bmp ON.bmp [heat.ppm] -> noise-masked comparison (mask = OFF1!=OFF2 dilated 6 px)
 #include <cstdio>
 #include <cstdlib>
@@ -33,7 +36,7 @@ static void heat(const char* path, const std::vector<uint8_t>& mx, int w, int h)
     FILE*f=fopen(path,"wb"); fprintf(f,"P6\n%d %d\n255\n",bw,bh); fwrite(o.data(),1,o.size(),f); fclose(f);
 }
 int main(int argc,char**argv){
-    if(argc<4) return 2; std::string mode=argv[1];
+    if(argc<3) return 2; std::string mode=argv[1];
     Img a,b,c;
     if(mode=="pair"){
         if(!load(argv[2],a)||!load(argv[3],b)||a.w!=b.w||a.h!=b.h){puts("ERR load/size");return 1;}
@@ -43,6 +46,28 @@ int main(int argc,char**argv){
         int cells=0; for(int by=0;by<a.h/8;by++)for(int bx=0;bx<a.w/8;bx++){ bool hit=false; for(int y=by*8;y<by*8+8&&!hit;y++)for(int x=bx*8;x<bx*8+8;x++) if(mx[(size_t)y*a.w+x]>24){hit=true;break;} cells+=hit; }
         printf("max=%d mean=%.4f gt0=%.3f%% gt2=%.3f%% gt4=%.3f%% gt24=%.3f%% cells24=%d bbox=%d,%d,%d,%d\n",mxall,(double)sum/(3.0*n),100.0*gt0/n,100.0*gt2/n,100.0*gt4/n,100.0*gt24/n,cells,x0,y0,x1,y1);
         heat(argc>4?argv[4]:nullptr,mx,a.w,a.h); return 0;
+    }
+    if(mode=="mean"){  // bmpcmp mean A.bmp -> mean R G B over the frame
+        if(!load(argv[2],a)){puts("ERR load");return 1;}
+        size_t n=(size_t)a.w*a.h; double s3[3]={0,0,0};
+        for(size_t i=0;i<n;i++) for(int k=0;k<3;k++) s3[k]+=a.rgb[i*3+k];
+        printf("mean=%.3f,%.3f,%.3f\n",s3[0]/n,s3[1]/n,s3[2]/n); return 0;
+    }
+    if(mode=="sys4"){  // bmpcmp sys4 OFF1 OFF2 ON1 ON2 [heat.ppm]: reproducible differences = pixels where OFF1~OFF2 and ON1~ON2 (within 2) but ON differs from OFF by more than 8
+        Img d; if(argc<6||!load(argv[2],a)||!load(argv[3],b)||!load(argv[4],c)||!load(argv[5],d)||a.w!=b.w||a.w!=c.w||a.w!=d.w||a.h!=b.h||a.h!=c.h||a.h!=d.h){puts("ERR load/size");return 1;}
+        size_t n=(size_t)a.w*a.h; std::vector<uint8_t> mx(n,0); uint64_t stable=0,sys8=0,sys24=0; int mxs=0;
+        for(size_t i=0;i<n;i++){ int oo=0,nn=0,on=0; for(int k=0;k<3;k++){ oo=std::max(oo,abs((int)a.rgb[i*3+k]-(int)b.rgb[i*3+k])); nn=std::max(nn,abs((int)c.rgb[i*3+k]-(int)d.rgb[i*3+k]));
+                int ma=((int)a.rgb[i*3+k]+(int)b.rgb[i*3+k])/2, mc=((int)c.rgb[i*3+k]+(int)d.rgb[i*3+k])/2; on=std::max(on,abs(ma-mc)); }
+            if(oo>2||nn>2) continue; stable++; mx[i]=(uint8_t)on; if(on>8)sys8++; if(on>24)sys24++; mxs=std::max(mxs,on); }
+        printf("sys4: stable_px=%llu sys_gt8=%llu sys_gt24=%llu max=%d\n",(unsigned long long)stable,(unsigned long long)sys8,(unsigned long long)sys24,mxs);
+        heat(argc>6?argv[6]:nullptr,mx,a.w,a.h); return 0;
+    }
+    if(mode=="bmean"){  // bmpcmp bmean A.bmp x0 y0 x1 y1 -> mean R,G,B inside the box (bisect value)
+        if(argc<7||!load(argv[2],a)){puts("ERR load");return 1;}
+        int x0=atoi(argv[3]),y0=atoi(argv[4]),x1=std::min(atoi(argv[5]),a.w),y1=std::min(atoi(argv[6]),a.h); double s3[3]={0,0,0}; size_t n=0;
+        for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){ for(int k=0;k<3;k++) s3[k]+=a.rgb[((size_t)y*a.w+x)*3+k]; n++; }
+        if(!n){puts("ERR empty box");return 1;}
+        printf("box=%.2f,%.2f,%.2f\n",s3[0]/n,s3[1]/n,s3[2]/n); return 0;
     }
     if(mode=="triple"){
         if(argc<5||!load(argv[2],a)||!load(argv[3],b)||!load(argv[4],c)||a.w!=b.w||a.w!=c.w||a.h!=b.h||a.h!=c.h){puts("ERR load/size");return 1;}
