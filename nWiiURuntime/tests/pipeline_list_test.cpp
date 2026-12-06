@@ -120,6 +120,79 @@ void test_merge_dedup() {
     test::require(plist::merge({}).empty() && plist::merge({{}, {}}).empty(), "empty merge");
 }
 
+// review-shader: the harvest merge output does not depend on the argument order
+void test_merge_canonical_order_independent() {
+    auto a = rec(1), a_k = rec(1, 0x80000000u, 0, 0, 7);       // same pipeline, other translator stamp
+    a_k.vs_id = {5, 6};
+    a_k.ps_id = {7, 8};
+    const auto b = rec(2, 5), c = rec(3, 0x80000000u, 0x41), d = rec(4);
+    auto b_fresh = b;
+    b_fresh.vs_id = {50, 51};
+    b_fresh.ps_id = {52, 53};
+    b_fresh.ps_full = {54, 55};
+    auto b_old = b;
+    b_old.vs_id = {90, 91};
+    b_old.ps_id = {92, 93};
+    b_old.ps_full = {94, 95};
+    auto c_old = c;  // fresh copy has no ids: the list's ids fill it
+    c_old.vs_id = {60, 61};
+    c_old.ps_id = {62, 63};
+    using Src = std::vector<std::vector<PipelineRecord>>;
+    const auto bytes = [](const Src& fresh, const Src& older) {
+        return plist::serialize_list(plist::merge_canonical(fresh, older), {true, true});
+    };
+    const auto want = bytes({{a, b_fresh}, {c, a_k}}, {{b_old, d}, {c_old}});
+    test::require(want == bytes({{c, a_k}, {b_fresh, a}}, {{c_old}, {d, b_old}}) &&
+                      want == bytes({{a_k}, {c}, {b_fresh, a}}, {{d}, {c_old, b_old}}) &&
+                      want == bytes({{b_fresh, c, a_k, a}}, {{c_old, b_old, d}}),
+                  "canonical merge: same records in any order give the same bytes");
+    test::require(plist::serialize_list(plist::merge({{a, b_fresh}, {c, a_k}, {b_old, d}, {c_old}}), {true, true}) !=
+                      plist::serialize_list(plist::merge({{c, a_k}, {b_fresh, a}, {d, b_old}, {c_old}}), {true, true}),
+                  "(plain merge keeps first-seen order, which is why the harvest does not use it)");
+    std::vector<PipelineRecord> back;
+    test::require(plist::parse_list(want, back).empty() && back.size() == 4, "four pipelines");
+    const auto find = [&](uint64_t h) {
+        for (const auto& r : back)
+            if (r.pipeline_hash == h) return r;
+        return PipelineRecord{};
+    };
+    test::require(find(2).vs_id == ShaderKey{50, 51} && find(2).ps_full == ShaderKey{54, 55},
+                  "a fresh cache dir wins the ids over an --add list");
+    test::require(find(3).vs_id == ShaderKey{60, 61}, "a list fills ids the fresh record lacks");
+    test::require(find(1).vs_id == ShaderKey{5, 6} && find(4).pipeline_hash == 4,
+                  "ids from any duplicate, list-only records kept");
+    for (size_t i = 1; i < back.size(); ++i) {
+        auto x = back[i - 1], y = back[i];
+        for (auto* r : {&x, &y}) { r->vs_id = r->ps_id = r->ps_full = r->key = {}; r->ps_cube = 0; }
+        test::require(serialize_record_ext(x) < serialize_record_ext(y), "sorted by merge identity");
+    }
+    test::require(plist::merge_canonical({}, {}).empty(), "empty canonical merge");
+}
+
+void test_canonical_signatures() {
+    LatteVertexInput v;
+    v.semantic = 2; v.buffer = 1; v.offset = 4; v.data_format = 30; v.num_format = 1; v.dst_sel = {0, 1, 2, 3};
+    auto v_off = v;
+    v_off.offset = 12;  // same fetch signature (semantic, components, swizzle), other layout
+    auto v_sem = v;
+    v_sem.semantic = 3;
+    std::vector<plist::SigRecord> s(4);
+    s[0].vs_program = {1, 2};
+    s[0].inputs = {v_off};
+    s[1].vs_program = {1, 2};
+    s[1].inputs = {v};
+    s[2].vs_program = {1, 2};
+    s[2].inputs = {v_sem};
+    s[3].vs_program = {0, 9};
+    s[3].inputs = {v};
+    const auto one = plist::canonical_signatures(s);
+    std::vector<plist::SigRecord> rev(s.rbegin(), s.rend());
+    test::require(one.size() == 3, "one record per (program, signature)");
+    test::require(plist::serialize_signatures(one) == plist::serialize_signatures(plist::canonical_signatures(rev)),
+                  "signature merge: input order does not change the bytes");
+    test::require(plist::canonical_signatures({}).empty(), "empty signature set");
+}
+
 void test_gates() {
     const auto legacy = rec(1), ras = rec(2, 1, 0, (1ull << 63) | 1), fmt = rec(3, 1, 0x41, 0),
                both = rec(4, 1, 0x41, (1ull << 63) | 1);
@@ -730,6 +803,8 @@ int main() {
     test_record_mrt_tail_and_legacy_compat();
     test_ext_journal_separate_and_legacy_untouched();
     test_merge_dedup();
+    test_merge_canonical_order_independent();
+    test_canonical_signatures();
     test_gates();
     test_list_file_and_versioning();
     test_stage_index();

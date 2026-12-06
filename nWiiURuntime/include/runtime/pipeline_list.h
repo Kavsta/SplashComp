@@ -66,6 +66,13 @@ std::vector<PipelineRecord> filter(std::vector<PipelineRecord> records,
 // knows the ids fills them into the earlier one.
 std::vector<PipelineRecord> merge(
     const std::vector<std::vector<PipelineRecord>>& sources);
+// The merge the harvest writes (nwiiu_pipeline_merge merge): the same records in any input order
+// give the same list bytes. `fresh` (this box's cache dirs, ids recomputed under the profile) wins
+// the ids and key of a record `older` (--add lists) also holds, as merge() with fresh first; inside a
+// class duplicates are taken in serialized-record order instead of argument order, and the result
+// is sorted by merge identity.
+std::vector<PipelineRecord> merge_canonical(const std::vector<std::vector<PipelineRecord>>& fresh,
+                                            const std::vector<std::vector<PipelineRecord>>& older);
 
 // 64-bit hash of the merge identity above (stable across translator stamps and id
 // fills; two records merge() would join have the same value).
@@ -208,6 +215,9 @@ std::vector<SigRecord> signatures_from_cache(const std::filesystem::path& dir);
 std::vector<uint8_t> serialize_signatures(const std::vector<SigRecord>& s);
 std::string parse_signatures(std::span<const uint8_t> bytes, std::vector<SigRecord>& out);
 bool write_signatures(const std::filesystem::path& file, const std::vector<SigRecord>& s);
+// One record per (program, vertex_signature of the inputs) - the scan keys VS stages by that pair -
+// sorted, so the signature file bytes do not depend on the order of the inputs.
+std::vector<SigRecord> canonical_signatures(std::vector<SigRecord> all);
 std::string read_signatures(const std::filesystem::path& file, std::vector<SigRecord>& out);
 
 // --- vertex register variants (no programs: numbers only) ---

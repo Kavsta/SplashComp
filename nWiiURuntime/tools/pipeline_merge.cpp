@@ -98,15 +98,8 @@ int main(int argc, char** argv) {
                 if (!why.empty()) { std::fprintf(stderr, "%s: %s\n", l.c_str(), why.c_str()); return 1; }
                 all.insert(all.end(), s.begin(), s.end());
             }
-            // dedupe by (program, signature)
-            std::vector<plist::SigRecord> uniq;
-            std::set<std::pair<shcache::ShaderKey, std::vector<std::array<uint32_t, 6>>>> seen;
-            for (auto& r : all) {
-                std::vector<std::array<uint32_t, 6>> sig;
-                for (const auto& v : shcache::vertex_signature(r.inputs))
-                    sig.push_back({v.semantic, v.components, v.dst_sel[0], v.dst_sel[1], v.dst_sel[2], v.dst_sel[3]});
-                if (seen.insert({r.vs_program, sig}).second) uniq.push_back(std::move(r));
-            }
+            // dedupe by (program, signature), sorted: input order does not change the bytes
+            const auto uniq = plist::canonical_signatures(std::move(all));
             if (!plist::write_signatures(out, uniq)) { std::fprintf(stderr, "write failed\n"); return 1; }
             std::printf("signatures=%zu -> %s\n", uniq.size(), out.c_str());
             return 0;
@@ -148,11 +141,11 @@ int main(int argc, char** argv) {
             no_src += got.unresolved;
             sources.push_back(std::move(recs));
         }
-        // local cache dirs first: their translation keys resolve on this box
-        for (auto& l : from_lists) sources.push_back(std::move(l));
         std::printf("ids from another dir's src: %zu, no src anywhere (%s): %zu\n", cross,
                     keep_unresolved ? "stored ids kept" : "skipped", no_src);
-        const auto merged = plist::merge(sources);
+        // local cache dirs win a record an --add list holds too (their ids are recomputed under the
+        // profile on this box); the output does not depend on the argument order
+        const auto merged = plist::merge_canonical(sources, from_lists);
         const auto kept = plist::filter(merged, gates);
         size_t with_ids = 0, raster = 0, fmt = 0, with_full = 0;
         for (const auto& r : kept) {

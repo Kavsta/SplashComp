@@ -1461,6 +1461,33 @@ void M1_merge_refuses_unreadable_inputs() {
           "M1 --add list records kept with the new dir's");
 }
 
+void M2_merge_output_independent_of_argument_order() {
+    if (g_merge_tool.empty()) return;
+    test::TempDir tmp;
+    for (const char* n : {"a", "b", "c"}) std::filesystem::create_directories(tmp.path() / n);
+    shcache::PipelineJournal(tmp.path() / "a/pipelines2.nwj", true).append(merge_rec(30, 1));
+    shcache::PipelineJournal(tmp.path() / "a/pipelines2.nwj", true).append(merge_rec(10, 1));
+    shcache::PipelineJournal(tmp.path() / "b/pipelines2.nwj", true).append(merge_rec(20, 2));
+    shcache::PipelineJournal(tmp.path() / "b/pipelines2.nwj", true).append(merge_rec(30, 2));  // same pipeline, other key
+    shcache::PipelineJournal(tmp.path() / "c/pipelines2.nwj", true).append(merge_rec(40, 3));
+    const auto base = std::string("merge --gates all --keep-unresolved ");
+    const auto a = tmp.path() / "a", b = tmp.path() / "b", c = tmp.path() / "c";
+    const auto l1 = tmp.path() / "1.nwpl", l2 = tmp.path() / "2.nwpl", l3 = tmp.path() / "3.nwpl";
+    check(run_merge(base + "--out " + q(l1) + q(a) + q(b) + q(c)) == 0 &&
+              run_merge(base + "--out " + q(l2) + q(c) + q(b) + q(a)) == 0 &&
+              run_merge(base + "--out " + q(l3) + q(b) + q(a) + q(c)) == 0,
+          "M2 three merges");
+    std::vector<shcache::PipelineRecord> back;
+    check(!slurp(l1).empty() && slurp(l1) == slurp(l2) && slurp(l1) == slurp(l3) &&
+              plist::read_list(l1, back).empty() && back.size() == 4,
+          "M2 the same dirs in any argument order give the same list bytes");
+    // the next harvest: the list as --add plus a new dir, in either order of the dirs
+    const auto h1 = tmp.path() / "h1.nwpl", h2 = tmp.path() / "h2.nwpl";
+    check(run_merge(base + "--add " + q(l1) + "--out " + q(h1) + q(c) + q(a)) == 0 &&
+              run_merge(base + "--out " + q(h2) + q(a) + q(c) + "--add " + q(l2)) == 0 && slurp(h1) == slurp(h2),
+          "M2 re-harvest with the list as --add is order independent too");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1513,6 +1540,7 @@ int main(int argc, char** argv) {
     V1_register_variants();
     V2_variant_misses_and_harvest_check();
     M1_merge_refuses_unreadable_inputs();
+    M2_merge_output_independent_of_argument_order();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);
     return 0;
 }

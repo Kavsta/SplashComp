@@ -1,12 +1,14 @@
 #include "runtime/pipeline_list.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <map>
 #include <set>
 #include <tuple>
 #include <sstream>
@@ -321,6 +323,31 @@ std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>
             }
         }
     }
+    return out;
+}
+
+std::vector<PipelineRecord> merge_canonical(const std::vector<std::vector<PipelineRecord>>& fresh,
+                                            const std::vector<std::vector<PipelineRecord>>& older) {
+    const auto flat_sorted = [](const std::vector<std::vector<PipelineRecord>>& sources) {
+        std::vector<std::pair<std::vector<uint8_t>, const PipelineRecord*>> keyed;
+        for (const auto& list : sources) {
+            for (const auto& r : list) keyed.emplace_back(shcache::serialize_record_ext(r), &r);
+        }
+        std::sort(keyed.begin(), keyed.end(),
+                  [](const auto& a, const auto& b) { return a.first < b.first; });
+        std::vector<PipelineRecord> out;
+        out.reserve(keyed.size());
+        for (const auto& [bytes, r] : keyed) out.push_back(*r);
+        return out;
+    };
+    auto merged = merge({flat_sorted(fresh), flat_sorted(older)});
+    std::vector<std::pair<std::vector<uint8_t>, size_t>> order;
+    order.reserve(merged.size());
+    for (size_t i = 0; i < merged.size(); ++i) order.emplace_back(identity_bytes(merged[i]), i);
+    std::sort(order.begin(), order.end());
+    std::vector<PipelineRecord> out;
+    out.reserve(merged.size());
+    for (const auto& [bytes, i] : order) out.push_back(std::move(merged[i]));
     return out;
 }
 
@@ -817,6 +844,37 @@ std::string parse_signatures(std::span<const uint8_t> bytes, std::vector<SigReco
 
 bool write_signatures(const std::filesystem::path& file, const std::vector<SigRecord>& s) {
     return write_atomic(file, serialize_signatures(s));
+}
+
+std::vector<SigRecord> canonical_signatures(std::vector<SigRecord> all) {
+    using SigKey = std::vector<std::array<uint32_t, 6>>;
+    const auto sig_key = [](const SigRecord& r) {
+        SigKey k;
+        for (const auto& v : shcache::vertex_signature(r.inputs))
+            k.push_back({v.semantic, v.components, v.dst_sel[0], v.dst_sel[1], v.dst_sel[2], v.dst_sel[3]});
+        return k;
+    };
+    struct Item {
+        shcache::ShaderKey program;
+        SigKey sig;
+        std::vector<uint8_t> bytes;  // the whole record: a fixed pick among equal signatures
+        size_t index;
+    };
+    std::vector<Item> items;
+    items.reserve(all.size());
+    for (size_t i = 0; i < all.size(); ++i)
+        items.push_back({all[i].vs_program, sig_key(all[i]), serialize_signatures({all[i]}), i});
+    std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) {
+        return std::tie(a.program.lo, a.program.hi, a.sig, a.bytes) < std::tie(b.program.lo, b.program.hi, b.sig, b.bytes);
+    });
+    std::vector<SigRecord> out;
+    const Item* prev = nullptr;
+    for (const auto& it : items) {
+        if (prev != nullptr && prev->program == it.program && prev->sig == it.sig) continue;
+        out.push_back(std::move(all[it.index]));
+        prev = &it;
+    }
+    return out;
 }
 
 std::string read_signatures(const std::filesystem::path& file, std::vector<SigRecord>& out) {
