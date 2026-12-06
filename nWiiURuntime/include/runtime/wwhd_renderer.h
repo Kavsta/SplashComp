@@ -1730,11 +1730,25 @@ private:
         return true;
     }
     // Draw path, texture not in the cache: was it announced by an init?
+    // hitches: journal next to the pipeline journal unless a list is named.
     texpreload::UseList& tex_preload_list() {
         static texpreload::UseList list{[] {
-            const char* v = NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_LIST");
-            return std::string(v != nullptr ? v : "");
+            std::string dir;
+            if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
+                dir = cache->disk().dir().string();
+            }
+            return texpreload::choose_list(NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_LIST"), dir);
         }()};
+        static const bool logged = [] {
+            const auto& l = list;
+            std::fprintf(stderr, "TEX-PRELOAD-LIST mode=%s keys=%zu stale_dropped=%d path=%s\n",
+                         l.mode() == texpreload::ListMode::journal ? "journal"
+                         : l.mode() == texpreload::ListMode::all  ? "all"
+                                                                   : "none",
+                         l.size(), l.stale_dropped() ? 1 : 0, l.path().c_str());
+            return true;
+        }();
+        static_cast<void>(logged);
         return list;
     }
     uint64_t tex_content_key(const Surface& v, uint64_t sig) const {
@@ -1755,6 +1769,7 @@ private:
     }
     void tex_preload_swap() {
         const int mode = texpreload::mode();
+        tex_preload_list().flush();  // hitches: last frame's new first uses, one append
         // plazacombo: the live render thread (NWIIU_RENDER_THREAD) owns the
         // texture cache and reads guest memory like sync mode, so only the
         // snapshot ring (NWIIU_ASYNC_RENDER) skips the preload.
@@ -1796,12 +1811,15 @@ private:
                 ++tex_preload_stats_.ineligible;
                 continue;
             }
+            if (tex_preload_list().mode() == texpreload::ListMode::none) {
+                ++tex_preload_stats_.unlisted;  // no list: nothing to preload
+                continue;
+            }
             uint64_t sig = 0;
             std::vector<uint8_t> raw;
             try {
                 sig = content_signature(mem_, value);
-                if (tex_preload_list().enabled() &&
-                    !tex_preload_list().contains(tex_content_key(value, sig))) {
+                if (!tex_preload_list().preload(tex_content_key(value, sig))) {
                     ++tex_preload_stats_.unlisted;
                     continue;
                 }

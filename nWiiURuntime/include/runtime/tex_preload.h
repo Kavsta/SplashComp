@@ -22,11 +22,13 @@
 //   NWIIU_TEX_PRELOAD_LIST=<file>  content-keyed use list (like the shader
 //                              pipeline journal): every first use appends the
 //                              texture's content key (signature + surface
-//                              parameters, no address); with a list set only
-//                              listed textures are preloaded. A game announces
-//                              its whole resource set, most of it never drawn
-//                              in a scene, so without a list the preload decodes
+//                              parameters, no address); only listed textures
+//                              are preloaded. A game announces its whole
+//                              resource set, most of it never drawn in a
+//                              scene, so without a list the preload decodes
 //                              far more than it uses. Local data, never shipped.
+//                              Default (hitches 12-06): <shader cache dir>/
+//                              textures.nwtl, recorded on first play; see UseList.
 //
 // This header holds the policy parts (env, eligibility, feed, worker pool,
 // budget, counters); the renderer holds the decode and GPU parts.
@@ -37,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <deque>
+#include <filesystem>
 #include <functional>
 #include <mutex>
 #include <set>
@@ -236,36 +239,136 @@ inline uint64_t content_key(uint64_t sig, uint32_t width, uint32_t height, uint3
 }
 
 // The use list: one 16-digit hex key per line; unreadable lines are skipped.
+//
+// hitches (2026-12-06): the list is a journal, like the shader pipeline
+// journal. NWIIU_TEX_PRELOAD=1 without NWIIU_TEX_PRELOAD_LIST keeps it next to
+// the pipeline journal (<shader cache dir>/textures.nwtl, so per title
+// profile): the first session records the textures it draws and preloads
+// nothing, later sessions preload what earlier ones drew (each new first use
+// is still appended). New keys are buffered and appended once per swap (no
+// file open per texture inside a scene-load frame). The file starts with a
+// version header; a header of another version (content key or signature
+// changed) starts a new list, a list without a header (12-05 format) is read
+// as is. A write cut mid-line costs that line only. At most kListCap keys.
+//   NWIIU_TEX_PRELOAD_LIST=<file>  another journal file
+//   NWIIU_TEX_PRELOAD_LIST=all     no list: preload every eligible announced
+//                                  texture (diagnostic; ~1.9 GB of RGBA on the
+//                                  plaza route for ~870 textures drawn)
+//   NWIIU_TEX_PRELOAD_LIST=0       no list, nothing preloaded or recorded
+// With no shader cache directory (and no list named) nothing is preloaded.
+inline constexpr const char* kListFileName = "textures.nwtl";
+inline constexpr uint32_t kListVersion = 1;  // bump when content_key or the signature changes
+inline constexpr size_t kListCap = 65536;
+enum class ListMode { none, journal, all };
+struct ListChoice {
+    ListMode mode = ListMode::none;
+    std::string path;
+};
+inline ListChoice choose_list(const char* env, const std::string& cache_dir) {
+    if (env != nullptr && env[0] != '\0') {
+        const std::string v(env);
+        if (v == "all") return {ListMode::all, {}};
+        if (v == "0") return {ListMode::none, {}};
+        return {ListMode::journal, v};
+    }
+    if (cache_dir.empty()) return {ListMode::none, {}};
+    return {ListMode::journal, (std::filesystem::path(cache_dir) / kListFileName).string()};
+}
+inline std::string list_header(uint32_t version = kListVersion) {
+    return "# nwtl v" + std::to_string(version) +
+           " texture use list (content keys, local data, never shipped)";
+}
+
 class UseList {
 public:
-    explicit UseList(std::string path = {}) : path_(std::move(path)) { load(); }
-    bool enabled() const { return !path_.empty(); }
+    UseList() = default;
+    explicit UseList(std::string path)
+        : UseList(ListChoice{path.empty() ? ListMode::none : ListMode::journal, std::move(path)}) {}
+    explicit UseList(ListChoice choice) : mode_(choice.mode), path_(std::move(choice.path)) {
+        if (mode_ == ListMode::journal && path_.empty()) mode_ = ListMode::none;
+        load();
+    }
+    ~UseList() { flush(); }
+    UseList(const UseList&) = delete;
+    UseList& operator=(const UseList&) = delete;
+    ListMode mode() const { return mode_; }
+    const std::string& path() const { return path_; }
+    // journal: recording on, preload only listed keys
+    bool enabled() const { return mode_ == ListMode::journal; }
+    // Should a texture with this key be preloaded?
+    bool preload(uint64_t key) const {
+        return mode_ == ListMode::all || (mode_ == ListMode::journal && contains(key));
+    }
     bool contains(uint64_t key) const { return keys_.count(key) != 0; }
     size_t size() const { return keys_.size(); }
-    // Adds a key; appends it to the file when new. Returns true if new.
+    size_t pending() const { return pending_.size(); }
+    bool stale_dropped() const { return stale_; }
+    // Adds a key (buffered until flush()). Returns true if new.
     bool add(uint64_t key) {
-        if (!enabled() || !keys_.insert(key).second) return false;
-        if (FILE* f = std::fopen(path_.c_str(), "a")) {
-            std::fprintf(f, "%016llx\n", static_cast<unsigned long long>(key));
-            std::fclose(f);
-        }
+        if (!enabled() || keys_.size() >= kListCap || !keys_.insert(key).second) return false;
+        pending_.push_back(key);
         return true;
+    }
+    // Appends the buffered keys (one file open). Returns the keys written.
+    size_t flush() {
+        if (pending_.empty() || !enabled()) return 0;
+        const size_t n = pending_.size();
+        if (FILE* f = std::fopen(path_.c_str(), fresh_ ? "w" : "a")) {
+            if (fresh_) std::fprintf(f, "%s\n", list_header().c_str());
+            if (cut_line_) std::fputc('\n', f);
+            for (const uint64_t k : pending_)
+                std::fprintf(f, "%016llx\n", static_cast<unsigned long long>(k));
+            std::fclose(f);
+            fresh_ = false;
+            cut_line_ = false;
+        }
+        pending_.clear();
+        return n;
     }
 private:
     void load() {
-        if (path_.empty()) return;
-        FILE* f = std::fopen(path_.c_str(), "r");
-        if (f == nullptr) return;
-        char line[64];
-        while (std::fgets(line, sizeof(line), f) != nullptr) {
-            char* end = nullptr;
-            const unsigned long long k = std::strtoull(line, &end, 16);
-            if (end - line == 16 && (*end == '\n' || *end == '\0' || *end == '\r')) keys_.insert(k);
-        }
+        if (mode_ != ListMode::journal) return;
+        FILE* f = std::fopen(path_.c_str(), "rb");
+        if (f == nullptr) return;  // fresh_: header on the first flush
+        std::string text;
+        char buf[4096];
+        size_t got = 0;
+        while ((got = std::fread(buf, 1, sizeof(buf), f)) > 0) text.append(buf, got);
         std::fclose(f);
+        if (text.empty()) return;
+        size_t pos = 0;
+        if (text.rfind("# nwtl v", 0) == 0) {
+            const unsigned long v = std::strtoul(text.c_str() + 8, nullptr, 10);
+            if (v != kListVersion) {
+                stale_ = true;  // keys of another key version: start a new list
+                return;
+            }
+            pos = text.find('\n');
+            pos = pos == std::string::npos ? text.size() : pos + 1;
+        }
+        while (pos < text.size()) {
+            size_t end = text.find('\n', pos);
+            if (end == std::string::npos) end = text.size();
+            const std::string line = text.substr(pos, end - pos);
+            char* stop = nullptr;
+            const unsigned long long k = std::strtoull(line.c_str(), &stop, 16);
+            const size_t used = static_cast<size_t>(stop - line.c_str());
+            if (used == 16 && (line.size() == 16 || (line.size() == 17 && line[16] == '\r')) &&
+                keys_.size() < kListCap) {
+                keys_.insert(k);
+            }
+            pos = end + 1;
+        }
+        fresh_ = false;
+        cut_line_ = text.back() != '\n';
     }
+    ListMode mode_ = ListMode::none;
     std::string path_;
     std::set<uint64_t> keys_;
+    std::vector<uint64_t> pending_;
+    bool fresh_ = true;     // no usable file yet: write (truncate) with a header
+    bool cut_line_ = false; // the file ends inside a line (a cut write)
+    bool stale_ = false;
 };
 
 // Swaps between an init and the first use, bucketed: 0, 1-2, 3-10, 11-60, >60.

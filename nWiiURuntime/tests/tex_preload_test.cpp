@@ -213,6 +213,109 @@ void test_content_key_and_list() {
     }
     std::remove(path.c_str());
 }
+
+std::string slurp(const std::string& path) {
+    std::string out;
+    if (FILE* f = std::fopen(path.c_str(), "rb")) {
+        char buf[256];
+        size_t n = 0;
+        while ((n = std::fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+        std::fclose(f);
+    }
+    return out;
+}
+void spit(const std::string& path, const std::string& text) {
+    FILE* f = std::fopen(path.c_str(), "wb");
+    std::fwrite(text.data(), 1, text.size(), f);
+    std::fclose(f);
+}
+
+// hitches 2026-12-06: the use list as a journal (default next to the
+// pipeline journal, buffered appends, version header, cut writes, cap).
+void test_list_journal() {
+    // where the list lives
+    auto c = choose_list(nullptr, "/cache/dir");
+    test::require(c.mode == ListMode::journal && c.path == "/cache/dir/textures.nwtl",
+                  "default: journal in the shader cache dir");
+    test::require(choose_list("", "/cache/dir").path == "/cache/dir/textures.nwtl", "empty env = default");
+    test::require(choose_list(nullptr, "").mode == ListMode::none, "no cache dir, no list = none");
+    test::require(choose_list("/x/my.txt", "/cache/dir").mode == ListMode::journal &&
+                      choose_list("/x/my.txt", "").path == "/x/my.txt",
+                  "a named list wins");
+    test::require(choose_list("all", "/cache/dir").mode == ListMode::all, "all = no filter");
+    test::require(choose_list("0", "/cache/dir").mode == ListMode::none, "0 = nothing");
+    {
+        UseList all(ListChoice{ListMode::all, {}});
+        test::require(all.preload(42) && !all.enabled() && !all.add(42), "all: preload everything, record nothing");
+        UseList none(ListChoice{ListMode::none, {}});
+        test::require(!none.preload(42) && !none.add(42), "none: preload and record nothing");
+    }
+    const std::string path = (std::filesystem::temp_directory_path() / "tex_preload_journal_test.nwtl").string();
+    std::remove(path.c_str());
+    // first play: records, preloads nothing, writes once per flush with a header
+    {
+        UseList first(ListChoice{ListMode::journal, path});
+        test::require(first.size() == 0 && !first.preload(5), "first play: empty list preloads nothing");
+        test::require(first.add(5) && first.add(6) && !first.add(5), "first uses recorded once");
+        test::require(first.pending() == 2 && slurp(path).empty(), "buffered until the swap");
+        test::require(first.flush() == 2 && first.pending() == 0, "one append per swap");
+        test::require(first.flush() == 0, "nothing pending");
+        test::require(slurp(path) == list_header() + "\n0000000000000005\n0000000000000006\n",
+                      "header + one key per line");
+        test::require(first.add(7), "new key after the flush");
+    }  // destructor flushes the last frame
+    {
+        UseList second(ListChoice{ListMode::journal, path});
+        test::require(second.size() == 3 && second.preload(5) && second.preload(7) && !second.preload(8),
+                      "next launch replays the recorded keys");
+        test::require(second.add(8) && second.flush() == 1, "and keeps appending new first uses");
+    }
+    test::require(slurp(path) == list_header() + "\n0000000000000005\n0000000000000006\n"
+                                                 "0000000000000007\n0000000000000008\n",
+                  "appended, header written once");
+    // a write cut mid-line costs that line only
+    spit(path, list_header() + "\n0000000000000005\n00000000000");
+    {
+        UseList cut(ListChoice{ListMode::journal, path});
+        test::require(cut.size() == 1 && cut.add(9) && cut.flush() == 1, "cut line dropped");
+    }
+    {
+        UseList again(ListChoice{ListMode::journal, path});
+        test::require(again.size() == 2 && again.contains(5) && again.contains(9),
+                      "the next key starts on its own line");
+    }
+    // another key version: start a new list
+    spit(path, "# nwtl v999 texture use list\n0000000000000005\n");
+    {
+        UseList stale(ListChoice{ListMode::journal, path});
+        test::require(stale.stale_dropped() && stale.size() == 0 && !stale.preload(5),
+                      "stale version: keys ignored");
+        test::require(stale.add(10) && stale.flush() == 1, "records again");
+    }
+    test::require(slurp(path) == list_header() + "\n000000000000000a\n", "stale file rewritten");
+    // 12-05 lists (no header) still load and append
+    spit(path, "0000000000000005\n0000000000000006\n");
+    {
+        UseList legacy(ListChoice{ListMode::journal, path});
+        test::require(legacy.size() == 2 && !legacy.stale_dropped() && legacy.add(7) && legacy.flush() == 1,
+                      "headerless list kept");
+    }
+    test::require(slurp(path) == "0000000000000005\n0000000000000006\n0000000000000007\n",
+                  "appended without a header");
+    // cap
+    std::remove(path.c_str());
+    {
+        UseList capped(ListChoice{ListMode::journal, path});
+        for (uint64_t k = 0; k < kListCap; ++k) capped.add(k + 1);
+        test::require(capped.size() == kListCap && !capped.add(kListCap + 5), "capped");
+        capped.flush();
+    }
+    {
+        UseList reread(ListChoice{ListMode::journal, path});
+        test::require(reread.size() == kListCap, "cap survives a reload");
+    }
+    std::remove(path.c_str());
+}
 }  // namespace
 
 int main() {
@@ -223,6 +326,7 @@ int main() {
     test_budget();
     test_stats();
     test_content_key_and_list();
+    test_list_journal();
     std::puts("tex_preload_test passed");
     return 0;
 }
