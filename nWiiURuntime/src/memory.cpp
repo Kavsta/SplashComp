@@ -855,6 +855,26 @@ bool GuestMemory::move_bytes(uint32_t destination, uint32_t source,
     return true;
 }
 
+bool GuestMemory::write_bytes_bulk(uint32_t address,
+                                   std::span<const uint8_t> input, uint32_t pc) {
+    if (arena_ == nullptr || flat_base_ != nullptr || external() || trace_on_ ||
+        uint64_t{address} + input.size() > (uint64_t{1} << 32)) {
+        return false;
+    }
+    if (input.empty()) {
+        return true;
+    }
+    try {
+        validate_range(address, static_cast<uint32_t>(input.size()), pc,
+                       MemoryAccess::write);
+    } catch (const GuestFault&) {
+        return false;  // the byte loop reproduces the partial write + fault
+    }
+    mark_written(address, static_cast<uint32_t>(input.size()));
+    std::memcpy(arena_ + kAttrBytes + address, input.data(), input.size());
+    return true;
+}
+
 void GuestMemory::fill(uint32_t address, uint32_t size,
                        std::span<const uint8_t> pattern, uint32_t pc) {
     if (external()) {

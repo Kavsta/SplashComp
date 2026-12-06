@@ -1,6 +1,7 @@
 #include "runtime/cafe_filesystem.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
+#include "runtime/fs_read_bulk.h"
 #include "test_support.h"
 
 #include <array>
@@ -729,4 +730,9 @@ int main() {
     test_save_write_preflights_entire_guest_buffer();
     test_save_init_dir_uses_declared_save_status();
     test_modes_save_absence_state_and_exception_translation();
+    // hitches NWIIU_FS_READ_BULK: the end-to-end reads give the same results
+    // with the bulk copy (1 MiB stream chunks, validated memcpy or fallback).
+    nwii::runtime::fsbulk::override_mode() = 1;
+    test_exact_imports_and_end_to_end_io();
+    nwii::runtime::fsbulk::override_mode() = -1;
 }

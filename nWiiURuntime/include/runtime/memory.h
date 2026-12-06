@@ -279,6 +279,14 @@ public:
     // read_bytes / write_bytes, which honour the traces).
     bool move_bytes(uint32_t destination, uint32_t source, uint32_t count,
                     uint32_t pc);
+    // hitches (2026-12-06): the bytes a write8 loop over `input` would store,
+    // in one validated memcpy (arena memory only). Returns false without
+    // touching anything when the memory has no arena, is flat or
+    // callback-backed, a memory trace env is set, or any byte of the range
+    // would fault; the caller then runs its byte loop, which writes the
+    // same prefix and faults at the same byte as before.
+    bool write_bytes_bulk(uint32_t address, std::span<const uint8_t> input,
+                          uint32_t pc);
     void validate(uint32_t address, uint32_t width, uint32_t pc,
                   MemoryAccess access) const {
         if (width != 0 && access != MemoryAccess::execute &&

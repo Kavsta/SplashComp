@@ -549,6 +549,11 @@ target_link_libraries(env_parse_test PRIVATE nwiiu_runtime)
 target_include_directories(env_parse_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME env_parse_test COMMAND env_parse_test)
 
+add_executable(fs_read_bulk_test tests/fs_read_bulk_test.cpp)
+target_link_libraries(fs_read_bulk_test PRIVATE nwiiu_runtime)
+target_include_directories(fs_read_bulk_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME fs_read_bulk_test COMMAND fs_read_bulk_test)
+
 add_executable(memory_bulk_test tests/memory_bulk_test.cpp)
 target_link_libraries(memory_bulk_test PRIVATE nwiiu_runtime)
 target_include_directories(memory_bulk_test PRIVATE ../nWiiUAnalyzer/tests)
