@@ -427,7 +427,8 @@ void test_path_validation_containment_and_deterministic_directories() {
                       *normalized == std::filesystem::weakly_canonical(
                                          tree.content / "Common" / "test.bin"),
                   "resolver normalizes within canonical content root");
-    const std::string nul_path{"/vol/content/Common/test.bin\0/escape", 43};
+    constexpr char kNulPath[] = "/vol/content/Common/test.bin\0/escape";
+    const std::string nul_path{kNulPath, sizeof(kNulPath) - 1};  // 36 bytes, NUL inside
     test::require(!fixture.filesystem.resolve_content_path(nul_path),
                   "resolver seam rejects embedded NUL");
     test::require(!fixture.filesystem.resolve_content_path(
