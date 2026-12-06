@@ -10,6 +10,12 @@
 // names (ps_full). A marker (<cache>/scan/inproc.nwsk) records stamp + list +
 // signatures + gate salt; while it matches, later launches skip the scan (the
 // resolved stages are in st/ and the index).
+// The exact PS stages of the list reach the index (F lines) only through the
+// prewarm that follows the scan, while the catalog is in memory. So the runtime
+// defers the marker (Request::defer_marker) until that prewarm completed
+// (commit_after_prewarm): a first launch cut short (quit, crash, the prewarm
+// deadline) scans again next launch instead of leaving those records
+// unresolved for good.
 //
 // Runs behind the progress card: phase "SCANNING SHADERS", then the prewarm
 // ("COMPILING SHADERS"). Gated by NWIIU_SHADER_LIST=1 (title_config.h).
@@ -44,6 +50,7 @@ struct Outcome {
     uint64_t ms = 0;
     scan::Report report;
     std::shared_ptr<plist::PsCatalog> catalog;
+    std::string marker_pending;  // defer_marker: the marker to commit once the prewarm completed
 };
 
 struct Request {
@@ -53,11 +60,21 @@ struct Request {
     unsigned threads = 0;  // 0 = default
     shcache::StageTranslators stages;  // replaceable for tests
     bool force = false;    // ignore the marker
+    bool defer_marker = false;  // success leaves Outcome::marker_pending instead of writing it
 };
 
-// Runs the scan when needed and writes the marker on success. Feeds
-// progress::counters() scan_done/scan_total. Never throws for content.
+// Runs the scan when needed and writes the marker on success (or leaves it in
+// Outcome::marker_pending, defer_marker). Feeds progress::counters()
+// scan_done/scan_total. Never throws for content.
 Outcome run(const Request& req);
+
+// Writes the marker (temp file + rename: never half a marker).
+bool commit_marker(const std::filesystem::path& cache_dir, const std::string& text);
+// After the prewarm that used the scan's catalog: commits a pending marker when
+// that prewarm completed (no record cut by the deadline or a cancel). True =
+// committed.
+bool commit_after_prewarm(const std::string& marker_pending, const shcache::PrewarmResult& prewarm,
+                          const std::filesystem::path& cache_dir);
 
 // One log line: SHADER-PREPARE-SCAN ...
 std::string log_line(const Outcome& o);

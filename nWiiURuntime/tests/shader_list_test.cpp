@@ -15,10 +15,13 @@
 #include "support/latte_fixtures.h"
 #include "test_support.h"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <thread>
+#include <unistd.h>
 
 namespace {
 using namespace nwii::runtime;
@@ -433,6 +436,93 @@ void S2_first_launch_resolves_exactly() {
     unsetenv("NWIIU_PREWARM_LIST");
 }
 
+// review-shader: a first launch cut short (deadline, quit, crash) must not commit the scan marker. The exact PS
+// stages reach the index only through the prewarm that runs while the catalog is in memory; with the marker
+// committed early, every later launch skipped the scan and left the cut records unresolved for good.
+void S4_interrupted_first_launch_rescans() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    const auto box_a = tmp.path() / "a";
+    shcache::ShaderDiskCache disk_a(box_a);
+    std::vector<shcache::PipelineRecord> recs;
+    for (int ps : {1, 2}) {
+        const auto played = blob(ps, fetch, 1);
+        const auto key = shcache::content_key(played.input(), "st");
+        disk_a.store_source(key, played);
+        shcache::PipelineRecord r;
+        r.key = key;
+        r.pipeline_hash = 0x100ull + static_cast<uint64_t>(ps);
+        r.blend_word = 0x80000000u;
+        r.streams = {{0, 30, 8}};
+        check(plist::fill_ids(box_a, r) && !(r.ps_full == shcache::ShaderKey{}), "S4 exact record");
+        recs.push_back(r);
+    }
+    const auto list = tmp.path() / "t.nwpl", sigs = tmp.path() / "t.nwsg";
+    check(plist::write_list(list, recs, {}) && plist::write_signatures(sigs, plist::signatures_from_cache(box_a)),
+          "S4 list + signatures");
+    const auto box_b = tmp.path() / "b";
+    firstlaunch::Request req;
+    req.title_root = tmp.path();
+    req.cache_dir = box_b;
+    req.list = list;
+    req.sigs = sigs;
+    req.profile = profile();
+    req.stamp = "st";
+    req.threads = 1;
+    req.defer_marker = true;
+    const auto want = firstlaunch::marker("st", list, sigs);
+    const auto first = firstlaunch::run(req);
+    check(first.ran && first.why.empty() && first.marker_pending == want &&
+              !std::filesystem::exists(firstlaunch::marker_path(box_b)),
+          "S4 defer_marker: the scan leaves the marker pending");
+    setenv("NWIIU_PREWARM_LIST", list.c_str(), 1);
+    const auto slow_build = [](const shcache::PipelineRecord&, const LatteTranslation&) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(80));
+        return true;
+    };
+    const auto fast_build = [](const shcache::PipelineRecord&, const LatteTranslation&) { return true; };
+    {   // launch 1: the prewarm deadline passes after the first record (the player quits, the machine is slow)
+        shcache::ShaderCache cache(box_b, "st");
+        cache.set_ps_catalog(first.catalog);
+        const auto res = cache.prewarm(slow_build, 1, 30);
+        check(res.built == 1 && res.deadline_skipped == 1 && res.skipped == 1 && !res.complete(),
+              "S4 one record built, one cut by the deadline");
+        check(!firstlaunch::commit_after_prewarm(first.marker_pending, res, box_b) &&
+                  firstlaunch::needs_scan(box_b, want),
+              "S4 an incomplete prewarm does not commit the marker");
+    }
+    {   // what an early marker caused: a launch without the catalog cannot resolve the cut record
+        shcache::ShaderCache cache(box_b, "st");
+        const auto res = cache.prewarm(fast_build, 1);
+        check(res.built == 1 && res.unresolved_ps == 1, "S4 (without a rescan the cut record stays unresolved)");
+    }
+    {   // launch 2: the marker is still pending, so the scan runs again and the prewarm completes
+        const auto again = firstlaunch::run(req);
+        check(again.ran && !again.skipped && again.catalog, "S4 the next launch scans again");
+        shcache::ShaderCache cache(box_b, "st");
+        cache.set_ps_catalog(again.catalog);
+        const auto res = cache.prewarm(fast_build, 1);
+        check(res.built == 2 && res.unresolved_ps == 0 && res.deadline_skipped == 0 && res.complete(),
+              "S4 every record resolves");
+        check(firstlaunch::commit_after_prewarm(again.marker_pending, res, box_b) &&
+                  !firstlaunch::needs_scan(box_b, want),
+              "S4 a complete prewarm commits the marker");
+        check(!std::filesystem::exists(firstlaunch::marker_path(box_b).string() + ".tmp." + std::to_string(::getpid())),
+              "S4 no temp marker left");
+    }
+    {   // launch 3: scan skipped, the index resolves both records without the catalog
+        check(firstlaunch::run(req).skipped, "S4 the marker is honoured");
+        shcache::ShaderCache cache(box_b, "st");
+        const auto res = cache.prewarm(fast_build, 1);
+        check(res.built == 2 && res.unresolved_ps == 0, "S4 warm launch resolves everything");
+    }
+    check(!firstlaunch::commit_after_prewarm("", shcache::PrewarmResult{}, tmp.path() / "none") &&
+              !std::filesystem::exists(firstlaunch::marker_path(tmp.path() / "none")),
+          "S4 nothing pending (scan skipped): nothing written");
+    unsetenv("NWIIU_PREWARM_LIST");
+}
+
 // S3: the staged-pair key is exact (every component matters) and never a live content key.
 void S3_staged_pair_key() {
     const shcache::ShaderKey rk{1, 2}, vk{3, 4}, pk{5, 6};
@@ -480,6 +570,7 @@ int main() {
     X1_record_tail_sidecar_index();
     X2_cube_recovered_from_pipeline_hash();
     S2_first_launch_resolves_exactly();
+    S4_interrupted_first_launch_rescans();
     S2_card_progress_monotonic();
     S3_staged_pair_key();
     std::printf("shader_list_test: %d checks passed\n", g_checks);

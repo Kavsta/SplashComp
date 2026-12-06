@@ -307,6 +307,10 @@ struct PrewarmResult {
     uint64_t unresolved_vs = 0;      // vs_id not in the stage index / st/
     uint64_t unresolved_ps = 0;      // ps_full not matched by any catalog variant
     uint64_t unresolved_legacy = 0;  // record without ps_full under PS-register gates
+    // review-shader: of `skipped`, records never looked at because the deadline passed. A prewarm
+    // with any is incomplete: the first-launch marker waits for one without (first_launch.h).
+    uint64_t deadline_skipped = 0;
+    bool complete() const { return deadline_skipped == 0; }
     // csshaderlist task 3: worker-summed microseconds, where a prewarm spends its time.
     uint64_t us_load = 0;      // tr/ + src/ loads and the staged assembly (VS/PS stage loads)
     uint64_t us_build = 0;     // the build callback for translations loaded/built from tr/ or src/

@@ -7,6 +7,7 @@
 #include <fstream>
 #include <sstream>
 #include <thread>
+#include <unistd.h>
 
 namespace nwii::runtime::firstlaunch {
 namespace {
@@ -96,10 +97,40 @@ Outcome run(const Request& req) {
         o.why = "interrupted";
         return o;
     }
-    std::error_code ec;
-    std::filesystem::create_directories(marker_path(req.cache_dir).parent_path(), ec);
-    std::ofstream(marker_path(req.cache_dir), std::ios::binary | std::ios::trunc) << want;
+    if (req.defer_marker) {
+        o.marker_pending = want;
+    } else {
+        commit_marker(req.cache_dir, want);
+    }
     return o;
+}
+
+bool commit_marker(const std::filesystem::path& cache_dir, const std::string& text) {
+    const auto path = marker_path(cache_dir);
+    std::error_code ec;
+    std::filesystem::create_directories(path.parent_path(), ec);
+    auto tmp = path;
+    tmp += ".tmp." + std::to_string(::getpid());
+    {
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        out << text;
+        if (!out.flush()) {
+            std::filesystem::remove(tmp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+}
+
+bool commit_after_prewarm(const std::string& marker_pending, const shcache::PrewarmResult& prewarm,
+                          const std::filesystem::path& cache_dir) {
+    if (marker_pending.empty() || !prewarm.complete()) return false;
+    return commit_marker(cache_dir, marker_pending);
 }
 
 std::string log_line(const Outcome& o) {

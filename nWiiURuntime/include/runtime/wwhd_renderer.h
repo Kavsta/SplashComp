@@ -2869,6 +2869,9 @@ private:
         // csshaderlist S2: first launch with a shipped list = scan the
         // player's dump first (phase "SCANNING SHADERS").
         uint64_t scan_ms = 0;
+        // The scan marker of a first launch, committed only after the prewarm that used the
+        // catalog completed (first_launch.h): a launch cut short scans again next time.
+        std::string scan_marker_pending;
         // NWIIU_SHADER_PRETRANSLATE: translate every scanned program the list did not cover
         // (after the list prewarm below). Needs the scan's PS catalog, so a launch whose scan
         // marker matches but whose pretranslate marker does not rescans (cheap).
@@ -2894,6 +2897,7 @@ private:
                     if (const char* sigs = NWII_CACHED_GETENV("NWIIU_PREWARM_SIGS")) req.sigs = sigs;
                     req.profile = *prof.profile;
                     req.stamp = cache->stamp();
+                    req.defer_marker = true;
                     if (const char* t = NWII_CACHED_GETENV("NWIIU_SHADER_SCAN_THREADS")) {
                         req.threads = static_cast<unsigned>(std::strtoul(t, nullptr, 10));
                     }
@@ -2925,6 +2929,7 @@ private:
                         progress::counters().phase.store(progress::kPhaseBuild);
                     }
                     scan_ms = SDL_GetTicks() - t0;
+                    scan_marker_pending = outcome.marker_pending;
                     if (outcome.catalog) cache->set_ps_catalog(outcome.catalog);
                     vs_programs = outcome.report.unique_vs;
                     if (!outcome.catalog || !outcome.why.empty()) pretr_pending = false;  // scan refused / interrupted
@@ -2985,12 +2990,22 @@ private:
                          static_cast<unsigned long long>(spirvopt::runs()),
                          msl::opt_cache_enabled() ? 1 : 0);
         };
+        const auto commit_scan_marker = [pending = scan_marker_pending,
+                                         dir = cache->disk().dir()](const shcache::PrewarmResult& r) {
+            if (pending.empty()) return;
+            const bool ok = firstlaunch::commit_after_prewarm(pending, r, dir);
+            std::fprintf(stderr, "SHADER-PREPARE-SCAN-MARKER %s\n",
+                         ok ? "committed"
+                            : (r.complete() ? "write failed"
+                                            : "deferred (prewarm cut short: the next launch scans again)"));
+        };
         if (prio_mode) {
             // The job logs its own SHADER-PREWARM line: this function returns before it ends.
             prewarm_job_ = std::make_unique<shcache::PrewarmJob>(
-                [cache, build_fn, max_ms, log_prewarm] {
+                [cache, build_fn, max_ms, log_prewarm, commit_scan_marker] {
                     const auto r = cache->prewarm(build_fn, 0, max_ms);
                     log_prewarm(r);
+                    commit_scan_marker(r);
                     return r;
                 });
         } else {
@@ -3026,7 +3041,9 @@ private:
             }
         }
         if (!prio_mode) {
-            log_prewarm(prewarm_job_->wait());
+            const auto r = prewarm_job_->wait();
+            log_prewarm(r);
+            commit_scan_marker(r);
         }
         uint64_t pretr_ms = 0;
         if (pretr_pending) {

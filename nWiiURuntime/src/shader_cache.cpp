@@ -1427,7 +1427,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     const plist::PsCatalog* catalog = ps_catalog_.get();
     const uint64_t start = progress::now_ms();
     std::atomic<size_t> next{0};
-    std::atomic<uint64_t> built{0}, skipped{0}, failed{0};
+    std::atomic<uint64_t> built{0}, skipped{0}, failed{0}, deadline_skipped{0};
     std::atomic<uint64_t> us_load{0}, us_build{0}, us_staged{0};
     const auto elapsed_us = [](std::chrono::steady_clock::time_point since) {
         return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -1447,6 +1447,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
             uint64_t rec_load_us = 0, rec_build_us = 0;
             if (deadline_ms != 0 && progress::now_ms() - start > deadline_ms) {
                 skipped.fetch_add(1);
+                deadline_skipped.fetch_add(1);
             } else {
                 try {
                     LatteTranslation t;
@@ -1662,6 +1663,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     result.unresolved_vs = unresolved_vs;
     result.unresolved_ps = unresolved_ps;
     result.unresolved_legacy = unresolved_legacy;
+    result.deadline_skipped = deadline_skipped;
     result.us_load = us_load;
     result.us_build = us_build;
     result.us_staged = us_staged;
@@ -1682,7 +1684,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     if (!list_status.empty()) {
         std::fprintf(stderr, "SHADER-PREWARM-LIST built=%llu staged=%llu skipped=%llu failed=%llu "
                      "ps_exact=%llu unresolved_vs=%llu unresolved_ps=%llu unresolved_legacy=%llu "
-                     "staged_cached=%llu ms_load=%llu ms_build=%llu ms_build_staged=%llu\n",
+                     "staged_cached=%llu ms_load=%llu ms_build=%llu ms_build_staged=%llu deadline_skipped=%llu\n",
                      static_cast<unsigned long long>(result.built),
                      static_cast<unsigned long long>(result.staged),
                      static_cast<unsigned long long>(result.skipped),
@@ -1694,7 +1696,8 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                      static_cast<unsigned long long>(result.staged_cached),
                      static_cast<unsigned long long>(result.us_load / 1000),
                      static_cast<unsigned long long>(result.us_build / 1000),
-                     static_cast<unsigned long long>(result.us_staged / 1000));
+                     static_cast<unsigned long long>(result.us_staged / 1000),
+                     static_cast<unsigned long long>(result.deadline_skipped));
     }
     return result;
 }
