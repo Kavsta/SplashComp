@@ -796,6 +796,41 @@ void test_tiered_prewarm() {
                   "finished: no background badge");
 }
 
+// review-shader: the text formats against malformed, truncated, other-version and CRLF input
+void test_text_formats_edge_cases() {
+    plist::StageIndex idx;
+    idx.set_ps({1, 2}, {3, 4});
+    idx.set_vs({5, 6}, {7, 8});
+    idx.set_psf({9, 10}, {11, 12});
+    const auto text = idx.serialize("s");
+    plist::StageIndex back;
+    test::require(back.parse(text, "s") && back.psf({9, 10}) == std::optional<ShaderKey>(ShaderKey{11, 12}) &&
+                      back.ps({1, 2}).has_value() && back.vs({5, 6}).has_value() && !back.psf({1, 2}).has_value(),
+                  "index: P, V and F lines round-trip into their own maps");
+    test::require(!back.parse(text.substr(0, text.size() - 5), "s") && back.size() == 0,
+                  "index: a cut last line refuses the whole index");
+    auto other_version = text;
+    other_version.replace(0, 6, "NWSI 9");
+    test::require(!back.parse(other_version, "s"), "index: another format version refused");
+    test::require(!back.parse(text + "X " + std::string(32, '0') + " " + std::string(32, '0') + "\n", "s"),
+                  "index: an unknown line tag refused");
+
+    const ShaderKey id{0x11, 0x22}, base{0x33, 0x44};
+    const std::string v = "V " + id.hex() + " " + base.hex() + " 3=1,7=ff";
+    std::vector<plist::VariantRecord> out;
+    test::require(plist::parse_variants(v + "\r\n# note\r\n", out).empty() && out.size() == 1 &&
+                      out[0].edits == std::vector<std::pair<uint32_t, uint32_t>>({{3, 1}, {7, 0xff}}),
+                  "variants: CRLF line ends and comments are fine");
+    for (const std::string bad : {"V " + id.hex() + " " + base.hex(), "V " + id.hex(),
+                                  "V " + id.hex() + " " + base.hex() + " 3=1,3=2", "V " + id.hex() + " " + base.hex() + " =1",
+                                  "P " + id.hex() + " " + base.hex() + " 1", "V " + id.hex() + " " + base.hex() + " 70000=1",
+                                  "V " + id.hex() + " " + base.hex() + " 3=100000000"}) {
+        test::require(!plist::parse_variants(v + "\n" + bad + "\n", out).empty(),
+                      "variants: a truncated or malformed line refuses the file");
+    }
+    test::require(plist::parse_variants("", out).empty() && out.empty(), "variants: an empty file is no variants");
+}
+
 // review-shader: the launch's tier selection (NWIIU_SHADER_PREWARM_PRIORITY [+ _FILE]): unknown tag, missing or
 // malformed file, a tag without ids, and the sidecar next to the list all fall back to the ordinary full card
 void test_priority_selection() {
@@ -942,6 +977,7 @@ int main() {
     test_tiered_prewarm();
     test_prewarm_cancel_and_deadline();
     test_priority_selection();
+    test_text_formats_edge_cases();
     std::puts("pipeline_list_test ok");
     return 0;
 }
