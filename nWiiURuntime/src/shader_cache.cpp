@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <map>
 #include <thread>
 
@@ -814,6 +815,89 @@ uint64_t page_in_dir(const std::filesystem::path& dir, const std::vector<std::st
     return total;
 }
 
+// ------------------------------------------------- scoped page-in (hitches)
+
+bool PageInJournal::valid(const std::string& rel) {
+    // "tr/" + 32 hex + ".nwtr" or "st/" + 32 hex + ".nwst"
+    if (rel.size() != 3 + 32 + 5) return false;
+    const bool tr = rel.compare(0, 3, "tr/") == 0 && rel.compare(35, 5, ".nwtr") == 0;
+    const bool st = rel.compare(0, 3, "st/") == 0 && rel.compare(35, 5, ".nwst") == 0;
+    if (!tr && !st) return false;
+    for (size_t i = 3; i < 35; ++i) {
+        const char c = rel[i];
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'))) return false;
+    }
+    return true;
+}
+
+PageInJournal::PageInJournal(std::filesystem::path file) : file_(std::move(file)) {
+    std::ifstream in(file_, std::ios::binary);
+    if (!in) return;
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string::npos) end = text.size();
+        const std::string line = text.substr(pos, end - pos);
+        if (valid(line) && entries_.size() < kCap && seen_.insert(line).second) {
+            entries_.push_back(line);
+        }
+        pos = end + 1;
+    }
+    cut_line_ = !text.empty() && text.back() != '\n';
+}
+
+bool PageInJournal::record(const std::string& rel) {
+    if (!valid(rel)) return false;
+    std::lock_guard lock(mutex_);
+    if (seen_.size() >= kCap || !seen_.insert(rel).second) return false;
+    if (FILE* f = std::fopen(file_.string().c_str(), "a")) {
+        if (cut_line_) std::fputc('\n', f);
+        std::fprintf(f, "%s\n", rel.c_str());
+        std::fclose(f);
+        cut_line_ = false;
+    }
+    return true;
+}
+
+size_t PageInJournal::size() const {
+    std::lock_guard lock(mutex_);
+    return seen_.size();
+}
+
+uint64_t page_in_list(const std::filesystem::path& dir, const std::vector<std::string>& rel,
+                      uint64_t max_bytes, uint64_t* files) {
+    uint64_t total = 0, n = 0;
+    std::vector<char> buf(1 << 20);
+    for (const auto& r : rel) {
+        if (total >= max_bytes) break;
+        if (!PageInJournal::valid(r)) continue;
+        FILE* f = std::fopen((dir / r).string().c_str(), "rb");
+        if (f == nullptr) continue;
+        size_t got = 0;
+        while (total < max_bytes && (got = std::fread(buf.data(), 1, buf.size(), f)) > 0) {
+            total += got;
+        }
+        std::fclose(f);
+        ++n;
+    }
+    if (files != nullptr) *files = n;
+    return total;
+}
+
+int parse_page_in_mode(const char* v) {
+    if (v == nullptr || v[0] == '\0') return 0;
+    if (std::strcmp(v, "1") == 0) return 1;
+    if (std::strcmp(v, "all") == 0) return 2;
+    return 0;
+}
+
+void ShaderDiskCache::record_hit(const char* sub, const ShaderKey& key, const char* ext) {
+    if (page_in_ && !progress::t_replay_thread) {
+        page_in_->record(std::string(sub) + "/" + key.hex() + ext);
+    }
+}
+
 ShaderDiskCache::ShaderDiskCache(std::filesystem::path dir)
     : dir_(std::move(dir)) {}
 
@@ -833,6 +917,7 @@ ShaderDiskCache::Load ShaderDiskCache::load(const ShaderKey& key,
             deserialize_translation(payload, out)) {
             out.cache_key = {key.lo, key.hi};
             result = Load::hit;
+            record_hit("tr", key, ".nwtr");
         } else {
             result = Load::corrupt;
             std::error_code ec;
@@ -867,6 +952,7 @@ ShaderDiskCache::Load ShaderDiskCache::load_stage(const ShaderKey& key,
         if (read_file(file, bytes) && unwrap(kStMagic, key, bytes, payload) &&
             deserialize_stage(payload, out)) {
             result = Load::hit;
+            record_hit("st", key, ".nwst");
         } else {
             result = Load::corrupt;
             std::error_code ec;
@@ -1209,18 +1295,26 @@ ShaderCache* ShaderCache::instance() {
                                       (dir != nullptr && dir[0] != 0));
         if (enabled) {
             auto* c = new ShaderCache(default_dir(), build_stamp());
-            if (const char* p = std::getenv("NWIIU_SHADER_CACHE_PAGEIN");
-                p != nullptr && p[0] == '1' && p[1] == '\0') {
+            if (const int mode = parse_page_in_mode(std::getenv("NWIIU_SHADER_CACHE_PAGEIN"));
+                mode != 0) {
                 const char* mb = std::getenv("NWIIU_SHADER_CACHE_PAGEIN_MB");
                 const unsigned long m = mb != nullptr ? std::strtoul(mb, nullptr, 10) : 0;
                 const uint64_t cap = uint64_t{m >= 1 && m <= 8192 ? m : 512} << 20;
-                std::thread([dir = default_dir(), cap] {
+                std::vector<std::string> listed;
+                if (mode == 1) {  // hitches: scoped to what play loaded before
+                    auto journal = std::make_shared<PageInJournal>(default_dir() / "pagein.nwpi");
+                    listed = journal->entries();
+                    c->disk().set_page_in_journal(std::move(journal));
+                }
+                std::thread([dir = default_dir(), cap, mode, listed = std::move(listed)] {
                     const auto t0 = std::chrono::steady_clock::now();
                     uint64_t files = 0;
-                    const uint64_t bytes = page_in_dir(dir, {"tr", "st", "msl"}, cap, &files);
+                    const uint64_t bytes = mode == 1 ? page_in_list(dir, listed, cap, &files)
+                                                     : page_in_dir(dir, {"tr", "st", "msl"}, cap, &files);
                     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                                         std::chrono::steady_clock::now() - t0).count();
-                    std::fprintf(stderr, "SHADER-CACHE-PAGEIN files=%llu mb=%.1f ms=%lld\n",
+                    std::fprintf(stderr, "SHADER-CACHE-PAGEIN mode=%s listed=%zu files=%llu mb=%.1f ms=%lld\n",
+                                 mode == 1 ? "journal" : "all", listed.size(),
                                  static_cast<unsigned long long>(files),
                                  static_cast<double>(bytes) / (1 << 20), static_cast<long long>(ms));
                 }).detach();

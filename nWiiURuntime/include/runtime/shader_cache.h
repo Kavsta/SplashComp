@@ -40,11 +40,13 @@
 //   NWIIU_SHADER_PREWARM_TRACE=1  (default off) one SHADER-PREWARM-TRACE line: threads, wall,
 //                                 worker utilisation, per-record load/build ms percentiles, tail
 //   NWIIU_SHADER_PREWARM_PRIORITY=<tag> (default off) tiered prewarm, see set_prewarm_priority
-//   NWIIU_SHADER_CACHE_PAGEIN=1   csplazapre (default off): at cache open, one
-//                                 background thread reads the tr/ st/ msl/ files
-//                                 once (up to NWIIU_SHADER_CACHE_PAGEIN_MB, default
-//                                 512) so later disk loads hit the OS file cache
-//                                 (cold-cache scene loads). Nothing is parsed.
+//   NWIIU_SHADER_CACHE_PAGEIN=1   csplazapre / hitches 12-06 (default off): at cache
+//                                 open, one background thread reads the files play
+//                                 loaded in earlier sessions (journal <dir>/pagein.nwpi,
+//                                 see PageInJournal) so scene-load disk loads hit the
+//                                 OS file cache on a cold machine. Nothing is parsed.
+//                                 =all reads every tr/ st/ msl/ file instead (12-05).
+//                                 Cap NWIIU_SHADER_CACHE_PAGEIN_MB (default 512).
 
 #include "runtime/latte_shader.h"
 
@@ -225,6 +227,39 @@ struct CacheStats {
 uint64_t page_in_dir(const std::filesystem::path& dir, const std::vector<std::string>& subs,
                      uint64_t max_bytes, uint64_t* files = nullptr);
 
+// hitches (2026-12-06) NWIIU_SHADER_CACHE_PAGEIN=1: the page-in reads only the
+// cache files play itself loaded. Every tr/ or st/ load that hits outside the
+// startup prewarm (progress::t_replay_thread false) appends its cache-relative
+// path once ("tr/<32 hex>.nwtr", "st/<32 hex>.nwst"); the next cache open pages
+// in exactly those. On the b2 route that is 72 translation loads (~9 MB), not
+// the whole directory (692 MB / 4938 files on a shared rig cache). Lines that
+// are not such a path (damage, a cut write, anything with a directory part)
+// are ignored. Local data, never shipped.
+class PageInJournal {
+public:
+    explicit PageInJournal(std::filesystem::path file);
+    // valid entries read at construction, in file order (deduplicated)
+    const std::vector<std::string>& entries() const { return entries_; }
+    // appends `rel` once; false if already listed, invalid or the cap is hit
+    bool record(const std::string& rel);
+    size_t size() const;
+    static bool valid(const std::string& rel);
+    static constexpr size_t kCap = 65536;
+
+private:
+    std::filesystem::path file_;
+    mutable std::mutex mutex_;
+    std::set<std::string> seen_;
+    std::vector<std::string> entries_;
+    bool cut_line_ = false;
+};
+// Reads the named cache-relative files whole (missing ones skipped) until
+// `max_bytes`; returns the bytes read.
+uint64_t page_in_list(const std::filesystem::path& dir, const std::vector<std::string>& rel,
+                      uint64_t max_bytes, uint64_t* files = nullptr);
+// NWIIU_SHADER_CACHE_PAGEIN: 0 off, 1 = journal-scoped, 2 = whole dir ("all").
+int parse_page_in_mode(const char* v);
+
 class ShaderDiskCache {
 public:
     explicit ShaderDiskCache(std::filesystem::path dir);
@@ -243,14 +278,20 @@ public:
     bool load_source(const ShaderKey& key, ShaderSource& out);
     const std::filesystem::path& dir() const { return dir_; }
     CacheStats stats() const;
+    // hitches: record play-time hits for the scoped page-in (null = off)
+    void set_page_in_journal(std::shared_ptr<PageInJournal> journal) {
+        page_in_ = std::move(journal);
+    }
 
 private:
     std::filesystem::path path(const char* sub, const ShaderKey& key,
                                const char* ext) const;
+    void record_hit(const char* sub, const ShaderKey& key, const char* ext);
     std::filesystem::path dir_;
     mutable std::mutex mutex_;
     CacheStats stats_;
     CacheStats stage_stats_;
+    std::shared_ptr<PageInJournal> page_in_;
 };
 
 class PipelineJournal {

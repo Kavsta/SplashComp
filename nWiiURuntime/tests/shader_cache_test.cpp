@@ -568,6 +568,70 @@ void test_page_in_dir() {
                   "missing cache dir");
 }
 
+// hitches 2026-12-06: NWIIU_SHADER_CACHE_PAGEIN=1 is scoped by a journal of
+// the files play loaded (not the prewarm), paged in at the next open.
+void test_page_in_journal() {
+    test::require(parse_page_in_mode(nullptr) == 0 && parse_page_in_mode("0") == 0 &&
+                      parse_page_in_mode("1") == 1 && parse_page_in_mode("all") == 2 &&
+                      parse_page_in_mode("2") == 0,
+                  "PAGEIN: 1 = journal, all = whole dir, else off");
+    const std::string k32(32, 'a');
+    test::require(PageInJournal::valid("tr/" + k32 + ".nwtr") && PageInJournal::valid("st/" + k32 + ".nwst"),
+                  "tr/ and st/ entries");
+    test::require(!PageInJournal::valid("tr/" + k32 + ".nwst") && !PageInJournal::valid("msl/" + k32 + ".nwtr") &&
+                      !PageInJournal::valid("tr/../" + k32.substr(3) + ".nwtr") &&
+                      !PageInJournal::valid("tr/" + std::string(32, 'A') + ".nwtr") &&
+                      !PageInJournal::valid("tr/" + k32 + ".nwtr\r") && !PageInJournal::valid(""),
+                  "anything else (other dir, upper case, traversal, CR) is not a page-in entry");
+    test::TempDir tmp;
+    const auto d = tmp.path() / "c";
+    Fixture fa, fb;
+    fb.ps.push_back(0x99);
+    const auto ka = content_key(fa.input(), "s"), kb = content_key(fb.input(), "s");
+    {
+        ShaderDiskCache disk(d);
+        test::require(disk.store(ka, stub_translate(fa.input())) &&
+                          disk.store(kb, stub_translate(fb.input())),
+                      "stored");
+        auto journal = std::make_shared<PageInJournal>(d / "pagein.nwpi");
+        test::require(journal->entries().empty(), "no journal yet");
+        disk.set_page_in_journal(journal);
+        LatteTranslation out;
+        progress::t_replay_thread = true;  // the startup prewarm: not recorded
+        test::require(disk.load(kb, out) == ShaderDiskCache::Load::hit && journal->size() == 0,
+                      "prewarm loads are not recorded");
+        progress::t_replay_thread = false;
+        test::require(disk.load(ka, out) == ShaderDiskCache::Load::hit &&
+                          disk.load(ka, out) == ShaderDiskCache::Load::hit && journal->size() == 1,
+                      "a play-time hit is recorded once");
+        LatteTranslation none;
+        test::require(disk.load(content_key(fa.input(), "other"), none) == ShaderDiskCache::Load::miss &&
+                          journal->size() == 1,
+                      "a miss is not recorded");
+    }
+    PageInJournal again(d / "pagein.nwpi");
+    test::require(again.entries() == std::vector<std::string>{"tr/" + ka.hex() + ".nwtr"},
+                  "next open lists exactly the played file");
+    uint64_t files = 0;
+    const uint64_t want = std::filesystem::file_size(d / "tr" / (ka.hex() + ".nwtr"));
+    test::require(page_in_list(d, again.entries(), 1ull << 30, &files) == want && files == 1,
+                  "page-in reads exactly that file");
+    // damage: a cut line and junk are skipped, the next record starts a new line
+    {
+        std::ofstream o(d / "pagein.nwpi", std::ios::app | std::ios::binary);
+        o << "garbage\n../../etc/passwd\ntr/" << kb.hex().substr(0, 10);
+    }
+    {
+        PageInJournal cut(d / "pagein.nwpi");
+        test::require(cut.entries().size() == 1, "junk and the cut line ignored");
+        test::require(cut.record("tr/" + kb.hex() + ".nwtr"), "records after a cut line");
+    }
+    PageInJournal fixed(d / "pagein.nwpi");
+    test::require(fixed.entries().size() == 2, "the new entry is on its own line");
+    test::require(page_in_list(d, {"tr/" + std::string(32, '0') + ".nwtr"}, 1ull << 30, &files) == 0 && files == 0,
+                  "a listed file that is gone is skipped");
+}
+
 // csshaderlist S0: the live counter split (translate / pipeline / other) and
 // the SHADER-LIVE-COUNT line the gate parses.
 void test_live_counter_split() {
@@ -608,6 +672,7 @@ void test_live_counter_split() {
 
 int main() {
     test_page_in_dir();
+    test_page_in_journal();
     test_live_counter_split();
     test_trig_turns_salts_keys();
     test_hash_stability();
