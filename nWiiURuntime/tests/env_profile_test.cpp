@@ -306,6 +306,14 @@ void test_combo_rows() {
     test::require(has(profile_vars("color-splash-fast"), "NWIIU_SHADER_LIST", "1") &&
                       has(profile_vars("color-splash-fast"), "NWIIU_SHADER_OPT_CACHE", "1"),
                   "color-splash-fast sets SHADER_LIST / SHADER_OPT_CACHE");
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_SHADER_PREWARM_THREADS", "auto"),
+                  "color-splash-fast prewarms with every core (auto)");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_SHADER_PREWARM_THREADS",
+                          "other profiles keep the default prewarm thread count");
+        }
+    }
     for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_SHADER_LIST" && key != "NWIIU_SHADER_OPT_CACHE",

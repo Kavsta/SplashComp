@@ -181,6 +181,10 @@ inline Vars profile_vars(std::string_view name) {
         // NWIIU_TITLE_CONFIG (the launcher sets it); `=0` opts out.
         v.emplace_back("NWIIU_SHADER_LIST", "1");
         v.emplace_back("NWIIU_SHADER_OPT_CACHE", "1");
+        // Prewarm worker threads = every core (max 16): the pipeline build is
+        // Metal-compiler bound, the cold 1297-record card went 16.4 s (4 threads)
+        // -> ~10 s on a 12-core machine. Env-overridable (a number, e.g. =4).
+        v.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
     }
     return v;
 }
