@@ -80,6 +80,39 @@ expect(ok, "allowlisted translates pass", lines)
 ok, lines = g.judge_game("no counter here\n")
 expect(not ok, "no count line fails (nothing proves zero)", lines)
 
+# review-shader: a run killed after a live compile has only an older periodic count (0): the SHADER-LIVE lines
+# after the last count line are added to it
+STALE = ("SHADER-LIVE-COUNT translate=0 pipeline=0 async=0 stalls=0 stall_ms=0 swap=600 at=periodic\n"
+         "SHADER-LIVE pipeline 0000000100000002 blend=80000000 ms=3 fmt=0000000000000000 raster=0000000000000000\n")
+ok, lines = g.judge_game(STALE)
+expect(not ok and any("1 live pipeline" in l for l in lines) and any("after the last count line" in l for l in lines),
+       "a live pipeline after a stale periodic count fails", lines)
+ok, lines = g.judge_game(STALE.replace("SHADER-LIVE pipeline 0000000100000002", "SHADER-LIVE translate 0000000100000002"))
+expect(not ok and any("1 live translate" in l for l in lines), "a live translate after the last count fails", lines)
+ok, lines = g.judge_game(STALE, {"game_pipeline": (1, "known", "2026-12-06")})
+expect(ok, "the allowlist still covers counted + uncounted lines", lines)
+ok, lines = g.judge_game("SHADER-LIVE pipeline 0000000100000002 blend=80000000 ms=3\n" + GAME_OK)
+expect(ok, "SHADER-LIVE lines before the last count are already in it", lines)
+ok, lines = g.judge_game(STALE + "SHADER-LIVE-COUNT translate=0 pipeline=1 async=0 stalls=0 stall_ms=0 swap=900 at=exit\n",
+                         {"game_pipeline": (1, "known", "2026-12-06")})
+expect(ok, "a line followed by its exit count is counted once", lines)
+
+# several logs: each is judged on its own (a clean log after a failing one cannot hide it)
+GAME_BAD = GAME_OK.replace("pipeline=0 async=0 stalls=0 stall_ms=0 swap=5450", "pipeline=2 async=0 stalls=0 stall_ms=0 swap=5450")
+for order in ((("a.log", GAME_BAD), ("b.log", GAME_OK)), (("a.log", GAME_OK), ("b.log", GAME_BAD))):
+    ok, lines = g.judge_logs("game", list(order))
+    expect(not ok and any(l.startswith("a.log: ") for l in lines) and any(l.startswith("b.log: ") for l in lines),
+           "a failing game log fails the gate whatever its position", lines)
+ok, lines = g.judge_logs("game", [("a.log", GAME_OK), ("b.log", GAME_OK), ("tool.err", "unrelated\n")])
+expect(ok, "every log clean passes; a log without SHADER- lines is ignored", lines)
+ok, lines = g.judge_logs("game", [("tool.err", "unrelated\n")])
+expect(not ok and any("no SHADER- lines" in l for l in lines), "no log with SHADER- lines fails", lines)
+PREP_BAD = PREP_OK.replace("skipped=0 failed=0 ps_exact", "skipped=0 failed=2 ps_exact")
+ok, lines = g.judge_logs("prepare", [("a.log", PREP_BAD), ("b.log", PREP_OK)])
+expect(not ok, "prepare: a failing first run is not hidden by a clean second run", lines)
+ok, lines = g.judge_logs("prepare", [("only.log", PREP_OK)])
+expect(ok and lines == g.judge_prepare(PREP_OK)[1], "one log: the same lines as before", lines)
+
 with tempfile.TemporaryDirectory() as tmp:
     bad = os.path.join(tmp, "a.tsv")
     open(bad, "w").write("game_pipeline\t3\tno date\n")
@@ -105,6 +138,12 @@ with tempfile.TemporaryDirectory() as tmp:
     expect(rc.returncode == 1 and "FAIL" in rc.stdout, "wrapper fails a live compile (run dir form)", [rc.stdout])
     rc = subprocess.run(["bash", wrapper, "game"], capture_output=True, text=True)
     expect(rc.returncode == 2, "wrapper usage exit 2", [rc.stdout])
+    runs = os.path.join(tmp, "runs")
+    os.makedirs(runs)
+    open(os.path.join(runs, "r1.log"), "w").write(GAME_BAD)
+    open(os.path.join(runs, "r2.log"), "w").write(GAME_OK)
+    rc = subprocess.run(["bash", wrapper, "game", "color-splash", runs], capture_output=True, text=True)
+    expect(rc.returncode == 1 and "r1.log: FAIL" in rc.stdout, "wrapper: a run dir with one failing log fails", [rc.stdout])
 
 if fails:
     sys.exit(1)

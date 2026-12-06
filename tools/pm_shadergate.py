@@ -17,6 +17,12 @@ prepare FAILS unless
     harvest check of tools/pm_harvest_pipelines.sh, which drops such variants with their records).
 game FAILS on ANY live compile in the last "SHADER-LIVE-COUNT" line (translate / pipeline /
   async), unless the per-title allowlist covers it; no count line at all = FAIL (nothing proves 0).
+  "SHADER-LIVE translate|pipeline" lines after the last count line (a run killed before its exit
+  count) are added to that count: a stale periodic count cannot pass a later live compile.
+
+Several logs (or a run dir): every log with SHADER- lines is judged on its own and each must pass
+(one run per log; the runtime prints every gate line to stderr, so one run is never split across
+logs). Logs without any SHADER- line are ignored; none left = FAIL.
 
 Allowlist (configs/<title>/live-allow.tsv): kind<TAB>max<TAB>reason<TAB>date, every row needs
 a reason and a date; kinds: game_translate, game_pipeline, game_async, prepare_skipped,
@@ -145,11 +151,33 @@ def judge_game(text, allow=None):
     else:
         tr, pl, asy, stalls, stall_ms, swap, at = c.groups()
         info.append("live compiles (last count, swap %s, %s): translate %s, pipeline %s, async %s; stalls %s = %s ms; "
-                    "%d SHADER-LIVE lines (> 16 ms)" % (swap, at, tr, pl, asy, stalls, stall_ms, slow))
-        for kind, n in (("game_translate", int(tr)), ("game_pipeline", int(pl)), ("game_async", int(asy))):
+                    "%d SHADER-LIVE lines" % (swap, at, tr, pl, asy, stalls, stall_ms, slow))
+        after = [m.group(1) for m in LIVE_LINE.finditer(text, c.end())]
+        if after:
+            info.append("%d SHADER-LIVE lines after the last count line (the run ended without its exit count): "
+                        "added to the count" % len(after))
+        for kind, n in (("game_translate", int(tr) + after.count("translate")),
+                        ("game_pipeline", int(pl) + after.count("pipeline")), ("game_async", int(asy))):
             if n > cap(kind):
                 bad.append("%d live %s compiles (allowed %d)" % (n, kind[5:], cap(kind)))
     return not bad, ["FAIL: " + b for b in bad] + info + allow_lines(allow)
+
+
+def judge_logs(mode, logs, allow=None):
+    """logs: [(name, text)] -> (ok, lines). Each log with SHADER- lines is judged on its own; all must pass."""
+    judge = judge_prepare if mode == "prepare" else judge_game
+    judged = [(name, text) for name, text in logs if "SHADER-" in text]
+    if not judged:
+        return False, ["FAIL: no SHADER- lines in any log (%s)" % ", ".join(n for n, _ in logs)] + allow_lines(allow or {})
+    if len(judged) == 1:
+        return judge(judged[0][1], allow)
+    ok, lines = True, []
+    for name, text in judged:
+        one_ok, one = judge(text, allow)
+        ok &= one_ok
+        lines.append("%s: %s" % (name, "PASS" if one_ok else "FAIL"))
+        lines += ["  " + l for l in one if not l.startswith(("allowlist:", "  allow "))]
+    return ok, lines + allow_lines(allow or {})
 
 
 def main(argv):
@@ -177,8 +205,8 @@ def main(argv):
     except ValueError as e:
         print("pm_shadergate: bad allowlist: %s" % e)
         return 2
-    text = "".join(open(f, errors="replace").read() for f in files)
-    ok, lines = (judge_prepare if mode == "prepare" else judge_game)(text, allow)
+    logs = [(os.path.basename(f), open(f, errors="replace").read()) for f in files]
+    ok, lines = judge_logs(mode, logs, allow)
     print("pm_shadergate %s: %s (%s)" % (mode, "PASS" if ok else "FAIL", ", ".join(os.path.basename(f) for f in files)))
     for line in lines:
         print("  " + line)
