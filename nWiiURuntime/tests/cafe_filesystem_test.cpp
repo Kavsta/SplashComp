@@ -5,6 +5,9 @@
 #include "test_support.h"
 
 #include <array>
+#include <cstdlib>
+#include <vector>
+#include <algorithm>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -722,6 +725,55 @@ void test_modes_save_absence_state_and_exception_translation() {
 }
 } // namespace
 
+// review round 1: a multi-chunk read (> 1 MiB) through the real FSReadFile
+// handler on arena guest memory: bulk on copies in 1 MiB validated chunks
+// (3 for 2.5 MiB + 17 bytes), bulk off byte by byte; same guest bytes, same
+// count, and a read past the end stops at the end of the file.
+void test_bulk_read_multi_chunk() {
+    TempTree tree;
+    constexpr uint32_t kBig = 0x20000000;
+    constexpr uint32_t kBigSize = 0x00300000;  // 3 MiB guest buffer
+    const size_t n = (size_t{5} << 19) + 17;    // 2.5 MiB + 17
+    std::string data(n, '\0');
+    uint32_t x = 12345;
+    for (auto& c : data) {
+        x = x * 1103515245u + 12345u;
+        c = static_cast<char>(x >> 24);
+    }
+    TempTree::write(tree.content / "Common" / "big.bin", data);
+    std::vector<std::vector<uint8_t>> images;
+    for (int bulk : {0, 1}) {
+        setenv("NWIIU_GMEM_FAST", "1", 1);  // arena memory: the bulk path can run
+        Fixture fixture(tree.title, tree.save);
+        unsetenv("NWIIU_GMEM_FAST");
+        fixture.image.memory.map(kBig, kBigSize, {true, true, false});
+        nwii::runtime::fsbulk::override_mode() = bulk;
+        fixture.initialize();
+        fixture.string(kPath, "/vol/content/Common/big.bin");
+        fixture.string(kMode, "rb");
+        test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors}) == kOk,
+                      "big file opens");
+        const auto h = fixture.handle();
+        const uint64_t before = nwii::runtime::fsbulk::bulk_chunks().load();
+        // ask for 3 MiB: the file ends first (short read)
+        test::require(fixture.call("FSReadFile", {kClientA, kCmdA, kBig, 1, kBigSize, h, 0, kAllErrors}) ==
+                          static_cast<int32_t>(n),
+                      "multi-chunk read returns the file size");
+        const uint64_t chunks = nwii::runtime::fsbulk::bulk_chunks().load() - before;
+        test::require(bulk ? chunks == 3 : chunks == 0, "bulk: three 1 MiB chunks; off: none");
+        std::vector<uint8_t> got(kBigSize);
+        fixture.image.memory.read_bytes(kBig, got, 0);
+        test::require(std::equal(data.begin(), data.end(), got.begin(),
+                                 [](char a, uint8_t b) { return static_cast<uint8_t>(a) == b; }),
+                      "guest bytes = file bytes");
+        test::require(std::all_of(got.begin() + static_cast<long>(n), got.end(), [](uint8_t b) { return b == 0; }),
+                      "nothing written past the end of the file");
+        images.push_back(std::move(got));
+        nwii::runtime::fsbulk::override_mode() = -1;
+    }
+    test::require(images[0] == images[1], "bulk on = bulk off, whole buffer");
+}
+
 int main() {
     test_exact_imports_and_end_to_end_io();
     test_path_validation_containment_and_deterministic_directories();
@@ -735,4 +787,5 @@ int main() {
     nwii::runtime::fsbulk::override_mode() = 1;
     test_exact_imports_and_end_to_end_io();
     nwii::runtime::fsbulk::override_mode() = -1;
+    test_bulk_read_multi_chunk();
 }

@@ -14,6 +14,7 @@
 #include "runtime/memory.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -38,11 +39,20 @@ inline bool on() {
     return v;
 }
 
+// Chunks copied by the bulk path so far (tests / diagnostics).
+inline std::atomic<uint64_t>& bulk_chunks() {
+    static std::atomic<uint64_t> v{0};
+    return v;
+}
+
 // `n` bytes of `data` to guest `dest`: bulk when allowed and the whole range
 // is writable, else the byte loop.
 inline void copy_to_guest(GuestMemory& memory, uint32_t dest, const uint8_t* data, size_t n,
                           uint32_t pc, bool bulk) {
-    if (bulk && memory.write_bytes_bulk(dest, std::span<const uint8_t>(data, n), pc)) return;
+    if (bulk && memory.write_bytes_bulk(dest, std::span<const uint8_t>(data, n), pc)) {
+        bulk_chunks().fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     for (size_t i = 0; i < n; ++i) {
         memory.write8(dest + static_cast<uint32_t>(i), data[i], pc);
     }
