@@ -45,6 +45,8 @@ struct Counters {
     // Prewarm (replay of the journal): done counts finished entries (built,
     // skipped or failed alike, so the card always completes).
     std::atomic<uint64_t> replay_total{0}, replay_done{0};
+    // Tiered prewarm (default off): tier 1 is built, the rest of the replay runs behind the game.
+    std::atomic<bool> replay_bg{false};
     // Live compiles (render thread, not replay work).
     std::atomic<int32_t> live{0};
     std::atomic<uint64_t> live_started{0}, live_finished{0};
@@ -69,6 +71,7 @@ struct Counters {
 };
 
 inline constexpr uint32_t kPhaseNone = 0, kPhaseScan = 1, kPhaseBuild = 2, kPhasePretranslate = 3;
+inline constexpr uint32_t kPhaseBackground = 4;  // View only: tiered prewarm finishing behind the game
 
 // What a LiveScope compiles (S0 split of the total live counter).
 enum class LiveKind : uint8_t { other, translate, pipeline };
@@ -141,6 +144,7 @@ private:
 
 struct Snapshot {
     uint64_t replay_done = 0, replay_total = 0;
+    bool replay_bg = false;
     int32_t live = 0;
     uint64_t stalls = 0, stall_ms = 0, last_stall_end_ms = 0;
     uint64_t live_translate = 0, live_pipeline = 0, live_async = 0;
@@ -154,6 +158,7 @@ inline Snapshot read(const Counters& c = counters()) {
     s.replay_total = c.replay_total.load(std::memory_order_relaxed);
     s.replay_done =
         std::min(c.replay_done.load(std::memory_order_relaxed), s.replay_total);
+    s.replay_bg = c.replay_bg.load(std::memory_order_relaxed);
     s.live = c.live.load(std::memory_order_relaxed);
     s.stalls = c.stalls.load(std::memory_order_relaxed);
     s.stall_ms = c.stall_ms.load(std::memory_order_relaxed);
@@ -244,6 +249,12 @@ public:
             return v;
         }
         const bool replaying = s.replay_total != 0 && s.replay_done < s.replay_total;
+        if (replaying && s.replay_bg) {
+            // Tier 1 is built and the game runs: the remaining records show as the small badge.
+            v.mode = Mode::Badge;
+            v.phase = kPhaseBackground;
+            return v;
+        }
         if (replaying) {
             card_until_ = now + kCardHoldMs;
         }
@@ -277,6 +288,9 @@ inline std::string format_status(const View& v) {
                            : v.phase == kPhasePretranslate ? "translating shaders "
                                                            : "compiling shaders ") +
                std::to_string(v.done) + "/" + std::to_string(v.total);
+    }
+    if (v.mode == Mode::Badge && v.phase == kPhaseBackground) {
+        return "compiling shaders (background) " + std::to_string(v.done) + "/" + std::to_string(v.total);
     }
     if (v.mode == Mode::Badge) {
         return "compiling shader (live) " + std::to_string(v.stalls);

@@ -67,6 +67,30 @@ std::vector<PipelineRecord> filter(std::vector<PipelineRecord> records,
 std::vector<PipelineRecord> merge(
     const std::vector<std::vector<PipelineRecord>>& sources);
 
+// 64-bit hash of the merge identity above (stable across translator stamps and id
+// fills; two records merge() would join have the same value).
+uint64_t record_identity(const PipelineRecord& r);
+
+// --- prewarm priority tiers (NWIIU_SHADER_PREWARM_PRIORITY, default off) ---
+// A sidecar of the shipped list: per tag (a room / map name) the record identities that tag's
+// harvest journal used. A launch that knows its resume tag builds those first and closes the
+// card once they are built; the rest of the list continues behind it. Identities only (no
+// shader data). Text: `NWPR 1` then one `T <tag> <hex16>...` line per tag, ids ascending.
+using PriorityTags = std::map<std::string, std::vector<uint64_t>>;
+std::string serialize_priority(const PriorityTags& tags);  // sorted + deduplicated
+std::string parse_priority(std::string_view text, PriorityTags& out);  // "" ok, else why
+std::string read_priority(const std::filesystem::path& file, PriorityTags& out);
+bool write_priority(const std::filesystem::path& file, const PriorityTags& tags);
+// Value of the first `key=value` line of a plain-text save (CR/LF and spaces trimmed), "" when none.
+std::string save_key_value(std::string_view text, std::string_view key);
+// NWIIU_SHADER_PREWARM_PRIORITY value -> tag: a literal tag, or `save:<file>:<key>` = the value of
+// <key> in the plain-text save <file> (the resume room). "" and `why` set when it cannot be read.
+std::string priority_tag_from_spec(std::string_view spec, std::string* why);
+// Identities of `journal` records that are in `list` (a journal record the list lacks cannot
+// be prewarmed anyway), ascending and unique.
+std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,
+                                   const std::vector<PipelineRecord>& list);
+
 // --- list file ---
 struct ListInfo {
     uint32_t list_version = 0, key_version = 0, format_version = 0;

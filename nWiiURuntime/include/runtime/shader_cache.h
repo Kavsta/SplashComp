@@ -32,7 +32,11 @@
 //   NWIIU_SHADER_PREWARM_HOLD=0|1 hold game start behind the card until the
 //                                 replay is done (default 1), max
 //                                 NWIIU_SHADER_PREWARM_MAX_S (default 180)
-//   NWIIU_SHADER_PREWARM_THREADS=n worker threads (default min(4, cores-2))
+//   NWIIU_SHADER_PREWARM_THREADS=n worker threads (default min(4, cores-2));
+//                                 `auto` = every core (max 16), see prewarm_thread_count
+//   NWIIU_SHADER_PREWARM_TRACE=1  (default off) one SHADER-PREWARM-TRACE line: threads, wall,
+//                                 worker utilisation, per-record load/build ms percentiles, tail
+//   NWIIU_SHADER_PREWARM_PRIORITY=<tag> (default off) tiered prewarm, see set_prewarm_priority
 //   NWIIU_SHADER_CACHE_PAGEIN=1   csplazapre (default off): at cache open, one
 //                                 background thread reads the tr/ st/ msl/ files
 //                                 once (up to NWIIU_SHADER_CACHE_PAGEIN_MB, default
@@ -371,6 +375,16 @@ public:
     std::unique_ptr<PrewarmJob> prewarm_async(BuildFn build, unsigned threads = 0,
                                               uint64_t deadline_ms = 0);
 
+    // Tiered prewarm (default off: never called unless NWIIU_SHADER_PREWARM_PRIORITY names a tag):
+    // list records whose plist::record_identity is in `identities` are built FIRST, in list order.
+    // prewarm_priority_done() turns true once every one of them has finished (built, skipped or
+    // failed), while the rest of the replay keeps running; the caller may close the card then.
+    // Never true when no record matched or every record matched (no tier boundary: the caller
+    // waits for the whole job). Takes effect for the next prewarm.
+    void set_prewarm_priority(std::vector<uint64_t> identities);
+    bool prewarm_priority_done() const { return prio_finished_.load(std::memory_order_acquire); }
+    uint64_t prewarm_priority_count() const { return prio_total_.load(std::memory_order_relaxed); }
+
     // Enable stage assembly with custom stage translators (tests).
     void set_stage_translators(const StageTranslators& s) {
         stages_ = s;
@@ -403,7 +417,19 @@ private:
     StageTranslators stages_;
     bool use_stages_ = false;
     std::shared_ptr<const plist::PsCatalog> ps_catalog_;
+    std::vector<uint64_t> prio_ids_;  // sorted
+    std::atomic<uint64_t> prio_total_{0};
+    std::atomic<bool> prio_finished_{false};
 };
+
+// Worker count of a prewarm: `env` is NWIIU_SHADER_PREWARM_THREADS (nullptr = unset): a number
+// (1..32), `auto` = every core (max 16), else the default min(4, cores-2) (at least 1).
+unsigned prewarm_thread_count(const char* env, unsigned cores);
+
+// Order of prewarm records for a tier set: indices of records whose identity is in the sorted
+// `ids` come first (stable); returns how many. Pure helper behind set_prewarm_priority.
+size_t partition_priority(std::vector<PipelineRecord>& records, const std::vector<uint64_t>& ids,
+                          const std::function<uint64_t(const PipelineRecord&)>& identity);
 
 // Translator stamp compiled into the build (hash of latte_shader.cpp).
 std::string build_stamp();

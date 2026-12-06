@@ -5,7 +5,10 @@
 #include "runtime/compile_progress.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdlib>
 #include <fstream>
 #include <mutex>
@@ -537,6 +540,189 @@ void test_note_pipeline_ext_records_full_key() {
     test::require(cache.journal_ext().read().size() == 2, "read-only cache never journals");
 }
 
+// ---- tiered prewarm (NWIIU_SHADER_PREWARM_PRIORITY) ----
+
+void test_priority_file_and_identity() {
+    auto a = rec(7, 3, 0x41, (1ull << 63) | 5, 1);
+    auto b = a;  // same pipeline seen by another build: other key, ids filled
+    b.key = {900, 901};
+    b.vs_id = {1, 2};
+    b.ps_id = {3, 4};
+    b.ps_full = {5, 6};
+    b.ps_cube = 9;
+    test::require(plist::record_identity(a) == plist::record_identity(b),
+                  "identity ignores the translation key and the ids (merge identity)");
+    test::require(plist::record_identity(a) != plist::record_identity(rec(8, 3, 0x41, (1ull << 63) | 5, 1)),
+                  "another pipeline hash is another identity");
+    auto c = a;
+    c.raster_key ^= 1;
+    test::require(plist::record_identity(a) != plist::record_identity(c), "raster word is part of the identity");
+    test::require(plist::merge({{a}, {b}}).size() == 1, "merge agrees: a and b are one record");
+
+    plist::PriorityTags tags;
+    tags["Room_B"] = {30, 10, 10, 20};
+    tags["Room_A"] = {5};
+    tags["Empty"] = {};
+    const auto text = plist::serialize_priority(tags);
+    plist::PriorityTags back;
+    test::require(plist::parse_priority(text, back).empty(), "priority text parses");
+    test::require(back["Room_B"] == std::vector<uint64_t>({10, 20, 30}) && back["Room_A"].size() == 1 &&
+                      back["Empty"].empty() && back.size() == 3,
+                  "tags round-trip sorted and deduplicated");
+    test::require(plist::serialize_priority(back) == text, "serialisation is canonical");
+    for (const char* bad : {"", "T Room 0000000000000001\n", "NWPR 2\n", "NWPR 1\nX Room\n", "NWPR 1\nT\n",
+                            "NWPR 1\nT R 12\n", "NWPR 1\nT R zzzzzzzzzzzzzzzz\n",
+                            "NWPR 1\nT R 0000000000000001\nT R 0000000000000002\n"}) {
+        plist::PriorityTags x;
+        test::require(!plist::parse_priority(bad, x).empty(), "malformed priority file refused");
+    }
+    test::TempDir tmp;
+    const auto f = tmp.path() / "x.nwpr";
+    test::require(plist::write_priority(f, tags), "write priority file");
+    plist::PriorityTags rd;
+    test::require(plist::read_priority(f, rd).empty() && rd == back, "read priority file");
+    test::require(!plist::read_priority(tmp.path() / "missing.nwpr", rd).empty(), "missing file reported");
+
+    // identities of a journal restricted to the list
+    const std::vector<PipelineRecord> list = {rec(1), rec(2), rec(3)};
+    const std::vector<PipelineRecord> journal = {rec(3, 0x80000000u, 0, 0, 77), rec(1), rec(9)};
+    const auto ids = plist::priority_ids(journal, list);
+    test::require(ids.size() == 2 && std::is_sorted(ids.begin(), ids.end()) &&
+                      std::count(ids.begin(), ids.end(), plist::record_identity(rec(9))) == 0,
+                  "journal records the list lacks are dropped; key differences do not matter");
+
+    test::require(plist::save_key_value("a=1\r\nmap_name=Room_X \r\nmap_name_2=zz\n", "map_name") == "Room_X",
+                  "save key value, trimmed, exact key");
+    test::require(plist::save_key_value("xmap_name=1\n", "map_name").empty(), "key must start the line");
+    std::string why;
+    test::require(plist::priority_tag_from_spec("Room_A", &why) == "Room_A", "literal tag");
+    test::require(plist::priority_tag_from_spec("has space", &why).empty() && !why.empty(), "whitespace refused");
+    const auto sv = tmp.path() / "data00.bin";
+    {
+        std::ofstream o(sv, std::ios::binary);
+        o << "<Pouch\ncourse_name=C1\nmap_name=Room_Z\n>\n";
+    }
+    test::require(plist::priority_tag_from_spec("save:" + sv.string() + ":map_name", &why) == "Room_Z",
+                  "tag from a save key");
+    test::require(plist::priority_tag_from_spec("save:" + sv.string() + ":nokey", &why).empty() &&
+                      why == "key not in the save",
+                  "missing save key reported");
+    test::require(plist::priority_tag_from_spec("save:/nonexistent/x:k", &why).empty(), "missing save reported");
+    test::require(plist::priority_tag_from_spec("save:nocolon", &why).empty(), "malformed save spec");
+}
+
+void test_thread_count_and_partition() {
+    test::require(shcache::prewarm_thread_count(nullptr, 12) == 4, "default: min(4, cores-2)");
+    test::require(shcache::prewarm_thread_count(nullptr, 3) == 1 && shcache::prewarm_thread_count(nullptr, 1) == 1,
+                  "default on small machines");
+    test::require(shcache::prewarm_thread_count("8", 12) == 8 && shcache::prewarm_thread_count("99", 12) == 32,
+                  "explicit count, capped at 32");
+    test::require(shcache::prewarm_thread_count("auto", 12) == 12 && shcache::prewarm_thread_count("auto", 64) == 16 &&
+                      shcache::prewarm_thread_count("auto", 0) == 1,
+                  "auto = every core, 1..16");
+    test::require(shcache::prewarm_thread_count("junk", 12) == 4 && shcache::prewarm_thread_count("0", 12) == 4,
+                  "unparsable or zero = default");
+    std::vector<PipelineRecord> recs = {rec(1), rec(2), rec(3), rec(4), rec(5)};
+    std::vector<uint64_t> ids = {plist::record_identity(rec(4)), plist::record_identity(rec(2))};
+    std::sort(ids.begin(), ids.end());
+    const size_t n = shcache::partition_priority(recs, ids, plist::record_identity);
+    test::require(n == 2 && recs[0].pipeline_hash == 2 && recs[1].pipeline_hash == 4 && recs[2].pipeline_hash == 1 &&
+                      recs[3].pipeline_hash == 3 && recs[4].pipeline_hash == 5,
+                  "priority records first, both groups keep list order");
+    test::require(shcache::partition_priority(recs, {}, plist::record_identity) == 0, "no ids, no tier");
+}
+
+void test_tiered_prewarm() {
+    test::TempDir tmp, listdir;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    const ShaderKey vs_id{21, 22}, ps_id{23, 24}, vs_stage{31, 32}, ps_stage{33, 34};
+    std::vector<PipelineRecord> list;
+    for (uint64_t h = 50; h < 56; ++h) {
+        auto r = rec(h, 1, 0, 0, h);
+        r.vs_id = vs_id;
+        r.ps_id = ps_id;
+        list.push_back(r);
+    }
+    const auto list_file = listdir.path() / "pm.nwpl";
+    test::require(plist::write_list(list_file, list, {}), "write list");
+    test::require(cache.disk().store_stage(vs_stage, stage(1)) && cache.disk().store_stage(ps_stage, stage(2)),
+                  "stages stored");
+    plist::StageIndex idx;
+    idx.set_vs(vs_id, vs_stage);
+    idx.set_ps(ps_id, ps_stage);
+    test::require(idx.save(plist::StageIndex::path(tmp.path()), "s"), "index saved");
+    unsetenv("NWIIU_RASTER_STATE");
+    unsetenv("NWIIU_RT_FORMATS");
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+
+    // order: tier-1 records (hash 55, 52) first, then the rest, in list order (1 worker)
+    cache.set_prewarm_priority({plist::record_identity(list[5]), plist::record_identity(list[2])});
+    std::vector<uint64_t> order;
+    std::mutex m;
+    auto res = cache.prewarm(
+        [&](const PipelineRecord& r, const LatteTranslation&) {
+            std::lock_guard l(m);
+            order.push_back(r.pipeline_hash);
+            return true;
+        },
+        1);
+    test::require(order == std::vector<uint64_t>({52, 55, 50, 51, 53, 54}), "tier 1 built first, list order kept");
+    test::require(res.built == 6 && res.failed == 0 && cache.prewarm_priority_done() &&
+                      cache.prewarm_priority_count() == 2,
+                  "tiered run builds everything and flags tier 1 done");
+
+    // the flag turns true while the rest of the job is still running; the card bar counts tier 1 first
+    std::atomic<bool> release{false};
+    cache.set_prewarm_priority({plist::record_identity(list[5]), plist::record_identity(list[2])});
+    test::require(!cache.prewarm_priority_done(), "setting the tier clears a stale done flag");
+    auto& counters = progress::counters();
+    const uint64_t total_before = counters.replay_total.load();
+    auto job = cache.prewarm_async(
+        [&](const PipelineRecord& r, const LatteTranslation&) {
+            const bool tier1 = r.pipeline_hash == 52 || r.pipeline_hash == 55;
+            while (!tier1 && !release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return true;
+        },
+        2);
+    for (int i = 0; i < 2500 && !cache.prewarm_priority_done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    test::require(cache.prewarm_priority_done(), "tier 1 finished while tier 2 is held");
+    test::require(!job->done(), "the job is still running behind the card");
+    test::require(counters.replay_bg.load() && counters.replay_total.load() == total_before + 6,
+                  "badge flag set and the bar total grew from tier 1 to the whole list");
+    release.store(true);
+    test::require(job->wait().built == 6, "the rest finishes in the background");
+
+    // no boundary: every record in tier 1, or none matching -> never flagged
+    cache.set_prewarm_priority({plist::record_identity(list[0]), plist::record_identity(list[1]),
+                                plist::record_identity(list[2]), plist::record_identity(list[3]),
+                                plist::record_identity(list[4]), plist::record_identity(list[5])});
+    cache.prewarm(nullptr, 2);
+    test::require(!cache.prewarm_priority_done(), "all-in-tier-1 has no boundary");
+    cache.set_prewarm_priority({12345});
+    cache.prewarm(nullptr, 2);
+    test::require(!cache.prewarm_priority_done() && cache.prewarm_priority_count() == 0, "no match, no tier");
+    cache.set_prewarm_priority({});
+    cache.prewarm(nullptr, 2);
+    test::require(!cache.prewarm_priority_done(), "priority off by default");
+    unsetenv("NWIIU_PREWARM_LIST");
+
+    // the badge state of the overlay
+    progress::Snapshot s;
+    s.replay_total = 10;
+    s.replay_done = 3;
+    progress::Overlay ov;
+    test::require(ov.step(s, 1000).mode == progress::Mode::Card, "replaying without the flag = card");
+    s.replay_bg = true;
+    const auto v = ov.step(s, 1010);
+    test::require(v.mode == progress::Mode::Badge && progress::format_status(v) == "compiling shaders (background) 3/10",
+                  "tier 1 built, rest running = badge with the remaining count");
+    s.replay_done = 10;
+    test::require(ov.step(s, 5000).mode != progress::Mode::Badge ||
+                      progress::format_status(ov.step(s, 5000)).find("background") == std::string::npos,
+                  "finished: no background badge");
+}
+
 }  // namespace
 
 int main() {
@@ -555,6 +741,9 @@ int main() {
     test_format_pack_inverse();
     test_replay_records_and_stage_prewarm();
     test_note_pipeline_ext_records_full_key();
+    test_priority_file_and_identity();
+    test_thread_count_and_partition();
+    test_tiered_prewarm();
     std::puts("pipeline_list_test ok");
     return 0;
 }

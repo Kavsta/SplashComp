@@ -2933,14 +2933,74 @@ private:
             }
         }
         const uint64_t prewarm_start = SDL_GetTicks();
-        prewarm_job_ = cache->prewarm_async(
-            [this](const shcache::PipelineRecord& record,
-                   const LatteTranslation& translated) {
-                return gpu_->prewarm_pipeline(record, translated);
-            },
-            0, max_ms);
+        const auto build_fn = [this](const shcache::PipelineRecord& record,
+                                     const LatteTranslation& translated) {
+            return gpu_->prewarm_pipeline(record, translated);
+        };
+        // NWIIU_SHADER_PREWARM_PRIORITY (default off): tiered prewarm. Tier 1 = the records the
+        // resume tag's harvest journal used; the card closes once they are built and the rest of
+        // the list finishes behind the game (badge). Everything not yet built when a draw needs it
+        // takes the normal on-demand path, so a wrong or missing tag only costs the early close.
+        std::string prio_tag;
+        size_t prio_ids = 0;
+        if (hold && !pretr_on && !cache->read_only()) {
+            const char* spec = NWII_CACHED_GETENV("NWIIU_SHADER_PREWARM_PRIORITY");
+            const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
+            if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && list != nullptr &&
+                list[0] != '\0' && list[0] != '0') {
+                std::string why;
+                prio_tag = plist::priority_tag_from_spec(spec, &why);
+                std::filesystem::path file = list;
+                if (const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE")) file = f;
+                else file.replace_extension(".nwpr");
+                plist::PriorityTags tags;
+                if (prio_tag.empty()) {
+                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off why=\"%s\"\n", why.c_str());
+                } else if (const auto err = plist::read_priority(file, tags); !err.empty()) {
+                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off tag=%s why=\"%s\"\n",
+                                 prio_tag.c_str(), err.c_str());
+                    prio_tag.clear();
+                } else if (const auto it = tags.find(prio_tag); it == tags.end() || it->second.empty()) {
+                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off tag=%s why=\"tag not in file\"\n",
+                                 prio_tag.c_str());
+                    prio_tag.clear();
+                } else {
+                    prio_ids = it->second.size();
+                    cache->set_prewarm_priority(it->second);
+                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP on tag=%s ids=%zu\n",
+                                 prio_tag.c_str(), prio_ids);
+                }
+            }
+        }
+        const bool prio_mode = !prio_tag.empty();
+        const auto log_prewarm = [hold, start](const shcache::PrewarmResult& done) {
+            std::fprintf(stderr,
+                         "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
+                         "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d\n",
+                         static_cast<unsigned long long>(done.entries),
+                         static_cast<unsigned long long>(done.built),
+                         static_cast<unsigned long long>(done.skipped),
+                         static_cast<unsigned long long>(done.failed), hold ? 1 : 0,
+                         static_cast<unsigned long long>(SDL_GetTicks() - start),
+                         static_cast<unsigned long long>(spirvopt::runs()),
+                         msl::opt_cache_enabled() ? 1 : 0);
+        };
+        if (prio_mode) {
+            // The job logs its own SHADER-PREWARM line: this function returns before it ends.
+            prewarm_job_ = std::make_unique<shcache::PrewarmJob>(
+                [cache, build_fn, max_ms, log_prewarm] {
+                    const auto r = cache->prewarm(build_fn, 0, max_ms);
+                    log_prewarm(r);
+                    return r;
+                });
+        } else {
+            prewarm_job_ = cache->prewarm_async(build_fn, 0, max_ms);
+        }
+        const auto card_done = [&] {
+            return prewarm_job_->done() || (prio_mode && cache->prewarm_priority_done());
+        };
         if (hold) {
-            while (!prewarm_job_->done()) {
+            while (!card_done()) {
                 SDL_Event event;
                 while (SDL_PollEvent(&event)) {
                     handle_audio_button(event);
@@ -2965,17 +3025,9 @@ private:
                 SDL_Delay(16);
             }
         }
-        const auto done = prewarm_job_->wait();
-        std::fprintf(stderr,
-                     "SHADER-PREWARM entries=%llu built=%llu skipped=%llu "
-                     "failed=%llu hold=%d ms=%llu opt_runs=%llu opt_cache=%d\n",
-                     static_cast<unsigned long long>(done.entries),
-                     static_cast<unsigned long long>(done.built),
-                     static_cast<unsigned long long>(done.skipped),
-                     static_cast<unsigned long long>(done.failed), hold ? 1 : 0,
-                     static_cast<unsigned long long>(SDL_GetTicks() - start),
-                     static_cast<unsigned long long>(spirvopt::runs()),
-                     msl::opt_cache_enabled() ? 1 : 0);
+        if (!prio_mode) {
+            log_prewarm(prewarm_job_->wait());
+        }
         uint64_t pretr_ms = 0;
         if (pretr_pending) {
             auto popts = pretranslate::options_from_env(*cache);
@@ -3017,11 +3069,12 @@ private:
         progress::counters().phase.store(progress::kPhaseNone);
         // csshaderlist: the whole startup prepare behind the card (scan +
         // prewarm), the number the cold/warm rehearsals report.
-        std::fprintf(stderr, "SHADER-PREPARE scan_ms=%llu prewarm_ms=%llu total_ms=%llu hold=%d pretranslate_ms=%llu\n",
+        std::fprintf(stderr, "SHADER-PREPARE scan_ms=%llu prewarm_ms=%llu total_ms=%llu hold=%d pretranslate_ms=%llu%s\n",
                      static_cast<unsigned long long>(scan_ms),
                      static_cast<unsigned long long>(SDL_GetTicks() - prewarm_start - pretr_ms),
                      static_cast<unsigned long long>(SDL_GetTicks() - start), hold ? 1 : 0,
-                     static_cast<unsigned long long>(pretr_ms));
+                     static_cast<unsigned long long>(pretr_ms),
+                     prio_mode ? (" priority=" + prio_tag + " tier1=" + std::to_string(prio_ids)).c_str() : "");
     }
 
     // Progress card / badge on top of the presented frame.

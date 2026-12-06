@@ -178,14 +178,8 @@ bool unwrap(uint32_t magic, const ShaderKey& key,
 }
 
 unsigned default_threads() {
-    if (const char* v = std::getenv("NWIIU_SHADER_PREWARM_THREADS")) {
-        const long n = std::strtol(v, nullptr, 10);
-        if (n > 0) {
-            return static_cast<unsigned>(std::min<long>(n, 32));
-        }
-    }
-    const unsigned cores = std::thread::hardware_concurrency();
-    return std::clamp<unsigned>(cores > 2 ? cores - 2 : 1, 1, 4);
+    return prewarm_thread_count(std::getenv("NWIIU_SHADER_PREWARM_THREADS"),
+                                std::thread::hardware_concurrency());
 }
 
 std::vector<uint8_t> record_bytes(const PipelineRecord& r) {
@@ -1118,6 +1112,35 @@ PrewarmResult PrewarmJob::wait() {
     return result_;
 }
 
+unsigned prewarm_thread_count(const char* env, unsigned cores) {
+    if (env != nullptr && std::strcmp(env, "auto") == 0) {
+        return std::clamp<unsigned>(cores, 1, 16);
+    }
+    if (env != nullptr) {
+        const long n = std::strtol(env, nullptr, 10);
+        if (n > 0) {
+            return static_cast<unsigned>(std::min<long>(n, 32));
+        }
+    }
+    return std::clamp<unsigned>(cores > 2 ? cores - 2 : 1, 1, 4);
+}
+
+size_t partition_priority(std::vector<PipelineRecord>& records, const std::vector<uint64_t>& ids,
+                          const std::function<uint64_t(const PipelineRecord&)>& identity) {
+    const auto mid = std::stable_partition(records.begin(), records.end(), [&](const PipelineRecord& r) {
+        return std::binary_search(ids.begin(), ids.end(), identity(r));
+    });
+    return static_cast<size_t>(mid - records.begin());
+}
+
+void ShaderCache::set_prewarm_priority(std::vector<uint64_t> identities) {
+    std::sort(identities.begin(), identities.end());
+    identities.erase(std::unique(identities.begin(), identities.end()), identities.end());
+    prio_ids_ = std::move(identities);
+    prio_total_.store(0, std::memory_order_relaxed);
+    prio_finished_.store(false, std::memory_order_release);  // a stale flag must not close the next card
+}
+
 std::unique_ptr<PrewarmJob> ShaderCache::prewarm_async(BuildFn build,
                                                        unsigned threads,
                                                        uint64_t deadline_ms) {
@@ -1339,7 +1362,7 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                                    uint64_t deadline_ms) {
     PrewarmResult result;
     std::string list_status;
-    const auto records = replay_records(&list_status);
+    auto records = replay_records(&list_status);
     result.entries = records.size();
     plist::StageIndex stage_index;
     const bool have_index =
@@ -1350,10 +1373,29 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                      list_status.c_str(), have_index ? stage_index.size() : size_t{0});
     }
     auto& c = progress::counters();
-    c.replay_total.fetch_add(records.size(), std::memory_order_relaxed);
     if (records.empty()) {
         return result;
     }
+    // Tiered prewarm (set_prewarm_priority): tier 1 first; the card's bar counts tier 1 only until
+    // it is built, then the rest is added and the in-game badge takes over (replay_bg).
+    size_t n_prio = 0;
+    prio_total_.store(0, std::memory_order_relaxed);
+    prio_finished_.store(false, std::memory_order_release);
+    if (!prio_ids_.empty()) {
+        n_prio = partition_priority(records, prio_ids_, plist::record_identity);
+        if (n_prio == records.size()) n_prio = 0;  // everything is tier 1: no boundary
+    }
+    prio_total_.store(n_prio, std::memory_order_relaxed);
+    c.replay_bg.store(false, std::memory_order_relaxed);
+    c.replay_total.fetch_add(n_prio != 0 ? n_prio : records.size(), std::memory_order_relaxed);
+    std::atomic<uint64_t> prio_done{0};
+    const bool trace = [] {
+        const char* v = std::getenv("NWIIU_SHADER_PREWARM_TRACE");
+        return v != nullptr && v[0] == '1';
+    }();
+    struct Trace { uint32_t load_us = 0, build_us = 0, end_ms = 0; };
+    std::vector<Trace> traces(trace ? records.size() : 0);
+    std::atomic<uint64_t> busy_us{0};
     std::atomic<uint64_t> rekeyed{0};
     std::atomic<uint64_t> staged_cached{0};
     std::atomic<uint64_t> ps_exact{0}, unresolved_vs{0}, unresolved_ps{0},
@@ -1380,6 +1422,8 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 return;
             }
             const auto& r = records[i];
+            const auto rec_start = std::chrono::steady_clock::now();
+            uint64_t rec_load_us = 0, rec_build_us = 0;
             if (deadline_ms != 0 && progress::now_ms() - start > deadline_ms) {
                 skipped.fetch_add(1);
             } else {
@@ -1516,7 +1560,8 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                             if (exact_new) ps_exact.fetch_add(1);
                         }
                     }
-                    us_load.fetch_add(elapsed_us(load_start), std::memory_order_relaxed);
+                    rec_load_us = elapsed_us(load_start);
+                    us_load.fetch_add(rec_load_us, std::memory_order_relaxed);
                     if (!have) {
                         skipped.fetch_add(1);
                     } else if (!build) {
@@ -1524,8 +1569,9 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                     } else {
                         const auto build_start = std::chrono::steady_clock::now();
                         const bool ok = build(rec, t);
+                        rec_build_us = elapsed_us(build_start);
                         (was_staged ? us_staged : us_build)
-                            .fetch_add(elapsed_us(build_start), std::memory_order_relaxed);
+                            .fetch_add(rec_build_us, std::memory_order_relaxed);
                         if (ok) {
                             built.fetch_add(1);
                         } else {
@@ -1539,6 +1585,19 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 }
             }
             c.replay_done.fetch_add(1, std::memory_order_relaxed);
+            if (trace) {
+                busy_us.fetch_add(elapsed_us(rec_start), std::memory_order_relaxed);
+                traces[i] = {static_cast<uint32_t>(rec_load_us), static_cast<uint32_t>(rec_build_us),
+                             static_cast<uint32_t>(progress::now_ms() - start)};
+            }
+            if (i < n_prio && prio_done.fetch_add(1) + 1 == n_prio) {
+                c.replay_bg.store(true, std::memory_order_relaxed);
+                c.replay_total.fetch_add(records.size() - n_prio, std::memory_order_relaxed);
+                prio_finished_.store(true, std::memory_order_release);
+                std::fprintf(stderr, "SHADER-PREWARM-PRIORITY tier1=%zu of %zu done at %llu ms\n",
+                             n_prio, records.size(),
+                             static_cast<unsigned long long>(progress::now_ms() - start));
+            }
         }
     };
     const unsigned n = std::max(1u, threads != 0 ? threads : default_threads());
@@ -1549,6 +1608,29 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     worker();
     for (auto& t : pool) {
         t.join();
+    }
+    if (trace) {
+        const uint64_t wall = std::max<uint64_t>(progress::now_ms() - start, 1);
+        std::vector<uint32_t> ld, bd, ends;
+        for (const auto& t : traces) {
+            ld.push_back(t.load_us);
+            if (t.build_us != 0) bd.push_back(t.build_us);
+            ends.push_back(t.end_ms);
+        }
+        const auto pct = [](std::vector<uint32_t> v, double q) -> double {
+            if (v.empty()) return 0.0;
+            std::sort(v.begin(), v.end());
+            return v[static_cast<size_t>(q * static_cast<double>(v.size() - 1))] / 1000.0;
+        };
+        std::fprintf(stderr,
+                     "SHADER-PREWARM-TRACE threads=%u records=%zu wall_ms=%llu busy_ms=%llu util=%.2f "
+                     "load_ms_p50=%.2f load_ms_p90=%.2f load_ms_max=%.2f build_ms_p50=%.2f build_ms_p90=%.2f "
+                     "build_ms_p99=%.2f build_ms_max=%.2f t50_ms=%.0f t90_ms=%.0f t99_ms=%.0f\n",
+                     n, records.size(), static_cast<unsigned long long>(wall),
+                     static_cast<unsigned long long>(busy_us.load() / 1000),
+                     static_cast<double>(busy_us.load()) / 1000.0 / (static_cast<double>(n) * static_cast<double>(wall)),
+                     pct(ld, 0.5), pct(ld, 0.9), pct(ld, 1.0), pct(bd, 0.5), pct(bd, 0.9), pct(bd, 0.99),
+                     pct(bd, 1.0), pct(ends, 0.5) * 1000.0, pct(ends, 0.9) * 1000.0, pct(ends, 0.99) * 1000.0);
     }
     result.built = built;
     result.skipped = skipped;

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <tuple>
 #include <sstream>
@@ -142,6 +143,157 @@ std::vector<PipelineRecord> filter(std::vector<PipelineRecord> records, const Ga
     return records;
 }
 
+namespace {
+std::vector<uint8_t> identity_bytes(const PipelineRecord& r) {
+    PipelineRecord id = r;
+    id.vs_id = {};
+    id.ps_id = {};
+    id.ps_full = {};
+    id.ps_cube = 0;
+    id.key = {};
+    return shcache::serialize_record_ext(id);
+}
+}  // namespace
+
+uint64_t record_identity(const PipelineRecord& r) {
+    const auto bytes = identity_bytes(r);
+    uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a
+    for (const uint8_t b : bytes) {
+        h = (h ^ b) * 0x100000001b3ull;
+    }
+    return h;
+}
+
+std::string serialize_priority(const PriorityTags& tags) {
+    std::string out = "NWPR 1\n";
+    for (const auto& [tag, ids_in] : tags) {
+        std::vector<uint64_t> ids = ids_in;
+        std::sort(ids.begin(), ids.end());
+        ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+        out += "T " + tag;
+        char buf[20];
+        for (const uint64_t id : ids) {
+            std::snprintf(buf, sizeof buf, " %016llx", static_cast<unsigned long long>(id));
+            out += buf;
+        }
+        out += "\n";
+    }
+    return out;
+}
+
+std::string parse_priority(std::string_view text, PriorityTags& out) {
+    out.clear();
+    size_t pos = 0;
+    bool header = false;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        const std::string line(text.substr(pos, end - pos));
+        pos = end + 1;
+        if (line.empty()) continue;
+        std::istringstream in(line);
+        std::string word;
+        in >> word;
+        if (!header) {
+            std::string ver;
+            in >> ver;
+            if (word != "NWPR" || ver != "1") return "not a priority file (header NWPR 1)";
+            header = true;
+            continue;
+        }
+        if (word != "T") return "unknown line: " + line.substr(0, 24);
+        std::string tag;
+        if (!(in >> tag)) return "T line without a tag";
+        if (out.count(tag) != 0) return "duplicate tag " + tag;
+        auto& ids = out[tag];
+        std::string hex;
+        while (in >> hex) {
+            if (hex.size() != 16) return "bad id in tag " + tag;
+            char* stop = nullptr;
+            const uint64_t v = std::strtoull(hex.c_str(), &stop, 16);
+            if (stop == nullptr || *stop != '\0') return "bad id in tag " + tag;
+            ids.push_back(v);
+        }
+    }
+    if (!header) return "empty priority file";
+    return {};
+}
+
+std::string read_priority(const std::filesystem::path& file, PriorityTags& out) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) {
+        out.clear();
+        return "cannot open " + file.string();
+    }
+    std::ostringstream ss;
+    ss << f.rdbuf();
+    return parse_priority(ss.str(), out);
+}
+
+bool write_priority(const std::filesystem::path& file, const PriorityTags& tags) {
+    std::ofstream f(file, std::ios::binary | std::ios::trunc);
+    if (!f) return false;
+    const auto text = serialize_priority(tags);
+    f.write(text.data(), static_cast<std::streamsize>(text.size()));
+    return static_cast<bool>(f);
+}
+
+std::string save_key_value(std::string_view text, std::string_view key) {
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t end = text.find('\n', pos);
+        if (end == std::string_view::npos) end = text.size();
+        std::string_view line = text.substr(pos, end - pos);
+        pos = end + 1;
+        if (line.size() > key.size() && line.compare(0, key.size(), key) == 0 && line[key.size()] == '=') {
+            std::string_view v = line.substr(key.size() + 1);
+            while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.remove_suffix(1);
+            return std::string(v);
+        }
+    }
+    return {};
+}
+
+std::string priority_tag_from_spec(std::string_view spec, std::string* why) {
+    const auto fail = [&](const char* m) {
+        if (why != nullptr) *why = m;
+        return std::string();
+    };
+    std::string tag;
+    if (spec.substr(0, 5) == "save:") {
+        const auto rest = spec.substr(5);
+        const size_t colon = rest.rfind(':');
+        if (colon == std::string_view::npos || colon == 0 || colon + 1 >= rest.size()) {
+            return fail("save spec is save:<file>:<key>");
+        }
+        std::ifstream f(std::string(rest.substr(0, colon)), std::ios::binary);
+        if (!f) return fail("save file not readable");
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (text.size() > (4u << 20)) text.resize(4u << 20);
+        tag = save_key_value(text, rest.substr(colon + 1));
+        if (tag.empty()) return fail("key not in the save");
+    } else {
+        tag = std::string(spec);
+    }
+    for (const char ch : tag) {
+        if (std::isspace(static_cast<unsigned char>(ch)) != 0) return fail("tag has whitespace");
+    }
+    if (tag.empty()) return fail("empty tag");
+    return tag;
+}
+
+std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,
+                                   const std::vector<PipelineRecord>& list) {
+    std::set<uint64_t> in_list;
+    for (const auto& r : list) in_list.insert(record_identity(r));
+    std::set<uint64_t> got;
+    for (const auto& r : journal) {
+        const uint64_t id = record_identity(r);
+        if (in_list.count(id) != 0) got.insert(id);
+    }
+    return {got.begin(), got.end()};
+}
+
 std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>& sources) {
     std::vector<PipelineRecord> out;
     std::map<std::vector<uint8_t>, size_t> index;
@@ -152,13 +304,7 @@ std::vector<PipelineRecord> merge(const std::vector<std::vector<PipelineRecord>>
             // shader words (translator-stamp free), while the key changes with
             // every translator edit, so the same pipeline seen by two builds
             // is one entry (the first key is kept; the ids resolve the rest).
-            PipelineRecord id = r;
-            id.vs_id = {};
-            id.ps_id = {};
-            id.ps_full = {};
-            id.ps_cube = 0;
-            id.key = {};
-            const auto bytes = shcache::serialize_record_ext(id);
+            const auto bytes = identity_bytes(r);
             const auto [it, inserted] = index.emplace(bytes, out.size());
             if (inserted) {
                 out.push_back(r);
