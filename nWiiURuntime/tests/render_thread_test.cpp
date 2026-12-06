@@ -503,6 +503,25 @@ static void test_parse_ring_slots() {
 
 // ---- stage 2c: by-value draw inputs (SnapArena / SnapView) ----
 
+// review-runtime 2026-12-06: SURF_ASYNC=2 (copies / depth converts without
+// the surface fence) is only correct when queued draws carry their inputs by
+// value (SNAP >= 1); alone it lets the title's uniform rewrite after a copy
+// reach queued draws (docs/env.md). Overriding SNAP=0 under the fast profile
+// must not keep level 2. Serial mode never queues without a fence.
+static void test_effective_surf_async() {
+    test::require(rt::effective_surf_async(2, 2, false) == 2 &&
+                      rt::effective_surf_async(2, 1, false) == 2,
+                  "level 2 with snapshots stays 2");
+    test::require(rt::effective_surf_async(2, 0, false) == 1,
+                  "level 2 without snapshots falls back to clears only");
+    test::require(rt::effective_surf_async(1, 0, false) == 1 &&
+                      rt::effective_surf_async(0, 2, false) == 0,
+                  "levels 0 / 1 unchanged");
+    test::require(rt::effective_surf_async(2, 2, true) == 0 &&
+                      rt::effective_surf_async(1, 0, true) == 0,
+                  "serial mode: always fenced");
+}
+
 static void test_parse_snap() {
     test::require(rt::parse_snap(nullptr) == 0, "unset is off");
     test::require(rt::parse_snap("") == 0, "empty is off");
@@ -1403,6 +1422,7 @@ int main() {
     test_surface_async_stream(0, true);
     test_surface_async_stream(2000, true);
     test_parse_snap();
+    test_effective_surf_async();
     test_snap_view();
     test_snap_arena_single();
     // consumer held: everything queued before anything runs (ring and
