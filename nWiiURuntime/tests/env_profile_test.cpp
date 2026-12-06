@@ -1,3 +1,4 @@
+#include "runtime/block_chain_env.h"
 #include "runtime/env_profile.h"
 #include "runtime/latte_shader.h"
 #include "test_support.h"
@@ -336,7 +337,27 @@ void test_trig_turns() {
     }
 }
 
+// review-runtime 2026-12-06: g_block_chain is set during static
+// initialisation, which can run before the NWIIU_PROFILE constructor in
+// gx2_runtime.cpp (link order decides). The gate therefore resolves the
+// profile row itself: a profile-only environment must turn chaining on.
+void test_block_chain_resolves_profile_row() {
+    using nwii::runtime::block_chain_wanted;
+    test::require(block_chain_wanted(nullptr, "color-splash-fast"),
+                  "profile-only env: block chaining on (profile row)");
+    test::require(!block_chain_wanted("0", "color-splash-fast"),
+                  "explicit NWIIU_BLOCK_CHAIN=0 wins over the profile row");
+    test::require(block_chain_wanted("1", nullptr) && block_chain_wanted("1", "color-splash"),
+                  "explicit NWIIU_BLOCK_CHAIN=1 without the fast profile");
+    test::require(!block_chain_wanted(nullptr, nullptr) &&
+                      !block_chain_wanted(nullptr, "color-splash") &&
+                      !block_chain_wanted(nullptr, "wwhd-fast") &&
+                      !block_chain_wanted("", "color-splash-fast"),
+                  "no row, no variable (or an empty one): off");
+}
+
 int main() {
+    test_block_chain_resolves_profile_row();
     test_trig_turns();
     test_spike_gates();
     test_csperf_present_rows();

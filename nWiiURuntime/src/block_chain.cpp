@@ -1,14 +1,17 @@
 #include "runtime/block_chain.h"
+#include "runtime/block_chain_env.h"
+
+#include "runtime/env_profile.h"
 
 #include <cstdlib>
 
 namespace nwii::runtime {
 namespace {
-bool env_on(const char* name) {
-    const char* value = std::getenv(name);
+bool value_on(const char* value) {
     return value != nullptr && value[0] != '\0' &&
            !(value[0] == '0' && value[1] == '\0');
 }
+bool env_on(const char* name) { return value_on(std::getenv(name)); }
 bool env_set(const char* name) { return std::getenv(name) != nullptr; }
 } // namespace
 
@@ -20,8 +23,18 @@ bool dispatch_diagnostics_enabled() {
     return any;
 }
 
-bool g_block_chain =
-    env_on("NWIIU_BLOCK_CHAIN") && !dispatch_diagnostics_enabled();
+bool block_chain_wanted(const char* block_chain, const char* profile) {
+    if (block_chain != nullptr) return value_on(block_chain);
+    if (profile == nullptr) return false;
+    for (const auto& [key, value] : envprofile::profile_vars(profile)) {
+        if (key == "NWIIU_BLOCK_CHAIN") return value_on(value.c_str());
+    }
+    return false;
+}
+
+bool g_block_chain = block_chain_wanted(std::getenv("NWIIU_BLOCK_CHAIN"),
+                                        std::getenv("NWIIU_PROFILE")) &&
+                     !dispatch_diagnostics_enabled();
 
 void set_block_chain(bool enabled) { g_block_chain = enabled; }
 } // namespace nwii::runtime
