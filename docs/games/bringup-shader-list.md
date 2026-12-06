@@ -227,6 +227,12 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
   (`verify miss pair ... vs[16]=8/a`). The scan report names every variant it cannot rebuild and why (`variant miss <id> base <program>: base program not
   in the scanned dump | edit word out of range | no harvested vertex layout ...`); the harvest check drops those with their records, and the prepare gate fails on
   `variants=B/L` with B < L (never allowlisted).
+- Pixel register variants (`P <ps_full> <base ps_id> <cube hex> <word>=<hex>,...` lines in the same `.nwvr`): a pixel program the game submits with SPI/export
+  register words no display list sets (Color Splash: one Theater room) has no scanned register set that gives its `ps_full`, so the first-launch PS catalog could not
+  translate it and the record compiled live. The harvest (`--emit-variants`) writes the edits from the closest scanned register set (<= 32 words); the first-launch
+  scan applies them to every scanned set of that program and adds the result to the PS catalog only when `ps_stage_full_id` matches exactly (a miss is listed in the
+  report like a vertex variant and counted in `variants=B/L`). `--check-list` / the harvest check drop a pixel variant the catalog cannot rebuild with exactly
+  its records. Pixel variants need the first-launch catalog (they are reported as misses in a non-catalog scan).
 - Profile switches still off by decision (USER). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 7.
 
 

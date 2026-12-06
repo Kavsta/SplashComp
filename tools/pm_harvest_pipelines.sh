@@ -21,7 +21,9 @@
 #     also write <list>.nwvr: for every cache dir with src/ blobs, a vertex program the dump
 #     contains but the game submitted with other register words (semantic table, ...) becomes a
 #     register-variant record (ids + word edits, numbers only; the first-launch scan rebuilds it
-#     from the player's own bytes and checks the id). Existing records are kept.
+#     from the player's own bytes and checks the id). Existing records are kept. The same holds for
+#     pixel programs submitted with register words no display list sets (SPI / export words): a `P`
+#     record (ps_full id + cube + word edits) that the scan rebuilds into the first-launch PS catalog.
 #     Then the CHECK (nwiiu_shader_scan --check-list): the scan a player's first launch runs (this .nwsg +
 #     .nwvr, same code, PS catalog) into a temporary cache, then every list record resolves like the
 #     runtime: VS through the stage index, PS through the catalog. A register variant the scan cannot
@@ -61,7 +63,7 @@ if [ -n "${PM_TITLE_ROOT:-}" ] && [ -n "${PM_SCAN_PROFILE:-}" ]; then
     "$SCAN" --title-root "$PM_TITLE_ROOT" --profile "$PM_SCAN_PROFILE" --cache "$(mktemp -d)" --threads 4 \
       --verify-journal "$d" --emit-variants "$VAR" --report | grep -E '^variants' | sed "s|\$| $d|" || true
   done
-  [ -f "$VAR" ] && echo "variants: $(grep -c '^V ' "$VAR") records in $VAR"
+  [ -f "$VAR" ] && echo "variants: $(grep -c '^V ' "$VAR") vertex + $(grep -c '^P ' "$VAR") pixel records in $VAR"
   CHK=$(mktemp -d); VARG=(); [ -f "$VAR" ] && VARG=(--variants "$VAR")
   DROP=(); [ "${PM_DROP_UNRESOLVED:-0}" = 1 ] && DROP=(--drop-unresolved)
   RC=0; "$SCAN" --title-root "$PM_TITLE_ROOT" --profile "$PM_SCAN_PROFILE" --cache "$CHK/c" --threads 4 \

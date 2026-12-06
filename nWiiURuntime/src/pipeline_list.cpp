@@ -700,8 +700,13 @@ std::string serialize_variants(std::vector<VariantRecord> records) {
     std::sort(records.begin(), records.end());
     records.erase(std::unique(records.begin(), records.end()), records.end());
     std::string out = "# nWiiU shader register variants: V <vs_id> <base program> <word>=<hex>,... (numbers only)\n";
+    if (std::any_of(records.begin(), records.end(), [](const VariantRecord& r) { return r.pixel; })) {
+        out += "# pixel variants: P <ps_full> <base ps_id> <cube hex> <word>=<hex>,...\n";
+    }
     for (const auto& r : records) {
-        out += "V " + r.vs_id.hex() + " " + r.base_program.hex() + " ";
+        char cube[16] = "";
+        if (r.pixel) std::snprintf(cube, sizeof cube, " %x", r.cube);
+        out += std::string(r.pixel ? "P " : "V ") + r.vs_id.hex() + " " + r.base_program.hex() + cube + " ";
         for (size_t i = 0; i < r.edits.size(); ++i) {
             char buf[32];
             std::snprintf(buf, sizeof buf, "%s%u=%x", i == 0 ? "" : ",", r.edits[i].first, r.edits[i].second);
@@ -722,9 +727,19 @@ std::string parse_variants(std::string_view text, std::vector<VariantRecord>& ou
         pos = end + 1;
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
-        std::string tag, id, base, edits;
-        if (!(ls >> tag >> id >> base >> edits) || tag != "V") return "malformed variant line";
+        std::string tag, id, base, edits, cube;
+        if (!(ls >> tag >> id >> base) || (tag != "V" && tag != "P")) return "malformed variant line";
         VariantRecord r;
+        r.pixel = tag == "P";
+        if (r.pixel) {
+            char* ce = nullptr;
+            if (!(ls >> cube) || cube.size() > 8 || !std::isxdigit(static_cast<unsigned char>(cube[0]))) {
+                return "bad pixel variant cube mask";
+            }
+            r.cube = static_cast<uint32_t>(std::strtoul(cube.c_str(), &ce, 16));
+            if (*ce != 0) return "bad pixel variant cube mask";
+        }
+        if (!(ls >> edits)) return "malformed variant line";
         if (!parse_key_hex(id, r.vs_id) || !parse_key_hex(base, r.base_program)) return "bad variant key";
         size_t p = 0;
         while (p < edits.size()) {
@@ -856,10 +871,17 @@ VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<Va
     c.records_in = records.size();
     const std::set<ShaderKey> indexed(index_vs.begin(), index_vs.end());
     std::map<ShaderKey, const VariantRecord*> dropped;  // vs_id -> variant not rebuilt
+    std::map<ShaderKey, const VariantRecord*> dropped_ps;  // ps_full -> pixel variant the catalog cannot match
     for (const auto& v : variants) {
-        if (indexed.count(v.vs_id) == 0) dropped.emplace(v.vs_id, &v);
+        if (v.pixel) {
+            if (catalog != nullptr && match_ps(*catalog, v.base_program, v.vs_id, v.cube) == nullptr) {
+                dropped_ps.emplace(v.vs_id, &v);
+            }
+        } else if (indexed.count(v.vs_id) == 0) {
+            dropped.emplace(v.vs_id, &v);
+        }
     }
-    std::map<ShaderKey, size_t> per_variant, per_unresolved;
+    std::map<ShaderKey, size_t> per_variant, per_unresolved, per_variant_ps;
     struct PsMiss { ShaderKey ps_id; uint32_t cube = 0; size_t records = 0; };
     std::map<ShaderKey, PsMiss> per_ps;  // ps_full -> miss
     std::vector<PipelineRecord> kept;
@@ -872,6 +894,11 @@ VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<Va
             continue;
         }
         if (indexed.count(r.vs_id) != 0) {
+            if (!zero(r.ps_full) && dropped_ps.count(r.ps_full) != 0) {
+                ++per_variant_ps[r.ps_full];
+                ++c.records_dropped_variant;
+                continue;
+            }
             if (catalog != nullptr && !zero(r.ps_full) && match_ps(*catalog, r.ps_id, r.ps_full, r.ps_cube) == nullptr) {
                 auto& m = per_ps[r.ps_full];
                 m.ps_id = r.ps_id;
@@ -905,6 +932,12 @@ VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<Va
                           ": not in the scan's stage index (not rebuilt from the dump or not translated), " +
                           std::to_string(n) + " dependent list records dropped");
     }
+    for (const auto& [id, v] : dropped_ps) {
+        const auto n = per_variant_ps.count(id) != 0 ? per_variant_ps[id] : 0;
+        c.lines.push_back("drop pixel variant " + id.hex() + " base " + v->base_program.hex() +
+                          ": not rebuilt into the scan's PS catalog (base program not in the dump or id mismatch), " +
+                          std::to_string(n) + " dependent list records dropped");
+    }
     for (const auto& [id, n] : per_unresolved) {
         c.lines.push_back(std::string(drop_unresolved ? "drop" : "keep") + " unresolved vs " + id.hex() +
                           ": no scanned stage and no variant gives it, " + std::to_string(n) + " list records" +
@@ -922,11 +955,11 @@ VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<Va
                           " full " + full.hex() + " cube " + cube + ": " + why + ", " + std::to_string(m.records) +
                           " list records" + (drop_unresolved ? " dropped" : " (the prepare gate counts them)"));
     }
-    c.variants_dropped = dropped.size();
-    if (!dropped.empty()) {
+    c.variants_dropped = dropped.size() + dropped_ps.size();
+    if (c.variants_dropped != 0) {
         std::vector<VariantRecord> keep_vars;
         for (auto& v : variants)
-            if (dropped.count(v.vs_id) == 0) keep_vars.push_back(std::move(v));
+            if ((v.pixel ? dropped_ps.count(v.vs_id) : dropped.count(v.vs_id)) == 0) keep_vars.push_back(std::move(v));
         variants = std::move(keep_vars);
     }
     records = std::move(kept);

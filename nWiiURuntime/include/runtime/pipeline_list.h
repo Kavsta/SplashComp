@@ -193,17 +193,28 @@ std::string read_signatures(const std::filesystem::path& file, std::vector<SigRe
 // word edits (index in the 52 vertex register words, 32-bit value) and the stamp-
 // free stage id the edited stage must have; the scan rebuilds it from the
 // player's own bytes and keeps it only when the id matches exactly.
+//
+// Pixel register variants (`pixel` = true) work the same way for pixel shaders: the game submits a scanned
+// pixel program with other SPI/export register words than any display list sets, so no first-launch scan could
+// rebuild its stage (the list record stays unresolved and compiles live). `vs_id` then holds the stamp-free
+// ps_full id (ps_stage_full_id(program, edited regs, cube)), `base_program` the ps_stage_id of the scanned pixel
+// program, `cube` the cube mask the id was taken with, `edits` index the 41 pixel register words. The scan applies
+// the edits to every scanned register set of that program and adds the result to the PS catalog when the id
+// matches exactly (needs the first-launch catalog).
 struct VariantRecord {
-    shcache::ShaderKey vs_id;       // vs_stage_id(program, edited regs, signature)
-    shcache::ShaderKey base_program;  // program_id of the scanned vertex program
+    shcache::ShaderKey vs_id;       // vs_stage_id(program, edited regs, signature); pixel: ps_full id
+    shcache::ShaderKey base_program;  // program_id of the scanned vertex program; pixel: ps_stage_id
     std::vector<std::pair<uint32_t, uint32_t>> edits;  // (register word index, value), ascending
+    bool pixel = false;             // pixel-shader variant (text tag P)
+    uint32_t cube = 0;              // pixel: cube mask of the id
     bool operator==(const VariantRecord&) const = default;
     bool operator<(const VariantRecord& o) const {
-        return std::tie(vs_id.hi, vs_id.lo, base_program.hi, base_program.lo, edits) <
-               std::tie(o.vs_id.hi, o.vs_id.lo, o.base_program.hi, o.base_program.lo, o.edits);
+        return std::tie(pixel, vs_id.hi, vs_id.lo, base_program.hi, base_program.lo, cube, edits) <
+               std::tie(o.pixel, o.vs_id.hi, o.vs_id.lo, o.base_program.hi, o.base_program.lo, o.cube, o.edits);
     }
 };
-// Text: one record per line, `V <vs_id hex> <base program hex> <idx>=<hex>,<idx>=<hex>...`.
+// Text: one record per line, `V <vs_id hex> <base program hex> <idx>=<hex>,<idx>=<hex>...`; a pixel variant is
+// `P <ps_full hex> <base ps_id hex> <cube hex> <idx>=<hex>,...`.
 std::string serialize_variants(std::vector<VariantRecord> records);  // sorted, deduplicated
 std::string parse_variants(std::string_view text, std::vector<VariantRecord>& out);
 std::string read_variants(const std::filesystem::path& file, std::vector<VariantRecord>& out);
@@ -219,6 +230,8 @@ std::optional<std::vector<std::pair<uint32_t, uint32_t>>> diff_words(std::span<c
 // did not translate): it is dropped with every list record that needs it (those could only compile live).
 // Records whose vs_id is missing although no variant names it are counted, and dropped only with
 // drop_unresolved. Records without both stamp-free ids (legacy) are not checked, like the runtime resolver.
+// Pixel variants are checked against `catalog` only (ignored without it): one the catalog cannot match is dropped
+// with the records carrying its ps_full, like a vertex variant.
 // With `catalog` (the first-launch PS catalog of the same scan) a record whose VS resolves but whose ps_full no
 // scanned PS program + register set gives (match_ps, the runtime's rule) is unresolved too (records_unresolved_ps,
 // dropped only with drop_unresolved).

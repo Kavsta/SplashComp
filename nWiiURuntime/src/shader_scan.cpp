@@ -858,9 +858,37 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             } catch (const std::exception&) {
             }
         }
+        // pixel variants: a journal blob whose pixel program is scanned but whose (program, registers, cube) id no
+        // scanned register set gives (the runtime's ps_full): the edits that turn the closest scanned set into it
+        std::map<shcache::ShaderKey, std::vector<size_t>> ps_by_id;
+        for (size_t i = 0; i < ps_list.size(); ++i) ps_by_id[shcache::ps_stage_id(ps_list[i].program)].push_back(i);
+        for (const auto& blob : blobs) {
+            const auto it = ps_by_id.find(shcache::ps_stage_id(blob.ps_program));
+            if (it == ps_by_id.end()) continue;
+            try {
+                const uint32_t cube = blob.has_cube ? blob.ps_cube_mask : 0;
+                const auto want = shcache::ps_stage_full_id(blob.ps_program, blob.ps_regs, cube);
+                bool exact = false;
+                std::optional<std::vector<std::pair<uint32_t, uint32_t>>> best;
+                for (const size_t pi : it->second) {
+                    const auto regs = pm4::ps_regs(ps_list[pi].obj);
+                    exact |= shcache::ps_stage_full_id(ps_list[pi].program, regs, cube) == want;
+                    const auto d = plist::diff_words(regs, blob.ps_regs, opt.variant_max_words);
+                    if (d && (!best || d->size() < best->size())) best = d;
+                }
+                if (exact || !best || best->empty()) continue;
+                plist::VariantRecord rec{want, shcache::ps_stage_id(blob.ps_program), std::move(*best)};
+                rec.pixel = true;
+                rec.cube = cube;
+                have.push_back(std::move(rec));
+                ++rep.variants_emitted;
+            } catch (const std::exception&) {
+            }
+        }
         plist::write_variants(opt.emit_variants, have);
         return rep;  // harvest mode: no translation, no cache writes
     }
+    std::vector<plist::VariantRecord> pixel_variants;  // applied to the PS catalog once it is filled
     if (!opt.variants_file.empty()) {
         std::vector<plist::VariantRecord> variants;
         if (const auto why = plist::read_variants(opt.variants_file, variants); !why.empty()) {
@@ -868,6 +896,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             variants.clear();
         }
         rep.variants_loaded = variants.size();
+        for (auto& v : variants) {
+            if (v.pixel) pixel_variants.push_back(std::move(v));
+        }
+        variants.erase(std::remove_if(variants.begin(), variants.end(), [](const plist::VariantRecord& v) { return v.pixel; }),
+                       variants.end());
         std::map<shcache::ShaderKey, std::vector<size_t>> by_id;
         const size_t base_count = vs_list.size();
         for (size_t i = 0; i < base_count; ++i) by_id[shcache::program_id(vs_list[i].program)].push_back(i);
@@ -974,6 +1007,43 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 ++rep.ps_catalog;
             }
             ps_res[i] = {"-", "catalog"};
+        }
+    }
+    // pixel register variants: scanned PS register sets with the named words changed, kept when the id matches
+    for (const auto& rec : pixel_variants) {
+        const auto miss = [&](const std::string& why) {
+            rep.variant_misses.push_back(rec.vs_id.hex() + " base " + rec.base_program.hex() + ": " + why);
+        };
+        if (opt.ps_catalog == nullptr) {
+            miss("pixel variants need the first-launch PS catalog");
+            continue;
+        }
+        const auto it = opt.ps_catalog->by_id.find(rec.base_program);
+        if (it == opt.ps_catalog->by_id.end()) {
+            miss("base program not in the scanned dump");
+            continue;
+        }
+        bool built = false, out_of_range = false;
+        const size_t sets = it->second.size();
+        for (size_t k = 0; k < sets && !built; ++k) {
+            plist::PsVariant v = it->second[k];  // copy: the catalog vector grows below
+            bool in_range = true;
+            for (const auto& [idx, value] : rec.edits) {
+                if (idx >= v.regs.size()) { in_range = false; break; }
+                v.regs[idx] = value;
+            }
+            if (!in_range) { out_of_range = true; continue; }
+            if (!(shcache::ps_stage_full_id(v.program, v.regs, rec.cube) == rec.vs_id)) continue;
+            auto& vec = opt.ps_catalog->by_id[rec.base_program];
+            bool dup = false;
+            for (const auto& have : vec) dup = dup || (have.program == v.program && have.regs == v.regs);
+            if (!dup) vec.push_back(std::move(v));
+            built = true;
+            ++rep.variants_built;
+        }
+        if (!built) {
+            miss(out_of_range ? "edit word out of range"
+                                           : "no scanned register set gives the id (" + std::to_string(sets) + " tried)");
         }
     }
     parallel_for(opt.ps_catalog != nullptr ? 0 : ps_list.size(), opt.threads, [&](size_t i) {

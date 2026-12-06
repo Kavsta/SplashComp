@@ -440,6 +440,9 @@ add_executable(shader_scan_test tests/shader_scan_test.cpp)
 target_link_libraries(shader_scan_test PRIVATE nwiiu_runtime)
 target_include_directories(shader_scan_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME shader_scan_test COMMAND shader_scan_test $<TARGET_FILE:nwiiu_shader_scan> $<TARGET_FILE:nwiiu_pipeline_merge>)
+# pixel register variants (V3): needs a gate-hashed pixel register word, so its own process
+add_test(NAME shader_scan_pixel_variants_test
+         COMMAND shader_scan_test $<TARGET_FILE:nwiiu_shader_scan> $<TARGET_FILE:nwiiu_pipeline_merge> pixel)
 
 # csshaderlist S1/S2: shipped list wiring + first-launch scan + exact PS resolve.
 add_executable(shader_list_test tests/shader_list_test.cpp)

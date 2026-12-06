@@ -1159,11 +1159,267 @@ void V2_variant_misses_and_harvest_check() {
     }
 }
 
+// Pixel register variants: the game submits a scanned pixel program with register words no display list sets
+// (here the shader-mask word, a gate-hashed one), so no scan could rebuild its stage. The harvest emits a P
+// record, the first-launch scan rebuilds the stage into the PS catalog from the scanned set + edits (verified by
+// the exact ps_full id), and the harvest check drops what the catalog cannot give.
+void V3_pixel_register_variants() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    const auto plain = blob_for(archive_a(), 0, 2, fetch);
+    auto blob = plain;
+    blob.ps_regs[37] = 0x1234;  // CB_SHADER_MASK word: hashed under NWIIU_SHADER_MASK
+    const uint32_t cube = 0;
+    const auto want = shcache::ps_stage_full_id(blob.ps_program, blob.ps_regs, cube);
+    const auto plain_id = shcache::ps_stage_full_id(plain.ps_program, plain.ps_regs, cube);
+    const auto ps_id = shcache::ps_stage_id(blob.ps_program);
+    check(!(want == plain_id), "V3 the register edit changes the ps_full id (gate on)");
+    plist::VariantRecord rec{want, ps_id, {{37, 0x1234}}};
+    rec.pixel = true;
+    rec.cube = cube;
+
+    // text round trip next to a vertex variant; ordering puts V before P; malformed pixel lines are refused
+    const plist::VariantRecord vrec{{0x11, 0x22}, {0x33, 0x44}, {{16, 3}}};
+    const auto text = plist::serialize_variants({rec, vrec, rec});
+    std::vector<plist::VariantRecord> back;
+    check(plist::parse_variants(text, back).empty() && back.size() == 2 && back[0] == vrec && back[1] == rec &&
+              back[1].pixel && back[1].cube == cube && !back[0].pixel,
+          "V3 P record round trip, V sorted first, duplicates dropped");
+    check(text.find("\nP " + want.hex() + " " + ps_id.hex() + " 0 37=1234\n") != std::string::npos, "V3 P line format");
+    check(plist::serialize_variants({vrec}).find("pixel variants") == std::string::npos,
+          "V3 a vertex-only file keeps its old text");
+    check(!plist::parse_variants("P " + want.hex() + " " + ps_id.hex() + " 37=1\n", back).empty() &&
+              !plist::parse_variants("P " + want.hex() + " " + ps_id.hex() + " zz 37=1\n", back).empty() &&
+              !plist::parse_variants("P " + want.hex() + " " + ps_id.hex() + " 123456789 37=1\n", back).empty() &&
+              !plist::parse_variants("P " + want.hex() + " " + ps_id.hex() + " 0\n", back).empty() &&
+              !plist::parse_variants("Q " + want.hex() + " " + ps_id.hex() + " 0 37=1\n", back).empty(),
+          "V3 malformed P lines refused (no cube, bad cube, long cube, no edits, unknown tag)");
+
+    // harvest: the journal holds the edited blob and the plain one; only the edited one yields a record
+    const auto journal = tmp.path() / "journal";
+    {
+        shcache::ShaderDiskCache disk(journal);
+        disk.store_source(shcache::content_key(blob.input(), "scanstamp"), blob);
+        disk.store_source(shcache::content_key(plain.input(), "scanstamp"), plain);
+    }
+    auto oe = options(tmp.path(), tmp.path() / "ce");
+    oe.verify_journal = journal;
+    oe.emit_variants = tmp.path() / "emit.nwvr";
+    const auto re = run_scan(oe);
+    std::vector<plist::VariantRecord> emitted;
+    check(plist::read_variants(oe.emit_variants, emitted).empty() && emitted.size() == 1 && re.variants_emitted == 1 &&
+              emitted[0] == rec,
+          "V3 harvest emits the edited pixel set as a P record with the exact id, cube and edit list");
+    auto oe2 = oe;  // idempotent: re-running over the same journal adds nothing
+    (void)run_scan(oe2);
+    check(plist::read_variants(oe.emit_variants, emitted).empty() && emitted.size() == 1, "V3 harvest is idempotent");
+    // too many differing words: not emitted
+    {
+        auto far_blob = plain;
+        for (uint32_t i = 30; i < 40; ++i) far_blob.ps_regs[i] ^= 0x100 + i;
+        far_blob.ps_regs[37] = 0x77;
+        const auto dir = tmp.path() / "far";
+        shcache::ShaderDiskCache disk(dir);
+        disk.store_source(shcache::content_key(far_blob.input(), "scanstamp"), far_blob);
+        auto of = options(tmp.path(), tmp.path() / "cf");
+        of.verify_journal = dir;
+        of.emit_variants = tmp.path() / "far.nwvr";
+        of.variant_max_words = 4;
+        const auto rf = run_scan(of);
+        check(rf.variants_emitted == 0, "V3 a set more than variant_max_words away is not emitted");
+    }
+
+    // first-launch scan: without the variant the catalog has no match; with it the edited set is added
+    plist::PsCatalog c0;
+    auto o0 = options(tmp.path(), tmp.path() / "c0");
+    o0.ps_catalog = &c0;
+    const auto r0 = run_scan(o0);
+    check(plist::match_ps(c0, ps_id, want, cube) == nullptr && plist::match_ps(c0, ps_id, plain_id, cube) != nullptr,
+          "V3 without the variant only the scanned set resolves");
+    check(plist::write_variants(tmp.path() / "pm.nwvr", {rec}), "V3 variant file written");
+    plist::PsCatalog c1;
+    auto o1 = options(tmp.path(), tmp.path() / "c1");
+    o1.ps_catalog = &c1;
+    o1.variants_file = tmp.path() / "pm.nwvr";
+    const auto r1 = run_scan(o1);
+    const auto* hit = plist::match_ps(c1, ps_id, want, cube);
+    check(r1.failures.empty() && r1.variants_loaded == 1 && r1.variants_built == 1 && r1.variant_misses.empty() &&
+              hit != nullptr && hit->regs[37] == 0x1234 && hit->program == blob.ps_program &&
+              c1.variants() == c0.variants() + 1 && r1.ps_catalog == r0.ps_catalog,
+          "V3 the edited pixel set is rebuilt into the catalog (id verified)");
+    plist::PsCatalog c1b;
+    o1.ps_catalog = &c1b;
+    (void)run_scan(o1);
+    check(c1b.variants() == c1.variants(), "V3 rebuilding is deterministic (no duplicate catalog entries)");
+
+    // misses name the reason; nothing is added
+    const shcache::ShaderKey wrong_id{0x71, 0x71}, no_base{0x72, 0x72}, far_edit{0x73, 0x73};
+    plist::VariantRecord bad_id = rec;
+    bad_id.vs_id = wrong_id;
+    plist::VariantRecord bad_base = rec;
+    bad_base.base_program = {0x66, 0x66};
+    bad_base.vs_id = no_base;
+    plist::VariantRecord bad_cube = rec;  // the cube mask is part of the id
+    bad_cube.cube = 5;
+    plist::VariantRecord bad_word = rec;
+    bad_word.vs_id = far_edit;
+    bad_word.edits = {{500, 1}};
+    check(plist::write_variants(tmp.path() / "bad.nwvr", {bad_id, bad_base, bad_cube, bad_word}), "V3 bad variants written");
+    plist::PsCatalog c2;
+    auto o2 = options(tmp.path(), tmp.path() / "c2");
+    o2.ps_catalog = &c2;
+    o2.variants_file = tmp.path() / "bad.nwvr";
+    const auto r2 = run_scan(o2);
+    const auto has = [&](const shcache::ShaderKey& id, const char* why) {
+        for (const auto& m : r2.variant_misses)
+            if (m.rfind(id.hex(), 0) == 0 && m.find(why) != std::string::npos) return true;
+        return false;
+    };
+    check(r2.variants_loaded == 4 && r2.variants_built == 0 && c2.variants() == c0.variants() &&
+              has(wrong_id, "no scanned register set gives the id") && has(no_base, "base program not in the scanned dump") &&
+              has(far_edit, "edit word out of range") && has(want, "no scanned register set gives the id"),
+          "V3 variants whose id does not verify, unknown programs and out-of-range edits are misses with reasons");
+    // outside the first-launch scan there is no catalog: reported, not silently ignored
+    auto o3 = options(tmp.path(), tmp.path() / "c3");
+    o3.variants_file = tmp.path() / "pm.nwvr";
+    const auto r3 = run_scan(o3);
+    check(r3.variants_built == 0 && r3.variant_misses.size() == 1 &&
+              r3.variant_misses[0].find("first-launch PS catalog") != std::string::npos,
+          "V3 without a PS catalog the pixel variant is a reported miss");
+    // a mixed file: the vertex part is unaffected by a pixel record
+    {
+        const auto vfetch_blob = blob_for(archive_a(), 0, 2, fetch);
+        auto vb = vfetch_blob;
+        const uint32_t n_old = vb.vs_regs[16];
+        vb.vs_regs[16] = n_old + 1;
+        vb.vs_regs[17 + n_old] = 5;
+        const auto sig = shcache::vertex_signature(latte_vertex_inputs(vb.fetch_program, vb.vs_regs));
+        const plist::VariantRecord vv{shcache::vs_stage_id(vb.vs_program, vb.vs_regs, sig),
+                                      shcache::program_id(vb.vs_program), {{16, n_old + 1}, {17 + n_old, 5}}};
+        const auto jv = tmp.path() / "jv";
+        {
+            shcache::ShaderDiskCache disk(jv);
+            disk.store_source(shcache::content_key(vb.input(), "scanstamp"), vb);
+        }
+        const auto sigf = tmp.path() / "mix.nwsg";
+        check(plist::write_signatures(sigf, plist::signatures_from_cache(jv)) &&
+                  plist::write_variants(tmp.path() / "mix.nwvr", {vv, rec}),
+              "V3 mixed variant file written");
+        plist::PsCatalog cm;
+        auto om = options(tmp.path(), tmp.path() / "cm");
+        om.signatures_file = sigf;
+        om.variants_file = tmp.path() / "mix.nwvr";
+        om.ps_catalog = &cm;
+        const auto rm = run_scan(om);
+        check(rm.variants_loaded == 2 && rm.variants_built == 2 && rm.variant_misses.empty() &&
+                  plist::match_ps(cm, ps_id, want, cube) != nullptr,
+              "V3 a vertex and a pixel variant in one file are both rebuilt");
+    }
+
+    // harvest check (library): the pixel variant is judged by the catalog; ignored without one
+    const auto record = [&](uint64_t hash, const shcache::ShaderKey& full) {
+        shcache::PipelineRecord r;
+        r.key = {hash, hash};
+        r.pipeline_hash = hash;
+        r.blend_word = 0x80000000u;
+        r.vs_id = {0x5, 0x5};
+        r.ps_id = ps_id;
+        r.ps_full = full;
+        r.ps_cube = cube;
+        return r;
+    };
+    const std::vector<shcache::PipelineRecord> list = {record(1, want), record(2, want), record(3, plain_id)};
+    const std::vector<shcache::ShaderKey> index_vs = {{0x5, 0x5}};
+    {
+        auto l = list;
+        auto v = std::vector<plist::VariantRecord>{rec};
+        const auto c = plist::check_variants(l, v, index_vs, false, &c1);
+        check(c.variants_dropped == 0 && v.size() == 1 && l.size() == 3 && c.records_unresolved_ps == 0,
+              "V3 check keeps a pixel variant the catalog rebuilt, with its records");
+    }
+    {
+        auto l = list;
+        auto v = std::vector<plist::VariantRecord>{rec};
+        const auto c = plist::check_variants(l, v, index_vs, false, &c0);
+        check(c.variants_dropped == 1 && v.empty() && l.size() == 1 && l[0].pipeline_hash == 3 &&
+                  c.records_dropped_variant == 2 && c.records_unresolved_ps == 0 && c.lines.size() == 1 &&
+                  c.lines[0].find("drop pixel variant " + want.hex()) != std::string::npos,
+              "V3 check drops a pixel variant the catalog lacks and exactly its 2 records");
+    }
+    {
+        auto l = list;
+        auto v = std::vector<plist::VariantRecord>{rec};
+        const auto c = plist::check_variants(l, v, index_vs, false, nullptr);
+        check(c.variants_dropped == 0 && v.size() == 1 && l.size() == 3,
+              "V3 check without a catalog leaves pixel variants and their records alone");
+    }
+
+    // nwiiu_shader_scan --check-list end to end: unresolved without the variant, resolved with it
+    if (!g_tool.empty()) {
+        const auto sig = shcache::vertex_signature(latte_vertex_inputs(plain.fetch_program, plain.vs_regs));
+        const auto vs_id = shcache::vs_stage_id(plain.vs_program, plain.vs_regs, sig);
+        const auto jv = tmp.path() / "jc";
+        {
+            shcache::ShaderDiskCache disk(jv);
+            disk.store_source(shcache::content_key(plain.input(), "scanstamp"), plain);
+        }
+        const auto sigf = tmp.path() / "chk.nwsg";
+        check(plist::write_signatures(sigf, plist::signatures_from_cache(jv)), "V3 check-list signatures written");
+        auto r = record(21, want);
+        r.vs_id = vs_id;
+        const auto lf = tmp.path() / "chk.nwpl";
+        check(plist::write_list(lf, {r}, plist::Gates{true, true}), "V3 check-list list written");
+        {
+            std::ofstream(tmp.path() / "scan.toml") << "[shader_scan]\ncontainers = [\"nw4f_bfsha\"]\nroots = [\"content/shaders\"]\n"
+                                                       "compression = [\"lz11_wrapped\", \"none\"]\n";
+        }
+        const std::string base = "\"" + g_tool + "\" --title-root \"" + tmp.path().string() + "\" --profile \"" +
+                                 (tmp.path() / "scan.toml").string() + "\" --signatures-file \"" + sigf.string() +
+                                 "\" --check-list \"" + lf.string() + "\"";
+        const int rc0 = std::system((base + " --cache \"" + (tmp.path() / "d0").string() + "\" > \"" +
+                                     (tmp.path() / "d0.out").string() + "\" 2>/dev/null").c_str());
+        check(WIFEXITED(rc0) && WEXITSTATUS(rc0) == 0 &&
+                  slurp(tmp.path() / "d0.out").find("unresolved vs 0 ps 1") != std::string::npos,
+              "V3 check-list without the variant reports the PS-unresolved record");
+        const std::string with = base + " --variants \"" + (tmp.path() / "pm.nwvr").string() + "\"";
+        const int rc1 = std::system((with + " --cache \"" + (tmp.path() / "d1").string() + "\" --check-write > \"" +
+                                     (tmp.path() / "d1.out").string() + "\" 2>/dev/null").c_str());
+        std::vector<shcache::PipelineRecord> after;
+        check(WIFEXITED(rc1) && WEXITSTATUS(rc1) == 0 && plist::read_list(lf, after).empty() && after.size() == 1 &&
+                  slurp(tmp.path() / "d1.out").find("variants 1 -> 1 (dropped 0, not rebuilt) records 1 -> 1") != std::string::npos &&
+                  slurp(tmp.path() / "d1.out").find("unresolved vs 0 ps 0") != std::string::npos,
+              "V3 check-list with the variant resolves the record (nothing dropped)");
+        std::vector<plist::VariantRecord> lost = {bad_id};
+        check(plist::write_variants(tmp.path() / "lost.nwvr", lost), "V3 lost variant written");
+        auto r2l = record(22, wrong_id);  // a record that needs the lost pixel variant
+        r2l.vs_id = vs_id;
+        check(plist::write_list(lf, {r, r2l}, plist::Gates{true, true}), "V3 check-list list 2 written");
+        const int rc2 = std::system((base + " --variants \"" + (tmp.path() / "lost.nwvr").string() + "\" --cache \"" +
+                                     (tmp.path() / "d2").string() + "\" --check-write > \"" + (tmp.path() / "d2.out").string() +
+                                     "\" 2>/dev/null").c_str());
+        std::vector<plist::VariantRecord> vleft;
+        check(WIFEXITED(rc2) && WEXITSTATUS(rc2) == 0 && plist::read_list(lf, after).empty() && after.size() == 1 &&
+                  after[0].pipeline_hash == 21 && plist::read_variants(tmp.path() / "lost.nwvr", vleft).empty() && vleft.empty() &&
+                  slurp(tmp.path() / "d2.out").find("drop pixel variant " + wrong_id.hex()) != std::string::npos,
+              "V3 check-list drops a pixel variant the dump cannot give with its record");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1) g_tool = argv[1];
     if (argc > 2) g_merge_tool = argv[2];
+    if (argc > 3 && std::string(argv[3]) == "pixel") {
+        // V3 only, with the gate that makes a pixel register word part of the stage id (read once per process, so
+        // it cannot share a process with the gate-off checks); the CLI children inherit it
+        setenv("NWIIU_SHADER_MASK", "1", 1);
+        setenv("NWIIU_CUBE", "1", 1);  // the cube mask is part of the id too
+        V3_pixel_register_variants();
+        std::printf("shader_scan_test pixel: %d checks passed\n", g_checks);
+        return 0;
+    }
     A1_counts_and_dedupe();
     A2_uncompressed_archives();
     D1_two_scans_identical();
