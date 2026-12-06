@@ -1976,8 +1976,15 @@ template <typename Heaps>
 void oplog_sizes(const Heaps& heaps, uint32_t handle, oplog::Record& r) {
     const auto found = heaps.find(handle);
     if (found != heaps.end()) {
-        r.free_n = static_cast<uint32_t>(found->second.free.size());
-        r.used_n = static_cast<uint32_t>(found->second.allocated.size());
+        // hitches review: a NWIIU_HEAP_FAST heap keeps its blocks in the
+        // chunked lists; the flat vector / map are empty for it.
+        if (found->second.fast) {
+            r.free_n = static_cast<uint32_t>(found->second.fast->free.size());
+            r.used_n = static_cast<uint32_t>(found->second.fast->used.size());
+        } else {
+            r.free_n = static_cast<uint32_t>(found->second.free.size());
+            r.used_n = static_cast<uint32_t>(found->second.allocated.size());
+        }
     }
 }
 uint32_t oplog_ns(uint64_t t0) {

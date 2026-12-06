@@ -81,6 +81,37 @@ int main() {
     test::require(recs[5].op == static_cast<uint8_t>(Op::destroy) &&
                       recs[5].handle == heap && recs[5].result == heap,
                   "destroy record");
+    // hitches review: with NWIIU_HEAP_FAST the same operations log the same
+    // results and the same free / used block counts (they were 0: the fast
+    // heap keeps its blocks in the chunked lists). Alloc steps differ by
+    // design (the fast path skips whole chunks).
+    {
+        CafeCoreinit::set_heap_fast(1);
+        auto image2 = make_image();
+        CafeCoreinit fast(image2);
+        const uint32_t h2 = fast.create_expanded_heap(kHeapBuffer, 0x1000, 4, kPc);
+        const uint32_t a2 = fast.allocate_expanded(h2, 0x40, 0x20, kPc);
+        const uint32_t b2 = fast.allocate_expanded(h2, 0x10, -4, kPc);
+        fast.resize_expanded(h2, a2, 0x20, kPc);
+        fast.free_expanded(h2, b2, kPc);
+        fast.destroy_expanded_heap(h2, kPc);
+        CafeCoreinit::set_heap_fast(-1);
+        oplog::flush();
+        std::FILE* g = std::fopen(path.c_str(), "rb");
+        std::vector<oplog::Record> all;
+        while (std::fread(&rec, sizeof rec, 1, g) == 1) all.push_back(rec);
+        std::fclose(g);
+        test::require(all.size() == 12, "six more records");
+        for (size_t i = 0; i < 6; ++i) {
+            const auto& ref = all[i];
+            const auto& f2 = all[i + 6];
+            test::require(ref.op == f2.op && ref.a == f2.a && ref.b == f2.b && ref.result == f2.result &&
+                              ref.free_n == f2.free_n && ref.used_n == f2.used_n,
+                          "fast heap record = reference record (op, args, result, free/used counts)");
+        }
+        test::require(all[7].used_n == 1 && all[8].used_n == 2 && all[6].free_n == 1,
+                      "fast heap counts are the real ones, not 0");
+    }
     std::puts("heap_oplog_test OK");
     return 0;
 }
