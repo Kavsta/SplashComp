@@ -1755,9 +1755,14 @@ private:
         return texpreload::content_key(sig, v.width, v.height, v.format, v.image_size, v.mode,
                                        v.swizzle, v.pitch, v.component_map);
     }
+    static uint64_t tex_shape_key(const Surface& v) {
+        return texpreload::shape_key(v.width, v.height, v.format, v.image_size, v.mode, v.swizzle,
+                                     v.pitch, v.component_map);
+    }
     void tex_preload_first_use(const TextureKey& key, const Surface& value) {
         if (tex_preload_list().enabled() && !snapshot_async()) {
-            tex_preload_list().add(tex_content_key(value, content_signature(mem_, value)));
+            tex_preload_list().add(tex_content_key(value, content_signature(mem_, value)),
+                                   tex_shape_key(value));
         }
         if (const auto it = tex_preload_seen_.find(key); it != tex_preload_seen_.end()) {
             ++tex_preload_stats_.miss_announced;
@@ -1816,11 +1821,24 @@ private:
                 continue;
             }
             uint64_t sig = 0;
+            uint64_t unlisted_id = 0;
             std::vector<uint8_t> raw;
             try {
+                // texpre: no content signature (a guest-memory read) for a
+                // texture that cannot be listed (shape) or failed lately.
+                if (texpreload::prefilter_on() && tex_preload_list().mode() == texpreload::ListMode::journal) {
+                    const uint64_t shape = tex_shape_key(value);
+                    unlisted_id = texpreload::UnlistedCache::id(value.image, shape);
+                    if (!tex_preload_list().shape_may_match(shape) ||
+                        tex_preload_unlisted_.recent(unlisted_id, swap_count_)) {
+                        ++tex_preload_stats_.prefiltered;
+                        continue;
+                    }
+                }
                 sig = content_signature(mem_, value);
                 if (!tex_preload_list().preload(tex_content_key(value, sig))) {
                     ++tex_preload_stats_.unlisted;
+                    if (unlisted_id != 0) tex_preload_unlisted_.note(unlisted_id, swap_count_);
                     continue;
                 }
                 raw.resize(value.image_size);
@@ -9328,6 +9346,7 @@ private:
     // csplazapre NWIIU_TEX_PRELOAD state (main thread; the pool is below).
     std::map<TextureKey, uint64_t> tex_preload_seen_;   // announced, not yet used/adopted
     std::set<TextureKey> tex_preload_adopted_;          // preloaded, not yet sampled
+    texpreload::UnlistedCache tex_preload_unlisted_;    // texpre: failed the list check lately
     std::deque<TexPreloadJob> tex_preload_ready_;
     texpreload::Stats tex_preload_stats_, tex_preload_logged_;
     std::map<TextureKey, uint32_t> movie_tex_serials_;  // last tagged serial uploaded

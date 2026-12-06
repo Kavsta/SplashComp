@@ -45,6 +45,9 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace nwii::runtime::texpreload {
@@ -68,6 +71,15 @@ inline uint64_t parse_budget_bytes(const char* v) {
 inline uint64_t budget_bytes() {
     static const uint64_t b = parse_budget_bytes(std::getenv("NWIIU_TEX_PRELOAD_MB"));
     return b;
+}
+// NWIIU_TEX_PRELOAD_PREFILTER=0 turns the shape prefilter and the unlisted
+// cache off (A/B and diagnosis); default on with the preload.
+inline bool prefilter_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_TEX_PRELOAD_PREFILTER");
+        return !(v != nullptr && v[0] == '0' && v[1] == '\0');
+    }();
+    return on;
 }
 inline uint32_t parse_threads(const char* v) {
     if (v == nullptr || v[0] == '\0') return 2;
@@ -238,7 +250,45 @@ inline uint64_t content_key(uint64_t sig, uint32_t width, uint32_t height, uint3
     return h;
 }
 
-// The use list: one 16-digit hex key per line; unreadable lines are skipped.
+// Shape of a texture: every field of the content key except the signature.
+// Cheap (no guest memory read): the swap-time check asks the use list whether
+// any listed texture has this shape before it pays for the content signature.
+inline uint64_t shape_key(uint32_t width, uint32_t height, uint32_t format, uint32_t image_size,
+                          uint32_t mode, uint32_t swizzle, uint32_t pitch, uint32_t component_map) {
+    uint64_t h = 0x84222325cbf29ce4ull;
+    for (const uint32_t v : {width, height, format, image_size, mode, swizzle, pitch, component_map}) {
+        h = (h ^ v) * 0x100000001b3ull;
+        h ^= h >> 29;
+    }
+    return h == 0 ? 1 : h;  // 0 = "shape unknown" in the journal
+}
+
+// Texpre (2026-12-06): announced textures that failed the check once are not
+// checked again for kTtlSwaps swaps (same address + shape). Exact: a preload
+// only moves work earlier; a texture skipped here is decoded at first use
+// with the normal content-signature check, so it is never served stale.
+class UnlistedCache {
+public:
+    static constexpr uint64_t kTtlSwaps = 300;
+    static constexpr size_t kCap = 1u << 16;
+    static uint64_t id(uint32_t image, uint64_t shape) {
+        return (shape ^ (uint64_t{image} * 0x9E3779B97F4A7C15ull)) * 0x100000001b3ull;
+    }
+    bool recent(uint64_t id, uint64_t swap) const {
+        const auto it = seen_.find(id);
+        return it != seen_.end() && swap >= it->second && swap - it->second < kTtlSwaps;
+    }
+    void note(uint64_t id, uint64_t swap) {
+        if (seen_.size() >= kCap) seen_.clear();
+        seen_[id] = swap;
+    }
+    size_t size() const { return seen_.size(); }
+private:
+    std::unordered_map<uint64_t, uint64_t> seen_;
+};
+
+// The use list: one 16-digit hex key per line (optionally followed by a space
+// and the 16-digit shape, texpre); unreadable lines are skipped.
 //
 // hitches (2026-12-06): the list is a journal, like the shader pipeline
 // journal. NWIIU_TEX_PRELOAD=1 without NWIIU_TEX_PRELOAD_LIST keeps it next to
@@ -300,13 +350,21 @@ public:
         return mode_ == ListMode::all || (mode_ == ListMode::journal && contains(key));
     }
     bool contains(uint64_t key) const { return keys_.count(key) != 0; }
+    // texpre prefilter: can a texture of this shape be listed? A list with any
+    // key recorded before shapes existed answers yes to everything.
+    bool shape_may_match(uint64_t shape) const {
+        if (mode_ != ListMode::journal || shapes_incomplete_) return true;
+        return shapes_.count(shape) != 0;
+    }
     size_t size() const { return keys_.size(); }
     size_t pending() const { return pending_.size(); }
     bool stale_dropped() const { return stale_; }
-    // Adds a key (buffered until flush()). Returns true if new.
-    bool add(uint64_t key) {
+    // Adds a key (buffered until flush()). Returns true if new. shape 0 =
+    // unknown (the prefilter then stays off for this list).
+    bool add(uint64_t key, uint64_t shape = 0) {
         if (!enabled() || keys_.size() >= kListCap || !keys_.insert(key).second) return false;
-        pending_.push_back(key);
+        if (shape == 0) shapes_incomplete_ = true; else shapes_.insert(shape);
+        pending_.emplace_back(key, shape);
         return true;
     }
     // Appends the buffered keys (one file open). Returns the keys written.
@@ -316,8 +374,14 @@ public:
         if (FILE* f = std::fopen(path_.c_str(), fresh_ ? "w" : "a")) {
             if (fresh_) std::fprintf(f, "%s\n", list_header().c_str());
             if (cut_line_) std::fputc('\n', f);
-            for (const uint64_t k : pending_)
-                std::fprintf(f, "%016llx\n", static_cast<unsigned long long>(k));
+            for (const auto& [k, shape] : pending_) {
+                if (shape != 0) {
+                    std::fprintf(f, "%016llx %016llx\n", static_cast<unsigned long long>(k),
+                                 static_cast<unsigned long long>(shape));
+                } else {
+                    std::fprintf(f, "%016llx\n", static_cast<unsigned long long>(k));
+                }
+            }
             std::fclose(f);
             fresh_ = false;
             cut_line_ = false;
@@ -349,13 +413,22 @@ private:
         while (pos < text.size()) {
             size_t end = text.find('\n', pos);
             if (end == std::string::npos) end = text.size();
-            const std::string line = text.substr(pos, end - pos);
+            std::string line = text.substr(pos, end - pos);
+            if (!line.empty() && line.back() == '\r') line.pop_back();
             char* stop = nullptr;
             const unsigned long long k = std::strtoull(line.c_str(), &stop, 16);
             const size_t used = static_cast<size_t>(stop - line.c_str());
-            if (used == 16 && (line.size() == 16 || (line.size() == 17 && line[16] == '\r')) &&
-                keys_.size() < kListCap) {
-                keys_.insert(k);
+            if (used == 16 && keys_.size() < kListCap) {
+                if (line.size() == 16) {
+                    keys_.insert(k);
+                    shapes_incomplete_ = true;  // recorded before shapes existed
+                } else if (line.size() == 33 && line[16] == ' ') {
+                    const unsigned long long sh = std::strtoull(line.c_str() + 17, &stop, 16);
+                    if (static_cast<size_t>(stop - line.c_str()) == 33 && sh != 0) {
+                        keys_.insert(k);
+                        shapes_.insert(sh);
+                    }
+                }
             }
             pos = end + 1;
         }
@@ -365,7 +438,9 @@ private:
     ListMode mode_ = ListMode::none;
     std::string path_;
     std::set<uint64_t> keys_;
-    std::vector<uint64_t> pending_;
+    std::unordered_set<uint64_t> shapes_;
+    bool shapes_incomplete_ = false;  // a key without a shape: prefilter off
+    std::vector<std::pair<uint64_t, uint64_t>> pending_;
     bool fresh_ = true;     // no usable file yet: write (truncate) with a header
     bool cut_line_ = false; // the file ends inside a line (a cut write)
     bool stale_ = false;
@@ -377,20 +452,21 @@ inline size_t lead_bucket(uint64_t lead) {
 }
 
 struct Stats {
-    uint64_t inits{}, ineligible{}, known{}, unlisted{}, queued{}, failed{}, adopted{},
+    uint64_t inits{}, ineligible{}, known{}, unlisted{}, prefiltered{}, queued{}, failed{}, adopted{},
         adopted_bytes{}, late{}, moved{}, stale{}, hits{}, miss_announced{}, miss_unknown{};
     std::array<uint64_t, 5> lead{};
     // "TEX-PRELOAD swap=.. inits=.. ..." (one line, stable field order)
     std::string line(uint64_t swap, size_t pending, size_t unused, size_t list = 0) const {
-        char buf[512];
+        char buf[640];
         std::snprintf(buf, sizeof(buf),
-                      "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu unlisted=%llu queued=%llu "
+                      "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu unlisted=%llu prefiltered=%llu queued=%llu "
                       "failed=%llu adopted=%llu adopted_mb=%.1f late=%llu moved=%llu stale=%llu "
                       "hits=%llu miss_announced=%llu miss_unknown=%llu lead=%llu/%llu/%llu/%llu/%llu "
                       "pending=%zu unused=%zu list=%zu",
                       static_cast<unsigned long long>(swap), static_cast<unsigned long long>(inits),
                       static_cast<unsigned long long>(ineligible), static_cast<unsigned long long>(known),
                       static_cast<unsigned long long>(unlisted),
+                      static_cast<unsigned long long>(prefiltered),
                       static_cast<unsigned long long>(queued), static_cast<unsigned long long>(failed),
                       static_cast<unsigned long long>(adopted),
                       static_cast<double>(adopted_bytes) / (1 << 20),

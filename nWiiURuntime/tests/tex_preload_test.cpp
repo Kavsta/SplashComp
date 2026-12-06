@@ -316,6 +316,76 @@ void test_list_journal() {
     }
     std::remove(path.c_str());
 }
+
+// texpre 2026-12-06: shape prefilter, unlisted cache, journal with shapes.
+void test_prefilter() {
+    const uint64_t a = shape_key(256, 256, 0x31, 32768, 4, 0xD0000, 256, 0x00010203);
+    test::require(a != 0 && a == shape_key(256, 256, 0x31, 32768, 4, 0xD0000, 256, 0x00010203),
+                  "shape is deterministic and never 0");
+    test::require(a != shape_key(128, 256, 0x31, 32768, 4, 0xD0000, 256, 0x00010203) &&
+                      a != shape_key(256, 256, 0x33, 32768, 4, 0xD0000, 256, 0x00010203) &&
+                      a != shape_key(256, 256, 0x31, 32768, 4, 0xD0000, 256, 0x03020100) &&
+                      a != shape_key(256, 256, 0x31, 32768, 2, 0xD0000, 256, 0x00010203),
+                  "every non-signature field is in the shape");
+    const std::string path = (std::filesystem::temp_directory_path() / "tex_preload_shape_test.nwtl").string();
+    std::remove(path.c_str());
+    const uint64_t b = shape_key(64, 64, 0x1A, 16384, 2, 0, 64, 0);
+    const uint64_t c = shape_key(512, 128, 0x33, 65536, 4, 0, 512, 0);
+    {
+        UseList l(ListChoice{ListMode::journal, path});
+        test::require(!l.shape_may_match(a), "empty list: nothing can be listed, every shape is rejected");
+        test::require(l.add(100, a) && l.add(101, b) && !l.add(100, a), "keys with shapes");
+        test::require(l.shape_may_match(a) && l.shape_may_match(b) && !l.shape_may_match(c),
+                      "hit: listed shapes pass, an unlisted shape is rejected");
+    }
+    test::require(slurp(path).find("0000000000000064 ") != std::string::npos, "journal line carries the shape");
+    {
+        UseList l(ListChoice{ListMode::journal, path});
+        test::require(l.size() == 2 && l.contains(100) && l.contains(101), "round trip keys");
+        test::require(l.shape_may_match(a) && l.shape_may_match(b) && !l.shape_may_match(c),
+                      "round trip shapes (miss and hit)");
+        // a listed key with a changed content signature still has a listed shape:
+        // the prefilter passes it and the full signature check decides (invalidation)
+        test::require(l.shape_may_match(a) && !l.preload(0xDEAD), "same shape, other signature: full check says no");
+        test::require(l.add(102, c) && l.shape_may_match(c), "a new first use opens its shape");
+    }
+    // an old shape-less journal turns the prefilter off instead of dropping its keys
+    spit(path, list_header() + "\n0000000000000005\n" + "0000000000000006 0000000000000abc\n");
+    {
+        UseList old(ListChoice{ListMode::journal, path});
+        test::require(old.size() == 2 && old.preload(5) && old.preload(6), "old keys kept");
+        test::require(old.shape_may_match(c), "shapes unknown for an old key: prefilter passes everything");
+    }
+    // damaged shape field drops the line only
+    spit(path, list_header() + "\n0000000000000005 zz\n0000000000000006 0000000000000abc\n0000000000000007 0000000000000abc extra\n");
+    {
+        UseList bad(ListChoice{ListMode::journal, path});
+        test::require(bad.size() == 1 && bad.contains(6) && !bad.shape_may_match(c) && bad.shape_may_match(0xabc),
+                      "damaged shape lines skipped");
+    }
+    // mode all / none do not filter
+    UseList all(ListChoice{ListMode::all, {}});
+    test::require(all.shape_may_match(c), "all: no filtering");
+    std::remove(path.c_str());
+
+    // unlisted cache: exact skip window, address and shape matter, bounded
+    UnlistedCache u;
+    const uint64_t id = UnlistedCache::id(0x10000000, a);
+    test::require(!u.recent(id, 10), "never seen: check");
+    u.note(id, 10);
+    test::require(u.recent(id, 10) && u.recent(id, 10 + UnlistedCache::kTtlSwaps - 1),
+                  "recent inside the window");
+    test::require(!u.recent(id, 10 + UnlistedCache::kTtlSwaps), "expired: checked again");
+    test::require(!u.recent(UnlistedCache::id(0x10000020, a), 11) &&
+                      !u.recent(UnlistedCache::id(0x10000000, b), 11),
+                  "other address or shape: checked");
+    test::require(!u.recent(id, 5), "swap counter going back is a miss");
+    for (uint64_t i = 0; i < UnlistedCache::kCap + 10; ++i) u.note(i + 1, 20);
+    test::require(u.size() <= UnlistedCache::kCap, "bounded");
+    Stats st;
+    st.prefiltered = 9;
+    test::require(st.line(1, 0, 0).find(" prefiltered=9 ") != std::string::npos, "stats count prefiltered");
+}
 }  // namespace
 
 int main() {
@@ -327,6 +397,7 @@ int main() {
     test_stats();
     test_content_key_and_list();
     test_list_journal();
+    test_prefilter();
     std::puts("tex_preload_test passed");
     return 0;
 }
