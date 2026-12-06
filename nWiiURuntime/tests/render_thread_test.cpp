@@ -6,6 +6,8 @@
 
 #include <array>
 #include <atomic>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <chrono>
 #include <string_view>
 #include <thread>
@@ -501,6 +503,25 @@ static void test_parse_ring_slots() {
 
 // ---- stage 2c: by-value draw inputs (SnapArena / SnapView) ----
 
+// review-runtime 2026-12-06: SURF_ASYNC=2 (copies / depth converts without
+// the surface fence) is only correct when queued draws carry their inputs by
+// value (SNAP >= 1); alone it lets the title's uniform rewrite after a copy
+// reach queued draws (docs/env.md). Overriding SNAP=0 under the fast profile
+// must not keep level 2. Serial mode never queues without a fence.
+static void test_effective_surf_async() {
+    test::require(rt::effective_surf_async(2, 2, false) == 2 &&
+                      rt::effective_surf_async(2, 1, false) == 2,
+                  "level 2 with snapshots stays 2");
+    test::require(rt::effective_surf_async(2, 0, false) == 1,
+                  "level 2 without snapshots falls back to clears only");
+    test::require(rt::effective_surf_async(1, 0, false) == 1 &&
+                      rt::effective_surf_async(0, 2, false) == 0,
+                  "levels 0 / 1 unchanged");
+    test::require(rt::effective_surf_async(2, 2, true) == 0 &&
+                      rt::effective_surf_async(1, 0, true) == 0,
+                  "serial mode: always fenced");
+}
+
 static void test_parse_snap() {
     test::require(rt::parse_snap(nullptr) == 0, "unset is off");
     test::require(rt::parse_snap("") == 0, "empty is off");
@@ -509,6 +530,27 @@ static void test_parse_snap() {
     test::require(rt::parse_snap("2") == 2, "2 = only what the shaders read");
     test::require(rt::parse_snap("3") == 0, "unknown level is off");
     test::require(rt::parse_snap("10") == 0, "junk is off");
+    // review-runtime 2026-12-06: an empty value is one byte (the
+    // terminator); the parsers must not read past it. The string sits at
+    // the end of a page whose successor is inaccessible, so a read of
+    // value[1] faults (it did in parse_snap before the fix).
+    const size_t page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    void* map = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    test::require(map != MAP_FAILED, "guard page map");
+    test::require(mprotect(static_cast<char*>(map) + page, page, PROT_NONE) == 0,
+                  "guard page protect");
+    char* empty = static_cast<char*>(map) + page - 1;
+    *empty = '\0';
+    test::require(rt::parse_snap(empty) == 0 && rt::parse_surf_async(empty) == 0 &&
+                      rt::parse_mode(empty) == rt::Mode::off &&
+                      rt::parse_ring_slots(empty) == 256 && rt::parse_size(empty, 7, 1, 9) == 7,
+                  "empty values at a page end are off, no read past the terminator");
+    char* one = static_cast<char*>(map) + page - 2;
+    one[0] = '2';
+    one[1] = '\0';
+    test::require(rt::parse_snap(one) == 2 && rt::parse_surf_async(one) == 2,
+                  "one-character values at a page end parse");
+    munmap(map, page * 2);
     test::require(rt::parse_size(nullptr, 64, 4, 1024) == 64, "unset size keeps the default");
     test::require(rt::parse_size("128", 64, 4, 1024) == 128, "size taken");
     test::require(rt::parse_size("1", 64, 4, 1024) == 4, "size clamped up");
@@ -1380,6 +1422,7 @@ int main() {
     test_surface_async_stream(0, true);
     test_surface_async_stream(2000, true);
     test_parse_snap();
+    test_effective_surf_async();
     test_snap_view();
     test_snap_arena_single();
     // consumer held: everything queued before anything runs (ring and

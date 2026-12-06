@@ -415,6 +415,55 @@ void test_vsync_grace() {
                   "grace parser strict 1..8000 us");
 }
 
+// review-runtime 2026-12-06: grace may count a vblank only once. A vsync wait
+// right after an earlier wait returned (back-to-back GX2WaitForVsync, or a
+// wait loop) must wait a whole vblank again, as on hardware; before, every
+// call within the grace window re-took the same vblank and slid the grid
+// forward, so the waits never blocked.
+void test_vsync_grace_counts_each_vblank_once() {
+    Fake a;
+    auto p = a.make();
+    p->set_vsync_grace_ns(4000000);
+    const uint64_t first = p->wait_vsync();
+    const int64_t t_first = a.now;
+    test::require(first == 1 && t_first == a.slept_to.back(), "first wait sleeps to vblank 1");
+    // ten back-to-back waits, each 0.5 ms after the previous one returned
+    uint64_t last = first;
+    for (int i = 0; i < 10; ++i) {
+        a.now += 500000;
+        const uint64_t index = p->wait_vsync();
+        test::require(index == last + 1, "back-to-back wait returns the next vblank");
+        last = index;
+    }
+    test::require(a.now - t_first >= 10 * kP - 10 * 500000 && p->grace_hits() == 0,
+                  "ten back-to-back waits take ten vblanks, no grace hit");
+    // a late frame (vblank not yet handed out) still gets the grace ...
+    a.now += 2 * kP + 1000000;
+    const int64_t t_late = a.now;
+    const uint64_t late = p->wait_vsync();
+    test::require(late == last + 2 && a.now == t_late && p->grace_hits() == 1,
+                  "late wait within the grace counts the missed vblank");
+    // ... and a second wait right after it waits for the next vblank.
+    a.now += 200000;
+    test::require(p->wait_vsync() == late + 1 && a.now > t_late + kP / 2,
+                  "wait after a grace hit waits a whole vblank");
+    // guest-thread sleep form (NWIIU_PACE_VSYNC_SLEEP): same rule.
+    Fake b;
+    auto q = b.make();
+    q->set_vsync_grace_ns(4000000);
+    q->wait_vsync();          // start the grid, at vblank 1
+    b.now += 2 * kP + 1000000;  // 1 ms after vblank 3, not handed out yet
+    test::require(q->ns_to_next_vblank() == 1, "late sleep wait: grace, no sleep");
+    b.now += 300000;          // the guest slept 1 ns and waits again
+    const int64_t wait = q->ns_to_next_vblank();
+    test::require(wait > kP / 2 && wait <= kP, "second sleep wait sleeps to the next vblank");
+    b.now += wait;
+    b.now += 200000;
+    const int64_t again = q->ns_to_next_vblank();
+    test::require(again > kP / 2 && again <= kP && q->grace_hits() == 1,
+                  "a sleep wait right after the slept-to vblank waits a whole vblank");
+}
+
 int main() {
     test_interval_rates();
     test_fast_host_40fps_is_capped_to_30();
@@ -434,5 +483,6 @@ int main() {
     test_ns_to_next_vblank_and_tie_ticks();
     test_swap_wait_ns_matches_host_sleep_path();
     test_vsync_grace();
+    test_vsync_grace_counts_each_vblank_once();
     return 0;
 }

@@ -113,6 +113,7 @@ public:
         start(now);
         if (take_grace(now)) return vblank_at(now);
         const uint64_t target = vblank_at(now) + 1;
+        taken_ = static_cast<int64_t>(target);
         sleep_until_(vblank_time(target));
         return target;
     }
@@ -123,7 +124,9 @@ public:
         const int64_t now = now_();
         start(now);
         if (take_grace(now)) return 1;
-        return vblank_time(vblank_at(now) + 1) - now;
+        const uint64_t target = vblank_at(now) + 1;
+        taken_ = static_cast<int64_t>(target);
+        return vblank_time(target) - now;
     }
     uint64_t flips() const { return flips_; }
     uint64_t last_flip_vblank() const { return last_flip_vblank_; }
@@ -144,11 +147,18 @@ private:
             when = last_present_ns_ + cap_period_ns_;
         return when;
     }
+    // A vblank counts once: a wait that already returned (or slept to) it
+    // leaves the next wait a whole vblank to wait, even inside the window,
+    // so back-to-back waits and wait loops still block (and the grid does
+    // not slide forward on every call).
     bool take_grace(int64_t now) {
         if (grace_ns_ <= 0 || now <= t0_) return false;
         const int64_t since = (now - t0_) % period_ns_;
         if (since == 0 || since > grace_ns_) return false;
+        const int64_t index = (now - t0_) / period_ns_;
+        if (index <= taken_) return false;
         t0_ += since;
+        taken_ = index;
         ++grace_hits_;
         return true;
     }
@@ -171,6 +181,7 @@ private:
     int64_t last_present_ns_{};
     int64_t grace_ns_{};
     uint64_t grace_hits_{};
+    int64_t taken_{-1};  // last vblank index a vsync wait returned / slept to
 };
 
 // NWIIU_VSYNC_GRACE_US: 1..8000 us, anything else = off (0).

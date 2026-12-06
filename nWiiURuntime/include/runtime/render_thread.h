@@ -333,6 +333,18 @@ inline uint32_t parse_surf_async(const char* value) {
     return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
 }
 
+// The level the render thread runs with. Level 2 (copies and depth converts
+// without the surface fence) is only correct when queued draws carry their
+// inputs by value (NWIIU_RENDER_THREAD_SNAP >= 1): without the copies a
+// title that rewrites draw inputs after GX2CopySurface returns (Color
+// Splash: uniform blocks) reaches queued draws. So level 2 without
+// snapshots runs as level 1; serial mode always fences.
+inline uint32_t effective_surf_async(uint32_t level, uint32_t snap_level, bool serial) {
+    if (serial) return 0;
+    if (level >= 2 && snap_level == 0) return 1;
+    return level;
+}
+
 // Key of a surface request: kind, argument words and the descriptor bytes.
 // Never 0 (0 = "no key": always synchronous).
 inline uint64_t surface_request_key(uint32_t kind, const uint32_t* words, size_t word_count,
@@ -766,7 +778,7 @@ private:
 // NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 every bound
 // range (stage 2c), 2 only what the shaders read (stage 2d, snap_plan.h).
 inline uint32_t parse_snap(const char* value) {
-    if (value == nullptr || value[1] != 0) return 0;
+    if (value == nullptr || value[0] == 0 || value[1] != 0) return 0;
     return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
 }
 

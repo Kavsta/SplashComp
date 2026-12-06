@@ -199,6 +199,14 @@ public:
                 // (default off).
                 // stage 2d (=2): only the bytes the shaders read (snap_plan.h).
                 live_snap_level_ = rthread::parse_snap(NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP"));
+                // level 2 is only correct with by-value draw inputs
+                if (const uint32_t level = rthread::effective_surf_async(
+                        live_surf_async_, live_snap_level_, live_serial_);
+                    level != live_surf_async_) {
+                    std::fprintf(stderr, "RENDER-THREAD surf_async=2 needs "
+                                         "NWIIU_RENDER_THREAD_SNAP=1|2: using 1 (clears only)\n");
+                    live_surf_async_ = level;
+                }
                 if (live_snap_level_ != 0) {
                     const size_t mb = rthread::parse_size(
                         NWII_CACHED_GETENV("NWIIU_RENDER_THREAD_SNAP_MB"), 64, 4, 1024);
