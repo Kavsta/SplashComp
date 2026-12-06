@@ -1,6 +1,7 @@
 // gbuf: NWIIU_RT_LOADSTORE store policy (apply_store_policy), the
-// NWIIU_BATCH_PASS_ALIGN continuation test (Stream::continues_last_pass) and
-// both switch parsers. Synthetic handles only.
+// NWIIU_BATCH_PASS_ALIGN continuation test (Stream::continues_last_pass), the
+// NWIIU_COPY_DEDUP check (Stream::repeats_pending_copy) and the switch
+// parsers. Synthetic handles only.
 #include "runtime/gpu_stream.h"
 #include "test_support.h"
 
@@ -56,6 +57,9 @@ void test_parsers() {
     test::require(parse_pass_align("512", 128) == 512, "explicit cap");
     test::require(parse_pass_align("64", 128) == 128, "cap at least soft");
     test::require(parse_pass_align("100000", 128) == 8192, "cap at most 8192");
+    test::require(!parse_copy_dedup(nullptr) && !parse_copy_dedup("") && !parse_copy_dedup("0"),
+                  "dedup off");
+    test::require(parse_copy_dedup("1"), "dedup on");
 }
 
 void test_dead_when_cleared_later() {
@@ -358,6 +362,120 @@ void test_continues_matches_plan() {
         }
     }
 }
+// Copy dedupe: hand cases.
+void test_copy_dedup() {
+    const Handle a = H(1), b = H(2), c = H(3), d = H(4);
+    {
+        Stream s;
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "empty stream");
+        s.add_copy(a, b, 64, 64);
+        test::require(s.repeats_pending_copy(a, b, 64, 64), "back-to-back repeat");
+        test::require(!s.repeats_pending_copy(a, b, 32, 64), "other region");
+        test::require(!s.repeats_pending_copy(a, c, 64, 64), "other destination");
+        test::require(!s.repeats_pending_copy(c, b, 64, 64), "other source");
+        test::require(!s.repeats_pending_copy(b, a, 64, 64), "reversed");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        draw(s, {c}, d, {a, b});  // reads both, writes neither
+        s.add_copy(c, d, 64, 64);  // unrelated copy
+        test::require(s.repeats_pending_copy(a, b, 64, 64), "reads and unrelated work in between");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        draw(s, {a});
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "source drawn to");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        draw(s, {c, b});
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "destination drawn to (MRT)");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        draw(s, {c}, a);
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "source is a depth attachment");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        s.add_clear(b, {});
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "destination cleared");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        s.add_clear_depth(a, {});
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "source depth-cleared");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        s.add_copy(c, a, 64, 64);
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "source overwritten by a copy");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        s.add_copy(b, c, 64, 64);  // reads the destination only
+        test::require(s.repeats_pending_copy(a, b, 64, 64), "destination only read by a copy");
+    }
+}
+
+// Copy dedupe exactness: random streams over 4 textures with 2 cells each
+// (cell 0 = the 32-wide region, cell 1 = the rest). Content tokens are
+// simulated; whenever repeats_pending_copy says yes, doing the copy must
+// leave the destination unchanged.
+void test_copy_dedup_random_exact() {
+    std::mt19937 rng(1206);
+    uint64_t next_token = 100;
+    uint32_t yes = 0;
+    for (int iter = 0; iter < 3000; ++iter) {
+        Stream s;
+        std::map<Handle, std::array<uint64_t, 2>> content;
+        for (uintptr_t h = 1; h <= 4; ++h) content[H(h)] = {next_token++, next_token++};
+        const int n = 2 + static_cast<int>(rng() % 12);
+        for (int k = 0; k < n; ++k) {
+            const Handle x = H(1 + rng() % 4), y = H(1 + rng() % 4);
+            switch (rng() % 5) {
+            case 0: {  // draw: colour x (and maybe depth y), samples anything
+                const bool with_depth = (rng() % 2) == 0 && y != x;
+                draw(s, {x}, with_depth ? y : nullptr, {H(1 + rng() % 4)});
+                content[x] = {next_token++, next_token++};
+                if (with_depth) content[y] = {next_token++, next_token++};
+                break;
+            }
+            case 1:
+                if (rng() % 2) {
+                    s.add_clear(x, {});
+                } else {
+                    s.add_clear_depth(x, {});
+                }
+                content[x] = {next_token++, next_token++};
+                break;
+            default: {  // copy x -> y, full (64) or partial (32) region
+                if (x == y) break;
+                const uint32_t w = (rng() % 2) ? 64 : 32;
+                auto after = content[y];
+                after[0] = content[x][0];
+                if (w == 64) after[1] = content[x][1];
+                if (s.repeats_pending_copy(x, y, w, 64)) {
+                    ++yes;
+                    test::require(after == content[y], "dedupe skipped a copy that changes bytes");
+                }
+                s.add_copy(x, y, w, 64);
+                content[y] = after;
+                break;
+            }
+            }
+        }
+    }
+    test::require(yes > 100, "random dedupe streams exercise the yes path");
+}
 }  // namespace
 
 int main() {
@@ -371,5 +489,7 @@ int main() {
     test_random_exact();
     test_continues_last_pass();
     test_continues_matches_plan();
+    test_copy_dedup();
+    test_copy_dedup_random_exact();
     return 0;
 }

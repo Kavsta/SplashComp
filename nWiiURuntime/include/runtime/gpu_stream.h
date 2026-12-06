@@ -47,6 +47,11 @@ inline size_t parse_pass_align(const char* value, size_t soft) {
 }
 
 // gbuf NWIIU_RT_LOADSTORE: unset, empty or '0' = off; anything else = on.
+// gbuf NWIIU_COPY_DEDUP: unset, empty or "0..." off, anything else on.
+inline bool parse_copy_dedup(const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
 inline bool parse_loadstore(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
@@ -206,6 +211,44 @@ public:
             }
         }
         return true;
+    }
+
+    // gbuf NWIIU_COPY_DEDUP: true when an identical copy (same source,
+    // destination and region) is already pending and nothing after it writes
+    // either texture (draw attachment, clear, copy destination), so a second
+    // copy would write the same bytes again. External writes (upload, release)
+    // flush the stream first (flush_if_used), so they never sit in between.
+    bool repeats_pending_copy(Handle source, Handle destination, uint32_t width,
+                              uint32_t height) const {
+        const auto writes = [&](Handle h) { return h == source || h == destination; };
+        for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+            switch (it->kind) {
+            case EntryKind::copy: {
+                const auto& c = copies_[it->index];
+                if (c.source == source && c.destination == destination &&
+                    c.width == width && c.height == height) {
+                    return true;
+                }
+                if (writes(c.destination)) return false;
+                break;
+            }
+            case EntryKind::draw: {
+                const auto& d = draws_[it->index];
+                if (writes(d.depth)) return false;
+                for (uint32_t i = 0; i < d.color_count; ++i) {
+                    if (writes(d.colors[i])) return false;
+                }
+                break;
+            }
+            case EntryKind::clear:
+                if (writes(clears_[it->index].target)) return false;
+                break;
+            case EntryKind::clear_depth:
+                if (writes(dclears_[it->index].depth)) return false;
+                break;
+            }
+        }
+        return false;
     }
 
     const std::vector<Entry>& entries() const { return entries_; }

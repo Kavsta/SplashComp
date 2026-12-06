@@ -52,6 +52,11 @@ public:
     }
     void stage_frame_end() {
         if (++gb_frames_ == 30) {
+            if (copy_dedup_on()) {
+                std::fprintf(stderr, "COPY-DEDUP swap=%u frames=30 skipped=%llu\n", stage_swap_,
+                             (unsigned long long)copy_dedup_skipped_);
+                copy_dedup_skipped_ = 0;
+            }
             if (loadstore_on() || pass_align_cap() != 0 || ptrace_range_.on) {
                 std::string why;
                 for (const auto& [k, v] : flush_why_count_) {
@@ -575,6 +580,11 @@ public:
         const uint32_t ch = std::min(source.height, destination.height) * source.scale;
         if (gpu_batch_mode() == 2) {
             if (flush_due_) flush("align");
+            if (copy_dedup_on() &&
+                stream_.repeats_pending_copy(source.handle, destination.handle, cw, ch)) {
+                ++copy_dedup_skipped_;
+                return;
+            }
             stream_.add_copy(source.handle, destination.handle, cw, ch, why);
             maybe_full();
             return;
@@ -1540,6 +1550,10 @@ public:
         static const bool v = stream::parse_loadstore(std::getenv("NWIIU_RT_LOADSTORE"));
         return v;
     }
+    static bool copy_dedup_on() {
+        static const bool v = stream::parse_copy_dedup(std::getenv("NWIIU_COPY_DEDUP"));
+        return v;
+    }
     static size_t pass_align_cap() {
         static const size_t v = stream::parse_pass_align(
             std::getenv("NWIIU_BATCH_PASS_ALIGN"), batch_flush_entries());
@@ -2341,6 +2355,7 @@ private:
     const char* flush_why_{"ext"};
     bool flush_due_{};  // gbuf NWIIU_BATCH_PASS_ALIGN: soft limit reached
     uint32_t gb_frames_{};
+    uint64_t copy_dedup_skipped_{};  // gbuf NWIIU_COPY_DEDUP, per 30 frames
     struct LoadStoreStats {
         uint64_t passes{}, color_att{}, depth_att{}, color_dc{}, depth_dc{}, stencil_dc{};
     } ls_;
