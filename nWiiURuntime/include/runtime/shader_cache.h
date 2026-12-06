@@ -31,7 +31,10 @@
 //                                 otherwise off it replays read-only)
 //   NWIIU_SHADER_PREWARM_HOLD=0|1 hold game start behind the card until the
 //                                 replay is done (default 1), max
-//                                 NWIIU_SHADER_PREWARM_MAX_S (default 180)
+//                                 NWIIU_SHADER_PREWARM_MAX_S (default 180).
+//                                 0 = no card; without a priority tier the
+//                                 start still waits for the replay (the
+//                                 window is not drawn meanwhile)
 //   NWIIU_SHADER_PREWARM_THREADS=n worker threads (default min(4, cores-2));
 //                                 `auto` = every core (max 16), see prewarm_thread_count
 //   NWIIU_SHADER_PREWARM_TRACE=1  (default off) one SHADER-PREWARM-TRACE line: threads, wall,
