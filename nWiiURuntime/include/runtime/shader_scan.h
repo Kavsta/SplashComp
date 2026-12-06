@@ -114,6 +114,9 @@ struct Report {
     size_t sig_records = 0, sig_matched = 0, index_entries = 0;  // pmprep
     size_t ps_catalog = 0;  // csshaderlist S2: PS variants collected (not translated)
     size_t variants_loaded = 0, variants_built = 0, variants_emitted = 0;  // register variants (.nwvr)
+    // Harvest (emit_variants): why the variant file was not written (an existing file this build cannot read is
+    // left as is instead of being replaced by the new records alone; a failed write). Empty = written.
+    std::string emit_error;
     // Register variants the scan could not rebuild: "<vs_id> base <program id>: <reason>" (ids only). A record
     // here leaves every list record with that vs_id unresolved; the harvest check drops it with its records.
     std::vector<std::string> variant_misses;

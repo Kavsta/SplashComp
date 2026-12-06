@@ -1406,6 +1406,52 @@ void V3_pixel_register_variants() {
     }
 }
 
+// review-shader: the variant harvest (--emit-variants) fails loudly instead of replacing a file it cannot
+// read with the new records alone, and the CLI exit status says so
+void E1_emit_variants_fails_loudly() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto journal = tmp.path() / "journal";  // a cache dir without blobs: nothing new to emit
+    std::filesystem::create_directories(journal / "src");
+    const auto good = tmp.path() / "good.nwvr";
+    plist::VariantRecord kept{{1, 2}, {3, 4}, {{5, 6}}};
+    check(plist::write_variants(good, {kept}), "E1 existing variant file");
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.verify_journal = journal;
+    o.emit_variants = good;
+    const auto r = run_scan(o);
+    std::vector<plist::VariantRecord> back;
+    check(r.emit_error.empty() && plist::read_variants(good, back).empty() && back.size() == 1 && back[0] == kept,
+          "E1 a readable file keeps its records");
+    const auto bad = tmp.path() / "bad.nwvr";
+    const std::string bad_text = "V zz yy 0=1\n";
+    std::ofstream(bad) << bad_text;
+    o.emit_variants = bad;
+    const auto rb = run_scan(o);
+    check(!rb.emit_error.empty() && slurp(bad) == bad_text, "E1 an unreadable variant file is reported and left as is");
+    o.emit_variants = tmp.path() / "new.nwvr";
+    check(run_scan(o).emit_error.empty() && std::filesystem::exists(o.emit_variants),
+          "E1 a missing file is the first harvest: written");
+    std::ofstream(tmp.path() / "plainfile") << "x";
+    o.emit_variants = tmp.path() / "plainfile" / "sub.nwvr";
+    check(!run_scan(o).emit_error.empty(), "E1 a failed write is reported");
+    if (g_tool.empty()) return;
+    std::ofstream(tmp.path() / "scan.toml") << "[shader_scan]\ncontainers = [\"nw4f_bfsha\"]\nroots = [\"content/shaders\"]\n"
+                                               "compression = [\"lz11_wrapped\", \"none\"]\n";
+    const std::string base = "\"" + g_tool + "\" --title-root \"" + tmp.path().string() + "\" --profile \"" +
+                             (tmp.path() / "scan.toml").string() + "\" --cache \"" + (tmp.path() / "k").string() + "\" ";
+    const auto exit_of = [](const std::string& cmd) {
+        const int rc = std::system((cmd + " >/dev/null 2>&1").c_str());
+        return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+    };
+    check(exit_of(base + "--verify-journal \"" + journal.string() + "\" --emit-variants \"" + bad.string() + "\"") == 1 &&
+              slurp(bad) == bad_text,
+          "E1 CLI: an unreadable variant file exits 1");
+    check(exit_of(base + "--verify-journal \"" + journal.string() + "\" --emit-variants \"" + good.string() + "\"") == 0,
+          "E1 CLI: a good harvest exits 0");
+    check(exit_of(base + "--emit-variants \"" + good.string() + "\"") == 3, "E1 CLI: --emit-variants without a journal is a usage error");
+}
+
 // review-shader: nwiiu_pipeline_merge CLI (the harvest's merge step)
 shcache::PipelineRecord merge_rec(uint64_t hash, uint64_t key = 1) {
     shcache::PipelineRecord r;
@@ -1539,6 +1585,7 @@ int main(int argc, char** argv) {
     C3_record_size_sibling();
     V1_register_variants();
     V2_variant_misses_and_harvest_check();
+    E1_emit_variants_fails_loudly();
     M1_merge_refuses_unreadable_inputs();
     M2_merge_output_independent_of_argument_order();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);

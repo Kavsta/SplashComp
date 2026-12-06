@@ -24,6 +24,8 @@ if(Python3_Interpreter_FOUND)
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_shadergate_test.py")
     add_test(NAME pm_save_warp_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_save_warp_test.py")
+    add_test(NAME pm_harvest_pipelines_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_harvest_pipelines_test.py")
 endif()
 
 # Studio clones raylib, ImGui and four more projects at configure time, so a

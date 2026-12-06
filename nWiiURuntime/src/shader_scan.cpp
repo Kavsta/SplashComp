@@ -837,7 +837,14 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         std::map<shcache::ShaderKey, std::vector<size_t>> by_id;
         for (size_t i = 0; i < vs_list.size(); ++i) by_id[shcache::program_id(vs_list[i].program)].push_back(i);
         std::vector<plist::VariantRecord> have;
-        (void)plist::read_variants(opt.emit_variants, have);
+        std::error_code exists_ec;
+        if (std::filesystem::exists(opt.emit_variants, exists_ec)) {
+            if (const auto why = plist::read_variants(opt.emit_variants, have); !why.empty()) {
+                rep.emit_error = opt.emit_variants.string() + ": " + why + " (left unchanged)";
+                note_failure("emit-variants", rep.emit_error);
+                return rep;
+            }
+        }
         for (const auto& blob : blobs) {
             const auto it = by_id.find(shcache::program_id(blob.vs_program));
             if (it == by_id.end()) continue;
@@ -885,7 +892,10 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             } catch (const std::exception&) {
             }
         }
-        plist::write_variants(opt.emit_variants, have);
+        if (!plist::write_variants(opt.emit_variants, have)) {
+            rep.emit_error = "write " + opt.emit_variants.string() + " failed";
+            note_failure("emit-variants", rep.emit_error);
+        }
         return rep;  // harvest mode: no translation, no cache writes
     }
     std::vector<plist::VariantRecord> pixel_variants;  // applied to the PS catalog once it is filled

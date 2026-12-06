@@ -69,6 +69,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nwiiu_shader_scan: --title-root and --profile are required\n");
         return 3;
     }
+    if (!opt.emit_variants.empty() && opt.verify_journal.empty()) {  // would run a full scan and emit nothing
+        std::fprintf(stderr, "nwiiu_shader_scan: --emit-variants needs --verify-journal DIR\n");
+        return 3;
+    }
     if (opt.cache_dir.empty()) opt.cache_dir = shcache::ShaderCache::default_dir();
     const auto loaded = scan::load_profile(profile_path);
     if (!loaded.profile) {
@@ -91,6 +95,10 @@ int main(int argc, char** argv) {
     }
     const std::string text = rep.text();
     std::fputs(text.c_str(), print_report || opt.dry_run ? stdout : stderr);
+    if (!opt.emit_variants.empty() && !rep.emit_error.empty()) {
+        std::fprintf(stderr, "nwiiu_shader_scan: emit-variants: %s\n", rep.emit_error.c_str());
+        return 1;
+    }
     if (check_list.empty()) return 0;
 
     std::vector<shcache::PipelineRecord> recs;
