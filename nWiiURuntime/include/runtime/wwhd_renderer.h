@@ -6600,9 +6600,15 @@ private:
                 !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
                 const auto raw = gpu_->download_raw(t, true);
+                // hitches: the readback holds the target's texels; scan_w x
+                // scan_h also carries the present factor (MetalFX up x).
                 pixels = encode_raw_to_srgb_rgba8(
                     t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
-                    static_cast<size_t>(scan_w) * scan_h);
+                    scan_readback_texels(t.width, t.height, t.scale, raw.size(),
+                                         WwhdGpu::texel_bytes(t.format)));
+                // a short readback must not leave the scaler reading past the end
+                pixels.resize(static_cast<size_t>(value.width) * t.scale * value.height *
+                              t.scale * 4);
             } else {
                 pixels = gpu_->download(gpu_source->second, true);
                 scan_convert_rgba8(scan_xfer, pixels.data(), pixels.size() / 4);

@@ -231,6 +231,21 @@ inline std::vector<uint8_t> encode_raw_to_srgb_rgba8(HostFormat f,
     return out;
 }
 
+// hitches (2026-12-06): texels to encode from a synchronous scan readback of
+// a GPU target (`NWIIU_SCAN_ASYNC=0` with a float target). The readback holds
+// the target's own texels (width * scale x height * scale); the presented
+// size also carries the MetalFX present factor and is up^2 times larger.
+// Encoding that many texels read past the readback (SIGSEGV at the first
+// frame on stock SDL, where the profile presents through the readback).
+// Clamped to what `raw_bytes` holds; 0 for a zero texel size.
+inline size_t scan_readback_texels(uint32_t target_w, uint32_t target_h, uint32_t scale,
+                                   size_t raw_bytes, uint32_t bytes_per_texel) {
+    if (bytes_per_texel == 0) return 0;
+    const size_t want = static_cast<size_t>(target_w) * scale * target_h * scale;
+    const size_t have = raw_bytes / bytes_per_texel;
+    return want < have ? want : have;
+}
+
 // heapscan NWIIU_SCAN_COPY_FAST: the same bytes into `out`, reusing its
 // storage (no per-frame allocation + zero fill of the whole frame), in
 // `bands` slices on the worker pool.

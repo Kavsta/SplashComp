@@ -62,7 +62,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_POS_INVARIANT` | `2 (Color Splash), 1 (WWHD)` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast` | Invariant position math so the depth pre-pass and colour/G-buffer pass match bit for bit. `1` = all stages (WWHD, required); `2` = vertex stage only (Color Splash, required; about 10 % faster than 1). |
 | `NWIIU_SHADER_MEMO` | `1` | `color-splash-fast`, `wwhd-fast` | Per-draw shader content-hash memo (speed). |
 | `NWIIU_SCAN_SKIP_DRC` | `1` | `color-splash-fast`, `wwhd-fast` | Skip the GamePad scan readback unless presented or dumped. |
-| `NWIIU_SCAN_ASYNC` | `1` | `color-splash-fast`, `wwhd-fast` | Fenced async TV scan readback (frame presented one swap late). |
+| `NWIIU_SCAN_ASYNC` | `1` | `color-splash-fast`, `wwhd-fast` | Fenced async TV scan readback (frame presented one swap late). `=0` = synchronous readback; before 2026-12-06 it crashed at the first frame on stock SDL with MetalFX (the float-target encode read the presented 2x size from a 1x readback). |
 | `NWIIU_VTX_RANGE` | `1` | `color-splash-fast`, `wwhd-fast` | Range-based vertex/index decode (bulk guest reads). |
 | `NWIIU_VTX_CACHE` | `1` | `color-splash-fast`, `wwhd-fast` | Cache decoded vertex streams across draws and swaps. |
 | `NWIIU_SYNTH_FAST` | `1` | `color-splash-fast`, `wwhd-fast` | Front cache for the PM4 display-list shader synthesis. |

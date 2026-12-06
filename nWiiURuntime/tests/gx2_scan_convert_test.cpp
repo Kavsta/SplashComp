@@ -3,7 +3,9 @@
 #include "test_support.h"
 
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <vector>
 
 namespace {
 using namespace nwii::runtime;
@@ -117,6 +119,29 @@ void test_fast_paths_match_generic() {
 }
 }  // namespace
 
+// hitches: NWIIU_SCAN_ASYNC=0 encoded scan_w * scan_h texels (the presented
+// size, MetalFX up x included) from a readback of the target's own texels.
+void test_scan_readback_texels() {
+    // 1280x720 RG11B10F target, scale 1, presented 2x (MetalFX): 921600 texels
+    const size_t raw_bytes = size_t{1280} * 720 * 4;
+    test::require(scan_readback_texels(1280, 720, 1, raw_bytes, 4) == size_t{1280} * 720,
+                  "readback texels = target texels, not the 2x present size");
+    test::require(scan_readback_texels(640, 360, 2, raw_bytes, 4) == size_t{1280} * 720,
+                  "scaled target: width * scale x height * scale");
+    test::require(scan_readback_texels(1280, 720, 1, raw_bytes / 2, 4) == size_t{1280} * 360,
+                  "a short readback clamps");
+    test::require(scan_readback_texels(1280, 720, 1, raw_bytes, 0) == 0, "zero texel size");
+    test::require(scan_readback_texels(0, 720, 1, raw_bytes, 4) == 0, "empty target");
+    // the encode over the clamped count stays inside the buffer (ASan / guard)
+    const uint32_t w = 8, h = 4;
+    std::vector<uint8_t> raw(size_t{w} * h * 4 + 4, 0);
+    const uint32_t guard = 0xDEADBEEFu;
+    std::memcpy(raw.data() + size_t{w} * h * 4, &guard, 4);
+    const size_t n = scan_readback_texels(w, h, 1, size_t{w} * h * 4, 4);
+    const auto out = encode_raw_to_srgb_rgba8(HostFormat::r11g11b10f, 4, raw.data(), n);
+    test::require(out.size() == size_t{w} * h * 4, "encoded the target's texels only");
+}
+
 void test_scan_apply_offsets() {
     std::mt19937 rng(5);
     std::vector<uint8_t> src(4096);
@@ -141,6 +166,7 @@ void test_scan_apply_offsets() {
 }
 
 int main() {
+    test_scan_readback_texels();
     test_scan_apply_offsets();
     test_fast_paths_match_generic();
     test_transfer_table();
