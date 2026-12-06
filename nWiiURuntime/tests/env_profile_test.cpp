@@ -1,6 +1,9 @@
 #include "runtime/block_chain_env.h"
 #include "runtime/env_profile.h"
+#include "runtime/env_parse.h"
+#include "runtime/gpu_stream.h"
 #include "runtime/latte_shader.h"
+#include "runtime/msl_convert.h"
 #include "test_support.h"
 
 #include <cstdlib>
@@ -374,6 +377,48 @@ void test_gbuf_rows() {
     test::require(e.get("NWIIU_RT_LOADSTORE") == nullptr, "store policy stays unset");
 }
 
+// gbuf review round 2: the startup warning on the environment after the
+// profile is applied, wired as WwhdGpu's constructor does (stream mode ?
+// parse_pass_align(BATCH_PASS_ALIGN, BATCH_FLUSH) : 0; scalar regs on only
+// for exactly "1", as msl::scalar_regs_enabled reads it).
+const char* fast_profile_warning(Env e) {
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    const size_t soft = nwii::runtime::envparse::count_at_least(e.get("NWIIU_BATCH_FLUSH"), 8, 2048);
+    const size_t cap = nwii::runtime::stream::parse_batch_mode(e.get("NWIIU_GPU_BATCH")) == 2
+                           ? nwii::runtime::stream::parse_pass_align(e.get("NWIIU_BATCH_PASS_ALIGN"), soft)
+                           : 0;
+    const char* regs = e.get("NWIIU_MSL_SCALAR_REGS");
+    const bool scalar = regs != nullptr && regs[0] == '1' && regs[1] == '\0';
+    const bool metal = nwii::runtime::msl::parse_backend(e.get("NWIIU_GPU_BACKEND")) ==
+                       nwii::runtime::msl::Backend::metal;
+    return nwii::runtime::stream::pass_align_regs_warning(cap, metal, scalar);
+}
+
+void test_gbuf_warning_wiring() {
+    // The fast profile sets both NWIIU_BATCH_PASS_ALIGN=1 and NWIIU_MSL_SCALAR_REGS=1.
+    test::require(fast_profile_warning(Env{}) == nullptr, "default fast profile: quiet");
+    Env zero;
+    zero.set("NWIIU_MSL_SCALAR_REGS", "0");
+    test::require(fast_profile_warning(zero) != nullptr, "user scalar regs 0: warns");
+    Env one;
+    one.set("NWIIU_MSL_SCALAR_REGS", "1");
+    test::require(fast_profile_warning(one) == nullptr, "user scalar regs 1: quiet");
+    Env both_off;
+    both_off.set("NWIIU_MSL_SCALAR_REGS", "0");
+    both_off.set("NWIIU_BATCH_PASS_ALIGN", "0");
+    test::require(fast_profile_warning(both_off) == nullptr,
+                  "user BATCH_PASS_ALIGN=0 (with scalar regs 0): quiet");
+    Env vk;
+    vk.set("NWIIU_MSL_SCALAR_REGS", "0");
+    vk.set("NWIIU_GPU_BACKEND", "vulkan");
+    test::require(fast_profile_warning(vk) == nullptr, "Vulkan backend: quiet");
+    Env legacy;
+    legacy.set("NWIIU_MSL_SCALAR_REGS", "0");
+    legacy.set("NWIIU_GPU_BATCH", "1");
+    test::require(fast_profile_warning(legacy) == nullptr, "not stream mode: quiet");
+}
+
 // pmsblock: Latte SIN/COS in turns, in both color-splash profiles only.
 void test_trig_turns() {
     for (const char* name : {"color-splash", "color-splash-fast"}) {
@@ -414,6 +459,7 @@ int main() {
     test_tex_upload_batch_row();
     test_combo_rows();
     test_gbuf_rows();
+    test_gbuf_warning_wiring();
     test_unknown_and_empty();
     test_color_splash();
     test_wwhd();

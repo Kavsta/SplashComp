@@ -350,6 +350,7 @@ std::optional<std::string> scalarize_registers(std::string_view source) {
 }
 
 bool scalar_regs_enabled() {
+    // Read once: only the NWIIU_PROFILE constructor (gx2_runtime.cpp) sets it, before any read.
     static const bool on = [] {
         const char* v = std::getenv("NWIIU_MSL_SCALAR_REGS");
         return v != nullptr && v[0] == '1' && v[1] == '\0';
