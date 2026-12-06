@@ -76,6 +76,15 @@ int main(int argc, char** argv) {
             else inputs.push_back(a);
         }
         if (out.empty()) return usage();
+        // an input that is not there is a typo or a missing harvest dir: refuse, the output would be
+        // written without it and look complete
+        for (const auto& in : inputs) {
+            std::error_code ec;
+            if (!std::filesystem::exists(in, ec)) {
+                std::fprintf(stderr, "%s: no such cache dir or journal\n", in.c_str());
+                return 1;
+            }
+        }
         if (cmd == "sigs") {
             std::vector<plist::SigRecord> all;
             for (const auto& d : inputs) {
@@ -106,7 +115,9 @@ int main(int argc, char** argv) {
         for (const auto& l : lists) {
             std::vector<shcache::PipelineRecord> recs;
             const auto why = plist::read_list(l, recs);
-            if (!why.empty()) { std::fprintf(stderr, "%s: %s (skipped)\n", l.c_str(), why.c_str()); continue; }
+            // the harvest passes the current list as --add and replaces it with the output: skipping an
+            // unreadable one (old version, damaged) would silently drop every record it carried
+            if (!why.empty()) { std::fprintf(stderr, "%s: %s\n", l.c_str(), why.c_str()); return 1; }
             from_lists.push_back(std::move(recs));
         }
         std::printf("ids under profile=%s cube=%d shader_mask=%d spi_map=%d\n",

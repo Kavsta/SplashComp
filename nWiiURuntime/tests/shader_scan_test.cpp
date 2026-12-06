@@ -1406,6 +1406,61 @@ void V3_pixel_register_variants() {
     }
 }
 
+// review-shader: nwiiu_pipeline_merge CLI (the harvest's merge step)
+shcache::PipelineRecord merge_rec(uint64_t hash, uint64_t key = 1) {
+    shcache::PipelineRecord r;
+    r.key = {key, key + 100};
+    r.pipeline_hash = hash;
+    r.blend_word = 0x80000000u;
+    r.streams = {{0, 30, 8}};
+    r.vs_id = {hash + 1, 1};
+    r.ps_id = {hash + 2, 2};
+    r.ps_full = {hash + 3, 3};
+    return r;
+}
+
+int run_merge(const std::string& args) {
+    const int rc = std::system(("\"" + g_merge_tool + "\" " + args + " >/dev/null 2>&1").c_str());
+    return WIFEXITED(rc) ? WEXITSTATUS(rc) : -1;
+}
+
+std::string q(const std::filesystem::path& p) { return "\"" + p.string() + "\" "; }
+
+void M1_merge_refuses_unreadable_inputs() {
+    if (g_merge_tool.empty()) return;
+    test::TempDir tmp;
+    const auto dir = tmp.path() / "c1";
+    std::filesystem::create_directories(dir);
+    check(shcache::PipelineJournal(dir / "pipelines2.nwj", true).append(merge_rec(10)), "M1 journal written");
+    const auto base = std::string("merge --gates all --keep-unresolved ");
+    const auto list = tmp.path() / "pm.nwpl";
+    std::vector<shcache::PipelineRecord> back;
+    check(run_merge(base + "--out " + q(list) + q(dir)) == 0 && plist::read_list(list, back).empty() &&
+              back.size() == 1 && back[0].pipeline_hash == 10,
+          "M1 merge of one cache dir");
+    // the harvest passes the current list as --add and replaces it with the output: a list this build
+    // cannot read (damaged, other version) must stop the merge, never shrink the union to the new dirs
+    write_bytes(tmp.path() / "bad.nwpl", {'N', 'W', 'P', 'L', 9, 9, 9, 9});
+    const auto out2 = tmp.path() / "out2.nwpl";
+    check(run_merge(base + "--add " + q(tmp.path() / "bad.nwpl") + "--out " + q(out2) + q(dir)) == 1 &&
+              !std::filesystem::exists(out2),
+          "M1 an unreadable --add list fails the merge and writes nothing");
+    const auto out3 = tmp.path() / "out3.nwpl";
+    check(run_merge(base + "--out " + q(out3) + q(dir) + q(tmp.path() / "no-such-dir")) == 1 &&
+              !std::filesystem::exists(out3),
+          "M1 a missing input dir fails the merge and writes nothing");
+    check(run_merge("sigs --out " + q(tmp.path() / "s.nwsg") + q(tmp.path() / "no-such-dir")) == 1,
+          "M1 sigs: a missing input dir fails");
+    // a readable --add list is kept: union of the dir and the list
+    const auto dir2 = tmp.path() / "c2";
+    std::filesystem::create_directories(dir2);
+    check(shcache::PipelineJournal(dir2 / "pipelines2.nwj", true).append(merge_rec(20)), "M1 second journal");
+    const auto out4 = tmp.path() / "out4.nwpl";
+    check(run_merge(base + "--add " + q(list) + "--out " + q(out4) + q(dir2)) == 0 &&
+              plist::read_list(out4, back).empty() && back.size() == 2,
+          "M1 --add list records kept with the new dir's");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1457,6 +1512,7 @@ int main(int argc, char** argv) {
     C3_record_size_sibling();
     V1_register_variants();
     V2_variant_misses_and_harvest_check();
+    M1_merge_refuses_unreadable_inputs();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);
     return 0;
 }
