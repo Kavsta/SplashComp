@@ -10,6 +10,7 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <filesystem>
 #include <numeric>
 #include <string>
@@ -694,6 +695,65 @@ void test_log_ignores_timing() {
     test::require(line.find(" mips=0 capped=1 stale_full=0 ") != std::string::npos, "new fields are printed");
 }
 
+
+void test_job_cost() {
+    test::require(job_cost(8 * 8 / 2, 8, 8) == 256, "BC1 8x8: decoded RGBA is the cost");
+    test::require(job_cost(4096, 32, 32) == 4096, "RGBA8: raw == decoded");
+    test::require(job_cost(10000, 8, 8) == 10000, "raw larger than decoded: raw");
+    // a 1024x1024 BC1 (512 KB raw) costs 4 MB: 49 of them fill a 192 MB cap, not 384
+    const uint64_t cap = queue_cap_bytes(8u << 20);
+    uint64_t held = 0;
+    int n = 0;
+    while (within_cap(held, job_cost(512 * 1024, 1024, 1024), cap)) {
+        held += job_cost(512 * 1024, 1024, 1024);
+        ++n;
+    }
+    test::require(n == 48 && held == cap, "BC1 jobs admitted at decoded size");
+}
+
+struct AgedEntry { uint64_t bytes; uint64_t swap; };
+
+void test_age_out() {
+    test::require(parse_adopted_age(nullptr) == kAdoptedMaxAgeSwaps &&
+                      parse_adopted_age("120") == 120 && parse_adopted_age("0") == 0 &&
+                      parse_adopted_age("x") == kAdoptedMaxAgeSwaps,
+                  "age parse");
+    std::map<uint64_t, AgedEntry> m{{1, {100, 10}}, {2, {200, 50}}, {3, {400, 95}}};
+    std::vector<uint64_t> freed;
+    uint64_t bytes = 700;
+    const auto rel = [&](uint64_t k, const AgedEntry& e) { freed.push_back(k); bytes -= e.bytes; };
+    test::require(age_out_adopted(m, 100, 60, rel) == 1 && freed == std::vector<uint64_t>{1} &&
+                      m.count(1) == 0 && bytes == 600,
+                  "only entries older than max_age go, released and erased");
+    test::require(age_out_adopted(m, 100, 0, rel) == 0 && m.size() == 2, "max_age 0 = never");
+    // a swap count behind the entry (never expected) does not underflow
+    test::require(age_out_adopted(m, 3, 1, rel) == 0, "no underflow");
+
+    // long synthetic session: every 'scene' adopts 48 MB of textures at fresh
+    // addresses and samples none of them. Without age-out the unused count
+    // passes the 384 MB cap after eight scenes and everything is capped from
+    // then on; with it the count stays bounded and announcements keep being admitted.
+    const uint64_t unused_cap = unused_cap_bytes(8u << 20);
+    std::map<uint64_t, AgedEntry> adopted;
+    uint64_t unused = 0, key = 0, capped = 0, admitted = 0, capped_noage = 0, unused_noage = 0, peak = 0;
+    for (uint64_t swap = 1; swap <= 36000; ++swap) {  // ~20 min at 30 fps
+        if (swap % 600 == 0) {                        // a room change
+            for (int i = 0; i < 12; ++i) {            // 12 x 4 MB
+                if (unused > unused_cap) ++capped; else { adopted[++key] = {4u << 20, swap}; unused += 4u << 20; ++admitted; }
+                if (unused_noage > unused_cap) ++capped_noage; else unused_noage += 4u << 20;
+            }
+        }
+        if (swap % kAdoptedSweepEvery == 0) {
+            age_out_adopted(adopted, swap, kAdoptedMaxAgeSwaps,
+                                        [&](uint64_t, const AgedEntry& e) { unused -= e.bytes; });
+        }
+        peak = std::max(peak, unused);
+    }
+    test::require(capped_noage > 0 && unused_noage > unused_cap, "control: without age-out the session ends capped");
+    test::require(capped == 0 && admitted == 60 * 12, "with age-out nothing is capped over the session");
+    test::require(peak <= unused_cap, "unused bytes stay bounded");
+}
+
 int main() {
     test_parse();
     test_eligible();
@@ -712,6 +772,8 @@ int main() {
     test_unterminated_final_line();
     test_journal_open_failure();
     test_log_ignores_timing();
+    test_job_cost();
+    test_age_out();
     std::puts("tex_preload_test passed");
     return 0;
 }

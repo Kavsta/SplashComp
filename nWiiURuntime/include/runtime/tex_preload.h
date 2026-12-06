@@ -302,6 +302,42 @@ inline bool within_cap(uint64_t held, uint64_t add, uint64_t cap) {
     return held == 0 || held + add <= cap;
 }
 
+// push18: a queued job holds the raw snapshot until its decode finishes and
+// the decoded RGBA while it waits to be adopted; admit and track it at the
+// larger of the two (BC1/BC4 decode to 8x, BC3/BC5/R8 4x the raw size).
+inline uint64_t job_cost(uint64_t image_size, uint32_t width, uint32_t height) {
+    return std::max<uint64_t>(image_size, uint64_t{width} * height * 4);
+}
+
+// push18: adopted-but-unsampled entries older than max_age swaps are dropped so
+// the unused-bytes count cannot grow for the whole session (keys carry guest
+// addresses; scenes free and reload). `release(key, entry)` must free the GPU
+// texture and its cache entries exactly like the stale path and subtract the
+// bytes; the entry is then erased. max_age 0 = never. Returns entries dropped.
+inline constexpr uint64_t kAdoptedMaxAgeSwaps = 3600;
+inline constexpr uint64_t kAdoptedSweepEvery = 64;
+inline uint64_t parse_adopted_age(const char* v) {
+    if (v == nullptr || *v == 0) return kAdoptedMaxAgeSwaps;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(v, &end, 10);
+    return (end != v && *end == 0) ? n : kAdoptedMaxAgeSwaps;
+}
+template <class Map, class Release>
+size_t age_out_adopted(Map& adopted, uint64_t now_swap, uint64_t max_age, Release&& release) {
+    if (max_age == 0) return 0;
+    size_t n = 0;
+    for (auto it = adopted.begin(); it != adopted.end();) {
+        if (now_swap > it->second.swap && now_swap - it->second.swap > max_age) {
+            release(it->first, it->second);
+            it = adopted.erase(it);
+            ++n;
+        } else {
+            ++it;
+        }
+    }
+    return n;
+}
+
 // Full-content hash (every byte), for the first-draw staleness check: the
 // content signature samples at most 4096 words, so a guest write between the
 // scan and the first draw could miss every sampled word. Each step is a
@@ -638,7 +674,7 @@ inline size_t lead_bucket(uint64_t lead) {
 
 struct Stats {
     uint64_t inits{}, ineligible{}, known{}, unlisted{}, prefiltered{}, queued{}, failed{}, adopted{},
-        adopted_bytes{}, ns_scan{}, ns_adopt{}, slow_swaps{}, deferred_scans{}, deferred_adopts{}, late{}, moved{}, stale{}, mips{}, capped{}, stale_full{}, hits{}, miss_announced{}, miss_unknown{};
+        adopted_bytes{}, ns_scan{}, ns_adopt{}, slow_swaps{}, deferred_scans{}, deferred_adopts{}, late{}, moved{}, stale{}, mips{}, capped{}, stale_full{}, aged{}, hits{}, miss_announced{}, miss_unknown{};
     std::array<uint64_t, 5> lead{};
     // "TEX-PRELOAD swap=.. inits=.. ..." (one line, stable field order)
     std::string line(uint64_t swap, size_t pending, size_t unused, size_t list = 0, uint64_t flush_failed = 0) const {
@@ -647,7 +683,7 @@ struct Stats {
                       "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu unlisted=%llu prefiltered=%llu queued=%llu "
                       "failed=%llu adopted=%llu adopted_mb=%.1f late=%llu moved=%llu stale=%llu mips=%llu capped=%llu stale_full=%llu "
                       "hits=%llu miss_announced=%llu miss_unknown=%llu lead=%llu/%llu/%llu/%llu/%llu "
-                      "pending=%zu unused=%zu list=%zu scan_ms=%.1f adopt_ms=%.1f slow_swaps=%llu deferred=%llu/%llu flush_failed=%llu",
+                      "pending=%zu unused=%zu list=%zu scan_ms=%.1f adopt_ms=%.1f slow_swaps=%llu deferred=%llu/%llu flush_failed=%llu aged=%llu",
                       static_cast<unsigned long long>(swap), static_cast<unsigned long long>(inits),
                       static_cast<unsigned long long>(ineligible), static_cast<unsigned long long>(known),
                       static_cast<unsigned long long>(unlisted),
@@ -668,7 +704,7 @@ struct Stats {
                       static_cast<unsigned long long>(slow_swaps),
                       static_cast<unsigned long long>(deferred_scans),
                       static_cast<unsigned long long>(deferred_adopts),
-                      static_cast<unsigned long long>(flush_failed));
+                      static_cast<unsigned long long>(flush_failed), static_cast<unsigned long long>(aged));
         return buf;
     }
     bool operator==(const Stats&) const = default;
