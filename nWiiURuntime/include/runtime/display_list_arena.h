@@ -17,6 +17,7 @@
 // address among equals; the unused remainder stays free.
 
 #include <algorithm>
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -52,7 +53,8 @@ public:
             erase_by_cap(next->second, next->first);
             next = by_addr_.erase(next);
         }
-        by_addr_.emplace_hint(next, address, capacity);
+        [[maybe_unused]] const auto in_addr = by_addr_.emplace_hint(next, address, capacity);
+        assert(in_addr != by_addr_.end() && in_addr->first == address && "free block already present");
         by_cap_.emplace(capacity, address);
     }
 

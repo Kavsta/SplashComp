@@ -1973,7 +1973,8 @@ private:
             std::fprintf(stderr, "%s\n",
                          tex_preload_stats_
                              .line(swap_count_, tex_preload_pool_ ? tex_preload_pool_->pending() : 0,
-                                   tex_preload_adopted_.size(), tex_preload_list().size())
+                                   tex_preload_adopted_.size(), tex_preload_list().size(),
+                                   tex_preload_list().failed_flushes())
                              .c_str());
         }
     }

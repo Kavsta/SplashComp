@@ -562,6 +562,7 @@ public:
         ::close(fd);
         if (!ok) {
             ++failed_flushes_;
+            cut_line_ = true;  // a short write may have left a partial line
             return 0;
         }
         fresh_ = false;
@@ -640,13 +641,13 @@ struct Stats {
         adopted_bytes{}, ns_scan{}, ns_adopt{}, slow_swaps{}, deferred_scans{}, deferred_adopts{}, late{}, moved{}, stale{}, mips{}, capped{}, stale_full{}, hits{}, miss_announced{}, miss_unknown{};
     std::array<uint64_t, 5> lead{};
     // "TEX-PRELOAD swap=.. inits=.. ..." (one line, stable field order)
-    std::string line(uint64_t swap, size_t pending, size_t unused, size_t list = 0) const {
+    std::string line(uint64_t swap, size_t pending, size_t unused, size_t list = 0, uint64_t flush_failed = 0) const {
         char buf[800];
         std::snprintf(buf, sizeof(buf),
                       "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu unlisted=%llu prefiltered=%llu queued=%llu "
                       "failed=%llu adopted=%llu adopted_mb=%.1f late=%llu moved=%llu stale=%llu mips=%llu capped=%llu stale_full=%llu "
                       "hits=%llu miss_announced=%llu miss_unknown=%llu lead=%llu/%llu/%llu/%llu/%llu "
-                      "pending=%zu unused=%zu list=%zu scan_ms=%.1f adopt_ms=%.1f slow_swaps=%llu deferred=%llu/%llu",
+                      "pending=%zu unused=%zu list=%zu scan_ms=%.1f adopt_ms=%.1f slow_swaps=%llu deferred=%llu/%llu flush_failed=%llu",
                       static_cast<unsigned long long>(swap), static_cast<unsigned long long>(inits),
                       static_cast<unsigned long long>(ineligible), static_cast<unsigned long long>(known),
                       static_cast<unsigned long long>(unlisted),
@@ -666,7 +667,8 @@ struct Stats {
                       static_cast<double>(ns_scan) / 1e6, static_cast<double>(ns_adopt) / 1e6,
                       static_cast<unsigned long long>(slow_swaps),
                       static_cast<unsigned long long>(deferred_scans),
-                      static_cast<unsigned long long>(deferred_adopts));
+                      static_cast<unsigned long long>(deferred_adopts),
+                      static_cast<unsigned long long>(flush_failed));
         return buf;
     }
     bool operator==(const Stats&) const = default;

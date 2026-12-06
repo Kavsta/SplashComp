@@ -48,6 +48,9 @@
 
 
 namespace {
+// Set as the first statement of nwiiu_apply_env_profile(), before the profile
+// is applied: was NWIIU_DL_ARENA_FAST in the launch environment?
+bool g_dl_arena_env_preset = false;
 // NWIIU_POLYOFS_LOG=1 (diagnostic): print each distinct polygon-offset call /
 // enable triple once (we do not apply GX2 polygon offset; pm-silhouette check).
 bool polyofs_log_on() {
@@ -1645,6 +1648,11 @@ Gx2Runtime::Gx2Runtime(ExecutionImage& image) : memory_(image.memory) {
         memory_.map(kDisplayListReplayScratch, kDisplayListReplayScratchSize,
                     {true, true, false});
     }
+    // Startup log: where the switch value came from (profile rows are applied
+    // with setenv(..., 0) by a constructor, so "set but not preset" = profile).
+    std::fprintf(stderr, "dl-arena: fast=%d (%s)\n", dl_arena_fast() ? 1 : 0,
+                 g_dl_arena_env_preset ? "env"
+                 : std::getenv("NWIIU_DL_ARENA_FAST") != nullptr ? "profile" : "default");
 }
 
 bool Gx2Runtime::copy_scan_buffer(uint32_t target,
@@ -5792,6 +5800,7 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
 // any gate is read (this TU is always linked into a game binary).
 namespace {
 __attribute__((constructor)) void nwiiu_apply_env_profile() {
+    g_dl_arena_env_preset = std::getenv("NWIIU_DL_ARENA_FAST") != nullptr;
     nwii::runtime::envprofile::apply(
         std::getenv("NWIIU_PROFILE"), [](const char* k) { return std::getenv(k); },
         [](const char* k, const char* v) { setenv(k, v, 0); });

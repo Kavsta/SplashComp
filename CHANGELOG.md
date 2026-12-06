@@ -7,7 +7,9 @@
   arena-exhaustion GC that cost 5-23 ms inside one display-list call every ~100 swaps at the
   fountain is gone. b2 prisma route, 3 runs/arm: frames over 34 ms 35.7 -> 15.7, fountain frames over
   34 ms 23.7 -> 4.7, fountain max frame 48 -> 37 ms, no live compiles. Only the staging addresses of
-  payload copies change, so frames are identical. `NWIIU_HEAP_FREE_FAST` stays off (about 1 ms).
+  payload copies change (no new guest-visible state; framediff within phase noise). The bulk
+  retirement path is inactive with the render thread on: the win is the coalescing on free and
+  the range-gated binding scan. `NWIIU_HEAP_FREE_FAST` stays off (about 1 ms).
 
 ## 2026-12-06 (texture preload on by default)
 
@@ -17,7 +19,7 @@
   on a first play, which records each first use and can already preload keys recorded earlier in the
   same session; a missing or old journal preloads nothing and is harmless. b2 prisma route,
   3 runs/arm: frames over 40 ms 6.3 -> 3.7, first-use texture time 117 -> 16 ms per route, plaza
-  entry 42 -> 34 ms, +45 MB, frames identical. `NWIIU_SHADER_CACHE_PAGEIN` stays off.
+  entry 42 -> 34 ms, +45 MB, framediff within phase noise. `NWIIU_SHADER_CACHE_PAGEIN` stays off.
 
 ## 2026-12-06 (GPU batch flush and copy dedupe)
 

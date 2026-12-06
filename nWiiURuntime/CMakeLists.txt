@@ -154,6 +154,14 @@ add_executable(gx2_render_live_test tests/gx2_render_live_test.cpp)
 target_link_libraries(gx2_render_live_test PRIVATE nwiiu_runtime)
 target_include_directories(gx2_render_live_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gx2_render_live_test COMMAND gx2_render_live_test)
+# hitch2: the replay-arena exhaustion / retirement / quarantine tests again on the
+# NWIIU_DL_ARENA_FAST=1 path (the profile default since push 17).
+add_test(NAME gx2_runtime_dl_arena_fast_test COMMAND gx2_runtime_test)
+set_tests_properties(gx2_runtime_dl_arena_fast_test PROPERTIES
+    ENVIRONMENT "NWIIU_DL_ARENA_FAST=1")
+add_test(NAME gx2_render_live_dl_arena_fast_test COMMAND gx2_render_live_test)
+set_tests_properties(gx2_render_live_dl_arena_fast_test PROPERTIES
+    ENVIRONMENT "NWIIU_DL_ARENA_FAST=1")
 
 add_executable(idle_census_test tests/idle_census_test.cpp)
 target_include_directories(idle_census_test PRIVATE include ../nWiiUAnalyzer/tests)
