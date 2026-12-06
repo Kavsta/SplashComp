@@ -57,7 +57,7 @@ void test_color_splash() {
     }
     test::require(has(f, "NWIIU_MSL_STATIC_VS_REGS", "1") &&
                       !has(v, "NWIIU_MSL_STATIC_VS_REGS", "1"),
-                  "only fast Color Splash specializes the validated Metal vertex shaders");
+                  "only fast Color Splash enables the validated vertex specialization (it runs before the scalar rewrite)");
     // no duplicates
     for (size_t i = 0; i < f.size(); ++i) {
         for (size_t j = i + 1; j < f.size(); ++j) {

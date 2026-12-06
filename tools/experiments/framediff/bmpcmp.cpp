@@ -36,7 +36,9 @@ static void heat(const char* path, const std::vector<uint8_t>& mx, int w, int h)
     FILE*f=fopen(path,"wb"); fprintf(f,"P6\n%d %d\n255\n",bw,bh); fwrite(o.data(),1,o.size(),f); fclose(f);
 }
 int main(int argc,char**argv){
-    if(argc<3) return 2; std::string mode=argv[1];
+    if(argc<3) return 2;
+    std::string mode=argv[1];
+    if((mode=="pair"&&argc<4)||(mode=="bmean"&&argc<7)) return 2;
     Img a,b,c;
     if(mode=="pair"){
         if(!load(argv[2],a)||!load(argv[3],b)||a.w!=b.w||a.h!=b.h){puts("ERR load/size");return 1;}
@@ -50,6 +52,7 @@ int main(int argc,char**argv){
     if(mode=="mean"){  // bmpcmp mean A.bmp -> mean R G B over the frame
         if(!load(argv[2],a)){puts("ERR load");return 1;}
         size_t n=(size_t)a.w*a.h; double s3[3]={0,0,0};
+        if(!n){puts("ERR empty image");return 1;}
         for(size_t i=0;i<n;i++) for(int k=0;k<3;k++) s3[k]+=a.rgb[i*3+k];
         printf("mean=%.3f,%.3f,%.3f\n",s3[0]/n,s3[1]/n,s3[2]/n); return 0;
     }
@@ -64,7 +67,7 @@ int main(int argc,char**argv){
     }
     if(mode=="bmean"){  // bmpcmp bmean A.bmp x0 y0 x1 y1 -> mean R,G,B inside the box (bisect value)
         if(argc<7||!load(argv[2],a)){puts("ERR load");return 1;}
-        int x0=atoi(argv[3]),y0=atoi(argv[4]),x1=std::min(atoi(argv[5]),a.w),y1=std::min(atoi(argv[6]),a.h); double s3[3]={0,0,0}; size_t n=0;
+        int x0=std::max(0,atoi(argv[3])),y0=std::max(0,atoi(argv[4])),x1=std::min(atoi(argv[5]),a.w),y1=std::min(atoi(argv[6]),a.h); double s3[3]={0,0,0}; size_t n=0;
         for(int y=y0;y<y1;y++)for(int x=x0;x<x1;x++){ for(int k=0;k<3;k++) s3[k]+=a.rgb[((size_t)y*a.w+x)*3+k]; n++; }
         if(!n){puts("ERR empty box");return 1;}
         printf("box=%.2f,%.2f,%.2f\n",s3[0]/n,s3[1]/n,s3[2]/n); return 0;

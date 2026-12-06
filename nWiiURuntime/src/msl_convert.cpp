@@ -476,6 +476,47 @@ std::string metal_text_passes_env(std::string text, const char* stage_name, bool
                              salt ? cold_salt() : nullptr, stage_name, env_scalar_regs_log());
 }
 
+std::optional<std::string> prepare_vertex_registers_with(std::string_view source,
+                                                         bool specialize_enabled,
+                                                         bool hash_validated, bool filter_allows,
+                                                         const RegsRewriter& specialize,
+                                                         const RegsRewriter& scalarize,
+                                                         VertexRegsPath* path) {
+    if (specialize_enabled && hash_validated && filter_allows) {
+        if (auto out = specialize(source)) {
+            if (path != nullptr) *path = VertexRegsPath::specialized;
+            return out;
+        }
+    }
+    auto out = scalarize(source);
+    if (path != nullptr) *path = out ? VertexRegsPath::scalar : VertexRegsPath::array;
+    return out;
+}
+
+std::string metal_vertex_text_passes_env(std::string text, bool specialize_enabled,
+                                         bool hash_validated, std::optional<std::string>* specialized,
+                                         VertexRegsPath* path) {
+    if (auto o = msl_override(text)) text = std::move(*o);
+    const ScalarRegsFilter& filter = env_scalar_regs_filter();
+    const bool log = env_scalar_regs_log();
+    const uint64_t hash = msl_source_hash(text);
+    VertexRegsPath local = VertexRegsPath::array;
+    auto out = prepare_vertex_registers_with(
+        text, specialize_enabled, hash_validated, scalar_regs_allowed(filter, hash),
+        [](std::string_view s) { return specialize_vertex_registers(s); },
+        [&](std::string_view s) {
+            return scalarize_with(s, scalar_regs_enabled(), filter, "vs", log);
+        },
+        &local);
+    if (path != nullptr) *path = local;
+    if (local == VertexRegsPath::specialized) {
+        if (log) std::fprintf(stderr, "[SCALAR-REGS] vs %s specialized\n", hex64(hash).c_str());
+        if (specialized != nullptr) *specialized = std::move(out);
+        return text;
+    }
+    return out ? std::move(*out) : std::move(text);
+}
+
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                          uint32_t sampler_count, bool frag_depth) {
     Ctx c;

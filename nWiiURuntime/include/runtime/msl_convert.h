@@ -14,6 +14,7 @@
 #include <array>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -147,6 +148,30 @@ std::string metal_text_passes(std::string text, bool scalar_enabled, const Scala
 // metal_text_passes with the process settings (env: NWIIU_MSL_SCALAR_REGS[_ONLY/_SKIP/_SLICE/_LOG],
 // NWIIU_METAL_COLD_SALT when `salt`; a caller with a later fingerprinting step salts itself, last).
 std::string metal_text_passes_env(std::string text, const char* stage_name, bool salt = true);
+
+// Which register form a vertex shader ended up with.
+enum class VertexRegsPath { specialized, scalar, array };
+using RegsRewriter = std::function<std::optional<std::string>(std::string_view)>;
+// Vertex stage: the exact-fingerprint specialization (NWIIU_MSL_STATIC_VS_REGS, only for the
+// validated shaders) is tried FIRST on the unmodified MSL, then the generic scalar rewrite.
+// The generic rewrite must not run before it: it changes the text and the fingerprint then
+// no longer matches, so the validated path would silently stop running. `filter_allows` = the
+// NWIIU_MSL_SCALAR_REGS_ONLY/_SKIP/_SLICE decision for this text's hash, so the bisect filters
+// cover the specialized path too. Pure (injectable rewriters) so the order is unit-tested;
+// `path` reports which form was produced.
+std::optional<std::string> prepare_vertex_registers_with(std::string_view source,
+                                                         bool specialize_enabled,
+                                                         bool hash_validated, bool filter_allows,
+                                                         const RegsRewriter& specialize,
+                                                         const RegsRewriter& scalarize,
+                                                         VertexRegsPath* path);
+// metal_text_passes_env for the vertex stage without the cold salt: override, then
+// prepare_vertex_registers_with with the real rewriters. When the specialization fires it is
+// returned in `*specialized` and the returned text stays the unscalarized one (the caller
+// salts and compiles `*specialized`); otherwise the (possibly scalarized) text is returned.
+std::string metal_vertex_text_passes_env(std::string text, bool specialize_enabled,
+                                         bool hash_validated, std::optional<std::string>* specialized,
+                                         VertexRegsPath* path = nullptr);
 
 // Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
 // backend tag and the converter stamp (bump kConverterVersion on any change

@@ -2580,6 +2580,7 @@ private:
             fs_spirv = &optimized_fs;
         }
         std::string vertex_msl;
+        std::optional<std::string> specialized_vs;
         if (metal) {
             const auto& dir = msl_dir;
             vertex_msl = msl::convert_cached(
@@ -2596,16 +2597,17 @@ private:
             // NWIIU_MSL_OVERRIDE_DIR and NWIIU_MSL_SCALAR_REGS (+ the required list) match
             // the hash of the unsalted text; the NWIIU_METAL_COLD_SALT diag comment is added
             // below, after the static vertex specialization (which fingerprints the text too).
-            vertex_msl = msl::metal_text_passes_env(std::move(vertex_msl), "vs", false);
+            // The exact-fingerprint vertex specialization runs BEFORE the generic scalar
+            // rewrite (that rewrite changes the text, the fingerprint would no longer match).
+            static const bool specialize_vertex =
+                envparse::flag(std::getenv("NWIIU_MSL_STATIC_VS_REGS"));
+            const auto vs_hash = std::get<0>(key);
+            vertex_msl = msl::metal_vertex_text_passes_env(
+                std::move(vertex_msl),
+                specialize_vertex &&
+                    (vs_hash == 0xe88edb54 || vs_hash == 0xca1e7d00 || vs_hash == 0xd43292a4),
+                true, &specialized_vs);
             fragment_msl = msl::metal_text_passes_env(std::move(fragment_msl), "ps", false);
-        }
-        static const bool specialize_vertex =
-            envparse::flag(std::getenv("NWIIU_MSL_STATIC_VS_REGS"));
-        const auto vs_hash = std::get<0>(key);
-        std::optional<std::string> specialized_vs;
-        if (metal && specialize_vertex &&
-            (vs_hash == 0xe88edb54 || vs_hash == 0xca1e7d00 || vs_hash == 0xd43292a4)) {
-            specialized_vs = msl::specialize_vertex_registers(vertex_msl);
         }
         if (metal) {
             if (const char* salt = msl::cold_salt()) {  // diag: Metal compiler cache miss, last

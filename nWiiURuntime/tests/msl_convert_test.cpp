@@ -6,6 +6,8 @@
 #include <shaderc/shaderc.hpp>
 
 #include <cstdio>
+#include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 
@@ -39,9 +41,29 @@ void main() { outColor = texture(tex0, v0.xy) * texture(tex1, v0.zw) * c[2]; })"
 bool has(const std::string& s, const char* needle) {
     return s.find(needle) != std::string::npos;
 }
+
+std::string hex64_for_test(uint64_t v) {
+    char b[17];
+    std::snprintf(b, sizeof b, "%016llx", static_cast<unsigned long long>(v));
+    return b;
+}
+
+// Synthetic vertex MSL with a register file and constant indices (not a validated fingerprint).
+const std::string kRegsPrefix =
+    "vertex main0_out main0(main0_in in [[stage_in]])\n{\n"
+    "    spvUnsafeArray<float4, 128> R;\n"
+    "    for (int i = 0; i < 128; i++)\n"
+    "    {\n"
+    "        R[i] = float4(0.0);\n"
+    "    }\n";
+const std::string kRegsVs = kRegsPrefix + "    R[3] = in.a0;\n    out.gl_Position = R[3];\n";
+const std::string kSkipVs = kRegsPrefix + "    R[4] = in.a1;\n    out.gl_Position = R[4];\n";
 }  // namespace
 
 int main() {
+    // Real-wrapper tests read process-wide statics on first use: set the env first.
+    setenv("NWIIU_MSL_SCALAR_REGS", "1", 1);
+    setenv("NWIIU_MSL_SCALAR_REGS_SKIP", hex64_for_test(msl_source_hash(kSkipVs)).c_str(), 1);
     // backend selection
     test::require(parse_backend(nullptr) == Backend::vulkan, "default vulkan");
     test::require(parse_backend("vulkan") == Backend::vulkan, "vulkan");
@@ -443,6 +465,63 @@ void main() {
         test::require(metal_text_passes(src, false, none, nullptr, "ps") == src, "nothing on: text unchanged");
         test::require(metal_text_passes(src, true, none, "", "ps") == metal_text_passes(src, true, none, nullptr, "ps"),
                       "empty salt = no salt");
+    }
+    {   // vertex register path order: exact-fingerprint specialization first, generic rewrite second
+        int spec_calls = 0, scal_calls = 0;
+        const RegsRewriter spec_ok = [&](std::string_view s) -> std::optional<std::string> {
+            ++spec_calls; return std::string(s) + "/spec"; };
+        const RegsRewriter spec_no = [&](std::string_view) -> std::optional<std::string> {
+            ++spec_calls; return std::nullopt; };
+        const RegsRewriter scal_ok = [&](std::string_view s) -> std::optional<std::string> {
+            ++scal_calls; return std::string(s) + "/scal"; };
+        const RegsRewriter scal_no = [&](std::string_view) -> std::optional<std::string> {
+            ++scal_calls; return std::nullopt; };
+        VertexRegsPath path = VertexRegsPath::array;
+        // switch on (specialization + scalar both available): the validated path wins, the
+        // generic rewrite never sees (and never changes) the text
+        auto out = prepare_vertex_registers_with("vs", true, true, true, spec_ok, scal_ok, &path);
+        test::require(out && *out == "vs/spec" && path == VertexRegsPath::specialized &&
+                          spec_calls == 1 && scal_calls == 0,
+                      "validated vertex shader: specialization first, scalar rewrite not run");
+        // specialization does not match (text changed / other shader): generic rewrite
+        spec_calls = scal_calls = 0;
+        out = prepare_vertex_registers_with("vs", true, true, true, spec_no, scal_ok, &path);
+        test::require(out && *out == "vs/scal" && path == VertexRegsPath::scalar &&
+                          spec_calls == 1 && scal_calls == 1,
+                      "specialization miss falls back to the scalar rewrite");
+        // switch STATIC_VS_REGS off, or hash not validated: specialization is never tried
+        spec_calls = scal_calls = 0;
+        out = prepare_vertex_registers_with("vs", false, true, true, spec_ok, scal_ok, &path);
+        test::require(out && *out == "vs/scal" && path == VertexRegsPath::scalar && spec_calls == 0,
+                      "STATIC_VS_REGS off: scalar rewrite only");
+        out = prepare_vertex_registers_with("vs", true, false, true, spec_ok, scal_ok, &path);
+        test::require(out && *out == "vs/scal" && spec_calls == 0,
+                      "not a validated hash: scalar rewrite only");
+        // nothing applies: the array form is kept
+        out = prepare_vertex_registers_with("vs", true, true, true, spec_no, scal_no, &path);
+        test::require(!out && path == VertexRegsPath::array, "nothing applies: array kept");
+        // filter says no (SKIP/ONLY/SLICE): the validated specialization is not taken either
+        spec_calls = scal_calls = 0;
+        out = prepare_vertex_registers_with("vs", true, true, false, spec_ok, scal_ok, &path);
+        test::require(out && *out == "vs/scal" && path == VertexRegsPath::scalar && spec_calls == 0,
+                      "filter denies: specialization skipped (the scalar callback applies its own filter)");
+        // real wrapper, no fake rewriters: NWIIU_MSL_SCALAR_REGS=1 and _SKIP=<hash of kSkipVs>
+        // were set at the top of main, before any static was read
+        std::optional<std::string> spec;
+        VertexRegsPath real = VertexRegsPath::array;
+        const auto rewritten = metal_vertex_text_passes_env(kRegsVs, true, true, &spec, &real);
+        test::require(real == VertexRegsPath::scalar && !spec && has(rewritten, "guest_r3") &&
+                          !has(rewritten, "R["),
+                      "real wrapper: non-fingerprint vertex source takes the generic scalar rewrite");
+        real = VertexRegsPath::scalar;
+        test::require(metal_vertex_text_passes_env(kSkipVs, true, true, &spec, &real) == kSkipVs &&
+                          real == VertexRegsPath::array && !spec,
+                      "real wrapper: _SKIP keeps the array form on the fallback path");
+        real = VertexRegsPath::scalar;
+        test::require(metal_vertex_text_passes_env("not a shader", true, true, &spec, &real) ==
+                              "not a shader" &&
+                          real == VertexRegsPath::array,
+                      "real rewriters keep an unrecognised vertex source");
     }
     return 0;
 }
