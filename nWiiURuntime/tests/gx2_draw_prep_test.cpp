@@ -645,6 +645,7 @@ struct RefCache {
             ++evicted;
         }
     }
+    void invalidate_all() { m.clear(); bytes = 0; }  // dynamic marks survive
     void invalidate_range(uint32_t b, uint32_t e) {
         for (auto it = m.begin(); it != m.end();) {
             const ByteRange r = StreamCache::source_range(it->first);
@@ -676,12 +677,35 @@ static void run_lru_equivalence(size_t max_entries, size_t max_bytes, uint32_t s
             test::require(r == a && r == b, "find result identical");
             break;
         }
+        case 6: {  // review-runtime 2026-12-06: the shared-bytes paths (VTX_VIEW)
+            const uint64_t cur = (rng() % 10 == 0) ? sig[k] + 1 : sig[k];
+            const bool r = ref.find(key(k), swap, cur);
+            const auto a = lru.find_shared(key(k), swap, [&] { return cur; });
+            const auto b = scan.find_shared(key(k), swap, [&] { return cur; });
+            test::require(r == (a != nullptr) && r == (b != nullptr), "find_shared result identical");
+            if (r) break;
+            sig[k] = rng();
+            const size_t size = 1 + rng() % (max_bytes / 3 + 1);
+            auto bytes = std::make_shared<const std::vector<uint8_t>>(size);
+            ref.insert(key(k), size, sig[k], swap);
+            const bool in = ref.m.count(key(k)) != 0;
+            test::require(lru.insert_shared(key(k), bytes, sig[k], swap) == in &&
+                              scan.insert_shared(key(k), bytes, sig[k], swap) == in,
+                          "insert_shared reports what the cache kept");
+            break;
+        }
         case 7:
             if (rng() % 4 == 0) {
                 const uint32_t lo = 0x1000 + (rng() % kKeys) * 0x100;
                 ref.invalidate_range(lo, lo + 0x180);
                 lru.invalidate_range(lo, lo + 0x180);
                 scan.invalidate_range(lo, lo + 0x180);
+                break;
+            }
+            if (rng() % 16 == 0) {  // GX2Invalidate everything / lost records
+                ref.invalidate_all();
+                lru.invalidate_all();
+                scan.invalidate_all();
                 break;
             }
             [[fallthrough]];
