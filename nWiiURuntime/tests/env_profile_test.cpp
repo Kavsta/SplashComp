@@ -377,6 +377,22 @@ void test_gbuf_rows() {
     test::require(e.get("NWIIU_RT_LOADSTORE") == nullptr, "store policy stays unset");
 }
 
+// hitches 2026-12-06: bulk file-read copies in the fast profile only.
+void test_fs_read_bulk_row() {
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_FS_READ_BULK", "1"),
+                  "color-splash-fast sets NWIIU_FS_READ_BULK=1");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_FS_READ_BULK", "other profiles leave FS_READ_BULK unset");
+        }
+    }
+    Env e;
+    e.set("NWIIU_FS_READ_BULK", "0");
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    test::require(std::string(e.get("NWIIU_FS_READ_BULK")) == "0", "explicit =0 wins over the row");
+}
+
 // gbuf review round 2: the startup warning on the environment after the
 // profile is applied, wired as WwhdGpu's constructor does (stream mode ?
 // parse_pass_align(BATCH_PASS_ALIGN, BATCH_FLUSH) : 0; scalar regs on only
@@ -460,6 +476,7 @@ int main() {
     test_combo_rows();
     test_gbuf_rows();
     test_gbuf_warning_wiring();
+    test_fs_read_bulk_row();
     test_unknown_and_empty();
     test_color_splash();
     test_wwhd();

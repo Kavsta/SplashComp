@@ -200,6 +200,13 @@ inline Vars profile_vars(std::string_view name) {
         // noise. NWIIU_RT_LOADSTORE stays off (no gain). Env-overridable (=0).
         v.emplace_back("NWIIU_BATCH_PASS_ALIGN", "1");
         v.emplace_back("NWIIU_COPY_DEDUP", "1");
+        // hitches 2026-12-06 (b2 prisma route, 3 runs per arm): file reads
+        // copied into guest memory in bulk instead of a checked write per
+        // byte. The post-load resource-read frame (FSReadFile 14-18 ms on the
+        // loader thread) drops under 34 ms in every run (33.4 vs 33.9-34.9),
+        // the load frame's FSReadFile 14.3 -> 5.1 ms. Same bytes
+        // (fs_read_bulk_test). Env-overridable (=0).
+        v.emplace_back("NWIIU_FS_READ_BULK", "1");
     }
     return v;
 }
