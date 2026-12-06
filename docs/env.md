@@ -92,7 +92,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_FS_READ_BULK` | `1` | `color-splash-fast` | File reads copied into guest memory in bulk, not one checked write per byte (hitches 2026-12-06). |
 | `NWIIU_HEAP_FAST` | `1` | `color-splash-fast` | Expanded-heap HLE on chunked lists; byte-identical heap behaviour (heapscan 2026-12-05, profile row hitches 2026-12-06). |
 | `NWIIU_TEX_PRELOAD` | `1` | `color-splash-fast` | Textures that earlier plays drew are decoded before their first draw, from the use-list journal `textures.nwtl` (texpre 2026-12-06, USER-approved; `=0` opts out). |
-| `NWIIU_TEX_PRELOAD_MB` | `8` | `color-splash-fast` | Decoded bytes the preload adopts per swap (code default 32). |
+| `NWIIU_TEX_PRELOAD_MB` | `8` | `color-splash-fast` | Decoded bytes the preload adopts per swap (code default 32). Also sizes the memory caps: raw snapshots queued plus decoded results waiting stay under max(4x this, 192 MB), adopted-but-unsampled textures under max(8x, 384 MB); past a cap a texture keeps the normal first-use decode. |
 | `NWIIU_SWKBD` | `1` | `wwhd`, `wwhd-fast` | System keyboard HLE (WWHD New Game name entry). Companions: `NWIIU_SWKBD_TEXT=<name>`, `NWIIU_SWKBD_TRACE=1`. |
 | `NWIIU_RT_MIP` | `1` | `wwhd`, `wwhd-fast` | Render-to-mip-level targets with LOD-pinned sampling (fixes the WWHD bloom block). |
 | `NWIIU_SCAN_RGB10_TABLE` | `1` | `wwhd-fast` | RGB10A2 sRGB scan encode via tables. |

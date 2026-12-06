@@ -17,7 +17,12 @@
 //   NWIIU_TEX_PRELOAD=2        trace only: no decode, logs how many first uses
 //                              were announced by an init and how many swaps
 //                              ahead (to measure the hit rate)
-//   NWIIU_TEX_PRELOAD_MB=<n>   decoded RGBA bytes adopted per swap (default 32)
+//   NWIIU_TEX_PRELOAD_MB=<n>   decoded RGBA bytes adopted per swap (default 32).
+//                              Also sizes the memory caps: raw snapshots in
+//                              flight + decoded results waiting stay under
+//                              max(4x this, 192 MB), adopted-but-unsampled
+//                              textures under max(8x, 384 MB); announcements past a cap fall back to the
+//                              normal first-use decode.
 //   NWIIU_TEX_PRELOAD_THREADS  decode threads (default 2, 1..8)
 //   NWIIU_TEX_PRELOAD_LIST=<file>  content-keyed use list (like the shader
 //                              pipeline journal): every first use appends the
@@ -40,7 +45,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
+#include <fcntl.h>
 #include <filesystem>
 #include <functional>
 #include <mutex>
@@ -49,6 +56,7 @@
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -280,6 +288,118 @@ uint64_t take_within_budget(std::deque<T>& ready, uint64_t budget, BytesOf bytes
     return used;
 }
 
+// texpre-fix (2026-12-06): memory held by the preload. `held` = raw snapshots
+// queued + decoded results waiting; one job may always go in so a big texture
+// cannot be starved by the cap.
+// The per-swap budget of the shipped profile is small (8 MB: adoption is
+// paced by the time budget), so the caps have floors; a pure 4x/8x of 8 MB
+// starved the preload (route: 620 skipped, first-use ms 17 -> 45).
+inline constexpr uint64_t kQueueCapFloor = uint64_t{192} << 20;
+inline constexpr uint64_t kUnusedCapFloor = uint64_t{384} << 20;
+inline uint64_t queue_cap_bytes(uint64_t budget) { return std::max(budget * 4, kQueueCapFloor); }
+inline uint64_t unused_cap_bytes(uint64_t budget) { return std::max(budget * 8, kUnusedCapFloor); }
+inline bool within_cap(uint64_t held, uint64_t add, uint64_t cap) {
+    return held == 0 || held + add <= cap;
+}
+
+// Full-content hash (every byte), for the first-draw staleness check: the
+// content signature samples at most 4096 words, so a guest write between the
+// scan and the first draw could miss every sampled word. Each step is a
+// bijection of the state, so one changed word always changes the hash.
+inline uint64_t full_hash(const uint8_t* p, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64_t w;
+        std::memcpy(&w, p + i, 8);
+        h = (h ^ w) * 0x100000001b3ull;
+        h ^= h >> 32;
+    }
+    for (; i < n; ++i) {
+        h = (h ^ p[i]) * 0x100000001b3ull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+// The announcement scan of one swap, as a pure loop: handle(addr) for each
+// announced texture in order; once the time budget is out the rest goes to
+// requeue(first, last) (same order, at the front of the feed) - but at least
+// one announcement is handled per swap, so the feed always drains.
+struct ScanResult {
+    size_t handled{};
+    bool deferred{};
+};
+template <class Handle, class Requeue>
+ScanResult scan_budgeted(const std::vector<uint32_t>& announced, const TimeBudget& budget,
+                         Handle&& handle, Requeue&& requeue) {
+    ScanResult r;
+    for (size_t i = 0; i < announced.size(); ++i) {
+        if (i != 0 && budget.exhausted()) {
+            requeue(announced.data() + i, announced.data() + announced.size());
+            r.deferred = true;
+            break;
+        }
+        handle(announced[i]);
+        ++r.handled;
+    }
+    return r;
+}
+
+// What the adoption checks found for a decoded job.
+enum class Verdict { adopt, failed, moved, stale, mips };
+struct AdoptTally {
+    uint64_t late{}, failed{}, moved{}, stale{}, mips{}, adopted{}, adopted_bytes{};
+    bool deferred{};  // time budget ended the pass with jobs left
+};
+
+// The adoption pass of one swap over the decoded results (FIFO), as a pure
+// loop. A late job (is_late: the draw won, or the key is gone) is dropped
+// without costing budget bytes or time. Of the others, bytes_of(job) counts
+// against the byte budget and validate(job) decides; Verdict::adopt calls
+// adopt(job). At least one live job is processed per pass. A job that does
+// not fit the byte or time budget stays at the front of `ready` in order.
+template <class Job, class BytesOf, class IsLate, class Validate, class Adopt>
+AdoptTally adopt_budgeted(std::deque<Job>& ready, uint64_t byte_budget, const TimeBudget& time,
+                          BytesOf&& bytes_of, IsLate&& is_late, Validate&& validate,
+                          Adopt&& adopt) {
+    AdoptTally t;
+    uint64_t used = 0;
+    size_t processed = 0;
+    while (!ready.empty()) {
+        if (is_late(ready.front())) {
+            ++t.late;
+            ready.pop_front();
+            continue;
+        }
+        const uint64_t b = bytes_of(ready.front());
+        if (processed != 0) {
+            if (time.exhausted()) {
+                t.deferred = true;
+                break;
+            }
+            if (used + b > byte_budget) break;
+        }
+        Job job = std::move(ready.front());
+        ready.pop_front();
+        ++processed;
+        used += b;
+        switch (validate(job)) {
+        case Verdict::failed: ++t.failed; break;
+        case Verdict::moved: ++t.moved; break;
+        case Verdict::stale: ++t.stale; break;
+        case Verdict::mips: ++t.mips; break;
+        case Verdict::adopt:
+            adopt(job);
+            ++t.adopted;
+            t.adopted_bytes += b;
+            break;
+        }
+        if (used >= byte_budget) break;
+    }
+    return t;
+}
+
 // Content key of a texture: its content signature plus every surface
 // parameter that changes the decode, but not the guest address (heap
 // placement differs between runs). FNV-1a style 64-bit mix.
@@ -411,28 +531,44 @@ public:
         pending_.emplace_back(key, shape);
         return true;
     }
-    // Appends the buffered keys (one file open). Returns the keys written.
+    // Appends the buffered keys: the text is built in memory and written with
+    // one write() on an O_APPEND file (like the pipeline journal), so a crash
+    // or a second process cannot leave half a record in the middle. Returns
+    // the keys written; 0 with failed_flushes() counted if the file could not
+    // be opened or written (the buffer is dropped either way: bounded memory).
     size_t flush() {
         if (pending_.empty() || !enabled()) return 0;
         const size_t n = pending_.size();
-        if (FILE* f = std::fopen(path_.c_str(), fresh_ ? "w" : "a")) {
-            if (fresh_) std::fprintf(f, "%s\n", list_header().c_str());
-            if (cut_line_) std::fputc('\n', f);
-            for (const auto& [k, shape] : pending_) {
-                if (shape != 0) {
-                    std::fprintf(f, "%016llx %016llx\n", static_cast<unsigned long long>(k),
-                                 static_cast<unsigned long long>(shape));
-                } else {
-                    std::fprintf(f, "%016llx\n", static_cast<unsigned long long>(k));
-                }
-            }
-            std::fclose(f);
-            fresh_ = false;
-            cut_line_ = false;
+        std::string out;
+        if (fresh_) out += list_header() + "\n";
+        if (cut_line_) out += '\n';
+        char line[40];
+        for (const auto& [k, shape] : pending_) {
+            const int len = shape != 0
+                ? std::snprintf(line, sizeof(line), "%016llx %016llx\n",
+                                static_cast<unsigned long long>(k),
+                                static_cast<unsigned long long>(shape))
+                : std::snprintf(line, sizeof(line), "%016llx\n",
+                                static_cast<unsigned long long>(k));
+            out.append(line, static_cast<size_t>(len));
         }
         pending_.clear();
+        const int fd = ::open(path_.c_str(), O_WRONLY | O_CREAT | (fresh_ ? O_TRUNC : O_APPEND), 0600);
+        if (fd < 0) {
+            ++failed_flushes_;
+            return 0;
+        }
+        const bool ok = ::write(fd, out.data(), out.size()) == static_cast<ssize_t>(out.size());
+        ::close(fd);
+        if (!ok) {
+            ++failed_flushes_;
+            return 0;
+        }
+        fresh_ = false;
+        cut_line_ = false;
         return n;
     }
+    uint64_t failed_flushes() const { return failed_flushes_; }
 private:
     void load() {
         if (mode_ != ListMode::journal) return;
@@ -455,8 +591,11 @@ private:
             pos = pos == std::string::npos ? text.size() : pos + 1;
         }
         while (pos < text.size()) {
-            size_t end = text.find('\n', pos);
-            if (end == std::string::npos) end = text.size();
+            const size_t end = text.find('\n', pos);
+            // texpre-fix: an unterminated last line is a cut write (a cut
+            // 33-char line can be exactly 16 chars, which would read as a
+            // shape-less key and turn the prefilter off): skip it.
+            if (end == std::string::npos) break;
             std::string line = text.substr(pos, end - pos);
             if (!line.empty() && line.back() == '\r') line.pop_back();
             char* stop = nullptr;
@@ -488,6 +627,7 @@ private:
     bool fresh_ = true;     // no usable file yet: write (truncate) with a header
     bool cut_line_ = false; // the file ends inside a line (a cut write)
     bool stale_ = false;
+    uint64_t failed_flushes_ = 0;
 };
 
 // Swaps between an init and the first use, bucketed: 0, 1-2, 3-10, 11-60, >60.
@@ -497,14 +637,14 @@ inline size_t lead_bucket(uint64_t lead) {
 
 struct Stats {
     uint64_t inits{}, ineligible{}, known{}, unlisted{}, prefiltered{}, queued{}, failed{}, adopted{},
-        adopted_bytes{}, ns_scan{}, ns_adopt{}, slow_swaps{}, deferred_scans{}, deferred_adopts{}, late{}, moved{}, stale{}, hits{}, miss_announced{}, miss_unknown{};
+        adopted_bytes{}, ns_scan{}, ns_adopt{}, slow_swaps{}, deferred_scans{}, deferred_adopts{}, late{}, moved{}, stale{}, mips{}, capped{}, stale_full{}, hits{}, miss_announced{}, miss_unknown{};
     std::array<uint64_t, 5> lead{};
     // "TEX-PRELOAD swap=.. inits=.. ..." (one line, stable field order)
     std::string line(uint64_t swap, size_t pending, size_t unused, size_t list = 0) const {
-        char buf[640];
+        char buf[800];
         std::snprintf(buf, sizeof(buf),
                       "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu unlisted=%llu prefiltered=%llu queued=%llu "
-                      "failed=%llu adopted=%llu adopted_mb=%.1f late=%llu moved=%llu stale=%llu "
+                      "failed=%llu adopted=%llu adopted_mb=%.1f late=%llu moved=%llu stale=%llu mips=%llu capped=%llu stale_full=%llu "
                       "hits=%llu miss_announced=%llu miss_unknown=%llu lead=%llu/%llu/%llu/%llu/%llu "
                       "pending=%zu unused=%zu list=%zu scan_ms=%.1f adopt_ms=%.1f slow_swaps=%llu deferred=%llu/%llu",
                       static_cast<unsigned long long>(swap), static_cast<unsigned long long>(inits),
@@ -515,7 +655,9 @@ struct Stats {
                       static_cast<unsigned long long>(adopted),
                       static_cast<double>(adopted_bytes) / (1 << 20),
                       static_cast<unsigned long long>(late), static_cast<unsigned long long>(moved),
-                      static_cast<unsigned long long>(stale), static_cast<unsigned long long>(hits),
+                      static_cast<unsigned long long>(stale), static_cast<unsigned long long>(mips),
+                      static_cast<unsigned long long>(capped), static_cast<unsigned long long>(stale_full),
+                      static_cast<unsigned long long>(hits),
                       static_cast<unsigned long long>(miss_announced),
                       static_cast<unsigned long long>(miss_unknown),
                       static_cast<unsigned long long>(lead[0]), static_cast<unsigned long long>(lead[1]),
@@ -528,6 +670,13 @@ struct Stats {
         return buf;
     }
     bool operator==(const Stats&) const = default;
+    // The periodic log line prints only when something besides the timing
+    // fields moved (those change every swap).
+    bool same_counts(const Stats& o) const {
+        Stats a = *this, b = o;
+        a.ns_scan = b.ns_scan = a.ns_adopt = b.ns_adopt = a.slow_swaps = b.slow_swaps = 0;
+        return a == b;
+    }
 };
 
 }  // namespace nwii::runtime::texpreload

@@ -1705,6 +1705,13 @@ private:
         uint64_t sig{};
         bool ok{};
         std::vector<uint8_t> pixels;
+        uint64_t hash{};       // texpre-fix: full hash of the raw snapshot
+        uint64_t raw_bytes{};  // snapshot size (queued-bytes accounting)
+        uint32_t mips{};       // descriptor mip count at scan time
+    };
+    struct TexPreloadAdopted {
+        uint64_t bytes{};
+        uint64_t hash{};
     };
     // Worker thread: decode `value` from a snapshot of its image bytes.
     bool decode_snapshot(const Surface& value, const std::vector<uint8_t>& raw,
@@ -1774,35 +1781,37 @@ private:
     }
     void tex_preload_swap() {
         const int mode = texpreload::mode();
+        // texpre-fix: the per-swap budget starts before the journal append, so
+        // that append counts in scan_ms and eats into the budget.
+        const auto t_scan0 = std::chrono::steady_clock::now();
+        texpreload::TimeBudget swap_budget(texpreload::budget_ns(), texpreload::steady_ns);
+        texpreload::TimeBudget scan_budget(texpreload::budget_ns() / 2, texpreload::steady_ns);
         tex_preload_list().flush();  // hitches: last frame's new first uses, one append
         // plazacombo: the live render thread (NWIIU_RENDER_THREAD) owns the
         // texture cache and reads guest memory like sync mode, so only the
         // snapshot ring (NWIIU_ASYNC_RENDER) skips the preload.
         if (snapshot_async() || gpu_ == nullptr) return;
-        const auto t_scan0 = std::chrono::steady_clock::now();
         // texpre: per-swap time budget; the scan gets half, the checks + uploads the rest
-        texpreload::TimeBudget swap_budget(texpreload::budget_ns(), texpreload::steady_ns);
-        texpreload::TimeBudget scan_budget(texpreload::budget_ns() / 2, texpreload::steady_ns);
+        const uint64_t queue_cap = texpreload::queue_cap_bytes(texpreload::budget_bytes());
+        const uint64_t unused_cap = texpreload::unused_cap_bytes(texpreload::budget_bytes());
+        // bytes held: raw snapshots in flight + decoded results waiting
+        uint64_t held = tex_preload_queued_raw_;
+        for (const auto& j : tex_preload_ready_) held += j.pixels.size();
         const std::vector<uint32_t> announced = texpreload::feed().drain();
-        for (size_t ai = 0; ai < announced.size(); ++ai) {
-            if (ai != 0 && scan_budget.exhausted()) {
-                texpreload::feed().requeue_front(announced.data() + ai,
-                                                 announced.data() + announced.size());
-                ++tex_preload_stats_.deferred_scans;
-                break;
-            }
-            const uint32_t d = announced[ai];
+        const auto scan_one = [&](uint32_t d) {
             ++tex_preload_stats_.inits;
             texpreload::SurfaceDesc sd;
             Surface value;
+            uint32_t mips = 0;
             try {
                 value = surface(d);  // GX2Surface: imageSize 0x20, image 0x24
                 sd = {mem_.read32(d + 0x00, 0), value.width, value.height,
                       mem_.read32(d + 0x0C, 0), mem_.read32(d + 0x18, 0), mem_.read32(d + 0x1C, 0),
                       value.format, value.image, value.image_size};
+                mips = mem_.read32(d + 0x10, 0);
             } catch (const std::exception&) {
                 ++tex_preload_stats_.ineligible;
-                continue;
+                return;
             }
             if (!texpreload::eligible(sd) ||
                 (texpreload::is_bc(value.format) && tex_bc_native_mode() != 0)) {
@@ -1813,24 +1822,24 @@ private:
                                  d, sd.dim, sd.width, sd.height, sd.depth, sd.aa, sd.use,
                                  sd.format, sd.image, sd.image_size);
                 }
-                continue;
+                return;
             }
             const auto key = texture_key(value);
             if (gpu_textures_.count(key) != 0 || tex_preload_seen_.count(key) != 0) {
                 ++tex_preload_stats_.known;
-                continue;
+                return;
             }
             if (mode == 2) {  // trace: remember the announcement only
                 tex_preload_seen_.emplace(key, swap_count_);
-                continue;
+                return;
             }
             if (movie_tag(value)) {
                 ++tex_preload_stats_.ineligible;
-                continue;
+                return;
             }
             if (tex_preload_list().mode() == texpreload::ListMode::none) {
                 ++tex_preload_stats_.unlisted;  // no list: nothing to preload
-                continue;
+                return;
             }
             uint64_t sig = 0;
             uint64_t unlisted_id = 0;
@@ -1844,81 +1853,104 @@ private:
                     if (!tex_preload_list().shape_may_match(shape) ||
                         tex_preload_unlisted_.recent(unlisted_id, swap_count_)) {
                         ++tex_preload_stats_.prefiltered;
-                        continue;
+                        return;
                     }
                 }
                 sig = content_signature(mem_, value);
                 if (!tex_preload_list().preload(tex_content_key(value, sig))) {
                     ++tex_preload_stats_.unlisted;
                     if (unlisted_id != 0) tex_preload_unlisted_.note(unlisted_id, swap_count_);
-                    continue;
+                    return;
+                }
+                // texpre-fix: memory caps. Past a cap the texture simply keeps
+                // the first-use decode (it is not marked as announced).
+                if (!texpreload::within_cap(held, value.image_size, queue_cap) ||
+                    tex_preload_adopted_bytes_ > unused_cap) {
+                    ++tex_preload_stats_.capped;
+                    return;
                 }
                 raw.resize(value.image_size);
                 mem_.read_bytes(value.image, raw, 0);
             } catch (const std::exception&) {
                 ++tex_preload_stats_.ineligible;
-                continue;
+                return;
             }
             tex_preload_seen_.emplace(key, swap_count_);
             ++tex_preload_stats_.queued;
+            held += raw.size();
+            tex_preload_queued_raw_ += raw.size();
             if (!tex_preload_pool_) {
                 tex_preload_pool_ = std::make_unique<texpreload::Pool<TexPreloadJob>>(
                     texpreload::parse_threads(NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_THREADS")));
             }
             tex_preload_pool_->submit(
-                [this, key, value, d, sig, raw = std::move(raw)]() {
+                [this, key, value, d, sig, mips, raw = std::move(raw)]() {
                     TexPreloadJob job{key, value, d, sig, false, {}};
+                    job.mips = mips;
+                    job.raw_bytes = raw.size();
+                    job.hash = texpreload::full_hash(raw.data(), raw.size());
                     job.ok = decode_snapshot(value, raw, job.pixels);
                     return job;
                 });
-        }
+        };
+        const auto scanned = texpreload::scan_budgeted(
+            announced, scan_budget, scan_one,
+            [](const uint32_t* first, const uint32_t* last) {
+                texpreload::feed().requeue_front(first, last);
+            });
+        if (scanned.deferred) ++tex_preload_stats_.deferred_scans;
         const auto t_scan1 = std::chrono::steady_clock::now();
         if (tex_preload_pool_) {
             for (auto& job : tex_preload_pool_->take_ready()) {
+                tex_preload_queued_raw_ -= std::min(tex_preload_queued_raw_, job.raw_bytes);
                 tex_preload_ready_.push_back(std::move(job));
             }
         }
-        std::vector<TexPreloadJob> batch;
-        texpreload::take_within_budget(
-            tex_preload_ready_, texpreload::budget_bytes(),
-            [](const TexPreloadJob& j) { return static_cast<uint64_t>(j.pixels.size()); }, batch);
-        for (size_t bi = 0; bi < batch.size(); ++bi) {
-            if (bi != 0 && swap_budget.exhausted()) {
-                // out of time: the rest waits for the next swaps (still announced, still checked then)
-                for (size_t r = batch.size(); r > bi; --r) tex_preload_ready_.push_front(std::move(batch[r - 1]));
-                ++tex_preload_stats_.deferred_adopts;
-                break;
-            }
-            auto& job = batch[bi];
-            // still announced (not yet used): adopt; otherwise the draw won
-            if (tex_preload_seen_.erase(job.key) == 0 || gpu_textures_.count(job.key) != 0) {
-                ++tex_preload_stats_.late;
-                continue;
-            }
-            if (!job.ok) {
-                ++tex_preload_stats_.failed;
-                continue;
-            }
-            try {
-                if (texture_key(surface(job.descriptor)) != job.key) {
-                    ++tex_preload_stats_.moved;
-                    continue;
+        const auto tally = texpreload::adopt_budgeted(
+            tex_preload_ready_, texpreload::budget_bytes(), swap_budget,
+            [](const TexPreloadJob& j) { return static_cast<uint64_t>(j.pixels.size()); },
+            // late: the draw won (key no longer announced) or the cache has it
+            [&](const TexPreloadJob& j) {
+                if (tex_preload_seen_.count(j.key) == 0) return true;
+                if (gpu_textures_.count(j.key) != 0) {
+                    tex_preload_seen_.erase(j.key);
+                    return true;
                 }
-                if (content_signature(mem_, job.value) != job.sig) {
-                    ++tex_preload_stats_.stale;
-                    continue;
+                return false;
+            },
+            [&](const TexPreloadJob& job) {
+                tex_preload_seen_.erase(job.key);
+                if (!job.ok) return texpreload::Verdict::failed;
+                try {
+                    if (texture_key(surface(job.descriptor)) != job.key) {
+                        return texpreload::Verdict::moved;
+                    }
+                    if (content_signature(mem_, job.value) != job.sig) {
+                        return texpreload::Verdict::stale;
+                    }
+                    if (mem_.read32(job.descriptor + 0x10, 0) != job.mips) {
+                        return texpreload::Verdict::mips;
+                    }
+                } catch (const std::exception&) {
+                    return texpreload::Verdict::moved;
                 }
-            } catch (const std::exception&) {
-                ++tex_preload_stats_.moved;
-                continue;
-            }
-            create_static_texture(job.key, job.value, job.descriptor, job.pixels);
-            tex_preload_adopted_.insert(job.key);
-            ++tex_preload_stats_.adopted;
-            tex_preload_stats_.adopted_bytes += job.pixels.size();
-        }
+                return texpreload::Verdict::adopt;
+            },
+            [&](const TexPreloadJob& job) {
+                create_static_texture(job.key, job.value, job.descriptor, job.pixels);
+                tex_preload_adopted_[job.key] = {job.pixels.size(), job.hash};
+                tex_preload_adopted_bytes_ += job.pixels.size();
+            });
+        tex_preload_stats_.late += tally.late;
+        tex_preload_stats_.failed += tally.failed;
+        tex_preload_stats_.moved += tally.moved;
+        tex_preload_stats_.stale += tally.stale;
+        tex_preload_stats_.mips += tally.mips;
+        tex_preload_stats_.adopted += tally.adopted;
+        tex_preload_stats_.adopted_bytes += tally.adopted_bytes;
+        if (tally.deferred) ++tex_preload_stats_.deferred_adopts;
         {
-            // texpre: what the swap-time work costs (scan = announcements, adopt = checks + uploads)
+            // texpre: what the swap-time work costs (scan = journal append + announcements, adopt = checks + uploads)
             const auto t_end = std::chrono::steady_clock::now();
             const uint64_t scan = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(t_scan1 - t_scan0).count());
@@ -1929,13 +1961,14 @@ private:
             if (scan + adopt > 500000) {
                 ++tex_preload_stats_.slow_swaps;
                 if (mode == 1 && NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_SLOWLOG") != nullptr) {
-                    std::fprintf(stderr, "TEX-PRELOAD-SLOW swap=%llu scan_ms=%.2f adopt_ms=%.2f batch=%zu\n",
+                    std::fprintf(stderr, "TEX-PRELOAD-SLOW swap=%llu scan_ms=%.2f adopt_ms=%.2f adopted=%llu\n",
                                  static_cast<unsigned long long>(swap_count_), scan / 1e6, adopt / 1e6,
-                                 batch.size());
+                                 static_cast<unsigned long long>(tally.adopted));
                 }
             }
         }
-        if (swap_count_ % 60 == 0 && !(tex_preload_stats_ == tex_preload_logged_)) {
+        // the timing fields change every swap: print only when a count moved
+        if (swap_count_ % 60 == 0 && !tex_preload_stats_.same_counts(tex_preload_logged_)) {
             tex_preload_logged_ = tex_preload_stats_;
             std::fprintf(stderr, "%s\n",
                          tex_preload_stats_
@@ -1943,6 +1976,30 @@ private:
                                    tex_preload_adopted_.size(), tex_preload_list().size())
                              .c_str());
         }
+    }
+
+    // First draw of an adopted texture: is the guest memory still what the
+    // preload decoded? The content signature samples <= 4096 words, so compare
+    // a full hash of the live bytes with the hash of the snapshot. On a
+    // mismatch the adopted texture is dropped and the caller decodes the
+    // normal way. Returns true when the adopted texture may be used.
+    bool tex_preload_verify(const TextureKey& key, const Surface& value, const TexPreloadAdopted& adopted) {
+        std::vector<uint8_t>& live = tex_preload_verify_buf_;
+        try {
+            live.resize(value.image_size);
+            mem_.read_bytes(value.image, live, 0);
+        } catch (const std::exception&) {
+            return true;  // unreadable: nothing better to compare
+        }
+        if (texpreload::full_hash(live.data(), live.size()) == adopted.hash) return true;
+        ++tex_preload_stats_.stale_full;
+        if (const auto found = gpu_textures_.find(key); found != gpu_textures_.end()) {
+            gpu_->release(found->second);
+            gpu_textures_.erase(found);
+        }
+        guest_mips_.erase(key);
+        gpu_texture_sigs_.erase(key);
+        return false;
     }
 
     // The CPU decode of one sampled surface into RGBA8 (level 0), by format.
@@ -2338,15 +2395,28 @@ private:
         const auto key = texture_key(value);
         if (const auto found = gpu_textures_.find(key);
             found != gpu_textures_.end()) {
-            if (!tex_preload_adopted_.empty() && tex_preload_adopted_.erase(key) != 0) {
-                ++tex_preload_stats_.hits;
+            bool use_cached = true;
+            if (!tex_preload_adopted_.empty()) {
+                if (const auto ad = tex_preload_adopted_.find(key); ad != tex_preload_adopted_.end()) {
+                    const TexPreloadAdopted info = ad->second;
+                    tex_preload_adopted_.erase(ad);
+                    tex_preload_adopted_bytes_ -= std::min(tex_preload_adopted_bytes_, info.bytes);
+                    if (tex_preload_verify(key, value, info)) {
+                        ++tex_preload_stats_.hits;
+                    } else {
+                        use_cached = false;
+                    }
+                }
             }
-            refresh_gpu_texture(key, value, found->second);
-            if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
-                std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
-                             value.image);
+            if (use_cached) {
+                refresh_gpu_texture(key, value, found->second);
+                if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+                    std::fprintf(stderr, "GPU-SOURCE cached image=%08X\n",
+                                 value.image);
+                }
+                return found->second;
             }
-            return found->second;
+            // else: the adopted texture was dropped (stale); decode below
         }
         framecost::Scope tex_cost(framecost::Texture);
         if (texpreload::mode() != 0) tex_preload_first_use(key, value);
@@ -9383,7 +9453,10 @@ private:
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
     // csplazapre NWIIU_TEX_PRELOAD state (main thread; the pool is below).
     std::map<TextureKey, uint64_t> tex_preload_seen_;   // announced, not yet used/adopted
-    std::set<TextureKey> tex_preload_adopted_;          // preloaded, not yet sampled
+    std::map<TextureKey, TexPreloadAdopted> tex_preload_adopted_;  // preloaded, not yet sampled
+    uint64_t tex_preload_adopted_bytes_{};              // texpre-fix: their decoded bytes
+    uint64_t tex_preload_queued_raw_{};                 // texpre-fix: raw snapshots in the pool
+    std::vector<uint8_t> tex_preload_verify_buf_;
     texpreload::UnlistedCache tex_preload_unlisted_;    // texpre: failed the list check lately
     std::deque<TexPreloadJob> tex_preload_ready_;
     texpreload::Stats tex_preload_stats_, tex_preload_logged_;

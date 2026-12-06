@@ -461,6 +461,236 @@ void test_missing_journal_is_noop() {
     fs::remove_all(dir);
 }
 
+// texpre-fix: the scan loop, the adoption loop and the memory caps as the
+// renderer drives them (synthetic jobs, injected clock).
+struct FakeJob {
+    int id;
+    uint64_t bytes;
+    int kind;  // 0 = adopt, 1 = late, 2 = failed, 3 = moved, 4 = stale, 5 = mips
+};
+void test_scan_budgeted() {
+    int64_t t = 0;
+    TimeBudget out_of_time(10, [&] { return t; });
+    t = 100;  // already past the limit
+    std::vector<uint32_t> announced{1, 2, 3, 4};
+    std::vector<uint32_t> handled, requeued;
+    auto r = scan_budgeted(
+        announced, out_of_time, [&](uint32_t a) { handled.push_back(a); },
+        [&](const uint32_t* f, const uint32_t* l) { requeued.assign(f, l); });
+    test::require(handled == std::vector<uint32_t>({1}) && r.handled == 1 && r.deferred,
+                  "at least one announcement per swap even with no time");
+    test::require(requeued == std::vector<uint32_t>({2, 3, 4}), "the rest is requeued in order");
+    // with time, everything is handled and nothing requeued
+    t = 0;
+    TimeBudget roomy(1000, [&] { return t; });
+    handled.clear();
+    requeued.clear();
+    r = scan_budgeted(
+        announced, roomy, [&](uint32_t a) { handled.push_back(a); },
+        [&](const uint32_t* f, const uint32_t* l) { requeued.assign(f, l); });
+    test::require(handled == announced && !r.deferred && requeued.empty(), "full scan in budget");
+    // time runs out in the middle: the tail goes back to the front of the feed
+    InitFeed feed;
+    for (uint32_t i : announced) feed.push(i);
+    const auto drained = feed.drain();
+    t = 0;
+    TimeBudget mid(10, [&] { return t; });
+    handled.clear();
+    r = scan_budgeted(
+        drained, mid, [&](uint32_t a) { handled.push_back(a); t += 6; },
+        [&](const uint32_t* f, const uint32_t* l) { feed.requeue_front(f, l); });
+    test::require(handled == std::vector<uint32_t>({1, 2}) && r.deferred, "stops once the budget is gone");
+    feed.push(9);
+    test::require(feed.drain() == std::vector<uint32_t>({3, 4, 9}), "requeue keeps order ahead of newer items");
+    test::require(scan_budgeted(std::vector<uint32_t>{}, mid, [](uint32_t) {},
+                                [](const uint32_t*, const uint32_t*) {}).handled == 0,
+                  "empty feed");
+}
+
+struct AdoptRig {
+    std::deque<FakeJob> ready;
+    std::vector<int> adopted, late_seen, validated;
+    int64_t now = 0;
+    int64_t step = 0;  // clock advance per validate
+    AdoptTally run(uint64_t byte_budget, int64_t time_limit) {
+        TimeBudget tb(time_limit, [&] { return now; });
+        return adopt_budgeted(
+            ready, byte_budget, tb, [](const FakeJob& j) { return j.bytes; },
+            [&](const FakeJob& j) {
+                if (j.kind != 1) return false;
+                late_seen.push_back(j.id);
+                return true;
+            },
+            [&](const FakeJob& j) {
+                validated.push_back(j.id);
+                now += step;
+                switch (j.kind) {
+                case 2: return Verdict::failed;
+                case 3: return Verdict::moved;
+                case 4: return Verdict::stale;
+                case 5: return Verdict::mips;
+                default: return Verdict::adopt;
+                }
+            },
+            [&](const FakeJob& j) { adopted.push_back(j.id); });
+    }
+};
+void test_adopt_budgeted() {
+    // byte budget: FIFO, first job always taken, the rest stays queued in order
+    {
+        AdoptRig rig;
+        rig.ready = {{1, 20, 0}, {2, 20, 0}, {3, 20, 0}, {4, 20, 0}};
+        auto t = rig.run(50, 0);
+        test::require(rig.adopted == std::vector<int>({1, 2}) && t.adopted == 2 && t.adopted_bytes == 40,
+                      "two fit 50 bytes, the third would not");
+        test::require(rig.ready.size() == 2 && rig.ready.front().id == 3 && rig.ready.back().id == 4,
+                      "requeue order kept");
+        t = rig.run(50, 0);
+        test::require(rig.adopted == std::vector<int>({1, 2, 3, 4}), "next swap takes the rest");
+    }
+    {
+        AdoptRig rig;  // one big texture over the whole budget still goes through
+        rig.ready = {{1, 500, 0}, {2, 10, 0}};
+        rig.run(50, 0);
+        test::require(rig.adopted == std::vector<int>({1}) && rig.ready.size() == 1,
+                      "at least one job per pass, even over the byte budget");
+    }
+    // late jobs are dropped without using budget bytes or time
+    {
+        AdoptRig rig;
+        rig.ready = {{1, 1000, 1}, {2, 1000, 1}, {3, 30, 0}, {4, 30, 0}};
+        const auto t = rig.run(60, 0);
+        test::require(t.late == 2 && rig.late_seen == std::vector<int>({1, 2}), "late jobs counted");
+        test::require(rig.adopted == std::vector<int>({3, 4}), "late bytes did not eat the per-swap MB");
+        test::require(rig.ready.empty(), "nothing left behind");
+    }
+    // time budget: one job at least, then stop, the rest waits in order
+    {
+        AdoptRig rig;
+        rig.step = 10;
+        rig.ready = {{1, 1, 0}, {2, 1, 0}, {3, 1, 0}};
+        const auto t = rig.run(1000, 5);
+        test::require(rig.adopted == std::vector<int>({1}) && t.deferred, "one job when out of time");
+        test::require(rig.ready.size() == 2 && rig.ready.front().id == 2, "rest kept in order");
+        test::require(!rig.run(1000, 0).deferred && rig.ready.empty(), "unlimited time drains it");
+    }
+    // late jobs behind the time limit are still cleared (they cost nothing)
+    {
+        AdoptRig rig;
+        rig.step = 10;
+        rig.ready = {{1, 1, 0}, {2, 1, 1}, {3, 1, 0}};
+        const auto t = rig.run(1000, 5);
+        test::require(t.late == 1 && rig.adopted == std::vector<int>({1}) && rig.ready.size() == 1,
+                      "late job skipped over, the next live one waits");
+    }
+    // rejections: failed / moved / stale / mip count changed
+    {
+        AdoptRig rig;
+        rig.ready = {{1, 4, 2}, {2, 4, 3}, {3, 4, 4}, {4, 4, 5}, {5, 4, 0}};
+        const auto t = rig.run(1000, 0);
+        test::require(t.failed == 1 && t.moved == 1 && t.stale == 1 && t.mips == 1 && t.adopted == 1 &&
+                          rig.adopted == std::vector<int>({5}),
+                      "each rejection counted, only the good job adopted");
+    }
+}
+
+void test_caps_and_hash() {
+    const uint64_t mb = uint64_t{1} << 20;
+    test::require(queue_cap_bytes(64 * mb) == 256 * mb && unused_cap_bytes(64 * mb) == 512 * mb,
+                  "caps are 4x / 8x the MB setting");
+    test::require(queue_cap_bytes(8 * mb) == 192 * mb && unused_cap_bytes(8 * mb) == 384 * mb,
+                  "small MB settings (the profile's 8) keep the floors");
+    test::require(within_cap(0, 500 * mb, 128 * mb), "an empty queue takes one job of any size");
+    test::require(within_cap(100 * mb, 28 * mb, 128 * mb) && !within_cap(100 * mb, 29 * mb, 128 * mb),
+                  "cap boundary");
+    // full hash: any single changed byte changes it, including ones sampling would miss
+    std::vector<uint8_t> a(1 << 20);
+    for (size_t i = 0; i < a.size(); ++i) a[i] = static_cast<uint8_t>(i * 31 + 7);
+    const uint64_t h = full_hash(a.data(), a.size());
+    test::require(h == full_hash(a.data(), a.size()), "stable");
+    size_t changed = 0;
+    for (size_t pos : {size_t{0}, size_t{9}, size_t{4099}, size_t{524289}, a.size() - 1}) {
+        auto b = a;
+        b[pos] ^= 1;
+        changed += full_hash(b.data(), b.size()) != h;
+    }
+    test::require(changed == 5, "a one-bit change anywhere changes the full hash");
+    // odd sizes (tail bytes) hash too
+    const uint8_t t1[5] = {1, 2, 3, 4, 5}, t2[5] = {1, 2, 3, 4, 6};
+    test::require(full_hash(t1, 5) != full_hash(t2, 5) && full_hash(t1, 5) != full_hash(t1, 4),
+                  "tail bytes and size are part of the hash");
+    // the first-draw check: a write that no sampled word sees is caught
+    std::vector<uint8_t> live = a;
+    live[8 * 1000 + 3] ^= 0x80;  // word 1000; stride is 32 words so word 1000 is not sampled
+    test::require(full_hash(live.data(), live.size()) != h, "live bytes changed since the snapshot: mismatch");
+}
+
+void test_unterminated_final_line() {
+    namespace fs = std::filesystem;
+    const std::string path = (fs::temp_directory_path() / "tex_preload_unterminated.nwtl").string();
+    const std::string full = "0000000000000005 0000000000000abc\n";
+    // a 33-char line cut after 16 chars: exactly a shape-less key if it were accepted
+    spit(path, list_header() + "\n" + full + "0000000000000006");
+    {
+        UseList l(ListChoice{ListMode::journal, path});
+        test::require(l.size() == 1 && l.contains(5) && !l.contains(6),
+                      "the unterminated 16-char final line is skipped");
+        test::require(l.shape_may_match(0xabc) && !l.shape_may_match(0x123),
+                      "it did not turn the prefilter off");
+        test::require(l.add(7, 0xdef) && l.flush() == 1, "append after a cut line");
+    }
+    test::require(slurp(path) == list_header() + "\n" + full + "0000000000000006\n0000000000000007 0000000000000def\n",
+                  "the cut line is terminated before the append, one record per line");
+    // old shape-less keys that ARE terminated still count
+    spit(path, list_header() + "\n0000000000000005\n");
+    {
+        UseList l(ListChoice{ListMode::journal, path});
+        test::require(l.size() == 1 && l.shape_may_match(0x123), "a terminated shape-less key still turns the prefilter off");
+    }
+    fs::remove(path);
+}
+
+void test_journal_open_failure() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "tex_preload_nowrite";
+    fs::remove_all(dir);
+    // the path is a directory: open fails
+    fs::create_directories(dir / "j.nwtl");
+    {
+        UseList l(ListChoice{ListMode::journal, (dir / "j.nwtl").string()});
+        test::require(l.add(1, 2) && l.add(3, 4), "keys accepted");
+        test::require(l.flush() == 0 && l.failed_flushes() == 1 && l.pending() == 0,
+                      "open failure: nothing written, counted, buffer dropped");
+        test::require(l.preload(1) && l.flush() == 0 && l.failed_flushes() == 1,
+                      "the in-memory list still works and an empty flush is a no-op");
+    }
+    // the parent directory does not exist
+    {
+        UseList l(ListChoice{ListMode::journal, (dir / "missing" / "j.nwtl").string()});
+        l.add(1, 2);
+        test::require(l.flush() == 0 && l.failed_flushes() == 1, "missing directory: counted, no crash");
+    }
+    fs::remove_all(dir);
+}
+
+void test_log_ignores_timing() {
+    Stats a;
+    a.adopted = 3;
+    a.ns_scan = 10;
+    Stats b = a;
+    b.ns_scan = 99999;
+    b.ns_adopt = 5;
+    b.slow_swaps = 2;
+    test::require(a.same_counts(b) && !(a == b), "timing fields do not count as a change");
+    b.hits = 1;
+    test::require(!a.same_counts(b), "a counter moving does");
+    Stats c = a;
+    c.capped = 1;
+    test::require(!a.same_counts(c), "new fields count too");
+    const std::string line = c.line(5, 1, 2);
+    test::require(line.find(" mips=0 capped=1 stale_full=0 ") != std::string::npos, "new fields are printed");
+}
+
 int main() {
     test_parse();
     test_eligible();
@@ -473,6 +703,12 @@ int main() {
     test_prefilter();
     test_time_budget();
     test_missing_journal_is_noop();
+    test_scan_budgeted();
+    test_adopt_budgeted();
+    test_caps_and_hash();
+    test_unterminated_final_line();
+    test_journal_open_failure();
+    test_log_ignores_timing();
     std::puts("tex_preload_test passed");
     return 0;
 }
