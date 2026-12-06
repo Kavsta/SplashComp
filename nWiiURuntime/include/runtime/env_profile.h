@@ -207,6 +207,15 @@ inline Vars profile_vars(std::string_view name) {
         // the load frame's FSReadFile 14.3 -> 5.1 ms. Same bytes
         // (fs_read_bulk_test). Env-overridable (=0).
         v.emplace_back("NWIIU_FS_READ_BULK", "1");
+        // texpre 2026-12-06, USER-approved ("looks good enable as the default"):
+        // texture preload from the use-list journal (textures.nwtl next to the
+        // pipeline journal). The first play records and preloads nothing; a
+        // missing or old-version journal is a no-op. b2 prisma route, 3 runs/arm:
+        // frames > 40 ms 6.3 -> 3.7, first-use texture 117 -> 16 ms, plaza entry
+        // 42 -> 34 ms, +45 MB, framediff clean. Prefilter and the 400 us per-swap
+        // budget are code defaults. Env-overridable (=0). SHADER_CACHE_PAGEIN stays off.
+        v.emplace_back("NWIIU_TEX_PRELOAD", "1");
+        v.emplace_back("NWIIU_TEX_PRELOAD_MB", "8");
         // hitches 2026-12-06: expanded-heap HLE on chunked lists (heapscan
         // 12-05). Replay of the whole b2 prisma route's 382,528 heap ops:
         // every result and the MEM2 guest image identical to the reference;

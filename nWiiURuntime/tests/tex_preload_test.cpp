@@ -425,6 +425,42 @@ void test_time_budget() {
 }
 }  // namespace
 
+// texpre: with the preload on by default, a first play has no journal (or an
+// old one): nothing is preloaded, no key or shape matches, the first uses are
+// recorded and the next session reads them back.
+void test_missing_journal_is_noop() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::temp_directory_path() / "tex_preload_nojournal";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const ListChoice c = choose_list(nullptr, dir.string());
+    test::require(c.mode == ListMode::journal && !fs::exists(c.path), "journal chosen, file absent");
+    {
+        UseList l(c);
+        test::require(l.enabled() && l.size() == 0 && !l.stale_dropped(), "missing journal = empty list");
+        test::require(!l.preload(1) && !l.preload(0xFFFFFFFFFFFFFFFFull), "nothing is preloaded");
+        test::require(!l.shape_may_match(5), "prefilter skips every announcement");
+        test::require(l.flush() == 0 && !fs::exists(c.path), "no write without a first use");
+        test::require(l.add(42, 7), "first use is recorded");
+    }
+    {
+        UseList l(c);
+        test::require(l.preload(42) && l.shape_may_match(7), "the next session preloads it");
+    }
+    // an old-version journal is dropped, also harmless
+    {
+        std::FILE* f = std::fopen(c.path.c_str(), "wb");
+        std::fputs("# nwtl v0 old\n000000000000002a\n", f);
+        std::fclose(f);
+        UseList l(c);
+        test::require(l.stale_dropped() && !l.preload(42), "old-version journal preloads nothing");
+    }
+    // no cache dir, or the list disabled: off
+    test::require(choose_list(nullptr, "").mode == ListMode::none, "no shader cache = no preload");
+    test::require(choose_list("0", dir.string()).mode == ListMode::none, "LIST=0 = off");
+    fs::remove_all(dir);
+}
+
 int main() {
     test_parse();
     test_eligible();
@@ -436,6 +472,7 @@ int main() {
     test_list_journal();
     test_prefilter();
     test_time_budget();
+    test_missing_journal_is_noop();
     std::puts("tex_preload_test passed");
     return 0;
 }

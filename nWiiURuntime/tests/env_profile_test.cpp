@@ -393,6 +393,28 @@ void test_fs_read_bulk_row() {
     test::require(std::string(e.get("NWIIU_FS_READ_BULK")) == "0", "explicit =0 wins over the row");
 }
 
+// texpre 2026-12-06: texture preload on in the fast profile only; page-in stays off.
+void test_tex_preload_rows() {
+    const auto cf = profile_vars("color-splash-fast");
+    test::require(has(cf, "NWIIU_TEX_PRELOAD", "1"), "color-splash-fast sets NWIIU_TEX_PRELOAD=1");
+    test::require(has(cf, "NWIIU_TEX_PRELOAD_MB", "8"), "color-splash-fast sets NWIIU_TEX_PRELOAD_MB=8");
+    for (const auto& [key, val] : cf) {
+        test::require(key != "NWIIU_SHADER_CACHE_PAGEIN", "page-in stays off in the fast profile");
+    }
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_TEX_PRELOAD" && key != "NWIIU_TEX_PRELOAD_MB",
+                          "other profiles leave the texture preload unset");
+        }
+    }
+    Env e;
+    e.set("NWIIU_TEX_PRELOAD", "0");
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    test::require(std::string(e.get("NWIIU_TEX_PRELOAD")) == "0", "explicit =0 turns the preload off");
+    test::require(std::string(e.get("NWIIU_TEX_PRELOAD_MB")) == "8", "MB row still applied");
+}
+
 // hitches 2026-12-06: chunked expanded-heap HLE in the fast profile only.
 void test_heap_fast_row() {
     test::require(has(profile_vars("color-splash-fast"), "NWIIU_HEAP_FAST", "1"),
@@ -493,6 +515,7 @@ int main() {
     test_gbuf_rows();
     test_gbuf_warning_wiring();
     test_fs_read_bulk_row();
+    test_tex_preload_rows();
     test_heap_fast_row();
     test_unknown_and_empty();
     test_color_splash();
