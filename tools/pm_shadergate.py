@@ -11,7 +11,10 @@ prepare FAILS unless
   * the card completed: a "SHADER-PREPARE ... total_ms=" line (the prewarm returned) with hold=1,
   * skipped list entries (deadline or nothing to build from) and unresolved records
     (unresolved_vs / unresolved_ps / unresolved_legacy) are within the allowlist,
-  * the in-process scan did not refuse ("SHADER-PREPARE-SCAN ... why=" other than the marker).
+  * the in-process scan did not refuse ("SHADER-PREPARE-SCAN ... why=" other than the marker),
+  * the scan rebuilt every register variant of the list ("variants=B/L" with B == L; never allowlisted:
+    a variant that does not rebuild means the exe is older than the list's tools, or the list needs the
+    harvest check of tools/pm_harvest_pipelines.sh, which drops such variants with their records).
 game FAILS on ANY live compile in the last "SHADER-LIVE-COUNT" line (translate / pipeline /
   async), unless the per-title allowlist covers it; no count line at all = FAIL (nothing proves 0).
 
@@ -119,6 +122,11 @@ def judge_prepare(text, allow=None):
         info.append("scan: ran=%s%s" % (s.group(1), s.group(2)))
         if why and why.group(1) != "marker":
             bad.append("first-launch scan did not run cleanly: %s" % why.group(1))
+        var = re.search(r"\bvariants=(\d+)/(\d+)", s.group(2))
+        if s.group(1) == "1" and var and int(var.group(1)) < int(var.group(2)):
+            bad.append("register variants built %s of %s: the scan did not rebuild %d harvested variants (exe older "
+                       "than the list's tools, or the list skipped the harvest check)"
+                       % (var.group(1), var.group(2), int(var.group(2)) - int(var.group(1))))
     f = last(FIRST, text)
     if f:
         info.append("first frame at %s ms" % f.group(1))

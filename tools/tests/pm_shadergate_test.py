@@ -56,6 +56,16 @@ ok, lines = g.judge_prepare(PREP_OK.replace("failures=0", 'failures=0 why="refus
 expect(not ok, "refused scan fails", lines)
 ok, lines = g.judge_prepare(PREP_OK.replace("ran=1 skipped=0", 'ran=0 skipped=1').replace("failures=0", 'failures=0 why="marker"'))
 expect(ok, "a skipped scan (marker) is fine", lines)
+ok, lines = g.judge_prepare(PREP_OK.replace("index=120", "variants=6/6 index=120"))
+expect(ok, "every register variant rebuilt passes", lines)
+ok, lines = g.judge_prepare(PREP_OK.replace("index=120", "variants=4/6 index=120"))
+expect(not ok and any("register variants built 4 of 6" in l for l in lines), "a variant the scan did not rebuild fails", lines)
+ok, lines = g.judge_prepare(PREP_OK.replace("index=120", "variants=4/6 index=120"),
+                            {"prepare_unresolved": (99, "x", "2026-12-06"), "prepare_skipped": (99, "x", "2026-12-06")})
+expect(not ok, "a variant miss is never covered by the allowlist", lines)
+ok, lines = g.judge_prepare(PREP_OK.replace("ran=1 skipped=0", "ran=0 skipped=1")
+                            .replace("index=120", "variants=0/0 index=120").replace("failures=0", 'failures=0 why="marker"'))
+expect(ok, "a warm launch (scan skipped, variants 0/0) passes", lines)
 
 ok, lines = g.judge_game(GAME_OK)
 expect(ok, "zero live passes", lines)
