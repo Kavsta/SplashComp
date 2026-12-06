@@ -100,7 +100,8 @@ harvest whenever play reaches new areas.
    launcher only. The first launch scans the dump, prewarms the list behind the
    card, then plays the route. Gate: `tools/pm_shadergate.sh game <log>` passes
    (0 live translates and 0 live pipelines outside the allowlist), and the card
-   reaches 100 %. Record the prepare time and the first-frame time.
+   reaches 100 %. Several logs (or a run dir) are judged one by one and all must
+   pass; `SHADER-LIVE` lines after the last count line add to that count. Record the prepare time and the first-frame time.
 5. **Warm rehearsal.** The same route a second time gives 0 live and a short
    prewarm (record its ms).
 6. **Invalidation.** A translator, converter or pipeline-key change bumps
@@ -166,7 +167,7 @@ generic and default off; a title opts in through its profile.
 |---|---|---|
 | S0 | `SHADER-LIVE-COUNT translate= pipeline= async= stalls= stall_ms= swap= at=` every 600 swaps, before `NWIIU_EXIT_SWAP` and at exit; `SHADER-PREPARE scan_ms= prewarm_ms= total_ms= hold=` | always |
 | S1 | `[shader_list]` in `configs/<title>.toml` (list, signatures, gates, allow); `NWIIU_TITLE_CONFIG` names the toml (the launcher sets it); `NWIIU_PREWARM_LIST` set by hand wins, `=0` opts out; `SHADER-LIST-CONFIG` line | `NWIIU_SHADER_LIST=1` |
-| S2 | first launch: in-process scan of the player's dump behind the card ("SCANNING SHADERS", monotonic bar), marker `scan/inproc.nwsk` (stamp + list + signatures), then the list resolves exactly: VS through the scan's stage index, PS through the dump's PS catalog + the record's `ps_full` id (program + registers + cube mask), stored under the runtime's own stage key | `NWIIU_SHADER_LIST=1`, `NWIIU_SHADER_SCAN=0` skips the scan |
+| S2 | first launch: in-process scan of the player's dump behind the card ("SCANNING SHADERS", monotonic bar), marker `scan/inproc.nwsk` (stamp + list + signatures; written only after the prewarm that follows completed, so a launch cut by a quit, crash or the prewarm deadline scans again), then the list resolves exactly: VS through the scan's stage index, PS through the dump's PS catalog + the record's `ps_full` id (program + registers + cube mask), stored under the runtime's own stage key | `NWIIU_SHADER_LIST=1`, `NWIIU_SHADER_SCAN=0` skips the scan |
 | S3 | MSL cache keyed on the pre-optimizer SPIR-V + `kOptimizerVersion`: the SPIR-V optimizer runs only on an MSL miss (`opt_runs=` on the prewarm line) | `NWIIU_SHADER_OPT_CACHE=1` |
 | S4 | `tools/pm_shadergate.sh prepare\|game <title> <logs>`, allowlist `configs/<title>/live-allow.tsv` (kind, max, reason, date; printed every run) | - |
 | S5 | re-keyed / id-less journal records written back once into `pipelines2.nwj` | `NWIIU_JOURNAL_REWRITE` (default = `NWIIU_SHADER_LIST`) |
