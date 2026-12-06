@@ -51,6 +51,8 @@ public:
         resident_reuse_ = resident;
     }
     void stage_frame_end() {
+        // gbuf NWIIU_BATCH_PASS_ALIGN: a due batch never carries into the next frame.
+        if (const char* why = gate_.at_frame_end()) flush(why);
         if (++gb_frames_ == 30) {
             if (copy_dedup_on()) {
                 std::fprintf(stderr, "COPY-DEDUP swap=%u frames=30 skipped=%llu\n", stage_swap_,
@@ -454,7 +456,7 @@ public:
             return;
         }
         if (gpu_batch_mode() == 2) {
-            if (flush_due_) flush("align");
+            if (const char* why = gate_.before_new_pass()) flush(why);
             stream_.add_clear_depth(depth.handle, clear);
             maybe_full();
             return;
@@ -579,7 +581,7 @@ public:
         const uint32_t cw = std::min(source.width, destination.width) * source.scale;
         const uint32_t ch = std::min(source.height, destination.height) * source.scale;
         if (gpu_batch_mode() == 2) {
-            if (flush_due_) flush("align");
+            if (const char* why = gate_.before_new_pass()) flush(why);
             if (copy_dedup_on() &&
                 stream_.repeats_pending_copy(source.handle, destination.handle, cw, ch)) {
                 ++copy_dedup_skipped_;
@@ -869,7 +871,7 @@ public:
 
     void clear(Texture target, const std::array<float, 4>& color) {
         if (gpu_batch_mode() == 2) {
-            if (flush_due_) flush("align");
+            if (const char* why = gate_.before_new_pass()) flush(why);
             stream_.add_clear(target.handle, color);
             maybe_full();
             return;
@@ -1532,7 +1534,7 @@ public:
         uniform_words_.clear();
         vertex_stage_cache_.clear();
         arena_.reset();
-        flush_due_ = false;
+        gate_.flushed();
         timing_note(t0, true);
     }
 
@@ -1565,7 +1567,7 @@ public:
     void align_before_draw(const Texture& target, const DrawExtras& extras,
                            const Raster* raster, std::span<const Texture> vertex_sampled,
                            std::span<const Texture> sampled) {
-        if (!flush_due_) return;
+        if (!gate_.due()) return;
         std::array<stream::Handle, stream::kMaxColor> colors{};
         uint32_t n = 0;
         colors[n++] = target.handle;
@@ -2189,22 +2191,14 @@ private:
                 const char* v = std::getenv("NWIIU_GPU_BATCH_LIMIT");
                 return v != nullptr ? static_cast<size_t>(std::strtoul(v, nullptr, 10)) : size_t{0};
             }();
-            if (const size_t cap = pass_align_cap(); cap != 0) {
-                // gbuf NWIIU_BATCH_PASS_ALIGN: hard limits flush now; the soft
-                // count only marks the batch due (flushed at the next entry
-                // that starts a new pass, see align_before_draw).
-                if (arena_.used() >= (24u << 20) || stream_.size() >= cap ||
-                    (limit != 0 && stream_.size() >= limit)) {
-                    flush(arena_.used() >= (24u << 20) ? "bytes" : "cap");
-                } else if (stream_.size() >= batch_flush_entries()) {
-                    flush_due_ = true;
-                }
-                return;
-            }
-            if (batch_full(arena_.used(), stream_.size(),
-                           BatchLimits{24u << 20, batch_flush_entries()}) ||
-                (limit != 0 && stream_.size() >= limit)) {
-                flush(arena_.used() >= (24u << 20) ? "bytes" : "full");
+            // gbuf NWIIU_BATCH_PASS_ALIGN (cap != 0): hard limits flush now; the
+            // soft count only marks the batch due (flushed at the next entry
+            // that starts a new pass, see align_before_draw, or at frame end).
+            if (const char* why = gate_.after_entry(
+                    arena_.used(), stream_.size(),
+                    stream::BatchCaps{24u << 20, batch_flush_entries(), pass_align_cap(),
+                                      limit})) {
+                flush(why);
             }
             return;
         }
@@ -2353,7 +2347,7 @@ private:
     passtrace::Range ptrace_range_{passtrace::parse_range(std::getenv("NWIIU_PASS_TRACE"))};
     passtrace::Ids ptrace_ids_;
     const char* flush_why_{"ext"};
-    bool flush_due_{};  // gbuf NWIIU_BATCH_PASS_ALIGN: soft limit reached
+    stream::BatchGate gate_;  // gbuf: batch flush control (pass-align due state)
     uint32_t gb_frames_{};
     uint64_t copy_dedup_skipped_{};  // gbuf NWIIU_COPY_DEDUP, per 30 frames
     struct LoadStoreStats {

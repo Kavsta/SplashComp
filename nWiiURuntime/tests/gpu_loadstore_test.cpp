@@ -1,12 +1,16 @@
 // gbuf: NWIIU_RT_LOADSTORE store policy (apply_store_policy), the
-// NWIIU_BATCH_PASS_ALIGN continuation test (Stream::continues_last_pass), the
-// NWIIU_COPY_DEDUP check (Stream::repeats_pending_copy) and the switch
-// parsers. Synthetic handles only.
+// NWIIU_BATCH_PASS_ALIGN continuation test (Stream::continues_last_pass) and
+// flush control (BatchGate), the NWIIU_COPY_DEDUP check
+// (Stream::repeats_pending_copy, scan bound) and the switch parsers.
+// Synthetic handles only.
 #include "runtime/gpu_stream.h"
 #include "test_support.h"
 
+#include <algorithm>
+#include <cstring>
 #include <map>
 #include <random>
+#include <string>
 
 namespace {
 using namespace nwii::runtime;
@@ -476,6 +480,183 @@ void test_copy_dedup_random_exact() {
     }
     test::require(yes > 100, "random dedupe streams exercise the yes path");
 }
+// Review round 1: the backward scan is bounded (kDedupScan entries), so a
+// batch of many unrelated copies is no longer quadratic. Beyond the bound the
+// answer is "no" (the copy is recorded again), never a wrong "yes".
+void test_copy_dedup_bound() {
+    static_assert(Stream::kDedupScan == 64);
+    const Handle a = H(1), b = H(2), c = H(3), d = H(4), e = H(5);
+    for (size_t gap : {size_t{0}, size_t{1}, size_t{62}, size_t{63}, size_t{64}, size_t{65},
+                       size_t{8191}}) {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        for (size_t k = 0; k < gap; ++k) s.add_copy(c, d, 64, 64);  // unrelated copies
+        test::require(s.repeats_pending_copy(a, b, 64, 64) == (gap + 1 <= Stream::kDedupScan),
+                      "dedupe finds the copy exactly within the last kDedupScan entries");
+    }
+    for (size_t gap : {size_t{63}, size_t{64}}) {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        for (size_t k = 0; k < gap; ++k) draw(s, {e}, nullptr, {a, b});  // reads only
+        test::require(s.repeats_pending_copy(a, b, 64, 64) == (gap == 63),
+                      "draws count toward the scan bound");
+    }
+    {
+        // A writer beyond the bound with the identical copy inside it: found.
+        Stream s;
+        draw(s, {b});
+        for (size_t k = 0; k < 100; ++k) s.add_copy(c, d, 64, 64);
+        s.add_copy(a, b, 64, 64);
+        for (size_t k = 0; k < 10; ++k) s.add_copy(c, d, 64, 64);
+        test::require(s.repeats_pending_copy(a, b, 64, 64), "copy within the bound found");
+    }
+}
+
+// Review round 1: flush labels and the due flag, against the pre-review
+// conditions of WwhdGpu::maybe_full (flush decision and due flag unchanged;
+// NWIIU_GPU_BATCH_LIMIT now has its own label instead of "full" / "cap").
+void test_batch_gate_labels() {
+    const auto label = [](const char* why) { return std::string(why ? why : "-"); };
+    {
+        BatchGate g;
+        const BatchCaps off{1000, 128, 0, 0};
+        test::require(g.after_entry(0, 127, off) == nullptr && !g.due(), "off: below soft");
+        test::require(label(g.after_entry(0, 128, off)) == "full" && !g.due(), "off: soft = full");
+        test::require(label(g.after_entry(1000, 1, off)) == "bytes", "off: bytes");
+        const BatchCaps lim{1000, 128, 0, 50};
+        test::require(label(g.after_entry(0, 50, lim)) == "limit", "off: GPU_BATCH_LIMIT label");
+        test::require(label(g.after_entry(1000, 50, lim)) == "bytes", "bytes wins over limit");
+        test::require(!g.due() && g.at_frame_end() == nullptr && g.before_new_pass() == nullptr,
+                      "off: never due");
+    }
+    {
+        BatchGate g;
+        const BatchCaps on{1000, 128, 2048, 0};
+        test::require(g.after_entry(0, 127, on) == nullptr && !g.due(), "on: below soft");
+        test::require(g.after_entry(0, 128, on) == nullptr && g.due(), "on: soft marks due");
+        test::require(label(g.before_new_pass()) == "align" && label(g.at_frame_end()) == "frame",
+                      "due: align / frame labels");
+        test::require(label(g.after_entry(0, 2048, on)) == "cap", "on: hard cap");
+        test::require(label(g.after_entry(1000, 5, on)) == "bytes", "on: bytes");
+        const BatchCaps lim{1000, 128, 2048, 300};
+        test::require(label(g.after_entry(0, 300, lim)) == "limit", "on: GPU_BATCH_LIMIT label");
+        g.flushed();
+        test::require(!g.due() && g.before_new_pass() == nullptr && g.at_frame_end() == nullptr,
+                      "flushed clears due");
+    }
+    // Grid against the pre-review maybe_full conditions.
+    for (size_t cap : {size_t{0}, size_t{256}}) {
+        for (size_t limit : {size_t{0}, size_t{50}, size_t{128}, size_t{200}, size_t{400}}) {
+            for (size_t bytes : {size_t{0}, size_t{999}, size_t{1000}}) {
+                for (size_t n = 1; n <= 300; ++n) {
+                    BatchGate g;
+                    const char* why = g.after_entry(bytes, n, BatchCaps{1000, 128, cap, limit});
+                    const bool hard = bytes >= 1000 || (limit != 0 && n >= limit);
+                    const bool old_flush = cap != 0 ? (hard || n >= cap) : (hard || n >= 128);
+                    const bool old_due = cap != 0 && !old_flush && n >= 128;
+                    test::require((why != nullptr) == old_flush, "flush decision unchanged");
+                    test::require(g.due() == old_due, "due flag unchanged");
+                    if (why == nullptr) continue;
+                    const std::string w = why;
+                    const std::string want = bytes >= 1000                  ? "bytes"
+                                             : (limit != 0 && n >= limit) ? "limit"
+                                             : cap != 0                   ? "cap"
+                                                                          : "full";
+                    test::require(w == want, "flush label names the limit that fired");
+                }
+            }
+        }
+    }
+}
+
+// Review round 1 (frame end): the WwhdGpu wiring of BatchGate driven over
+// frames. Draws that continue the last pass never end a pass, so before the
+// review a due batch whose frame ended inside such a pass was carried into the
+// next frame and grew up to the hard cap. With the frame-end hook no batch is
+// due at the start of a frame.
+struct GateDriver {
+    Stream s;
+    BatchGate g;
+    BatchCaps caps;
+    bool frame_hook = true;
+    size_t max_batch = 0;
+    size_t frame_flushes = 0;
+    size_t spans = 0;  // batches that were due at a frame end and carried over
+    explicit GateDriver(BatchCaps c) : caps(c) {}
+    void flush(const char* why) {
+        if (std::strcmp(why, "frame") == 0) ++frame_flushes;
+        max_batch = std::max(max_batch, s.size());
+        s.clear();
+        g.flushed();
+    }
+    void after() {
+        if (const char* why = g.after_entry(0, s.size(), caps)) flush(why);
+    }
+    void draw_to(Handle color) {  // align_before_draw, then record
+        if (g.due() && !s.continues_last_pass({&color, 1}, nullptr, false, {})) flush("align");
+        draw(s, {color});
+        after();
+    }
+    void clear(Handle target) {
+        if (const char* why = g.before_new_pass()) flush(why);
+        s.add_clear(target, {});
+        after();
+    }
+    void frame_end() {
+        if (frame_hook) {
+            if (const char* why = g.at_frame_end()) flush(why);
+        }
+        if (g.due()) ++spans;
+    }
+};
+
+void test_batch_gate_frames() {
+    const Handle t = H(7);
+    // Frames of 200 draws into one target with no clear, 30 in a row.
+    for (bool hook : {false, true}) {
+        GateDriver d(BatchCaps{24u << 20, 128, 2048, 0});
+        d.frame_hook = hook;
+        for (int f = 0; f < 30; ++f) {
+            for (int k = 0; k < 200; ++k) d.draw_to(t);
+            d.frame_end();
+        }
+        if (!hook) {
+            test::require(d.spans > 0 && d.max_batch == 2048,
+                          "without the hook a due batch spans frames up to the hard cap");
+        } else {
+            test::require(d.spans == 0 && d.frame_flushes == 30 && d.max_batch == 200,
+                          "frame end flushes the due batch");
+        }
+    }
+    // Pass-align off: the frame-end hook never fires (OFF path unchanged).
+    {
+        GateDriver d(BatchCaps{24u << 20, 128, 0, 0});
+        for (int f = 0; f < 30; ++f) {
+            for (int k = 0; k < 200; ++k) d.draw_to(t);
+            d.frame_end();
+        }
+        test::require(d.frame_flushes == 0 && d.spans == 0 && d.max_batch == 128,
+                      "off: soft flushes only");
+    }
+    // Random frames: invariants with the hook.
+    std::mt19937 rng(612);
+    GateDriver d(BatchCaps{24u << 20, 128, 512, 0});
+    for (int f = 0; f < 400; ++f) {
+        const int n = static_cast<int>(rng() % 700);
+        Handle cur = H(1 + rng() % 3);
+        for (int k = 0; k < n; ++k) {
+            const uint32_t r = rng() % 100;
+            if (r < 3) d.clear(H(1 + rng() % 3));
+            else if (r < 6) cur = H(1 + rng() % 3);
+            d.draw_to(cur);
+        }
+        d.frame_end();
+        test::require(!d.g.due(), "no batch is due at the start of a frame");
+    }
+    test::require(d.spans == 0 && d.frame_flushes > 0 && d.max_batch <= 512,
+                  "random frames: no span, hook used, hard cap kept");
+}
+
 }  // namespace
 
 int main() {
@@ -491,5 +672,8 @@ int main() {
     test_continues_matches_plan();
     test_copy_dedup();
     test_copy_dedup_random_exact();
+    test_copy_dedup_bound();
+    test_batch_gate_labels();
+    test_batch_gate_frames();
     return 0;
 }

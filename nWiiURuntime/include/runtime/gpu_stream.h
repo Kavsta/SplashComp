@@ -34,8 +34,8 @@ inline int parse_batch_mode(const char* value) {
 // the default hard cap of 2048 entries per batch; a number >= 2 = that hard
 // cap, clamped to [soft, 8192] (soft = NWIIU_BATCH_FLUSH). Malformed = off.
 // On: reaching the soft limit no longer flushes in the middle of a render pass;
-// the batch is flushed at the next entry that would start a new pass (or at
-// the hard cap / the 24 MB staging limit).
+// the batch is flushed at the next entry that would start a new pass, at frame
+// end (BatchGate::at_frame_end), or at the hard cap / the 24 MB staging limit.
 inline size_t parse_pass_align(const char* value, size_t soft) {
     if (value == nullptr || value[0] < '1' || value[0] > '9') return 0;
     char* end = nullptr;
@@ -46,15 +46,57 @@ inline size_t parse_pass_align(const char* value, size_t soft) {
     return n > 8192 ? 8192 : static_cast<size_t>(n);
 }
 
-// gbuf NWIIU_RT_LOADSTORE: unset, empty or '0' = off; anything else = on.
 // gbuf NWIIU_COPY_DEDUP: unset, empty or "0..." off, anything else on.
 inline bool parse_copy_dedup(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
+// gbuf NWIIU_RT_LOADSTORE: unset, empty or '0' = off; anything else = on.
 inline bool parse_loadstore(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
+
+// gbuf: the batch limits of the stream recorder (WwhdGpu::maybe_full),
+// checked after every recorded entry.
+struct BatchCaps {
+    size_t max_bytes;  // staged arena bytes (24 MB)
+    size_t soft;       // NWIIU_BATCH_FLUSH entries
+    size_t cap;        // NWIIU_BATCH_PASS_ALIGN hard cap, 0 = pass-align off
+    size_t limit;      // NWIIU_GPU_BATCH_LIMIT entries, 0 = unset
+};
+
+// gbuf: flush control of the stream recorder. Each hook returns the flush
+// label (a static string for NWIIU_PASS_TRACE / GPU-FLUSH-WHY) or nullptr =
+// keep recording; the caller flushes, and its flush calls flushed().
+// Pass-align off: every limit flushes at once ("bytes", "limit", "full"); the
+// batch is never due. Pass-align on: bytes, limit and the hard cap ("cap")
+// flush at once; the soft count only marks the batch due, and a due batch is
+// flushed before the next entry that starts a new render pass ("align") or at
+// frame end ("frame"), whichever comes first.
+class BatchGate {
+public:
+    const char* after_entry(size_t bytes, size_t entries, const BatchCaps& caps) {
+        if (bytes >= caps.max_bytes) return "bytes";
+        if (caps.limit != 0 && entries >= caps.limit) return "limit";
+        if (caps.cap != 0) {
+            if (entries >= caps.cap) return "cap";
+            if (entries >= caps.soft) due_ = true;
+            return nullptr;
+        }
+        return entries >= caps.soft ? "full" : nullptr;
+    }
+    // Before an entry that starts a new pass (clear, depth clear, copy, or a
+    // draw that does not continue the last pass).
+    const char* before_new_pass() const { return due_ ? "align" : nullptr; }
+    // After the swap: a due batch is not carried into the next frame, where
+    // draws that continue its last pass would grow it up to the hard cap.
+    const char* at_frame_end() const { return due_ ? "frame" : nullptr; }
+    bool due() const { return due_; }
+    void flushed() { due_ = false; }
+
+private:
+    bool due_ = false;
+};
 
 // Per-draw dynamic pass state. Default = what a fresh pass has (SDL sets the
 // full-target viewport/scissor and stencil reference 0).
@@ -218,10 +260,16 @@ public:
     // either texture (draw attachment, clear, copy destination), so a second
     // copy would write the same bytes again. External writes (upload, release)
     // flush the stream first (flush_if_used), so they never sit in between.
+    // Only the last kDedupScan entries are examined: an older identical copy
+    // is not found and the copy is simply recorded again (exact either way),
+    // so a batch costs O(entries * kDedupScan), not O(entries^2), up to the
+    // pass-align hard cap of 8192 entries.
+    static constexpr size_t kDedupScan = 64;
     bool repeats_pending_copy(Handle source, Handle destination, uint32_t width,
                               uint32_t height) const {
         const auto writes = [&](Handle h) { return h == source || h == destination; };
-        for (auto it = entries_.rbegin(); it != entries_.rend(); ++it) {
+        size_t left = kDedupScan;
+        for (auto it = entries_.rbegin(); it != entries_.rend() && left != 0; ++it, --left) {
             switch (it->kind) {
             case EntryKind::copy: {
                 const auto& c = copies_[it->index];
