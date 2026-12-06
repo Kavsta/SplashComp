@@ -1104,6 +1104,59 @@ void V2_variant_misses_and_harvest_check() {
         check(WIFEXITED(bad) && WEXITSTATUS(bad) == 1 && plist::read_list(list_file, after).empty() && after == l,
               "V2 CLI refuses a file that is not a stage index and changes nothing");
     }
+
+    // nwiiu_shader_scan --check-list: the first-launch scan (PS catalog) + the runtime's resolve rules in one step;
+    // a record whose PS stage the dump does not have is reported (and dropped with --drop-unresolved)
+    if (!g_tool.empty()) {
+        const auto ps_blob = blob_for(archive_a(), 0, 2, fetch);
+        const auto ps_id = shcache::ps_stage_id(ps_blob.ps_program);
+        auto patched = ps_blob.ps_program;
+        patched.back() ^= 0x5a;  // a PS the scan never sees
+        const auto record_ps = [&](uint64_t hash, const shcache::ShaderKey& vs, const std::vector<uint8_t>& prog) {
+            auto r = record(hash, vs);
+            r.ps_id = ps_id;
+            r.ps_cube = 0;
+            r.ps_full = shcache::ps_stage_full_id(prog, ps_blob.ps_regs, 0);
+            return r;
+        };
+        const std::vector<shcache::PipelineRecord> list2 = {record_ps(11, good_id, ps_blob.ps_program),
+                                                            record_ps(12, scanned_id, patched),
+                                                            record_ps(13, wrong, ps_blob.ps_program)};
+        const auto list2_file = tmp.path() / "pm2.nwpl", var2_file = tmp.path() / "pm2.nwvr";
+        check(plist::write_list(list2_file, list2, plist::Gates{true, true}) && plist::write_variants(var2_file, vars),
+              "V2 check-list inputs written");
+        {
+            std::ofstream(tmp.path() / "scan.toml") << "[shader_scan]\ncontainers = [\"nw4f_bfsha\"]\nroots = [\"content/shaders\"]\n"
+                                                       "compression = [\"lz11_wrapped\", \"none\"]\n";
+        }
+        const std::string base = "\"" + g_tool + "\" --title-root \"" + tmp.path().string() + "\" --profile \"" +
+                                 (tmp.path() / "scan.toml").string() + "\" --signatures-file \"" + sig_file.string() +
+                                 "\" --variants \"" + var2_file.string() + "\" --check-list \"" + list2_file.string() + "\"";
+        const int rc = std::system((base + " --cache \"" + (tmp.path() / "k1").string() + "\" --check-write > \"" +
+                                    (tmp.path() / "k1.out").string() + "\" 2>/dev/null").c_str());
+        const auto out = slurp(tmp.path() / "k1.out");
+        std::vector<shcache::PipelineRecord> back;
+        std::vector<plist::VariantRecord> vback;
+        check(WIFEXITED(rc) && WEXITSTATUS(rc) == 0 && plist::read_list(list2_file, back).empty() && back.size() == 2 &&
+                  back[0].pipeline_hash == 11 && back[1].pipeline_hash == 12 &&
+                  plist::read_variants(var2_file, vback).empty() && vback.size() == 1 && vback[0].vs_id == good_id,
+              "V2 check-list drops the lost variants with their record, keeps the PS-unresolved one by default");
+        check(out.find("keep unresolved ps " + ps_id.hex()) != std::string::npos &&
+                  out.find("PS register variant") != std::string::npos &&
+                  out.find("unresolved vs 0 ps 1, unresolved dropped 0") != std::string::npos,
+              "V2 check-list names the unresolved PS and counts it");
+        const int rc2 = std::system((base + " --cache \"" + (tmp.path() / "k2").string() + "\" --check-write --drop-unresolved > \"" +
+                                     (tmp.path() / "k2.out").string() + "\" 2>/dev/null").c_str());
+        check(WIFEXITED(rc2) && WEXITSTATUS(rc2) == 0 && plist::read_list(list2_file, back).empty() && back.size() == 1 &&
+                  back[0].pipeline_hash == 11 &&
+                  slurp(tmp.path() / "k2.out").find("records 2 -> 1") != std::string::npos,
+              "V2 check-list --drop-unresolved drops the PS-unresolved record too");
+        const int rc3 = std::system((base + " --cache \"" + (tmp.path() / "k3").string() + "\" > \"" +
+                                     (tmp.path() / "k3.out").string() + "\" 2>/dev/null").c_str());
+        check(WIFEXITED(rc3) && WEXITSTATUS(rc3) == 0 &&
+                  slurp(tmp.path() / "k3.out").find("variants 1 -> 1 (dropped 0, not rebuilt) records 1 -> 1") != std::string::npos,
+              "V2 check-list on the checked files finds nothing more");
+    }
 }
 
 }  // namespace

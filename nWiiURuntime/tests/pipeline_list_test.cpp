@@ -290,6 +290,47 @@ void test_check_variants() {
     test::require(e.variants_dropped == 0 && e.records_dropped_variant == 0 && e.records_unresolved == 0 &&
                       l3 == list && v3 == vars && e.lines.empty(),
                   "check: a fully indexed list and variant file are left untouched");
+
+    // with the first-launch PS catalog: PS resolves exactly like the runtime (match_ps on ps_full + cube)
+    plist::PsCatalog cat;
+    const std::vector<uint8_t> prog = {0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0};
+    const ShaderKey pid{0x51, 0x52};
+    cat.by_id[pid].push_back({prog, {7, 8, 9}});
+    const auto full_ok = ps_stage_full_id(prog, std::vector<uint32_t>{7, 8, 9}, 0x8000);
+    // (no gate env here, so the full id hashes the program only: a patched program stands in for a register variant)
+    const std::vector<uint8_t> patched = {0x10, 0x20, 0x30, 0x41, 0, 0, 0, 0};
+    const auto full_var = ps_stage_full_id(patched, std::vector<uint32_t>{7, 8, 9}, 0x8000);
+    test::require(!(full_ok == full_var), "check: another PS stage gives another ps_full");
+    const auto ps_rec = [&](uint64_t hash, ShaderKey ps_id, ShaderKey full) {
+        auto r = rec(hash);
+        r.vs_id = scanned;
+        r.ps_id = ps_id;
+        r.ps_full = full;
+        r.ps_cube = 0x8000;
+        return r;
+    };
+    const std::vector<PipelineRecord> pl = {ps_rec(1, pid, full_ok), ps_rec(2, pid, full_var), ps_rec(3, pid, full_var),
+                                            ps_rec(4, {0x61, 0x62}, full_ok), with_ids(5, scanned)};
+    auto l4 = pl;
+    auto v4 = std::vector<plist::VariantRecord>{};
+    const auto f = plist::check_variants(l4, v4, index, false, &cat);
+    test::require(f.records_unresolved_ps == 3 && f.records_unresolved == 0 && l4 == pl,
+                  "check: 3 records whose ps_full no scanned register set gives are counted and kept");
+    size_t reg_lines = 0, prog_lines = 0;
+    for (const auto& line : f.lines) {
+        reg_lines += line.find("full " + full_var.hex()) != std::string::npos &&
+                     line.find("none of the program's 1 scanned register sets") != std::string::npos &&
+                     line.find("2 list records") != std::string::npos;
+        prog_lines += line.find("PS program not in the scanned dump") != std::string::npos;
+    }
+    test::require(reg_lines == 1 && prog_lines == 1 && f.lines.size() == 2, "check: one PS line per ps_full with its reason");
+    auto l5 = pl;
+    const auto g = plist::check_variants(l5, v4, index, true, &cat);
+    test::require(g.records_dropped_unresolved == 3 && l5.size() == 2 && l5[0].pipeline_hash == 1 && l5[1].pipeline_hash == 5,
+                  "check: drop_unresolved drops them; the resolving PS and the record without ps_full stay");
+    auto l6 = pl;
+    const auto h = plist::check_variants(l6, v4, index, false);
+    test::require(h.records_unresolved_ps == 0 && h.lines.empty(), "check: no catalog, no PS check");
 }
 
 void test_ids() {

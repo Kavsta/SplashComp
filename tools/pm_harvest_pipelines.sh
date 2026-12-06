@@ -22,12 +22,13 @@
 #     contains but the game submitted with other register words (semantic table, ...) becomes a
 #     register-variant record (ids + word edits, numbers only; the first-launch scan rebuilds it
 #     from the player's own bytes and checks the id). Existing records are kept.
-#     Then the CHECK: the scan a player's first launch runs (this .nwsg + .nwvr, same code) is run into a
-#     temporary cache, and every list record's vertex stage id must be in its stage index. A register
-#     variant the scan cannot rebuild from the dump is dropped from .nwvr together with the list records
-#     that need it, with one printed line per variant (ids + record count) and a summary line
-#     ("check: ... variants A -> B (dropped N, not rebuilt) records X -> Y ..."). Records unresolved for
-#     another reason are printed and kept (the prepare gate counts them); PM_DROP_UNRESOLVED=1 drops them too.
+#     Then the CHECK (nwiiu_shader_scan --check-list): the scan a player's first launch runs (this .nwsg +
+#     .nwvr, same code, PS catalog) into a temporary cache, then every list record resolves like the
+#     runtime: VS through the stage index, PS through the catalog. A register variant the scan cannot
+#     rebuild from the dump is dropped from .nwvr together with the list records that need it, with one
+#     printed line per variant (ids + record count) and a summary line ("check: ... variants A -> B
+#     (dropped N, not rebuilt) records X -> Y ..."). Records unresolved for another reason (VS or PS) are
+#     printed with the reason and kept (the prepare gate counts them); PM_DROP_UNRESOLVED=1 drops them too.
 #   Unresolvable records are skipped: a journal record with no src/ blob in any
 #     input dir keeps only the ids its run stored (that run's gates, an older
 #     translator), which can never match a player's pipelines. The merge prints
@@ -62,11 +63,11 @@ if [ -n "${PM_TITLE_ROOT:-}" ] && [ -n "${PM_SCAN_PROFILE:-}" ]; then
   done
   [ -f "$VAR" ] && echo "variants: $(grep -c '^V ' "$VAR") records in $VAR"
   CHK=$(mktemp -d); VARG=(); [ -f "$VAR" ] && VARG=(--variants "$VAR")
-  "$SCAN" --title-root "$PM_TITLE_ROOT" --profile "$PM_SCAN_PROFILE" --cache "$CHK" --threads 4 --no-pairs \
-    --signatures-file "$SIG" ${VARG[@]+"${VARG[@]}"} --report > "$CHK/report.txt" 2>&1 || true
-  grep -E '^(signatures file|variants|  variant miss|vs translated|failures)' "$CHK/report.txt" | sed 's/^/check scan: /' || true
   DROP=(); [ "${PM_DROP_UNRESOLVED:-0}" = 1 ] && DROP=(--drop-unresolved)
-  RC=0; "$M" check --list "$OUT" --index "$CHK/st_index.nwsi" ${VARG[@]+"${VARG[@]}"} ${DROP[@]+"${DROP[@]}"} || RC=$?
+  RC=0; "$SCAN" --title-root "$PM_TITLE_ROOT" --profile "$PM_SCAN_PROFILE" --cache "$CHK/c" --threads 4 \
+    --signatures-file "$SIG" ${VARG[@]+"${VARG[@]}"} --check-list "$OUT" --check-write ${DROP[@]+"${DROP[@]}"} \
+    --report > "$CHK/report.txt" 2>&1 || RC=$?
+  grep -E '^(signatures file|variants|  variant miss|vs translated|failures|check: )' "$CHK/report.txt" | sed 's/^\([^c]\)/check scan: \1/' || true
   rm -rf "$CHK"
   [ $RC = 0 ] || { echo "check failed (rc=$RC): list not verified"; exit 6; }
   "$M" info "$OUT"

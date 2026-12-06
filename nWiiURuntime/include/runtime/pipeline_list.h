@@ -219,16 +219,21 @@ std::optional<std::vector<std::pair<uint32_t, uint32_t>>> diff_words(std::span<c
 // did not translate): it is dropped with every list record that needs it (those could only compile live).
 // Records whose vs_id is missing although no variant names it are counted, and dropped only with
 // drop_unresolved. Records without both stamp-free ids (legacy) are not checked, like the runtime resolver.
+// With `catalog` (the first-launch PS catalog of the same scan) a record whose VS resolves but whose ps_full no
+// scanned PS program + register set gives (match_ps, the runtime's rule) is unresolved too (records_unresolved_ps,
+// dropped only with drop_unresolved).
 struct VariantCheck {
     size_t variants_in = 0, variants_dropped = 0;
     size_t records_in = 0, records_checked = 0;
     size_t records_dropped_variant = 0;     // records of the dropped variants
     size_t records_unresolved = 0;          // vs_id not indexed, no variant record names it
-    size_t records_dropped_unresolved = 0;  // of those, dropped (drop_unresolved)
-    std::vector<std::string> lines;         // one per dropped variant / unresolved vs id: ids and counts only
+    size_t records_unresolved_ps = 0;       // VS resolves, ps_full matches no catalog entry (catalog given)
+    size_t records_dropped_unresolved = 0;  // of the unresolved (vs or ps), dropped (drop_unresolved)
+    std::vector<std::string> lines;         // one per dropped variant / unresolved id: ids and counts only
 };
 VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<VariantRecord>& variants,
-                            const std::vector<shcache::ShaderKey>& index_vs, bool drop_unresolved);
+                            const std::vector<shcache::ShaderKey>& index_vs, bool drop_unresolved,
+                            const PsCatalog* catalog = nullptr);
 
 // --- coverage of SHADER-LIVE log lines ---
 struct LiveLine {

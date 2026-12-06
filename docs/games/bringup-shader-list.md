@@ -82,12 +82,15 @@ harvest whenever play reaches new areas.
    Box caches are merged where they live; only the `.nwpl`/`.nwsg` files move
    between machines. The list grows as a union and is never trimmed to one
    session. With `PM_TITLE_ROOT` + `PM_SCAN_PROFILE` the script ends with the
-   **harvest check**: it runs the first-launch scan with the new `.nwsg`/`.nwvr`
-   into a temporary cache and `nwiiu_pipeline_merge check` requires every
-   record's vertex stage id in its stage index. A register variant the scan
-   cannot rebuild is dropped with the records that need it (one printed line
-   per variant, counts in the `check:` summary); other unresolved records are
-   listed and kept (`PM_DROP_UNRESOLVED=1` drops them). The rehearsal below
+   **harvest check** (`nwiiu_shader_scan --check-list`): it runs the
+   first-launch scan with the new `.nwsg`/`.nwvr` (PS catalog, temporary cache)
+   and resolves every record like the runtime: VS through the stage index, PS
+   through the catalog. A register variant the scan cannot rebuild is dropped
+   with the records that need it (one printed line per variant, counts in the
+   `check:` summary); other unresolved records (VS, or a PS the game submits
+   with registers no display list of the dump has) are listed with the reason
+   and kept (`PM_DROP_UNRESOLVED=1` drops them; the prepare gate counts kept
+   ones). `nwiiu_pipeline_merge check` is the VS-only form against an index file. The rehearsal below
    must use the exe built from the same tree as the list's tools: an older exe
    shows `variants=B/L` with B < L, which the prepare gate fails.
 3. **Coverage check.** Run `nwiiu_pipeline_merge coverage <list> <logs>` on the

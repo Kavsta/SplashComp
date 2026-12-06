@@ -849,7 +849,8 @@ Coverage coverage(const std::vector<LiveLine>& lines, const std::vector<Pipeline
 }
 
 VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<VariantRecord>& variants,
-                            const std::vector<ShaderKey>& index_vs, bool drop_unresolved) {
+                            const std::vector<ShaderKey>& index_vs, bool drop_unresolved,
+                            const PsCatalog* catalog) {
     VariantCheck c;
     c.variants_in = variants.size();
     c.records_in = records.size();
@@ -859,12 +860,29 @@ VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<Va
         if (indexed.count(v.vs_id) == 0) dropped.emplace(v.vs_id, &v);
     }
     std::map<ShaderKey, size_t> per_variant, per_unresolved;
+    struct PsMiss { ShaderKey ps_id; uint32_t cube = 0; size_t records = 0; };
+    std::map<ShaderKey, PsMiss> per_ps;  // ps_full -> miss
     std::vector<PipelineRecord> kept;
     kept.reserve(records.size());
     for (auto& r : records) {
         const bool checked = !(r.vs_id == ShaderKey{}) && !(r.ps_id == ShaderKey{});
         c.records_checked += checked ? 1 : 0;
-        if (!checked || indexed.count(r.vs_id) != 0) {
+        if (!checked) {
+            kept.push_back(std::move(r));
+            continue;
+        }
+        if (indexed.count(r.vs_id) != 0) {
+            if (catalog != nullptr && !zero(r.ps_full) && match_ps(*catalog, r.ps_id, r.ps_full, r.ps_cube) == nullptr) {
+                auto& m = per_ps[r.ps_full];
+                m.ps_id = r.ps_id;
+                m.cube = r.ps_cube;
+                ++m.records;
+                ++c.records_unresolved_ps;
+                if (drop_unresolved) {
+                    ++c.records_dropped_unresolved;
+                    continue;
+                }
+            }
             kept.push_back(std::move(r));
             continue;
         }
@@ -891,6 +909,18 @@ VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<Va
         c.lines.push_back(std::string(drop_unresolved ? "drop" : "keep") + " unresolved vs " + id.hex() +
                           ": no scanned stage and no variant gives it, " + std::to_string(n) + " list records" +
                           (drop_unresolved ? " dropped" : " (the prepare gate counts them)"));
+    }
+    for (const auto& [full, m] : per_ps) {
+        const auto it = catalog->by_id.find(m.ps_id);
+        char cube[16];
+        std::snprintf(cube, sizeof cube, "%x", m.cube);
+        const std::string why = it == catalog->by_id.end()
+                                    ? "PS program not in the scanned dump"
+                                    : "none of the program's " + std::to_string(it->second.size()) +
+                                          " scanned register sets gives it (PS register variant)";
+        c.lines.push_back(std::string(drop_unresolved ? "drop" : "keep") + " unresolved ps " + m.ps_id.hex() +
+                          " full " + full.hex() + " cube " + cube + ": " + why + ", " + std::to_string(m.records) +
+                          " list records" + (drop_unresolved ? " dropped" : " (the prepare gate counts them)"));
     }
     c.variants_dropped = dropped.size();
     if (!dropped.empty()) {
