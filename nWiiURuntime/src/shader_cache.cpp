@@ -952,41 +952,61 @@ CacheStats ShaderDiskCache::stats() const {
 PipelineJournal::PipelineJournal(std::filesystem::path file, bool ext)
     : file_(std::move(file)), ext_(ext) {}
 
-std::vector<PipelineRecord> PipelineJournal::read(uint64_t* dropped) const {
+std::vector<PipelineRecord> PipelineJournal::read(uint64_t* dropped, uint64_t* tail) const {
     std::vector<PipelineRecord> out;
     std::vector<uint8_t> bytes;
     if (dropped != nullptr) {
         *dropped = 0;
     }
+    if (tail != nullptr) {
+        *tail = 0;
+    }
     if (!read_file(file_, bytes)) {
         return out;
     }
+    const uint32_t want_magic = ext_ ? kJr2Magic : kJrMagic;
+    // One whole, checksummed record at `pos`: its size, or 0.
+    const auto record_at = [&](size_t pos, PipelineRecord& r) -> size_t {
+        if (bytes.size() - pos < 8) {
+            return 0;
+        }
+        uint32_t magic, len;
+        std::memcpy(&magic, &bytes[pos], 4);
+        std::memcpy(&len, &bytes[pos + 4], 4);
+        if (magic != want_magic || len > (1u << 20) ||
+            bytes.size() - pos - 8 < static_cast<uint64_t>(len) + 8) {
+            return 0;
+        }
+        const auto payload = std::span<const uint8_t>(bytes).subspan(pos + 8, len);
+        uint64_t sum;
+        std::memcpy(&sum, &bytes[pos + 8 + len], 8);
+        if (fnv64(payload.data(), payload.size()) != sum ||
+            !(ext_ ? parse_record_ext(payload, r) : parse_record(payload, r))) {
+            return 0;
+        }
+        return 8 + size_t{len} + 8;
+    };
     size_t pos = 0;
     while (pos < bytes.size()) {
-        bool good = false;
-        size_t next = pos;
-        if (bytes.size() - pos >= 8) {
-            uint32_t magic, len;
-            std::memcpy(&magic, &bytes[pos], 4);
-            std::memcpy(&len, &bytes[pos + 4], 4);
-            if (magic == (ext_ ? kJr2Magic : kJrMagic) && len <= (1u << 20) &&
-                bytes.size() - pos - 8 >= static_cast<uint64_t>(len) + 8) {
-                const auto payload =
-                    std::span<const uint8_t>(bytes).subspan(pos + 8, len);
-                uint64_t sum;
-                std::memcpy(&sum, &bytes[pos + 8 + len], 8);
-                PipelineRecord r;
-                if (fnv64(payload.data(), payload.size()) == sum &&
-                    (ext_ ? parse_record_ext(payload, r) : parse_record(payload, r))) {
-                    out.push_back(std::move(r));
-                    good = true;
-                    next = pos + 8 + len + 8;
-                }
-            }
+        PipelineRecord r;
+        if (const size_t n = record_at(pos, r); n != 0) {
+            out.push_back(std::move(r));
+            pos += n;
+            continue;
         }
-        if (!good) {
-            if (dropped != nullptr) {
-                *dropped = bytes.size() - pos;
+        // A damaged record (a writer that died mid-record while another process kept appending, a
+        // short write): skip to the next whole record instead of losing everything after it.
+        size_t next = pos + 1;
+        PipelineRecord probe;
+        while (next < bytes.size() && record_at(next, probe) == 0) {
+            ++next;
+        }
+        if (dropped != nullptr) {
+            *dropped += next - pos;
+        }
+        if (next >= bytes.size()) {
+            if (tail != nullptr) {
+                *tail = bytes.size() - pos;
             }
             break;
         }
@@ -1000,16 +1020,17 @@ void PipelineJournal::load_known() {
         return;
     }
     loaded_ = true;
-    uint64_t dropped = 0;
-    for (const auto& r : read(&dropped)) {
+    uint64_t tail = 0;
+    for (const auto& r : read(nullptr, &tail)) {
         known_.insert(ext_ ? serialize_record_ext(r) : record_bytes(r));
     }
-    if (dropped != 0) {
-        // Damaged tail (crash mid-write): cut it so new records stay readable.
+    if (tail != 0) {
+        // Damaged tail (crash mid-write): cut it so new records stay readable. Only the tail:
+        // damage with whole records after it is skipped by read() and left in place.
         std::error_code ec;
         const auto size = std::filesystem::file_size(file_, ec);
-        if (!ec && size >= dropped) {
-            std::filesystem::resize_file(file_, size - dropped, ec);
+        if (!ec && size >= tail) {
+            std::filesystem::resize_file(file_, size - tail, ec);
         }
     }
 }

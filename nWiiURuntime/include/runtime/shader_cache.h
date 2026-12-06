@@ -256,9 +256,10 @@ public:
     // legacy file keeps its layout so older builds sharing a cache dir still
     // read it; the extended one has its own magic and file name.
     explicit PipelineJournal(std::filesystem::path file, bool ext = false);
-    // Reads every valid record; a bad record ends the read (truncated tail);
-    // `dropped` counts bytes ignored at the end.
-    std::vector<PipelineRecord> read(uint64_t* dropped = nullptr) const;
+    // Reads every valid record. A damaged record is skipped up to the next whole
+    // record; `dropped` counts every byte ignored, `tail` the damaged bytes at
+    // the end with no whole record after them (a crash mid-write).
+    std::vector<PipelineRecord> read(uint64_t* dropped = nullptr, uint64_t* tail = nullptr) const;
     // Appends unless an identical record was read/appended already.
     bool append(const PipelineRecord& record);
     // csshaderlist S5: replace records in place (same pipeline identity, see

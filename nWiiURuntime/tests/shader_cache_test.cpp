@@ -7,6 +7,7 @@
 #include <span>
 #include <vector>
 #include <fstream>
+#include <iterator>
 #include <mutex>
 #include <set>
 
@@ -282,15 +283,51 @@ void test_journal_roundtrip_and_recovery() {
         test::require(j.read().size() == 3 && j.read()[2] == record(4),
                       "the bad tail was cut, the new record is readable");
     }
-    {   // corrupt checksum byte of the first record: reading stops there
+    {   // review-shader: a damaged record in the middle (a writer died mid-record while another
+        // process kept appending) is skipped; the records after it survive a reload + append
+        const auto whole = std::filesystem::file_size(file);
         std::fstream io(file, std::ios::in | std::ios::out | std::ios::binary);
         io.seekp(20);
         io.put('\x77');
         io.close();
         PipelineJournal j(file);
-        uint64_t dropped = 0;
-        const auto all = j.read(&dropped);
-        test::require(all.empty() && dropped > 0, "corrupt record stops the read");
+        uint64_t dropped = 0, tail = 9;
+        const auto all = j.read(&dropped, &tail);
+        test::require(all.size() == 2 && all[0] == record(2) && all[1] == record(4) && dropped > 0 && tail == 0,
+                      "a damaged first record is skipped, the rest is read");
+        test::require(j.append(record(5)), "append after mid-file damage");
+        test::require(std::filesystem::file_size(file) > whole, "mid-file damage is not truncated away");
+        PipelineJournal again(file);
+        const auto after = again.read();
+        test::require(after.size() == 3 && after[2] == record(5), "reload keeps every whole record");
+        // damage in the middle AND a cut tail: only the tail is cut on the next load
+        std::filesystem::resize_file(file, std::filesystem::file_size(file) - 3);
+        PipelineJournal cut(file);
+        uint64_t d2 = 0, t2 = 0;
+        test::require(cut.read(&d2, &t2).size() == 2 && t2 > 0 && d2 > t2, "tail counted apart from mid-file damage");
+        test::require(cut.append(record(6)) && cut.read().size() == 3 && cut.read()[2] == record(6),
+                      "the tail is cut, the mid-file skip stays readable");
+    }
+    {   // a torn record (its first 13 bytes) before whole ones: exactly its bytes are skipped
+        const auto file2 = tmp.path() / "j" / "torn.nwj";
+        {
+            PipelineJournal w(file2);
+            test::require(w.append(record(7)) && w.append(record(8)), "clean journal");
+        }
+        std::vector<char> raw;
+        {
+            std::ifstream in(file2, std::ios::binary);
+            raw.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        std::vector<char> mixed(raw.begin(), raw.begin() + 13);
+        mixed.insert(mixed.end(), raw.begin(), raw.end());
+        std::ofstream(file2, std::ios::binary | std::ios::trunc)
+            .write(mixed.data(), static_cast<std::streamsize>(mixed.size()));
+        PipelineJournal j(file2);
+        uint64_t dropped = 0, tail = 0;
+        const auto got = j.read(&dropped, &tail);
+        test::require(got.size() == 2 && got[0] == record(7) && got[1] == record(8) && dropped == 13 && tail == 0,
+                      "a torn record before whole ones: exactly its bytes skipped");
     }
     {   // garbage file
         std::ofstream(file, std::ios::binary | std::ios::trunc) << "not a journal";
