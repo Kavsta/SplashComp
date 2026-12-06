@@ -2042,7 +2042,7 @@ private:
                                                          live.scale))
                            .first;
         }
-        gpu_->copy(live, snapshot->second);
+        gpu_->copy(live, snapshot->second, stream::CopyWhy::rt_snapshot);
         return snapshot->second;
     }
 
@@ -5744,7 +5744,7 @@ private:
         auto& target = depth_entry(target_key(destination), destination.width,
                                    destination.height);
         target.pending = {};
-        gpu_->copy(source_entry->texture, target.texture);
+        gpu_->copy(source_entry->texture, target.texture, stream::CopyWhy::depth_copy);
         if (visual_trace_on_) {
             gpu_write_stamps_[destination.image] = {swap_count_, 0};
         }
@@ -5805,7 +5805,8 @@ private:
             software != targets_.end()) {
             pending_clears_.erase(software->second.texture);
         }
-        gpu_->copy(source_texture->second, destination_texture->second);
+        gpu_->copy(source_texture->second, destination_texture->second,
+                   stream::CopyWhy::surface_copy);
         surface_cache_.on_gpu_write(destination_key, swap_count_,
                                     kRoleSampled);
         flightrec::rec_verbose(flightrec::EvTexture, destination.image,
@@ -6042,7 +6043,7 @@ private:
                                                  entry.texture.scale))
                                .first;
             }
-            gpu_->copy(entry.texture, snapshot->second);
+            gpu_->copy(entry.texture, snapshot->second, stream::CopyWhy::depth_snapshot);
             return snapshot->second;
         }
         return std::nullopt;

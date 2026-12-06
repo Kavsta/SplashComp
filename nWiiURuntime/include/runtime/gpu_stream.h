@@ -11,7 +11,10 @@
 
 #include <array>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
+#include <span>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -25,6 +28,27 @@ inline int parse_batch_mode(const char* value) {
         return 0;
     }
     return value[0] == '2' ? 2 : 1;
+}
+
+// gbuf NWIIU_BATCH_PASS_ALIGN: unset, empty or '0' = off (0). "1" = on with
+// the default hard cap of 2048 entries per batch; a number >= 2 = that hard
+// cap, clamped to [soft, 8192] (soft = NWIIU_BATCH_FLUSH). Malformed = off.
+// On: reaching the soft limit no longer flushes in the middle of a render pass;
+// the batch is flushed at the next entry that would start a new pass (or at
+// the hard cap / the 24 MB staging limit).
+inline size_t parse_pass_align(const char* value, size_t soft) {
+    if (value == nullptr || value[0] < '1' || value[0] > '9') return 0;
+    char* end = nullptr;
+    const unsigned long long n = std::strtoull(value, &end, 10);
+    if (end == value || *end != '\0') return 0;
+    if (n == 1) return soft > 2048 ? soft : 2048;
+    if (n < soft) return soft;
+    return n > 8192 ? 8192 : static_cast<size_t>(n);
+}
+
+// gbuf NWIIU_RT_LOADSTORE: unset, empty or '0' = off; anything else = on.
+inline bool parse_loadstore(const char* value) {
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
 // Per-draw dynamic pass state. Default = what a fresh pass has (SDL sets the
@@ -76,10 +100,21 @@ struct DepthClearRec {
     Handle depth{};
     DepthClear clear{};
 };
+// Why the backend copies one texture into another (diagnostics, and the
+// gbuf copy-dedupe policy keys on it).
+enum class CopyWhy : uint8_t {
+    unknown,
+    rt_snapshot,     // sampled colour target that is also an active output
+    depth_snapshot,  // sampled depth that is also the draw's depth attachment
+    surface_copy,    // GX2CopySurface (colour)
+    depth_copy,      // GX2ConvertDepthBufferToTextureSurface / depth CopySurface
+};
+
 struct CopyRec {
     Handle source{};
     Handle destination{};
     uint32_t width{}, height{};  // region (min of both), backend use
+    CopyWhy why{CopyWhy::unknown};
 };
 
 enum class EntryKind : uint8_t { draw, clear, clear_depth, copy };
@@ -121,10 +156,10 @@ public:
                             static_cast<uint32_t>(dclears_.size() - 1)});
     }
     void add_copy(Handle source, Handle destination, uint32_t width = 0,
-                  uint32_t height = 0) {
+                  uint32_t height = 0, CopyWhy why = CopyWhy::unknown) {
         refs_.insert(source);
         refs_.insert(destination);
-        copies_.push_back({source, destination, width, height});
+        copies_.push_back({source, destination, width, height, why});
         entries_.push_back({EntryKind::copy,
                             static_cast<uint32_t>(copies_.size() - 1)});
     }
@@ -144,6 +179,33 @@ public:
         tex_pool_.clear();
         smp_pool_.clear();
         refs_.clear();
+    }
+
+    // gbuf NWIIU_BATCH_PASS_ALIGN: true when a draw with these attachments
+    // and samplers would continue the render pass of the last recorded entry
+    // (the same test build_plan uses to keep a pass open). Anything else
+    // (empty stream, last entry not a draw, other attachments, a depth
+    // clear, sampling an attachment of that pass) starts a new pass.
+    bool continues_last_pass(std::span<const Handle> colors, Handle depth,
+                             bool depth_clear_pending,
+                             std::span<const Handle> sampled) const {
+        if (entries_.empty() || entries_.back().kind != EntryKind::draw ||
+            depth_clear_pending) {
+            return false;
+        }
+        const auto& last = draws_[entries_.back().index];
+        if (last.color_count != colors.size() || last.depth != depth) return false;
+        for (uint32_t i = 0; i < last.color_count; ++i) {
+            if (last.colors[i] != colors[i]) return false;
+        }
+        for (const auto h : sampled) {
+            if (h == nullptr) continue;
+            if (h == last.depth) return false;
+            for (uint32_t i = 0; i < last.color_count; ++i) {
+                if (last.colors[i] == h) return false;
+            }
+        }
+        return true;
     }
 
     const std::vector<Entry>& entries() const { return entries_; }
@@ -178,11 +240,18 @@ struct Step {
     StepKind kind{};
     uint32_t draw{};  // draws() index for begin_pass/draw
     uint32_t color_clear_mask{};  // bit i: colour i loads with CLEAR
+    // gbuf NWIIU_RT_LOADSTORE (apply_store_policy): bit i = colour i stores
+    // DONT_CARE (its content is provably dead after the pass); depth/stencil
+    // aspects likewise. All zero = STORE everything (the default).
+    uint32_t color_dont_store_mask{};
+    bool depth_dont_store{};
+    bool stencil_dont_store{};
     std::array<std::array<float, 4>, kMaxColor> clear_colors{};
     DepthClear depth_clear{};  // begin_pass / clear_depth_pass
     Handle target{};  // clear_pass / clear_depth_pass target; copy source
     Handle other{};   // copy destination
     uint32_t copy_w{}, copy_h{};
+    CopyWhy copy_why{CopyWhy::unknown};
     std::array<float, 4> color{};  // clear_pass
 };
 
@@ -314,6 +383,7 @@ inline std::vector<Step> build_plan(const Stream& s, PlanStats* stats = nullptr)
             step.other = c.destination;
             step.copy_w = c.width;
             step.copy_h = c.height;
+            step.copy_why = c.why;
             steps.push_back(step);
             ++st.copies;
             break;
@@ -382,6 +452,101 @@ inline std::vector<Step> build_plan(const Stream& s, PlanStats* stats = nullptr)
     while (!pdepth.empty()) emit_depth(0);
     if (stats != nullptr) *stats = st;
     return steps;
+}
+
+// gbuf NWIIU_RT_LOADSTORE=1: exact store actions inside one batch.
+//
+// A pass stores each attachment so that later work can read it. That content
+// is dead when, later in the SAME plan (one command buffer), the attachment is
+// fully replaced before anything reads it: the next step that touches the
+// handle is a clear (a later pass's load-op CLEAR or a standalone clear pass),
+// not a sampler, a copy (source or destination: a copy region may be partial)
+// or a later pass that LOADs it. Depth and stencil are separate aspects (a
+// depth-only clear does not replace stencil). The batch end is an unknown
+// future, so everything still live there stores. Work outside the stream
+// (uploads, downloads, MetalFX, present) is ordered after the whole batch by
+// flush_if_used / flush, so it can only see the content after the clear.
+// One backward walk: O(steps + sampler bindings).
+struct StoreStats {
+    uint32_t color{}, depth{}, stencil{};  // DONT_CARE stores set
+};
+
+inline StoreStats apply_store_policy(const Stream& s, std::vector<Step>& plan) {
+    enum : uint8_t { kColor = 1, kDepth = 2, kStencil = 4 };
+    StoreStats out;
+    // bits set = that aspect's current content is dead (replaced before read)
+    std::unordered_map<Handle, uint8_t> dead;
+    const auto live = [&](Handle h) {
+        if (h == nullptr) return;
+        const auto it = dead.find(h);
+        if (it != dead.end()) dead.erase(it);
+    };
+    const auto set = [&](Handle h, uint8_t bits, bool is_dead) {
+        if (h == nullptr) return;
+        if (is_dead) {
+            dead[h] |= bits;
+        } else if (const auto it = dead.find(h); it != dead.end()) {
+            it->second &= static_cast<uint8_t>(~bits);
+        }
+    };
+    const auto is_dead = [&](Handle h, uint8_t bit) {
+        const auto it = dead.find(h);
+        return it != dead.end() && (it->second & bit) != 0;
+    };
+    const auto& draws = s.draws();
+    const auto& tex = s.tex_pool();
+    for (size_t k = plan.size(); k-- > 0;) {
+        auto& step = plan[k];
+        switch (step.kind) {
+        case StepKind::end_pass:
+            break;
+        case StepKind::draw: {
+            const auto& d = draws[step.draw];
+            for (uint32_t i = 0; i < d.vs_count; ++i) live(tex[d.vs_first + i]);
+            for (uint32_t i = 0; i < d.ps_count; ++i) live(tex[d.ps_first + i]);
+            break;
+        }
+        case StepKind::begin_pass: {
+            // `dead` now describes the content after this pass's draws, i.e.
+            // after its end_pass (draw steps inside only touched samplers,
+            // which are never this pass's attachments).
+            const auto& rec = draws[step.draw];
+            for (uint32_t i = 0; i < rec.color_count; ++i) {
+                if (is_dead(rec.colors[i], kColor)) {
+                    step.color_dont_store_mask |= 1u << i;
+                    ++out.color;
+                }
+            }
+            if (rec.depth != nullptr) {
+                step.depth_dont_store = is_dead(rec.depth, kDepth);
+                step.stencil_dont_store = is_dead(rec.depth, kStencil);
+                out.depth += step.depth_dont_store;
+                out.stencil += step.stencil_dont_store;
+            }
+            // before the pass: a load-op CLEAR replaces, a LOAD reads
+            for (uint32_t i = 0; i < rec.color_count; ++i) {
+                set(rec.colors[i], kColor, ((step.color_clear_mask >> i) & 1u) != 0);
+            }
+            if (rec.depth != nullptr) {
+                set(rec.depth, kDepth, step.depth_clear.depth);
+                set(rec.depth, kStencil, step.depth_clear.stencil);
+            }
+            break;
+        }
+        case StepKind::copy:
+            live(step.target);
+            live(step.other);
+            break;
+        case StepKind::clear_pass:
+            set(step.target, kColor, true);
+            break;
+        case StepKind::clear_depth_pass:
+            if (step.depth_clear.depth) set(step.target, kDepth, true);
+            if (step.depth_clear.stencil) set(step.target, kStencil, true);
+            break;
+        }
+    }
+    return out;
 }
 
 // Bind skipping within one pass: a fresh pass has nothing bound.

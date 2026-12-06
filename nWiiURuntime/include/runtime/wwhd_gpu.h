@@ -10,6 +10,7 @@
 #include "runtime/gx2_sampler.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/gpu_stream.h"
+#include "runtime/gpu_pass_trace.h"
 #include "runtime/gpu_submit.h"
 #include "runtime/resident_geometry.h"
 #include "runtime/tex_upload_batch.h"
@@ -50,6 +51,28 @@ public:
         resident_reuse_ = resident;
     }
     void stage_frame_end() {
+        if (++gb_frames_ == 30) {
+            if (loadstore_on() || pass_align_cap() != 0 || ptrace_range_.on) {
+                std::string why;
+                for (const auto& [k, v] : flush_why_count_) {
+                    why += ' ' + k + '=' + std::to_string(v);
+                }
+                std::fprintf(stderr, "GPU-FLUSH-WHY swap=%u frames=30%s\n", stage_swap_, why.c_str());
+            }
+            if (loadstore_on()) {
+                std::fprintf(stderr,
+                             "RT-LOADSTORE swap=%u frames=30 passes=%llu color_att=%llu "
+                             "color_dontcare=%llu depth_att=%llu depth_dontcare=%llu "
+                             "stencil_dontcare=%llu\n",
+                             stage_swap_, (unsigned long long)ls_.passes,
+                             (unsigned long long)ls_.color_att, (unsigned long long)ls_.color_dc,
+                             (unsigned long long)ls_.depth_att, (unsigned long long)ls_.depth_dc,
+                             (unsigned long long)ls_.stencil_dc);
+            }
+            gb_frames_ = 0;
+            ls_ = {};
+            flush_why_count_.clear();
+        }
         if (stage_reuse_ || stage_trace_ || resident_reuse_) {
             if (++stage_report_frames_ == 30) {
                 const auto& v = vertex_stage_cache_.stats;
@@ -328,7 +351,7 @@ public:
     }
 
     void wait_idle() {
-        flush();
+        flush("idle");
         if (!SDL_WaitForGPUIdle(device_)) {
             fail("SDL_WaitForGPUIdle");
         }
@@ -426,6 +449,7 @@ public:
             return;
         }
         if (gpu_batch_mode() == 2) {
+            if (flush_due_) flush("align");
             stream_.add_clear_depth(depth.handle, clear);
             maybe_full();
             return;
@@ -538,7 +562,8 @@ public:
     // GPU-to-GPU copy (same format, top-left region common to both). Used
     // to sample a render target that is also the draw's output without a
     // CPU round trip; the queue orders it before the following draw.
-    void copy(Texture source, Texture destination) {
+    void copy(Texture source, Texture destination,
+              stream::CopyWhy why = stream::CopyWhy::unknown) {
         if (source.scale != destination.scale) {
             // pmload: a scaled and an unscaled target never share a region copy
             // (the allowlist is by size, so same-size copies match).
@@ -549,7 +574,8 @@ public:
         const uint32_t cw = std::min(source.width, destination.width) * source.scale;
         const uint32_t ch = std::min(source.height, destination.height) * source.scale;
         if (gpu_batch_mode() == 2) {
-            stream_.add_copy(source.handle, destination.handle, cw, ch);
+            if (flush_due_) flush("align");
+            stream_.add_copy(source.handle, destination.handle, cw, ch, why);
             maybe_full();
             return;
         }
@@ -624,12 +650,13 @@ public:
         return result;
     }
     void upload_bc_levels(Texture texture, const std::vector<std::vector<uint8_t>>& levels) {
-        flush_if_used(texture.handle);
+        flush_if_used(texture.handle, "upload");
         const uint32_t count =
             std::min<uint32_t>(static_cast<uint32_t>(levels.size()), texture.levels);
         size_t total = 0;
         for (uint32_t i = 0; i < count; ++i) total += levels[i].size();
         if (total == 0) return;
+        ptrace_blit("upload_bc", texture.handle, total);
         {
             size_t staged = 0;
             for (uint32_t i = 0; i < count; ++i) staged += texbatch::align_up(levels[i].size());
@@ -693,13 +720,14 @@ public:
                 return;
             }
         }
-        flush_if_used(texture.handle);
+        flush_if_used(texture.handle, "upload");
         if ((gpu_sync_bits() & 2u) != 0) {
             flush();
             SDL_WaitForGPUIdle(device_);
         }
         size_t total = level0.size();
         for (uint32_t i = 0; i < count; ++i) total += levels[i].size();
+        ptrace_blit(complete ? "upload_levels" : "upload_levels+mip", texture.handle, total);
         {
             size_t staged = texbatch::align_up(level0.size());
             for (uint32_t i = 0; i < count; ++i) staged += texbatch::align_up(levels[i].size());
@@ -763,7 +791,7 @@ public:
     }
 
     void upload(Texture texture, std::span<const uint8_t> pixels_in) {
-        flush_if_used(texture.handle);
+        flush_if_used(texture.handle, "upload");
         // pmload: guest-size pixels into a scaled target (nearest).
         std::vector<uint8_t> scaled_pixels;
         std::span<const uint8_t> pixels = pixels_in;
@@ -779,6 +807,8 @@ public:
             flush();
             SDL_WaitForGPUIdle(device_);
         }
+        ptrace_blit(texture.levels > 1 ? "upload+mip" : "upload", texture.handle,
+                    pixels.size());
         if (upl_begin(texture.handle, texbatch::align_up(pixels.size()))) {
             const size_t at = upl_put(pixels.data(), pixels.size());
             upl_.add_copy(texture.handle, 0, texture.width * texture.scale,
@@ -818,7 +848,7 @@ public:
     }
 
     void release(Texture texture) {
-        flush_if_used(texture.handle);
+        flush_if_used(texture.handle, "release");
         if (upl_.contains(texture.handle)) {
             flush_uploads();
         }
@@ -829,6 +859,7 @@ public:
 
     void clear(Texture target, const std::array<float, 4>& color) {
         if (gpu_batch_mode() == 2) {
+            if (flush_due_) flush("align");
             stream_.add_clear(target.handle, color);
             maybe_full();
             return;
@@ -959,7 +990,9 @@ public:
     // Uploads the staged vertex/index/uniform data once and submits every
     // recorded draw in one command buffer, one render pass per run of draws
     // with the same target.
-    void flush() {
+    // `why` names the trigger for the NWIIU_PASS_TRACE diagnostic only.
+    void flush(const char* why = "ext") {
+        flush_why_ = why;
         flush_uploads();  // cspresent NWIIU_TEX_UPLOAD_BATCH: staged uploads first
         if (gpu_batch_mode() == 2) {
             flush_stream();
@@ -1135,6 +1168,7 @@ public:
                      std::span<const Texture> vertex_sampled,
                      std::span<const Texture> sampled,
                      const DrawExtras& extras, const Raster* raster) {
+        align_before_draw(target, extras, raster, vertex_sampled, sampled);
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
@@ -1170,6 +1204,7 @@ public:
         if (base_vertex_uniforms.size() < 8 * 4) {
             throw std::runtime_error("short GX2 rect vertex uniform table");
         }
+        align_before_draw(target, extras, raster, vertex_sampled, sampled);
         auto* pipeline = graphics_pipeline(key, translated, streams,
                                            target_formats(target, extras),
                                            raster ? raster->key : 0,
@@ -1217,10 +1252,34 @@ public:
         };
         const auto plan_start = phase_now();
         stream::PlanStats stats;
-        const auto plan = stream::build_plan(stream_, &stats);
+        auto plan = stream::build_plan(stream_, &stats);
+        if (loadstore_on()) {
+            const auto ss = stream::apply_store_policy(stream_, plan);
+            ls_.passes += stats.passes;
+            ls_.color_dc += ss.color;
+            ls_.depth_dc += ss.depth;
+            ls_.stencil_dc += ss.stencil;
+            for (const auto& step : plan) {
+                if (step.kind != stream::StepKind::begin_pass) continue;
+                const auto& r = stream_.draws()[step.draw];
+                ls_.color_att += r.color_count;
+                ls_.depth_att += r.depth != nullptr;
+            }
+        }
+        if (loadstore_on() || pass_align_cap() != 0 || ptrace_range_.on) {
+            ++flush_why_count_[flush_why_];
+        }
         const auto upload_start = phase_now();
         auto* command = command_buffer();
         const size_t bytes = arena_.used();
+        if (ptrace_range_.contains(stage_swap_)) {
+            std::fprintf(stderr, "PT swap=%u b=%u why=%s ent=%zu draws=%u bytes=%zu res=%zu\n",
+                         stage_swap_, stage_batch_in_frame_, flush_why_, stream_.size(),
+                         stats.draws, bytes, resident_uploads_.size());
+            for (const auto& line : passtrace::format_plan(stream_, plan, ptrace_ids_)) {
+                std::fprintf(stderr, "PT %s\n", line.c_str());
+            }
+        }
         if (bytes != 0) {
             ensure_batch_buffers(bytes);
             auto* mapped = static_cast<uint8_t*>(
@@ -1259,11 +1318,13 @@ public:
         std::vector<SDL_GPUBufferBinding> vb;
         std::vector<SDL_GPUTextureSamplerBinding> vs, ps;
         const auto color_info = [](SDL_GPUTexture* t, bool clear,
-                                   const std::array<float, 4>& c) {
+                                   const std::array<float, 4>& c,
+                                   bool dont_store = false) {
             return SDL_GPUColorTargetInfo{
                 t, 0, 0, {c[0], c[1], c[2], c[3]},
                 clear ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD,
-                SDL_GPU_STOREOP_STORE, nullptr, 0, 0, false, false, 0, 0};
+                dont_store ? SDL_GPU_STOREOP_DONT_CARE : SDL_GPU_STOREOP_STORE,
+                nullptr, 0, 0, false, false, 0, 0};
         };
         for (const auto& step : plan) {
             switch (step.kind) {
@@ -1279,13 +1340,16 @@ public:
                         const_cast<SDL_GPUTexture*>(
                             static_cast<const SDL_GPUTexture*>(rec.colors[i])),
                         (step.color_clear_mask >> i) & 1u,
-                        step.clear_colors[i]);
+                        step.clear_colors[i],
+                        ((step.color_dont_store_mask >> i) & 1u) != 0);
                 }
                 if (rec.depth != nullptr) {
                     Texture depth;
                     depth.handle = const_cast<SDL_GPUTexture*>(
                         static_cast<const SDL_GPUTexture*>(rec.depth));
-                    const auto info = depth_target_info(depth, step.depth_clear);
+                    const auto info = depth_target_info(depth, step.depth_clear,
+                                                        step.depth_dont_store,
+                                                        step.stencil_dont_store);
                     pass = SDL_BeginGPURenderPass(command, color.data(),
                                                   rec.color_count, &info);
                 } else {
@@ -1458,6 +1522,7 @@ public:
         uniform_words_.clear();
         vertex_stage_cache_.clear();
         arena_.reset();
+        flush_due_ = false;
         timing_note(t0, true);
     }
 
@@ -1471,10 +1536,51 @@ public:
         return true;
     }
 
-    void flush_if_used(SDL_GPUTexture* handle) {
+    static bool loadstore_on() {
+        static const bool v = stream::parse_loadstore(std::getenv("NWIIU_RT_LOADSTORE"));
+        return v;
+    }
+    static size_t pass_align_cap() {
+        static const size_t v = stream::parse_pass_align(
+            std::getenv("NWIIU_BATCH_PASS_ALIGN"), batch_flush_entries());
+        return v;
+    }
+    // gbuf NWIIU_BATCH_PASS_ALIGN: a due batch is flushed before a draw that
+    // would start a new render pass (never in the middle of one). Runs before
+    // anything of the draw is staged (a flush resets the arena).
+    void align_before_draw(const Texture& target, const DrawExtras& extras,
+                           const Raster* raster, std::span<const Texture> vertex_sampled,
+                           std::span<const Texture> sampled) {
+        if (!flush_due_) return;
+        std::array<stream::Handle, stream::kMaxColor> colors{};
+        uint32_t n = 0;
+        colors[n++] = target.handle;
+        for (const auto& t : extras.mrt) {
+            if (n < stream::kMaxColor) colors[n++] = t.handle;
+        }
+        const bool has_depth = raster != nullptr && raster->depth.handle != nullptr;
+        std::vector<stream::Handle> used;
+        used.reserve(vertex_sampled.size() + sampled.size());
+        for (const auto& t : vertex_sampled) used.push_back(t.handle);
+        for (const auto& t : sampled) used.push_back(t.handle);
+        if (!stream_.continues_last_pass({colors.data(), n},
+                                         has_depth ? raster->depth.handle : nullptr,
+                                         has_depth && raster->clear.pending(), used)) {
+            flush("align");
+        }
+    }
+
+    // gbuf NWIIU_PASS_TRACE: one PB line per blit-producing call in range.
+    void ptrace_blit(const char* kind, const void* handle, size_t bytes) {
+        if (!ptrace_range_.contains(stage_swap_)) return;
+        std::fprintf(stderr, "PB swap=%u %s id=%u bytes=%zu\n", stage_swap_, kind,
+                     ptrace_ids_.id(handle), bytes);
+    }
+
+    void flush_if_used(SDL_GPUTexture* handle, const char* why = "ref") {
         if (gpu_batch_mode() == 2) {
             if (stream_.references(handle)) {
-                flush();
+                flush(why);
             }
             return;
         }
@@ -1707,7 +1813,8 @@ public:
     // pmload: `full` keeps the GPU size (width*scale x height*scale) of a
     // NWIIU_RES_SCALE target; the default reduces to the guest size.
     std::vector<uint8_t> download_raw(Texture texture, bool full = false) {
-        flush();
+        flush("download");
+        ptrace_blit("download", texture.handle, 0);
         const uint32_t iw = texture.width * texture.scale;
         const uint32_t ih = texture.height * texture.scale;
         const size_t size = static_cast<size_t>(iw) * ih *
@@ -1756,7 +1863,8 @@ public:
         uint32_t guest_w{}, guest_h{}, bpt{}, scale{1};
     };
     AsyncRead begin_download_raw_async(Texture texture, bool full = false) {
-        flush();
+        flush("download");
+        ptrace_blit("download_async", texture.handle, 0);
         AsyncRead read;
         const uint32_t iw = texture.width * texture.scale;
         const uint32_t ih = texture.height * texture.scale;
@@ -1813,7 +1921,8 @@ public:
     // Raw texel bytes of a w x h region (pmfix3 TARGET_PROBE).
     std::vector<uint8_t> download_region_raw(Texture texture, uint32_t x, uint32_t y,
                                              uint32_t w, uint32_t h) {
-        flush();
+        flush("download");
+        ptrace_blit("download_region", texture.handle, 0);
         const uint32_t k = texture.scale;
         const uint32_t gw = w, gh = h;
         x *= k;
@@ -1850,7 +1959,8 @@ public:
     }
 
     std::vector<uint8_t> download(Texture texture, bool full = false) {
-        flush();
+        flush("download");
+        ptrace_blit("download", texture.handle, 0);
         const uint32_t iw = texture.width * texture.scale;
         const uint32_t ih = texture.height * texture.scale;
         const size_t texels = static_cast<size_t>(iw) * ih;
@@ -2065,10 +2175,22 @@ private:
                 const char* v = std::getenv("NWIIU_GPU_BATCH_LIMIT");
                 return v != nullptr ? static_cast<size_t>(std::strtoul(v, nullptr, 10)) : size_t{0};
             }();
+            if (const size_t cap = pass_align_cap(); cap != 0) {
+                // gbuf NWIIU_BATCH_PASS_ALIGN: hard limits flush now; the soft
+                // count only marks the batch due (flushed at the next entry
+                // that starts a new pass, see align_before_draw).
+                if (arena_.used() >= (24u << 20) || stream_.size() >= cap ||
+                    (limit != 0 && stream_.size() >= limit)) {
+                    flush(arena_.used() >= (24u << 20) ? "bytes" : "cap");
+                } else if (stream_.size() >= batch_flush_entries()) {
+                    flush_due_ = true;
+                }
+                return;
+            }
             if (batch_full(arena_.used(), stream_.size(),
                            BatchLimits{24u << 20, batch_flush_entries()}) ||
                 (limit != 0 && stream_.size() >= limit)) {
-                flush();
+                flush(arena_.used() >= (24u << 20) ? "bytes" : "full");
             }
             return;
         }
@@ -2121,6 +2243,10 @@ private:
         }
         upl_flushing_ = true;
         framecost::Scope cost(framecost::Texture);
+        if (ptrace_range_.contains(stage_swap_)) {
+            std::fprintf(stderr, "PB swap=%u texbatch copies=%zu mips=%zu\n", stage_swap_,
+                         upl_.copies().size(), upl_.generate().size());
+        }
         SDL_UnmapGPUTransferBuffer(device_, upl_tb_);
         upl_map_ = nullptr;
         auto* command = SDL_AcquireGPUCommandBuffer(device_);
@@ -2210,6 +2336,15 @@ private:
     bool resident_reuse_{};
     struct FlushCost { double plan{}, upload{}, encode{}, submit{}; } flush_cost_;
     bool stage_reuse_{},stage_trace_{};
+    passtrace::Range ptrace_range_{passtrace::parse_range(std::getenv("NWIIU_PASS_TRACE"))};
+    passtrace::Ids ptrace_ids_;
+    const char* flush_why_{"ext"};
+    bool flush_due_{};  // gbuf NWIIU_BATCH_PASS_ALIGN: soft limit reached
+    uint32_t gb_frames_{};
+    struct LoadStoreStats {
+        uint64_t passes{}, color_att{}, depth_att{}, color_dc{}, depth_dc{}, stencil_dc{};
+    } ls_;
+    std::map<std::string, uint64_t> flush_why_count_;  // per 30 frames, gbuf diag
     uint32_t stage_swap_{},stage_batch_in_frame_{},stage_report_frames_{},stage_trace_batches_{};
     uint64_t stage_batches_{},stage_draws_{},stage_passes_{},stage_uploaded_{};
     SDL_GPUTransferBuffer* batch_transfer_{};
@@ -2257,15 +2392,18 @@ private:
     }
 
     SDL_GPUDepthStencilTargetInfo depth_target_info(Texture depth,
-                                                    const DepthClear& clear) {
+                                                    const DepthClear& clear,
+                                                    bool depth_dont_store = false,
+                                                    bool stencil_dont_store = false) {
         SDL_GPUDepthStencilTargetInfo info{};
         info.texture = depth.handle;
         info.clear_depth = clear.depth_value;
         info.load_op = clear.depth ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-        info.store_op = SDL_GPU_STOREOP_STORE;
+        info.store_op = depth_dont_store ? SDL_GPU_STOREOP_DONT_CARE : SDL_GPU_STOREOP_STORE;
         info.stencil_load_op =
             clear.stencil ? SDL_GPU_LOADOP_CLEAR : SDL_GPU_LOADOP_LOAD;
-        info.stencil_store_op = SDL_GPU_STOREOP_STORE;
+        info.stencil_store_op =
+            stencil_dont_store ? SDL_GPU_STOREOP_DONT_CARE : SDL_GPU_STOREOP_STORE;
         info.clear_stencil = clear.stencil_value;
         return info;
     }
