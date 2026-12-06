@@ -310,7 +310,8 @@ struct PrewarmResult {
     // review-shader: of `skipped`, records never looked at because the deadline passed. A prewarm
     // with any is incomplete: the first-launch marker waits for one without (first_launch.h).
     uint64_t deadline_skipped = 0;
-    bool complete() const { return deadline_skipped == 0; }
+    uint64_t cancelled = 0;  // of `skipped`: never looked at because the job was cancelled (quit)
+    bool complete() const { return deadline_skipped == 0 && cancelled == 0; }
     // csshaderlist task 3: worker-summed microseconds, where a prewarm spends its time.
     uint64_t us_load = 0;      // tr/ + src/ loads and the staged assembly (VS/PS stage loads)
     uint64_t us_build = 0;     // the build callback for translations loaded/built from tr/ or src/
@@ -322,16 +323,21 @@ struct PrewarmResult {
 using BuildFn = std::function<bool(const PipelineRecord&, const LatteTranslation&)>;
 
 // A prewarm running on a coordinator thread (the caller keeps pumping the
-// window / card). Destruction waits for the job.
+// window / card). Destruction waits for the job. cancel() asks a job built
+// with the cancel-aware constructor to stop: records not yet started are
+// skipped (PrewarmResult::cancelled), the ones in flight finish.
 class PrewarmJob {
 public:
     explicit PrewarmJob(std::function<PrewarmResult()> fn);
+    explicit PrewarmJob(std::function<PrewarmResult(const std::atomic<bool>* cancel)> fn);
     ~PrewarmJob();
     bool done() const { return done_.load(std::memory_order_acquire); }
+    void cancel() { cancel_.store(true, std::memory_order_release); }
     PrewarmResult wait();
 
 private:
     std::atomic<bool> done_{false};
+    std::atomic<bool> cancel_{false};
     PrewarmResult result_;
     std::thread thread_;
 };
@@ -375,7 +381,7 @@ public:
     // picks the default. Blocks until done or `deadline_ms` (0 = no limit)
     // elapsed; returns what happened. build may be empty (translation only).
     PrewarmResult prewarm(const BuildFn& build, unsigned threads = 0,
-                          uint64_t deadline_ms = 0);
+                          uint64_t deadline_ms = 0, const std::atomic<bool>* cancel = nullptr);
 
     std::unique_ptr<PrewarmJob> prewarm_async(BuildFn build, unsigned threads = 0,
                                               uint64_t deadline_ms = 0);

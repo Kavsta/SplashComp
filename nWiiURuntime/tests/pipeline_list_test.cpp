@@ -796,6 +796,88 @@ void test_tiered_prewarm() {
                   "finished: no background badge");
 }
 
+// review-shader: quitting during the card (or closing the game while a tiered prewarm runs behind it)
+// cancels the prewarm instead of waiting for the whole list; the result says it is incomplete
+void test_prewarm_cancel_and_deadline() {
+    test::TempDir tmp, listdir;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    const ShaderKey vs_id{21, 22}, ps_id{23, 24}, vs_stage{31, 32}, ps_stage{33, 34};
+    std::vector<PipelineRecord> list;
+    for (uint64_t h = 70; h < 76; ++h) {
+        auto r = rec(h, 1, 0, 0, h);
+        r.vs_id = vs_id;
+        r.ps_id = ps_id;
+        list.push_back(r);
+    }
+    const auto list_file = listdir.path() / "pm.nwpl";
+    test::require(plist::write_list(list_file, list, {}), "write list");
+    test::require(cache.disk().store_stage(vs_stage, stage(1)) && cache.disk().store_stage(ps_stage, stage(2)),
+                  "stages stored");
+    plist::StageIndex idx;
+    idx.set_vs(vs_id, vs_stage);
+    idx.set_ps(ps_id, ps_stage);
+    test::require(idx.save(plist::StageIndex::path(tmp.path()), "s"), "index saved");
+    unsetenv("NWIIU_RASTER_STATE");
+    unsetenv("NWIIU_RT_FORMATS");
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    {   // complete run
+        const auto res = cache.prewarm(nullptr, 2);
+        test::require(res.built == 6 && res.cancelled == 0 && res.deadline_skipped == 0 && res.complete(),
+                      "an uncut prewarm is complete");
+    }
+    {   // cancel while the first record is building (1 worker): the rest is skipped, not built
+        std::atomic<bool> started{false}, release{false};
+        std::atomic<int> builds{0};
+        auto job = cache.prewarm_async(
+            [&](const PipelineRecord&, const LatteTranslation&) {
+                builds.fetch_add(1);
+                started.store(true);
+                while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                return true;
+            },
+            1);
+        for (int i = 0; i < 5000 && !started.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        test::require(started.load(), "the job started");
+        job->cancel();
+        release.store(true);
+        const auto res = job->wait();
+        test::require(builds.load() == 1 && res.built == 1 && res.cancelled == 5 && res.skipped == 5 &&
+                          res.deadline_skipped == 0 && !res.complete(),
+                      "cancel: the record in flight finishes, the other five are skipped as cancelled");
+    }
+    {   // a job without a cancel-aware function ignores cancel() (old callers keep their behaviour)
+        auto job = std::make_unique<shcache::PrewarmJob>([&] { return cache.prewarm(nullptr, 1); });
+        job->cancel();
+        test::require(job->wait().built == 6, "the plain-function job runs to the end");
+    }
+    {   // cancelled before it starts: nothing is built, and the destructor does not wait for a whole list
+        std::atomic<int> builds{0};
+        std::unique_ptr<shcache::PrewarmJob> job;
+        std::atomic<bool> go{false};
+        job = std::make_unique<shcache::PrewarmJob>([&](const std::atomic<bool>* cancel) {
+            while (!go.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            return cache.prewarm([&](const PipelineRecord&, const LatteTranslation&) { return builds.fetch_add(1), true; },
+                                 1, 0, cancel);
+        });
+        job->cancel();
+        go.store(true);
+        const auto res = job->wait();
+        test::require(builds.load() == 0 && res.cancelled == 6 && !res.complete(), "cancelled before the first record");
+    }
+    {   // deadline: records after it are counted apart from other skips
+        const auto res = cache.prewarm(
+            [&](const PipelineRecord&, const LatteTranslation&) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(40));
+                return true;
+            },
+            1, 10);
+        test::require(res.built == 1 && res.deadline_skipped == 5 && res.skipped == 5 && res.cancelled == 0 &&
+                          !res.complete(),
+                      "deadline: one built, the rest cut and counted");
+    }
+    unsetenv("NWIIU_PREWARM_LIST");
+}
+
 }  // namespace
 
 int main() {
@@ -819,6 +901,7 @@ int main() {
     test_priority_file_and_identity();
     test_thread_count_and_partition();
     test_tiered_prewarm();
+    test_prewarm_cancel_and_deadline();
     std::puts("pipeline_list_test ok");
     return 0;
 }

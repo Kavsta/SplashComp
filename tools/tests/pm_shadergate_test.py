@@ -43,6 +43,11 @@ ok, lines = g.judge_prepare("\n".join(l for l in PREP_OK.splitlines() if "list o
 expect(not ok, "no list loaded fails", lines)
 ok, lines = g.judge_prepare(PREP_OK.replace("skipped=0 failed=0 ps_exact", "skipped=0 failed=2 ps_exact"))
 expect(not ok, "failed list builds fail", lines)
+ok, lines = g.judge_prepare(PREP_OK.replace("skipped=0 failed=0 ps_exact", "skipped=3 failed=0 ps_exact")
+                            .replace("unresolved_legacy=0", "unresolved_legacy=0 staged_cached=0 ms_load=1 ms_build=2 "
+                                     "ms_build_staged=3 deadline_skipped=2 cancelled=1"))
+expect(not ok and any("3 list entries skipped (2 cut by the prewarm deadline, 1 cancelled by a quit)" in l for l in lines),
+       "a cut prewarm fails and says why", lines)
 ok, lines = g.judge_prepare(PREP_OK.replace("unresolved_legacy=0", "unresolved_legacy=7"))
 expect(not ok and any("7 list records unresolved" in l for l in lines), "unresolved fails without an allow row", lines)
 ok, lines = g.judge_prepare(PREP_OK.replace("unresolved_legacy=0", "unresolved_legacy=7"),

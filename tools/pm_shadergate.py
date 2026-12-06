@@ -36,7 +36,8 @@ LIST_OK = re.compile(r"SHADER-PREWARM-LIST list ok entries=(\d+) merged=(\d+) ac
 LIST_REFUSED = re.compile(r"SHADER-PREWARM-LIST list refused: (.*)")
 LIST_DONE = re.compile(r"SHADER-PREWARM-LIST built=(\d+) staged=(\d+) skipped=(\d+) failed=(\d+)"
                        r"(?: ps_exact=(\d+) unresolved_vs=(\d+) unresolved_ps=(\d+) unresolved_legacy=(\d+))?"
-                       r"(?: staged_cached=(\d+) ms_load=(\d+) ms_build=(\d+) ms_build_staged=(\d+))?")
+                       r"(?: staged_cached=(\d+) ms_load=(\d+) ms_build=(\d+) ms_build_staged=(\d+))?"
+                       r"(?: deadline_skipped=(\d+))?(?: cancelled=(\d+))?")
 PREWARM = re.compile(r"SHADER-PREWARM entries=(\d+) built=(\d+) skipped=(\d+) failed=(\d+) hold=(\d) ms=(\d+)")
 PREPARE = re.compile(r"SHADER-PREPARE scan_ms=(\d+) prewarm_ms=(\d+) total_ms=(\d+) hold=(\d)")
 SCAN = re.compile(r"SHADER-PREPARE-SCAN ran=(\d)(.*)")
@@ -102,8 +103,10 @@ def judge_prepare(text, allow=None):
             info.append("prewarm cost (worker ms): staged_cached %s, load %s, build %s, build_staged %s" % d.groups()[8:12])
         if failed:
             bad.append("%d list pipelines failed to build" % failed)
+        cut = "" if d.group(13) is None else " (%s cut by the prewarm deadline, %s cancelled by a quit)" % (
+            d.group(13), d.group(14) or "0")
         if skipped > cap("prepare_skipped"):
-            bad.append("%d list entries skipped (allowed %d)" % (skipped, cap("prepare_skipped")))
+            bad.append("%d list entries skipped%s (allowed %d)" % (skipped, cut, cap("prepare_skipped")))
         if d.group(5) is not None:
             u = sum(unres)
             if u > cap("prepare_unresolved"):

@@ -243,6 +243,7 @@ public:
             async_queue_.clear();
         }
         gx2_.attach_event_callback(nullptr, nullptr);
+        if (prewarm_job_) prewarm_job_->cancel();  // a background prewarm: stop, do not finish the list
         prewarm_job_.reset();
         std::fprintf(stderr, "%s\n",
                      progress::live_count_line(progress::read(), swap_count_, "exit")
@@ -3002,8 +3003,8 @@ private:
         if (prio_mode) {
             // The job logs its own SHADER-PREWARM line: this function returns before it ends.
             prewarm_job_ = std::make_unique<shcache::PrewarmJob>(
-                [cache, build_fn, max_ms, log_prewarm, commit_scan_marker] {
-                    const auto r = cache->prewarm(build_fn, 0, max_ms);
+                [cache, build_fn, max_ms, log_prewarm, commit_scan_marker](const std::atomic<bool>* cancel) {
+                    const auto r = cache->prewarm(build_fn, 0, max_ms, cancel);
                     log_prewarm(r);
                     commit_scan_marker(r);
                     return r;
@@ -3021,6 +3022,7 @@ private:
                     handle_audio_button(event);
                     if (event.type == SDL_EVENT_QUIT) {
                         SDL_PushEvent(&event);  // pump_events() sees it later
+                        prewarm_job_->cancel();  // quit now, not after the whole list (the marker waits)
                         prewarm_job_->wait();
                         break;
                     }
