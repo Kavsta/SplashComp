@@ -440,6 +440,18 @@ std::vector<ShaderKey> distinct_values(std::initializer_list<const std::map<Shad
 }  // namespace
 std::vector<ShaderKey> StageIndex::vs_stage_keys() const { return distinct_values({&vs_}); }
 std::vector<ShaderKey> StageIndex::ps_stage_keys() const { return distinct_values({&ps_, &psf_}); }
+std::vector<ShaderKey> StageIndex::vs_ids() const {
+    std::vector<ShaderKey> out;
+    out.reserve(vs_.size());
+    for (const auto& [id, stage] : vs_) out.push_back(id);
+    return out;
+}
+std::optional<std::string> StageIndex::stamp_of(std::string_view text) {
+    const std::string head = "NWSI " + std::to_string(shcache::kFormatVersion) + " ";
+    const auto eol = text.find('\n');
+    if (eol == std::string_view::npos || text.substr(0, head.size()) != head) return std::nullopt;
+    return std::string(text.substr(head.size(), eol - head.size()));
+}
 
 void StageIndex::set_psf(const ShaderKey& id, const ShaderKey& stage) { psf_[id] = stage; }
 std::optional<ShaderKey> StageIndex::psf(const ShaderKey& id) const {
@@ -833,6 +845,61 @@ Coverage coverage(const std::vector<LiveLine>& lines, const std::vector<Pipeline
             c.translates_covered += keys.count(l.key) != 0 ? 1 : 0;
         }
     }
+    return c;
+}
+
+VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<VariantRecord>& variants,
+                            const std::vector<ShaderKey>& index_vs, bool drop_unresolved) {
+    VariantCheck c;
+    c.variants_in = variants.size();
+    c.records_in = records.size();
+    const std::set<ShaderKey> indexed(index_vs.begin(), index_vs.end());
+    std::map<ShaderKey, const VariantRecord*> dropped;  // vs_id -> variant not rebuilt
+    for (const auto& v : variants) {
+        if (indexed.count(v.vs_id) == 0) dropped.emplace(v.vs_id, &v);
+    }
+    std::map<ShaderKey, size_t> per_variant, per_unresolved;
+    std::vector<PipelineRecord> kept;
+    kept.reserve(records.size());
+    for (auto& r : records) {
+        const bool checked = !(r.vs_id == ShaderKey{}) && !(r.ps_id == ShaderKey{});
+        c.records_checked += checked ? 1 : 0;
+        if (!checked || indexed.count(r.vs_id) != 0) {
+            kept.push_back(std::move(r));
+            continue;
+        }
+        if (dropped.count(r.vs_id) != 0) {
+            ++per_variant[r.vs_id];
+            ++c.records_dropped_variant;
+            continue;
+        }
+        ++per_unresolved[r.vs_id];
+        ++c.records_unresolved;
+        if (drop_unresolved) {
+            ++c.records_dropped_unresolved;
+            continue;
+        }
+        kept.push_back(std::move(r));
+    }
+    for (const auto& [id, v] : dropped) {
+        const auto n = per_variant.count(id) != 0 ? per_variant[id] : 0;
+        c.lines.push_back("drop variant " + id.hex() + " base " + v->base_program.hex() +
+                          ": not in the scan's stage index (not rebuilt from the dump or not translated), " +
+                          std::to_string(n) + " dependent list records dropped");
+    }
+    for (const auto& [id, n] : per_unresolved) {
+        c.lines.push_back(std::string(drop_unresolved ? "drop" : "keep") + " unresolved vs " + id.hex() +
+                          ": no scanned stage and no variant gives it, " + std::to_string(n) + " list records" +
+                          (drop_unresolved ? " dropped" : " (the prepare gate counts them)"));
+    }
+    c.variants_dropped = dropped.size();
+    if (!dropped.empty()) {
+        std::vector<VariantRecord> keep_vars;
+        for (auto& v : variants)
+            if (dropped.count(v.vs_id) == 0) keep_vars.push_back(std::move(v));
+        variants = std::move(keep_vars);
+    }
+    records = std::move(kept);
     return c;
 }
 

@@ -29,6 +29,7 @@ void check(bool ok, const char* msg) {
     test::require(ok, msg);
 }
 std::string g_tool;
+std::string g_merge_tool;  // nwiiu_pipeline_merge (second argument; CLI checks skipped without it)
 
 void write_bytes(const std::filesystem::path& p, const std::vector<uint8_t>& b) {
     std::filesystem::create_directories(p.parent_path());
@@ -994,10 +995,122 @@ void V1_register_variants() {
           "V1 harvest emits the one edited blob as a variant with the exact id and edit list");
 }
 
+// The harvest check end to end: the scan says why a variant does not rebuild, and the check (library and
+// nwiiu_pipeline_merge check) drops exactly the variants the scan's stage index lacks plus the list records
+// that need them; the rebuilt variant, the scanned stage and their records stay.
+void V2_variant_misses_and_harvest_check() {
+    test::TempDir tmp;
+    make_title(tmp.path());
+    const auto fetch = fx::fetch_program({{.semantic = 0, .format = 30}});
+    auto blob = blob_for(archive_a(), 0, 2, fetch);
+    const uint32_t n_old = blob.vs_regs[16];
+    blob.vs_regs[16] = n_old + 1;
+    blob.vs_regs[17 + n_old] = 5;
+    const auto sig = shcache::vertex_signature(latte_vertex_inputs(blob.fetch_program, blob.vs_regs));
+    const auto good_id = shcache::vs_stage_id(blob.vs_program, blob.vs_regs, sig);
+    const auto base_id = shcache::program_id(blob.vs_program);
+    const auto plain = blob_for(archive_a(), 0, 2, fetch);
+    const auto scanned_id = shcache::vs_stage_id(plain.vs_program, plain.vs_regs, sig);
+    const auto other_base = shcache::program_id(blob_for(archive_a(), 1, 2, fetch).vs_program);  // scanned, no layout
+    check(!(other_base == base_id), "V2 archive A's second VS is another program");
+    const auto journal = tmp.path() / "journal";
+    {
+        shcache::ShaderDiskCache disk(journal);
+        disk.store_source(shcache::content_key(blob.input(), "scanstamp"), blob);
+    }
+    const auto sig_file = tmp.path() / "pm.nwsg";
+    check(plist::write_signatures(sig_file, plist::signatures_from_cache(journal)), "V2 signatures written");
+    const std::vector<std::pair<uint32_t, uint32_t>> edits = {{16, n_old + 1}, {17 + n_old, 5}};
+    const shcache::ShaderKey no_base{0x77, 0x77}, wrong{0x78, 0x78}, far{0x79, 0x79}, no_layout{0x80, 0x80}, ps{0x99, 1};
+    const std::vector<plist::VariantRecord> vars = {{good_id, base_id, edits},
+                                                    {no_base, {0x66, 0x66}, edits},
+                                                    {wrong, base_id, edits},
+                                                    {far, base_id, {{500, 1}}},
+                                                    {no_layout, other_base, edits}};
+    const auto var_file = tmp.path() / "pm.nwvr";
+    check(plist::write_variants(var_file, vars), "V2 variant file written");
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.signatures_file = sig_file;
+    o.variants_file = var_file;
+    o.write_pairs = false;
+    const auto rep = run_scan(o);
+    check(rep.variants_loaded == 5 && rep.variants_built == 1 && rep.variant_misses.size() == 4,
+          "V2 one variant rebuilt, four reported as misses");
+    const auto has = [&](const shcache::ShaderKey& id, const char* why) {
+        for (const auto& m : rep.variant_misses)
+            if (m.rfind(id.hex(), 0) == 0 && m.find(why) != std::string::npos) return true;
+        return false;
+    };
+    check(has(no_base, "base program not in the scanned dump") && has(far, "edit word out of range") &&
+              has(wrong, "no harvested vertex layout gives the id (1 tried)") &&
+              has(no_layout, "no harvested vertex layout for the base program"),
+          "V2 each miss names its variant and the reason");
+    check(rep.text().find("  variant miss " + far.hex()) != std::string::npos, "V2 the report lists the misses");
+
+    // the list a merge would ship: two records on the rebuilt variant, one on the scanned stage, three on lost
+    // variants, one unresolved for another reason
+    const auto record = [&](uint64_t hash, const shcache::ShaderKey& vs) {
+        shcache::PipelineRecord r;
+        r.key = {hash, hash};
+        r.pipeline_hash = hash;
+        r.blend_word = 0x80000000u;
+        r.vs_id = vs;
+        r.ps_id = ps;
+        return r;
+    };
+    const std::vector<shcache::PipelineRecord> list = {record(1, good_id), record(2, good_id), record(3, scanned_id),
+                                                       record(4, wrong), record(5, wrong), record(6, far),
+                                                       record(7, {0x81, 0x81})};
+    plist::StageIndex idx;
+    check(idx.load(plist::StageIndex::path(tmp.path() / "c"), "scanstamp"), "V2 stage index written");
+    auto l = list;
+    auto v = vars;
+    const auto c = plist::check_variants(l, v, idx.vs_ids(), false);
+    check(c.variants_dropped == 4 && v.size() == 1 && v[0].vs_id == good_id, "V2 check keeps only the rebuilt variant");
+    check(c.records_dropped_variant == 3 && c.records_unresolved == 1 && l.size() == 4 && l[0].pipeline_hash == 1 &&
+              l[1].pipeline_hash == 2 && l[2].pipeline_hash == 3 && l[3].pipeline_hash == 7,
+          "V2 check drops the 3 records of lost variants, keeps the rest (the unresolved one is only counted)");
+
+    if (!g_merge_tool.empty()) {
+        const auto list_file = tmp.path() / "pm.nwpl";
+        check(plist::write_list(list_file, list, plist::Gates{true, true}), "V2 list file written");
+        const std::string cmd = "\"" + g_merge_tool + "\" check --list \"" + list_file.string() + "\" --index \"" +
+                                plist::StageIndex::path(tmp.path() / "c").string() + "\" --variants \"" +
+                                var_file.string() + "\"";
+        const int dry = std::system((cmd + " --dry-run >/dev/null").c_str());
+        std::vector<shcache::PipelineRecord> back;
+        check(WIFEXITED(dry) && WEXITSTATUS(dry) == 0 && plist::read_list(list_file, back).empty() && back == list,
+              "V2 CLI dry run changes nothing");
+        const int rc = std::system((cmd + " > \"" + (tmp.path() / "check.out").string() + "\"").c_str());
+        plist::ListInfo info;
+        std::vector<plist::VariantRecord> vback;
+        check(WIFEXITED(rc) && WEXITSTATUS(rc) == 0 && plist::read_list(list_file, back, &info).empty() && back == l &&
+                  info.gate_bits == 3 && plist::read_variants(var_file, vback).empty() && vback == v,
+              "V2 CLI check rewrites the list (same gates) and the variant file like the library");
+        const auto out = slurp(tmp.path() / "check.out");
+        check(out.find("drop variant " + wrong.hex()) != std::string::npos &&
+                  out.find("variants 5 -> 1 (dropped 4, not rebuilt) records 7 -> 4") != std::string::npos,
+              "V2 CLI prints the dropped variants and the counts");
+        const int again = std::system((cmd + " > \"" + (tmp.path() / "again.out").string() + "\"").c_str());
+        check(WIFEXITED(again) && WEXITSTATUS(again) == 0 &&
+                  slurp(tmp.path() / "again.out").find("variants 1 -> 1 (dropped 0") != std::string::npos,
+              "V2 CLI check is idempotent");
+        {
+            std::ofstream(tmp.path() / "bad.nwsi") << "not an index\n";
+        }
+        const int bad = std::system(("\"" + g_merge_tool + "\" check --list \"" + list_file.string() + "\" --index \"" +
+                                     (tmp.path() / "bad.nwsi").string() + "\" 2>/dev/null").c_str());
+        std::vector<shcache::PipelineRecord> after;
+        check(WIFEXITED(bad) && WEXITSTATUS(bad) == 1 && plist::read_list(list_file, after).empty() && after == l,
+              "V2 CLI refuses a file that is not a stage index and changes nothing");
+    }
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
     if (argc > 1) g_tool = argv[1];
+    if (argc > 2) g_merge_tool = argv[2];
     A1_counts_and_dedupe();
     A2_uncompressed_archives();
     D1_two_scans_identical();
@@ -1034,6 +1147,7 @@ int main(int argc, char** argv) {
     C2_rpx_gfd_container();
     C3_record_size_sibling();
     V1_register_variants();
+    V2_variant_misses_and_harvest_check();
     std::printf("shader_scan_test: %d checks passed\n", g_checks);
     return 0;
 }

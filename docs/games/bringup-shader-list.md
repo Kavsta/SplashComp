@@ -81,7 +81,15 @@ harvest whenever play reaches new areas.
    `tools/pm_harvest_pipelines.sh configs/<title>/<title>.nwpl <cache dir>...`.
    Box caches are merged where they live; only the `.nwpl`/`.nwsg` files move
    between machines. The list grows as a union and is never trimmed to one
-   session.
+   session. With `PM_TITLE_ROOT` + `PM_SCAN_PROFILE` the script ends with the
+   **harvest check**: it runs the first-launch scan with the new `.nwsg`/`.nwvr`
+   into a temporary cache and `nwiiu_pipeline_merge check` requires every
+   record's vertex stage id in its stage index. A register variant the scan
+   cannot rebuild is dropped with the records that need it (one printed line
+   per variant, counts in the `check:` summary); other unresolved records are
+   listed and kept (`PM_DROP_UNRESOLVED=1` drops them). The rehearsal below
+   must use the exe built from the same tree as the list's tools: an older exe
+   shows `variants=B/L` with B < L, which the prepare gate fails.
 3. **Coverage check.** Run `nwiiu_pipeline_merge coverage <list> <logs>` on the
    newest runs. Any uncovered `SHADER-LIVE` line means that area was not
    harvested yet. Harvest again.
@@ -213,7 +221,9 @@ dir empty for cold runs, Metal compiler cache missed via `NWIIU_METAL_COLD_SALT`
 - Register variants `<title>.nwvr` (next to the `.nwsg`): scanned vertex program + word edits + the stage id they must produce; rebuilt and verified by the first-launch
   scan. Harvest: `nwiiu_shader_scan --verify-journal DIR --emit-variants FILE` under `NWIIU_PROFILE` (the VS id hashes gated words); `pm_harvest_pipelines.sh` does it when
   `PM_TITLE_ROOT` and `PM_SCAN_PROFILE` are set. Color Splash needs 3 (trimmed semantic table). `--verify-journal` names differing register words
-  (`verify miss pair ... vs[16]=8/a`).
+  (`verify miss pair ... vs[16]=8/a`). The scan report names every variant it cannot rebuild and why (`variant miss <id> base <program>: base program not
+  in the scanned dump | edit word out of range | no harvested vertex layout ...`); the harvest check drops those with their records, and the prepare gate fails on
+  `variants=B/L` with B < L (never allowlisted).
 - Profile switches still off by decision (USER). Details: work/pmrecomp/csshaderlist-2026-12-05.md section 7.
 
 

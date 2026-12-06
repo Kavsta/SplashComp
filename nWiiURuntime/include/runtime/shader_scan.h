@@ -114,6 +114,9 @@ struct Report {
     size_t sig_records = 0, sig_matched = 0, index_entries = 0;  // pmprep
     size_t ps_catalog = 0;  // csshaderlist S2: PS variants collected (not translated)
     size_t variants_loaded = 0, variants_built = 0, variants_emitted = 0;  // register variants (.nwvr)
+    // Register variants the scan could not rebuild: "<vs_id> base <program id>: <reason>" (ids only). A record
+    // here leaves every list record with that vs_id unresolved; the harvest check drops it with its records.
+    std::vector<std::string> variant_misses;
     std::vector<std::string> verify_misses;  // journal blobs whose VS or PS program is not in the scanned containers (program ids)
     size_t verify_blobs = 0, verify_pair_hit = 0, verify_vs_hit = 0, verify_ps_hit = 0;
     bool interrupted = false;  // test hook fired

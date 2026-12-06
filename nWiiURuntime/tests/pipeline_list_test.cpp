@@ -218,6 +218,80 @@ void test_stage_index() {
                   "index file round-trips");
 }
 
+void test_stage_index_stamp_and_vs_ids() {
+    plist::StageIndex idx;
+    idx.set_ps({1, 2}, {3, 4});
+    idx.set_vs({5, 6}, {7, 8});
+    idx.set_vs({9, 1}, {7, 8});
+    const auto text = idx.serialize("stamp with spaces");
+    test::require(plist::StageIndex::stamp_of(text) == std::optional<std::string>("stamp with spaces"),
+                  "index stamp read from the header");
+    test::require(!plist::StageIndex::stamp_of("NWSX 1 a\n").has_value() && !plist::StageIndex::stamp_of("").has_value(),
+                  "non-index text has no stamp");
+    plist::StageIndex back;
+    test::require(back.parse(text, *plist::StageIndex::stamp_of(text)), "index parses with its own stamp");
+    const auto ids = back.vs_ids();
+    test::require(ids.size() == 2 && std::set<ShaderKey>(ids.begin(), ids.end()) == std::set<ShaderKey>{{5, 6}, {9, 1}},
+                  "vs ids are the V lines' stamp-free ids (not the P lines, not the stage keys)");
+}
+
+// Harvest check: variants missing from the scan's stage index are dropped with exactly the list records that
+// need them; records of indexed ids (scanned or rebuilt variants) stay; other unresolved records are counted,
+// dropped only on request; records without ids are never touched.
+void test_check_variants() {
+    const ShaderKey scanned{1, 1}, built_var{2, 2}, lost_var{3, 3}, lost_var2{4, 4}, orphan{5, 5}, ps{9, 9};
+    const auto with_ids = [&](uint64_t hash, ShaderKey vs) {
+        auto r = rec(hash);
+        r.vs_id = vs;
+        r.ps_id = ps;
+        return r;
+    };
+    std::vector<PipelineRecord> list = {with_ids(1, scanned), with_ids(2, built_var), with_ids(3, lost_var),
+                                        with_ids(4, lost_var), with_ids(5, orphan), with_ids(6, lost_var2),
+                                        rec(7)};  // rec(7): legacy, no ids
+    list[6].vs_id = lost_var;  // vs id but no ps id: the runtime cannot resolve it by ids either, not checked
+    const std::vector<plist::VariantRecord> vars = {{built_var, {7, 7}, {{16, 8}}},
+                                                    {lost_var, {7, 7}, {{16, 9}}},
+                                                    {lost_var2, {8, 8}, {{0, 0x107}}}};
+    const std::vector<ShaderKey> index = {scanned, built_var};
+
+    auto l1 = list;
+    auto v1 = vars;
+    const auto c = plist::check_variants(l1, v1, index, false);
+    test::require(c.variants_in == 3 && c.variants_dropped == 2 && v1.size() == 1 && v1[0].vs_id == built_var,
+                  "check: the two variants the index lacks are dropped, the rebuilt one stays");
+    test::require(c.records_in == 7 && c.records_checked == 6 && c.records_dropped_variant == 3 &&
+                      c.records_unresolved == 1 && c.records_dropped_unresolved == 0 && l1.size() == 4,
+                  "check: 3 dependent records dropped, the orphan kept and counted, legacy kept");
+    std::set<uint64_t> kept;
+    for (const auto& r : l1) kept.insert(r.pipeline_hash);
+    test::require(kept == std::set<uint64_t>{1, 2, 5, 7}, "check: exactly the dependents of lost variants are gone");
+    test::require(l1[0].pipeline_hash == 1 && l1[1].pipeline_hash == 2 && l1[2].pipeline_hash == 5 &&
+                      l1[3].pipeline_hash == 7, "check: record order kept");
+    size_t drop_lines = 0, keep_lines = 0;
+    for (const auto& line : c.lines) {
+        drop_lines += line.rfind("drop variant ", 0) == 0;
+        keep_lines += line.rfind("keep unresolved vs " + orphan.hex(), 0) == 0;
+    }
+    test::require(drop_lines == 2 && keep_lines == 1 && c.lines.size() == 3, "check: one reason line per variant / id");
+    test::require(c.lines[0].find(lost_var.hex()) != std::string::npos &&
+                      c.lines[0].find("2 dependent list records dropped") != std::string::npos &&
+                      c.lines[1].find("1 dependent list records dropped") != std::string::npos,
+                  "check: the line names the variant and counts its records");
+
+    auto l2 = list;
+    auto v2 = vars;
+    const auto d = plist::check_variants(l2, v2, index, true);
+    test::require(d.records_dropped_unresolved == 1 && l2.size() == 3, "check: drop_unresolved also drops the orphan");
+
+    auto l3 = list;
+    auto v3 = vars;
+    const auto e = plist::check_variants(l3, v3, {scanned, built_var, lost_var, lost_var2, orphan}, false);
+    test::require(e.variants_dropped == 0 && e.records_dropped_variant == 0 && e.records_unresolved == 0 &&
+                      l3 == list && v3 == vars && e.lines.empty(),
+                  "check: a fully indexed list and variant file are left untouched");
+}
+
 void test_ids() {
     const std::vector<uint8_t> p1{1, 2, 3, 4}, p2{1, 2, 3, 5};
     test::require(ps_stage_id(p1) == ps_stage_id(p1) && !(ps_stage_id(p1) == ps_stage_id(p2)),
@@ -432,6 +506,8 @@ int main() {
     test_gates();
     test_list_file_and_versioning();
     test_stage_index();
+    test_stage_index_stamp_and_vs_ids();
+    test_check_variants();
     test_ids();
     test_signatures();
     test_coverage();

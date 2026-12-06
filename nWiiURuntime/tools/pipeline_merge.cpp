@@ -9,6 +9,9 @@
 //   nwiiu_pipeline_merge sigs  --out FILE.nwsg CACHE_DIR...
 //   nwiiu_pipeline_merge info  LIST
 //   nwiiu_pipeline_merge coverage LIST LOG...
+//   nwiiu_pipeline_merge check --list LIST --index st_index.nwsi [--variants F.nwvr] [--drop-unresolved] [--dry-run]
+//       harvest check: every list record's vs_id must be in the stage index of the scan a player's first launch
+//       runs; a register variant the scan did not rebuild is dropped with the records that need it (printed).
 //
 // A CACHE_DIR contributes pipelines.nwj + pipelines2.nwj (ids filled from its
 // src/ blobs when present); a *.nwj file argument is read as one journal (ids
@@ -23,6 +26,7 @@
 #include <array>
 #include <map>
 #include <fstream>
+#include <iterator>
 #include <set>
 #include <sstream>
 #include <string>
@@ -36,7 +40,8 @@ int usage() {
                  "       nwiiu_pipeline_merge sigs --out FILE CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge info LIST\n"
                  "       nwiiu_pipeline_merge coverage LIST LOG...\n"
-                 "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n");
+                 "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n"
+                 "       nwiiu_pipeline_merge check --list LIST --index INDEX_FILE [--variants F.nwvr] [--drop-unresolved] [--dry-run]\n");
     return 3;
 }
 }  // namespace
@@ -165,6 +170,66 @@ int main(int argc, char** argv) {
                     static_cast<unsigned long long>(info.count), with_ids, with_full, raster, fmt,
                     why.empty() ? "ok" : why.c_str());
         return why.empty() ? 0 : 1;
+    }
+    if (cmd == "check") {
+        std::filesystem::path list, index, vars;
+        bool drop_unresolved = false, dry = false;
+        for (int i = 2; i < argc; ++i) {
+            const std::string a = argv[i];
+            if (a == "--list" && i + 1 < argc) list = argv[++i];
+            else if (a == "--index" && i + 1 < argc) index = argv[++i];
+            else if (a == "--variants" && i + 1 < argc) vars = argv[++i];
+            else if (a == "--drop-unresolved") drop_unresolved = true;
+            else if (a == "--dry-run") dry = true;
+            else return usage();
+        }
+        if (list.empty() || index.empty()) return usage();
+        std::vector<shcache::PipelineRecord> recs;
+        plist::ListInfo info;
+        if (const auto why = plist::read_list(list, recs, &info); !why.empty()) {
+            std::fprintf(stderr, "check: %s: %s\n", list.c_str(), why.c_str());
+            return 1;
+        }
+        std::string text;
+        {
+            std::ifstream in(index, std::ios::binary);
+            text.assign(std::istreambuf_iterator<char>(in), {});
+        }
+        plist::StageIndex idx;
+        const auto stamp = plist::StageIndex::stamp_of(text);
+        if (!stamp || !idx.parse(text, *stamp)) {
+            std::fprintf(stderr, "check: %s is not a stage index: nothing changed\n", index.c_str());
+            return 1;
+        }
+        const auto ids = idx.vs_ids();
+        if (ids.empty()) {
+            std::fprintf(stderr, "check: %s has no vertex stages (scan failed?): nothing changed\n", index.c_str());
+            return 1;
+        }
+        std::vector<plist::VariantRecord> variants;
+        if (!vars.empty() && std::filesystem::exists(vars)) {
+            if (const auto why = plist::read_variants(vars, variants); !why.empty()) {
+                std::fprintf(stderr, "check: %s: %s: nothing changed\n", vars.c_str(), why.c_str());
+                return 1;
+            }
+        }
+        const auto c = plist::check_variants(recs, variants, ids, drop_unresolved);
+        for (const auto& l : c.lines) std::printf("check: %s\n", l.c_str());
+        std::printf("check: index vs=%zu variants %zu -> %zu (dropped %zu, not rebuilt) records %zu -> %zu "
+                    "(checked %zu, dropped with variants %zu, unresolved %zu, unresolved dropped %zu)%s\n",
+                    ids.size(), c.variants_in, c.variants_in - c.variants_dropped, c.variants_dropped, c.records_in,
+                    recs.size(), c.records_checked, c.records_dropped_variant, c.records_unresolved,
+                    c.records_dropped_unresolved, dry ? " [dry run: files unchanged]" : "");
+        if (dry || (c.variants_dropped == 0 && c.records_dropped_unresolved == 0)) return 0;
+        if (!plist::write_list(list, recs, plist::Gates::from_bits(info.gate_bits))) {
+            std::fprintf(stderr, "check: write %s failed\n", list.c_str());
+            return 1;
+        }
+        if (c.variants_dropped != 0 && !plist::write_variants(vars, variants)) {
+            std::fprintf(stderr, "check: write %s failed\n", vars.c_str());
+            return 1;
+        }
+        return 0;
     }
     // csshaderlist R: why list records do not resolve their VS through the
     // first-launch scan's stage index (keys and counts only).

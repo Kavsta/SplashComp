@@ -308,6 +308,7 @@ std::string Report::text() const {
       << " stage_index_entries=" << index_entries << "\n";
     if (variants_loaded != 0 || variants_emitted != 0) {
         o << "variants loaded=" << variants_loaded << " built=" << variants_built << " emitted=" << variants_emitted << "\n";
+        for (const auto& m : variant_misses) o << "  variant miss " << m << "\n";
     }
     if (verify_blobs != 0) {
         o << "verify blobs=" << verify_blobs << " pair_hit=" << verify_pair_hit
@@ -872,9 +873,17 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         for (size_t i = 0; i < base_count; ++i) by_id[shcache::program_id(vs_list[i].program)].push_back(i);
         if (vs_work.size() < vs_list.size()) vs_work.resize(vs_list.size());
         for (const auto& rec : variants) {
+            const auto miss = [&](const std::string& why) {
+                rep.variant_misses.push_back(rec.vs_id.hex() + " base " + rec.base_program.hex() + ": " + why);
+            };
             const auto it = by_id.find(rec.base_program);
-            if (it == by_id.end()) continue;
+            if (it == by_id.end()) {
+                miss("base program not in the scanned dump");
+                continue;
+            }
             bool built = false;
+            size_t layouts = 0;  // (scanned stage, harvested layout) pairs tried
+            bool out_of_range = false;
             for (const size_t vi : it->second) {
                 for (const auto& [sig, inputs] : vs_work[vi].sigs) {
                     pm4::ShaderObject obj = vs_list[vi].obj;
@@ -883,7 +892,8 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                         if (idx >= pm4::kVsRegWords) { in_range = false; break; }
                         obj.words[idx] = value;
                     }
-                    if (!in_range) continue;
+                    if (!in_range) { out_of_range = true; continue; }
+                    ++layouts;
                     if (!(shcache::vs_stage_id(vs_list[vi].program, pm4::vs_regs(obj), sig) == rec.vs_id)) continue;
                     StageId id{obj.words, vs_list[vi].program};
                     id.words[obj.ptr_word] = 0;
@@ -913,6 +923,10 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 }
                 if (built) break;
             }
+            if (built) continue;
+            if (out_of_range && layouts == 0) miss("edit word out of range");
+            else if (layouts == 0) miss("no harvested vertex layout for the base program (signature file)");
+            else miss("no harvested vertex layout gives the id (" + std::to_string(layouts) + " tried)");
         }
         rep.unique_vs = vs_list.size();
     }

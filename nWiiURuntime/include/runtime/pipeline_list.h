@@ -135,6 +135,10 @@ public:
     // Distinct stamped stage keys (NWIIU_SHADER_PRETRANSLATE walks these).
     std::vector<shcache::ShaderKey> vs_stage_keys() const;
     std::vector<shcache::ShaderKey> ps_stage_keys() const;  // ps + exact (psf) entries
+    // Stamp-free vertex stage ids ("V" lines): what a list record's vs_id resolves against.
+    std::vector<shcache::ShaderKey> vs_ids() const;
+    // The stamp a serialized index was written for; nullopt when the text is not an index of this format.
+    static std::optional<std::string> stamp_of(std::string_view text);
     std::string serialize(std::string_view stamp) const;
     // False (index left empty) for a different stamp / format / garbage.
     bool parse(std::string_view text, std::string_view stamp);
@@ -208,6 +212,23 @@ bool write_variants(const std::filesystem::path& file, const std::vector<Variant
 std::optional<std::vector<std::pair<uint32_t, uint32_t>>> diff_words(std::span<const uint32_t> base,
                                                                       std::span<const uint32_t> target,
                                                                       size_t max_words);
+
+// Harvest check (tools/pm_harvest_pipelines.sh): after a merge, the scan a player's first launch runs (same
+// signature + variant files, same code) writes a stage index; a list record resolves its vertex stage only when
+// its vs_id is in that index. A register variant whose vs_id the index lacks was not rebuilt from the dump (or
+// did not translate): it is dropped with every list record that needs it (those could only compile live).
+// Records whose vs_id is missing although no variant names it are counted, and dropped only with
+// drop_unresolved. Records without both stamp-free ids (legacy) are not checked, like the runtime resolver.
+struct VariantCheck {
+    size_t variants_in = 0, variants_dropped = 0;
+    size_t records_in = 0, records_checked = 0;
+    size_t records_dropped_variant = 0;     // records of the dropped variants
+    size_t records_unresolved = 0;          // vs_id not indexed, no variant record names it
+    size_t records_dropped_unresolved = 0;  // of those, dropped (drop_unresolved)
+    std::vector<std::string> lines;         // one per dropped variant / unresolved vs id: ids and counts only
+};
+VariantCheck check_variants(std::vector<PipelineRecord>& records, std::vector<VariantRecord>& variants,
+                            const std::vector<shcache::ShaderKey>& index_vs, bool drop_unresolved);
 
 // --- coverage of SHADER-LIVE log lines ---
 struct LiveLine {
