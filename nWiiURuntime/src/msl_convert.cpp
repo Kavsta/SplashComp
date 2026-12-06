@@ -4,12 +4,15 @@
 
 #include <spirv_cross_c.h>
 
+#include <algorithm>
 #include <array>
 #include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -352,6 +355,99 @@ bool scalar_regs_enabled() {
         return v != nullptr && v[0] == '1' && v[1] == '\0';
     }();
     return on;
+}
+
+uint64_t msl_source_hash(std::string_view source) { return fnv(source.data(), source.size()); }
+
+std::vector<uint64_t> parse_hash_list(std::string_view text) {
+    const auto sep = [](char c) { return c == ',' || c == ' ' || c == ':' || c == '\n' || c == '\t'; };
+    std::vector<uint64_t> out;
+    size_t i = 0;
+    while (i < text.size()) {
+        while (i < text.size() && sep(text[i])) ++i;
+        size_t j = i;
+        while (j < text.size() && !sep(text[j])) ++j;
+        std::string_view tok = text.substr(i, j - i);
+        i = j;
+        if (tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) tok.remove_prefix(2);
+        if (tok.empty()) continue;
+        uint64_t v = 0;
+        const auto r = std::from_chars(tok.data(), tok.data() + tok.size(), v, 16);
+        if (r.ec == std::errc{} && r.ptr == tok.data() + tok.size()) out.push_back(v);
+    }
+    return out;
+}
+
+ScalarRegsFilter parse_scalar_regs_filter(const char* only, const char* skip, const char* slice) {
+    ScalarRegsFilter f;
+    if (only != nullptr && only[0] != '\0') {
+        f.has_only = true;
+        f.only = parse_hash_list(only);
+    }
+    if (skip != nullptr) f.skip = parse_hash_list(skip);
+    if (slice != nullptr) {
+        const std::string_view s(slice);
+        const size_t slash = s.find('/');
+        if (slash != std::string_view::npos) {
+            uint64_t n = 0, k = 0;
+            const auto a = std::from_chars(s.data(), s.data() + slash, n);
+            const auto b = std::from_chars(s.data() + slash + 1, s.data() + s.size(), k);
+            if (a.ec == std::errc{} && b.ec == std::errc{} && a.ptr == s.data() + slash &&
+                b.ptr == s.data() + s.size() && k > 0 && n < k) {
+                f.slice_k = k;
+                f.slice_n = n;
+            }
+        }
+    }
+    return f;
+}
+
+bool scalar_regs_allowed(const ScalarRegsFilter& f, uint64_t hash) {
+    if (f.has_only && std::find(f.only.begin(), f.only.end(), hash) == f.only.end()) return false;
+    if (std::find(f.skip.begin(), f.skip.end(), hash) != f.skip.end()) return false;
+    if (f.slice_k != 0 && hash % f.slice_k != f.slice_n) return false;
+    return true;
+}
+
+std::optional<std::string> msl_override(std::string_view source) {
+    static const char* dir = std::getenv("NWIIU_MSL_OVERRIDE_DIR");
+    if (dir == nullptr || dir[0] == '\0') return std::nullopt;
+    const auto path = std::filesystem::path(dir) / (hex64(msl_source_hash(source)) + ".msl");
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return std::nullopt;
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    std::fprintf(stderr, "[MSL-OVERRIDE] %s\n", path.filename().string().c_str());
+    return text;
+}
+
+bool scalar_regs_required(uint64_t hash) {
+    return std::find(kScalarRegsRequired.begin(), kScalarRegsRequired.end(), hash) !=
+           kScalarRegsRequired.end();
+}
+
+bool scalar_regs_apply(bool enabled, const ScalarRegsFilter& filter, uint64_t hash) {
+    return (enabled || scalar_regs_required(hash)) && scalar_regs_allowed(filter, hash);
+}
+
+std::optional<std::string> scalarize_registers_filtered(std::string_view source,
+                                                        const char* stage_name) {
+    static const ScalarRegsFilter filter = parse_scalar_regs_filter(
+        std::getenv("NWIIU_MSL_SCALAR_REGS_ONLY"), std::getenv("NWIIU_MSL_SCALAR_REGS_SKIP"),
+        std::getenv("NWIIU_MSL_SCALAR_REGS_SLICE"));
+    static const bool log = [] {
+        const char* v = std::getenv("NWIIU_MSL_SCALAR_REGS_LOG");
+        return v != nullptr && v[0] == '1';
+    }();
+    const bool enabled = scalar_regs_enabled();
+    const uint64_t hash = msl_source_hash(source);
+    const bool apply = scalar_regs_apply(enabled, filter, hash);
+    std::optional<std::string> out;
+    if (apply) out = scalarize_registers(source);
+    if (log)
+        std::fprintf(stderr, "[SCALAR-REGS] %s %s %s%s\n", stage_name != nullptr ? stage_name : "?",
+                     hex64(hash).c_str(), !apply ? "filtered" : (out ? "rewritten" : "kept"),
+                     scalar_regs_required(hash) ? " required" : "");
+    return out;
 }
 
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,

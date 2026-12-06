@@ -2598,9 +2598,13 @@ private:
                 msl::apply_cold_salt(fragment_msl, salt);
             }
         }
-        if (metal && msl::scalar_regs_enabled()) {  // csgpu NWIIU_MSL_SCALAR_REGS
-            if (auto v = msl::scalarize_registers(vertex_msl)) vertex_msl = std::move(*v);
-            if (auto f = msl::scalarize_registers(fragment_msl)) fragment_msl = std::move(*f);
+        if (metal) {  // csgpu diag NWIIU_MSL_OVERRIDE_DIR (default off)
+            if (auto v = msl::msl_override(vertex_msl)) vertex_msl = std::move(*v);
+            if (auto f = msl::msl_override(fragment_msl)) fragment_msl = std::move(*f);
+        }
+        if (metal) {  // csgpu NWIIU_MSL_SCALAR_REGS (+ the required list)
+            if (auto v = msl::scalarize_registers_filtered(vertex_msl, "vs")) vertex_msl = std::move(*v);
+            if (auto f = msl::scalarize_registers_filtered(fragment_msl, "ps")) fragment_msl = std::move(*f);
         }
         const SDL_GPUShaderCreateInfo vertex_info{
             metal ? vertex_msl.size()

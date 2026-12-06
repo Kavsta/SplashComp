@@ -11,6 +11,7 @@
 // The emitted GLSL uses the Vulkan convention (VS ubo set=1, PS ubo set=3,
 // samplers set=2 in both stages), so each (set, binding) is remapped here.
 
+#include <array>
 #include <cstdint>
 #include <filesystem>
 #include <optional>
@@ -95,6 +96,47 @@ std::optional<std::string> specialize_vertex_registers(std::string_view source);
 // fragment); nullopt = keep the source (no register array, dynamic index, ...).
 std::optional<std::string> scalarize_registers(std::string_view source);
 bool scalar_regs_enabled();
+
+// csgpu bisect aid (default off, env only, hashes only): which shaders the
+// scalar-register rewrite may touch. A shader is identified by the FNV-1a 64
+// of its converted MSL text before the rewrite (16 hex digits in the log).
+//   NWIIU_MSL_SCALAR_REGS_ONLY=h,h,..   rewrite only these
+//   NWIIU_MSL_SCALAR_REGS_SKIP=h,h,..   rewrite everything but these
+//   NWIIU_MSL_SCALAR_REGS_SLICE=n/k     rewrite only hash % k == n (halving)
+//   NWIIU_MSL_SCALAR_REGS_LOG=1         one stderr line per shader: hash, stage, decision
+// Lists accept hex with optional 0x, separated by comma, space or ':'; an
+// unparsable token is ignored. All filters set must agree (logical and).
+struct ScalarRegsFilter {
+    bool has_only = false;
+    std::vector<uint64_t> only;
+    std::vector<uint64_t> skip;
+    uint64_t slice_k = 0;  // 0 = no slice
+    uint64_t slice_n = 0;
+};
+std::vector<uint64_t> parse_hash_list(std::string_view text);
+ScalarRegsFilter parse_scalar_regs_filter(const char* only, const char* skip, const char* slice);
+bool scalar_regs_allowed(const ScalarRegsFilter& filter, uint64_t hash);
+uint64_t msl_source_hash(std::string_view source);
+// csgpu diag (default off): NWIIU_MSL_OVERRIDE_DIR=<dir> replaces a converted
+// shader whose msl_source_hash is <hash16>.msl in that directory by the file's
+// text (hand-edited MSL experiments). Applied before the scalar rewrite.
+std::optional<std::string> msl_override(std::string_view source);
+// Shaders whose `R[128]` private array form renders WRONG on Metal (and on
+// MoltenVK), found by the 2026-12-06 bisect: the Apple compiler's result changes
+// with the layout of the array (moving one register component out of it fixes
+// it), the scalar rewrite, the SPIR-V optimizer (NWIIU_SHADER_OPTIMIZE) and the
+// Vulkan path with the optimizer all agree with each other and with the
+// neighbouring pillars (brick bands), the array form shows black bands. Keyed
+// by msl_source_hash of the converted text; these get the rewrite even with
+// NWIIU_MSL_SCALAR_REGS unset. NWIIU_MSL_SCALAR_REGS_SKIP can still turn one off.
+inline constexpr std::array<uint64_t, 1> kScalarRegsRequired = {0x3fee200a68d2f678ull};
+bool scalar_regs_required(uint64_t hash);
+// The pure decision: rewrite when (enabled or required) and the filter allows it.
+bool scalar_regs_apply(bool enabled, const ScalarRegsFilter& filter, uint64_t hash);
+// scalarize_registers() gated by the decision above (NWIIU_MSL_SCALAR_REGS and the
+// env filters); logs when asked. `stage_name` is only for the log line.
+std::optional<std::string> scalarize_registers_filtered(std::string_view source,
+                                                        const char* stage_name);
 
 // Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
 // backend tag and the converter stamp (bump kConverterVersion on any change

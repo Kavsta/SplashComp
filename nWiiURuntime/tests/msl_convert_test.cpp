@@ -353,5 +353,62 @@ void main() {
                           has(*out, "guest_r7") && !has(*out, " R["),
                       "SPIRV-Cross output scalarizes");
     }
+    {   // csgpu scalar-regs bisect filter: list parsing + decisions
+        const auto l = parse_hash_list("0xDEADBEEF, 00ff:1234567890abcdef zz  12g 7\n");
+        test::require(l.size() == 4 && l[0] == 0xdeadbeefull && l[1] == 0xffull &&
+                          l[2] == 0x1234567890abcdefull && l[3] == 7ull,
+                      "hash list: hex, 0x, separators, bad tokens dropped");
+        test::require(parse_hash_list("").empty() && parse_hash_list(" , ").empty(), "empty list");
+        auto none = parse_scalar_regs_filter(nullptr, nullptr, nullptr);
+        test::require(scalar_regs_allowed(none, 1) && scalar_regs_allowed(none, 99), "no filter = all");
+        auto only = parse_scalar_regs_filter("a,b", nullptr, nullptr);
+        test::require(scalar_regs_allowed(only, 0xa) && !scalar_regs_allowed(only, 0xc), "only");
+        auto skip = parse_scalar_regs_filter(nullptr, "a", nullptr);
+        test::require(!scalar_regs_allowed(skip, 0xa) && scalar_regs_allowed(skip, 0xb), "skip");
+        auto both = parse_scalar_regs_filter("a,b", "b", nullptr);
+        test::require(scalar_regs_allowed(both, 0xa) && !scalar_regs_allowed(both, 0xb), "skip wins");
+        auto onlyBad = parse_scalar_regs_filter("zz", nullptr, nullptr);
+        test::require(!scalar_regs_allowed(onlyBad, 0xa), "only set but nothing parsed = nothing");
+        auto sl = parse_scalar_regs_filter(nullptr, nullptr, "1/3");
+        test::require(sl.slice_k == 3 && scalar_regs_allowed(sl, 4) && !scalar_regs_allowed(sl, 3) &&
+                          !scalar_regs_allowed(sl, 5),
+                      "slice n/k");
+        test::require(parse_scalar_regs_filter(nullptr, nullptr, "3/3").slice_k == 0 &&
+                          parse_scalar_regs_filter(nullptr, nullptr, "x").slice_k == 0 &&
+                          parse_scalar_regs_filter(nullptr, nullptr, "1/0").slice_k == 0,
+                      "bad slice ignored");
+        test::require(msl_source_hash("a") != msl_source_hash("b") &&
+                          msl_source_hash("a") == msl_source_hash("a"),
+                      "source hash");
+    }
+    {   // required list: the known-bad array shader gets the rewrite with the switch off
+        const uint64_t bad = kScalarRegsRequired[0];
+        const auto none = parse_scalar_regs_filter(nullptr, nullptr, nullptr);
+        test::require(scalar_regs_required(bad) && !scalar_regs_required(bad + 1), "required list");
+        test::require(scalar_regs_apply(false, none, bad), "required: rewritten with switch off");
+        test::require(!scalar_regs_apply(false, none, bad + 1), "others stay (default off)");
+        test::require(scalar_regs_apply(true, none, bad + 1), "switch on rewrites others");
+        test::require(!scalar_regs_apply(false, parse_scalar_regs_filter(nullptr, "3fee200a68d2f678", nullptr), bad),
+                      "SKIP turns a required one off (A/B)");
+        test::require(!scalar_regs_apply(true, parse_scalar_regs_filter("1", nullptr, nullptr), bad),
+                      "ONLY narrows");
+        // synthetic shader with the same structure (front-face partial write, exec stack,
+        // partial component writes through R) rewrites to scalars with the same text semantics
+        const std::string init =
+            "    spvUnsafeArray<float4, 128> R;\n"
+            "    for (int i = 0; i < 128; i++)\n"
+            "    {\n"
+            "        R[i] = float4(0.0);\n"
+            "    }\n";
+        const auto out = scalarize_registers(
+            "fragment main0_out main0(main0_in in [[stage_in]], bool gl_FrontFacing [[front_facing]])\n{\n" +
+            init + "    R[8].w = float(gl_FrontFacing);\n    spvUnsafeArray<bool, 4> execStack;\n"
+                   "    execStack[0] = true;\n    R[8].x = 1.0;\n    R[127].w = R[8].x + R[8].w;\n"
+                   "    out.outColor0 = float4(R[8].x, R[8].y, R[8].z, R[8].w);\n");
+        test::require(out.has_value() && has(*out, "guest_r8.w = float(gl_FrontFacing);") &&
+                          has(*out, "float4 guest_r127 = float4(0.0);") &&
+                          has(*out, "execStack[0] = true;") && !has(*out, "R["),
+                      "synthetic front-face/exec-stack shader scalarizes, other arrays untouched");
+    }
     return 0;
 }

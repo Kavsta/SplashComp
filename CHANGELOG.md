@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-12-06 (register fix bisect)
+
+- Visual bug in the default path fixed for one shader: the plaza arch columns' bands rendered
+  near-black. Cause: the Metal compiler miscompiles the translated shader's 128-entry register
+  array (the result changes with the array layout; the scalar rewrite, the SPIR-V optimizer and
+  the Vulkan path with the optimizer all give the brick texture). That shader now always gets the
+  scalar-register rewrite (`msl::kScalarRegsRequired`, by converted-text hash); every other shader
+  is unchanged and `NWIIU_MSL_SCALAR_REGS` stays default off. New default-off diagnostics:
+  `NWIIU_MSL_SCALAR_REGS_ONLY/_SKIP/_SLICE/_LOG` (per-shader allow/deny, hashes only) and
+  `NWIIU_MSL_OVERRIDE_DIR`.
+
 ## 2026-12-05
 
 - `NWIIU_SHADER_LIST=1` and `NWIIU_SHADER_OPT_CACHE=1` joined `NWIIU_PROFILE=color-splash-fast`
