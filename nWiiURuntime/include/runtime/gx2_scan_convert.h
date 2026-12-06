@@ -246,6 +246,36 @@ inline size_t scan_readback_texels(uint32_t target_w, uint32_t target_h, uint32_
     return want < have ? want : have;
 }
 
+// hitches review: the sizes of the TV scan copy path, as one pure function the
+// renderer uses. `in` = the GPU target's texels (guest size x target scale) =
+// the readback and the scaler input; `present` = in x up (MetalFX 2x on the
+// TV target) = the presented scan texture.
+struct ScanSyncSize {
+    uint32_t in_w{}, in_h{}, up{}, present_w{}, present_h{};
+};
+inline ScanSyncSize scan_sync_size(uint32_t guest_w, uint32_t guest_h, uint32_t target_scale,
+                                   uint32_t present_up) {
+    ScanSyncSize s;
+    s.in_w = guest_w * target_scale;
+    s.in_h = guest_h * target_scale;
+    s.up = present_up;
+    s.present_w = s.in_w * present_up;
+    s.present_h = s.in_h * present_up;
+    return s;
+}
+// The synchronous float-target scan copy (NWIIU_SCAN_ASYNC=0): sRGB-encodes
+// the readback into an RGBA8 frame of exactly in_w x in_h (the scaler input),
+// never the presented size; a short readback leaves the rest zero.
+inline std::vector<uint8_t> scan_sync_encode(HostFormat f, uint32_t bytes_per_texel,
+                                             const std::vector<uint8_t>& raw,
+                                             const ScanSyncSize& size) {
+    auto out = encode_raw_to_srgb_rgba8(
+        f, bytes_per_texel, raw.data(),
+        scan_readback_texels(size.in_w, size.in_h, 1, raw.size(), bytes_per_texel));
+    out.resize(static_cast<size_t>(size.in_w) * size.in_h * 4);
+    return out;
+}
+
 // heapscan NWIIU_SCAN_COPY_FAST: the same bytes into `out`, reusing its
 // storage (no per-frame allocation + zero fill of the whole frame), in
 // `bands` slices on the worker pool.

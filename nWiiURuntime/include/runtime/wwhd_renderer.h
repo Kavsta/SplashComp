@@ -6530,12 +6530,13 @@ private:
             auto& destination = scan_targets_[scan_target];
             // pmload NWIIU_RES_SCALE: the presented scan texture keeps the GPU
             // size of the target (2x), the guest-size scan buffer is separate.
-            const uint32_t scan_up =
-                present_up(scan_target, gpu_source->second.scale);
-            const uint32_t scan_w =
-                value.width * gpu_source->second.scale * scan_up;
-            const uint32_t scan_h =
-                value.height * gpu_source->second.scale * scan_up;
+            // hitches review: one pure sizing function (gx2_scan_convert.h)
+            const ScanSyncSize scan_size = scan_sync_size(
+                value.width, value.height, gpu_source->second.scale,
+                present_up(scan_target, gpu_source->second.scale));
+            const uint32_t scan_up = scan_size.up;
+            const uint32_t scan_w = scan_size.present_w;
+            const uint32_t scan_h = scan_size.present_h;
             if (destination.texture == nullptr ||
                 destination.width != scan_w ||
                 destination.height != scan_h ||
@@ -6618,22 +6619,16 @@ private:
                 !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
                 const auto raw = gpu_->download_raw(t, true);
-                // hitches: the readback holds the target's texels; scan_w x
-                // scan_h also carries the present factor (MetalFX up x).
-                pixels = encode_raw_to_srgb_rgba8(
-                    t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
-                    scan_readback_texels(t.width, t.height, t.scale, raw.size(),
-                                         WwhdGpu::texel_bytes(t.format)));
-                // a short readback must not leave the scaler reading past the end
-                pixels.resize(static_cast<size_t>(value.width) * t.scale * value.height *
-                              t.scale * 4);
+                // hitches: the readback holds the target's texels (in_w x
+                // in_h); scan_w x scan_h also carries the present factor.
+                pixels = scan_sync_encode(t.format, WwhdGpu::texel_bytes(t.format), raw,
+                                          scan_size);
             } else {
                 pixels = gpu_->download(gpu_source->second, true);
                 scan_convert_rgba8(scan_xfer, pixels.data(), pixels.size() / 4);
             }
             destination.present =
-                present_upscale(value.width * gpu_source->second.scale,
-                                value.height * gpu_source->second.scale, scan_up, pixels);
+                present_upscale(scan_size.in_w, scan_size.in_h, scan_up, pixels);
             destination.pixels = pixels;
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr &&
                 scan_copies_ < 8) {

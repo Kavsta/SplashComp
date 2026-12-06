@@ -2,6 +2,7 @@
 #include "runtime/gx2_scan_convert.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -142,6 +143,34 @@ void test_scan_readback_texels() {
     test::require(out.size() == size_t{w} * h * 4, "encoded the target's texels only");
 }
 
+// review round 1: the renderer's sizing of the TV scan copy (scan_sync_size)
+// and the synchronous encode (scan_sync_encode), MetalFX 2x on a 1280x720
+// RG11B10F target: the encode reads exactly the 1x readback and returns the
+// 1x scaler input; the presented texture is 2x.
+void test_scan_sync_metalfx_2x() {
+    const ScanSyncSize s = scan_sync_size(1280, 720, 1, 2);
+    test::require(s.in_w == 1280 && s.in_h == 720 && s.up == 2 && s.present_w == 2560 &&
+                      s.present_h == 1440,
+                  "MetalFX 2x: scaler input 1x, presented texture 2x");
+    const ScanSyncSize r = scan_sync_size(640, 360, 2, 1);
+    test::require(r.in_w == 1280 && r.in_h == 720 && r.present_w == 1280, "res-scaled target, no MetalFX");
+    // a readback of exactly the 1x target (ASan catches a read past it)
+    std::vector<uint8_t> raw(size_t{s.in_w} * s.in_h * 4);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>(i * 131u + 7u);
+    const auto px = scan_sync_encode(HostFormat::r11g11b10f, 4, raw, s);
+    test::require(px.size() == size_t{1280} * 720 * 4, "encoded frame = scaler input size, not 2560x1440");
+    const auto ref = encode_raw_to_srgb_rgba8(HostFormat::r11g11b10f, 4, raw.data(), size_t{1280} * 720);
+    test::require(px == ref, "same bytes as encoding the target texels");
+    // a short readback is encoded as far as it goes, the rest stays zero
+    std::vector<uint8_t> half(raw.begin(), raw.begin() + static_cast<long>(raw.size() / 2));
+    const auto ph = scan_sync_encode(HostFormat::r11g11b10f, 4, half, s);
+    test::require(ph.size() == px.size() &&
+                      std::equal(ph.begin(), ph.begin() + static_cast<long>(px.size() / 2), px.begin()) &&
+                      std::all_of(ph.begin() + static_cast<long>(px.size() / 2), ph.end(),
+                                  [](uint8_t b) { return b == 0; }),
+                  "short readback: encoded prefix, zero rest");
+}
+
 void test_scan_apply_offsets() {
     std::mt19937 rng(5);
     std::vector<uint8_t> src(4096);
@@ -167,6 +196,7 @@ void test_scan_apply_offsets() {
 
 int main() {
     test_scan_readback_texels();
+    test_scan_sync_metalfx_2x();
     test_scan_apply_offsets();
     test_fast_paths_match_generic();
     test_transfer_table();
