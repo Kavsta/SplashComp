@@ -176,7 +176,7 @@ void test_stats() {
                       l.find(" adopted=3 adopted_mb=3.0 ") != std::string::npos &&
                       l.find(" lead=1/2/3/4/5 pending=2 unused=1") != std::string::npos,
                   "stats line");
-    test::require(s.line(3450, 2, 1, 4).find(" flush_failed=4") != std::string::npos &&
+    test::require(s.line(3450, 2, 1, 0, 4).find(" flush_failed=4") != std::string::npos &&
                       s.line(3450, 2, 1).find(" flush_failed=0") != std::string::npos,
                   "stats line reports failed journal flushes");
     Stats t = s;
