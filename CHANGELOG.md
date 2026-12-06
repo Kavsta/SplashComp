@@ -5,7 +5,8 @@
 - `NWIIU_TEX_PRELOAD=1` and `NWIIU_TEX_PRELOAD_MB=8` joined `NWIIU_PROFILE=color-splash-fast`
   (USER-approved; `NWIIU_TEX_PRELOAD=0` opts out). Textures the previous plays drew are decoded
   before their first draw. The use list (`textures.nwtl`, next to the pipeline journal) is recorded
-  on a first play, which preloads nothing; a missing or old journal is harmless. b2 prisma route,
+  on a first play, which records each first use and can already preload keys recorded earlier in the
+  same session; a missing or old journal preloads nothing and is harmless. b2 prisma route,
   3 runs/arm: frames over 40 ms 6.3 -> 3.7, first-use texture time 117 -> 16 ms per route, plaza
   entry 42 -> 34 ms, +45 MB, frames identical. `NWIIU_SHADER_CACHE_PAGEIN` stays off.
 
