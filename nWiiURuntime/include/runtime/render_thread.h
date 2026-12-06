@@ -766,7 +766,7 @@ private:
 // NWIIU_RENDER_THREAD_SNAP: 0 off (default, anything unknown), 1 every bound
 // range (stage 2c), 2 only what the shaders read (stage 2d, snap_plan.h).
 inline uint32_t parse_snap(const char* value) {
-    if (value == nullptr || value[1] != 0) return 0;
+    if (value == nullptr || value[0] == 0 || value[1] != 0) return 0;
     return value[0] == '1' ? 1 : value[0] == '2' ? 2 : 0;
 }
 
