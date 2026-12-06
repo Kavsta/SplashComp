@@ -796,6 +796,45 @@ void test_tiered_prewarm() {
                   "finished: no background badge");
 }
 
+// review-shader: the launch's tier selection (NWIIU_SHADER_PREWARM_PRIORITY [+ _FILE]): unknown tag, missing or
+// malformed file, a tag without ids, and the sidecar next to the list all fall back to the ordinary full card
+void test_priority_selection() {
+    test::TempDir tmp;
+    const auto list = tmp.path() / "pm.nwpl";
+    plist::PriorityTags tags;
+    tags["Room_A"] = {7, 3};
+    tags["Room_E"] = {};
+    test::require(plist::write_priority(tmp.path() / "pm.nwpr", tags), "sidecar written");
+    auto sel = plist::select_priority("Room_A", list);
+    test::require(sel.on && sel.tag == "Room_A" && sel.ids == std::vector<uint64_t>({3, 7}) && sel.why.empty(),
+                  "tag found in <list>.nwpr");
+    sel = plist::select_priority("Room_Z", list);
+    test::require(!sel.on && sel.tag == "Room_Z" && sel.ids.empty() && sel.why == "tag not in file",
+                  "unknown tag: off");
+    sel = plist::select_priority("Room_E", list);
+    test::require(!sel.on && sel.why == "tag not in file", "a tag without ids: off");
+    sel = plist::select_priority("", list);
+    test::require(!sel.on && sel.tag.empty() && !sel.why.empty(), "empty spec: off with a reason");
+    sel = plist::select_priority("Room_A", tmp.path() / "other.nwpl");
+    test::require(!sel.on && sel.tag == "Room_A" && !sel.why.empty(), "missing sidecar: off with the read error");
+    plist::PriorityTags alt;
+    alt["Room_A"] = {99};
+    test::require(plist::write_priority(tmp.path() / "alt.nwpr", alt), "override file written");
+    sel = plist::select_priority("Room_A", list, tmp.path() / "alt.nwpr");
+    test::require(sel.on && sel.ids == std::vector<uint64_t>({99}), "the file override wins over the sidecar");
+    std::ofstream(tmp.path() / "bad.nwpr") << "NWPR 9\n";
+    sel = plist::select_priority("Room_A", list, tmp.path() / "bad.nwpr");
+    test::require(!sel.on && !sel.why.empty(), "malformed or other-version file: off");
+    {
+        std::ofstream o(tmp.path() / "data00.bin", std::ios::binary);
+        o << "<Pouch\nmap_name=Room_A\n>\n";
+    }
+    sel = plist::select_priority("save:" + (tmp.path() / "data00.bin").string() + ":map_name", list);
+    test::require(sel.on && sel.tag == "Room_A", "tag from the save");
+    sel = plist::select_priority("save:" + (tmp.path() / "data00.bin").string() + ":course", list);
+    test::require(!sel.on && sel.tag.empty() && sel.why == "key not in the save", "save without the key: off");
+}
+
 // review-shader: quitting during the card (or closing the game while a tiered prewarm runs behind it)
 // cancels the prewarm instead of waiting for the whole list; the result says it is incomplete
 void test_prewarm_cancel_and_deadline() {
@@ -902,6 +941,7 @@ int main() {
     test_thread_count_and_partition();
     test_tiered_prewarm();
     test_prewarm_cancel_and_deadline();
+    test_priority_selection();
     std::puts("pipeline_list_test ok");
     return 0;
 }

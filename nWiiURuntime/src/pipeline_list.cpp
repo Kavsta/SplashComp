@@ -284,6 +284,31 @@ std::string priority_tag_from_spec(std::string_view spec, std::string* why) {
     return tag;
 }
 
+PrioritySelection select_priority(std::string_view spec, const std::filesystem::path& list,
+                                  const std::filesystem::path& file) {
+    PrioritySelection out;
+    out.tag = priority_tag_from_spec(spec, &out.why);
+    if (out.tag.empty()) return out;
+    auto path = file;
+    if (path.empty()) {
+        path = list;
+        path.replace_extension(".nwpr");
+    }
+    PriorityTags tags;
+    if (auto err = read_priority(path, tags); !err.empty()) {
+        out.why = std::move(err);
+        return out;
+    }
+    const auto it = tags.find(out.tag);
+    if (it == tags.end() || it->second.empty()) {
+        out.why = "tag not in file";
+        return out;
+    }
+    out.ids = it->second;
+    out.on = true;
+    return out;
+}
+
 std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,
                                    const std::vector<PipelineRecord>& list) {
     std::set<uint64_t> in_list;

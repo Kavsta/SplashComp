@@ -93,6 +93,17 @@ std::string save_key_value(std::string_view text, std::string_view key);
 // NWIIU_SHADER_PREWARM_PRIORITY value -> tag: a literal tag, or `save:<file>:<key>` = the value of
 // <key> in the plain-text save <file> (the resume room). "" and `why` set when it cannot be read.
 std::string priority_tag_from_spec(std::string_view spec, std::string* why);
+// The tiered-prewarm setup of a launch: the tag from `spec` (priority_tag_from_spec) and its ids from
+// `file`, or <list>.nwpr when `file` is empty. on = the tag has ids; otherwise `why` says why it is off
+// (no usable tag: `tag` empty; the file missing or malformed; the tag not in the file / without ids).
+struct PrioritySelection {
+    bool on = false;
+    std::string tag;
+    std::vector<uint64_t> ids;
+    std::string why;
+};
+PrioritySelection select_priority(std::string_view spec, const std::filesystem::path& list,
+                                  const std::filesystem::path& file = {});
 // Identities of `journal` records that are in `list` (a journal record the list lacks cannot
 // be prewarmed anyway), ascending and unique.
 std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,

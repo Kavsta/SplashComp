@@ -2954,27 +2954,19 @@ private:
             const char* list = NWII_CACHED_GETENV("NWIIU_PREWARM_LIST");
             if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && list != nullptr &&
                 list[0] != '\0' && list[0] != '0') {
-                std::string why;
-                prio_tag = plist::priority_tag_from_spec(spec, &why);
-                std::filesystem::path file = list;
-                if (const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE")) file = f;
-                else file.replace_extension(".nwpr");
-                plist::PriorityTags tags;
-                if (prio_tag.empty()) {
-                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off why=\"%s\"\n", why.c_str());
-                } else if (const auto err = plist::read_priority(file, tags); !err.empty()) {
-                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off tag=%s why=\"%s\"\n",
-                                 prio_tag.c_str(), err.c_str());
-                    prio_tag.clear();
-                } else if (const auto it = tags.find(prio_tag); it == tags.end() || it->second.empty()) {
-                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off tag=%s why=\"tag not in file\"\n",
-                                 prio_tag.c_str());
-                    prio_tag.clear();
-                } else {
-                    prio_ids = it->second.size();
-                    cache->set_prewarm_priority(it->second);
+                const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
+                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "");
+                if (sel.on) {
+                    prio_tag = sel.tag;
+                    prio_ids = sel.ids.size();
+                    cache->set_prewarm_priority(sel.ids);
                     std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP on tag=%s ids=%zu\n",
                                  prio_tag.c_str(), prio_ids);
+                } else if (sel.tag.empty()) {
+                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off why=\"%s\"\n", sel.why.c_str());
+                } else {
+                    std::fprintf(stderr, "SHADER-PREWARM-PRIORITY-SETUP off tag=%s why=\"%s\"\n",
+                                 sel.tag.c_str(), sel.why.c_str());
                 }
             }
         }
