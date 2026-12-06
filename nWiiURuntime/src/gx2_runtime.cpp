@@ -11,6 +11,8 @@
 #include "runtime/gx2_runtime.h"
 #include "runtime/render_thread.h"
 #include "runtime/display_list_retire.h"
+#include "runtime/dl_slow.h"
+#include <time.h>
 #include "runtime/env_profile.h"
 #include "runtime/load_overlay.h"
 #include "runtime/gx2_state_regs.h"
@@ -2123,8 +2125,43 @@ void Gx2Runtime::free_replay_block(uint32_t capacity, uint32_t address) {
     if (render_live_) {
         replay_quarantine_.push_back({live_ticket_(), capacity, address});
     } else {
-        replay_free_blocks_.emplace(capacity, address);
+        arena_add_free(capacity, address);
     }
+}
+
+namespace {
+// NWIIU_DL_SLOW: time spent in the arena-exhaustion path of one replay.
+struct ArenaDiag {
+    uint64_t retire_ns{}, coalesce_ns{}, pressure_ns{}, quarantine_ns{};
+    uint32_t exhausted{}, coalesces{};
+    uint64_t free_blocks{}, lists{};
+};
+thread_local ArenaDiag g_arena_diag;
+bool dl_slow_enabled() {
+    static const bool on =
+        dlslow::parse_threshold_ms(NWII_CACHED_GETENV("NWIIU_DL_SLOW")) >= 0.0;
+    return on;
+}
+struct ArenaTimer {
+    uint64_t* acc;
+    std::chrono::steady_clock::time_point t0{};
+    explicit ArenaTimer(uint64_t& a) : acc(dl_slow_enabled() ? &a : nullptr) {
+        if (acc) t0 = std::chrono::steady_clock::now();
+    }
+    ~ArenaTimer() {
+        if (acc)
+            *acc += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - t0).count());
+    }
+};
+}  // namespace
+
+bool Gx2Runtime::dl_arena_fast() {
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_DL_ARENA_FAST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
 }
 
 // Moves quarantined blocks whose commands are executed to the free list.
@@ -2139,7 +2176,7 @@ void Gx2Runtime::flush_replay_quarantine(bool wait) {
     size_t kept = 0;
     for (const auto& block : replay_quarantine_) {
         if (block.ticket <= done) {
-            replay_free_blocks_.emplace(block.capacity, block.address);
+            arena_add_free(block.capacity, block.address);
         } else {
             replay_quarantine_[kept++] = block;
         }
@@ -2170,6 +2207,20 @@ void Gx2Runtime::release_unbound_replay_blocks() {
 void Gx2Runtime::retire_stale_display_lists() {
     if (state_.swap_count - last_display_list_gc_swap_ < 120) return;
     last_display_list_gc_swap_ = state_.swap_count;
+    struct RetireReport {
+        Gx2Runtime* self;
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        size_t lists_total;
+        ~RetireReport() {
+            if (!dl_slow_enabled()) return;
+            const double ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - t0).count();
+            if (ms >= 1.0)
+                std::fprintf(stderr, "DL-RETIRE swap=%u ms=%.3f lists=%zu free_blocks=%zu\n",
+                             self->state_.swap_count, ms, lists_total,
+                             self->arena_free_count());
+        }
+    } retire_report{this, std::chrono::steady_clock::now(), recorded_display_lists_.size()};
     release_unbound_replay_blocks();
     // Idle lists give back their arena block but stay callable; host copies
     // are dropped only over budget (display_list_retire.h).
@@ -2177,9 +2228,20 @@ void Gx2Runtime::retire_stale_display_lists() {
     std::vector<dlretire::Entry> entries;
     lists.reserve(recorded_display_lists_.size());
     entries.reserve(recorded_display_lists_.size());
+    const bool fast_arena = dl_arena_fast();
+    dlarena::BoundRanges bound_ranges(kTextureSize);
+    if (fast_arena) {
+        // same bindings replay_block_is_bound reads, gathered once per scan
+        for (const auto pointer : state_.pixel_texture_addresses) bound_ranges.add(pointer);
+        for (const auto pointer : state_.vertex_texture_addresses) bound_ranges.add(pointer);
+        for (const auto& buffer : state_.color_buffers)
+            if (buffer.valid) bound_ranges.add(buffer.args[0]);
+    }
     for (auto it = recorded_display_lists_.begin();
          it != recorded_display_lists_.end(); ++it) {
-        if (replay_block_is_bound(it->second.replay_address, it->second.replay_capacity) ||
+        if ((fast_arena
+                 ? bound_ranges.bound(it->second.replay_address, it->second.replay_capacity)
+                 : replay_block_is_bound(it->second.replay_address, it->second.replay_capacity)) ||
             std::find(active_replay_lists_.begin(), active_replay_lists_.end(), it->first) !=
                 active_replay_lists_.end()) continue;
         lists.push_back(it);
@@ -2198,6 +2260,24 @@ void Gx2Runtime::retire_stale_display_lists() {
         list.replay_capacity = 0;
         list.replay_address = 0;
     };
+    if (fast_arena && !render_live_) {
+        // one sorted pass over the returned blocks instead of one map insert each
+        std::vector<dlarena::FreeArena::Block> returned;
+        returned.reserve(plan.release.size() + plan.erase.size());
+        const auto collect = [&](RecordedDisplayList& list) {
+            if (list.replay_capacity != 0)
+                returned.push_back({list.replay_address, list.replay_capacity});
+            list.replay_capacity = 0;
+            list.replay_address = 0;
+        };
+        for (const size_t i : plan.release) collect(lists[i]->second);
+        for (const size_t i : plan.erase) {
+            collect(lists[i]->second);
+            recorded_display_lists_.erase(lists[i]);
+        }
+        fast_free_.add_bulk(returned);
+        return;
+    }
     for (const size_t i : plan.release) give_back(lists[i]->second);
     for (const size_t i : plan.erase) {
         give_back(lists[i]->second);
@@ -2323,11 +2403,10 @@ void Gx2Runtime::report_replay_arena(bool failure, uint32_t failed_list) {
             }
         }
     }
-    for (const auto& [bytes, address] : replay_free_blocks_) {
-        (void)address;
+    arena_for_each_free([&](uint32_t bytes, uint32_t) {
         free_bytes += bytes;
         largest_free = std::max(largest_free, bytes);
-    }
+    });
     std::fprintf(stderr,
         "DL-ARENA-CLASSES swap=%llu failure=%u failed_list=%08X lists=%zu "
         "resident=%zu reserved=%llu host_payload=%llu host_aligned=%llu "
@@ -2372,6 +2451,13 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
     const uint32_t required =
         (static_cast<uint32_t>(payload_size) + 15) & ~uint32_t{15};
     const auto reuse_free_block = [&] {
+        if (dl_arena_fast()) {
+            uint32_t at = 0;
+            if (!fast_free_.take(required, at)) return false;
+            replay_address = at;
+            replay_capacity = required;
+            return true;
+        }
         const auto best = replay_free_blocks_.lower_bound(required);
         if (best == replay_free_blocks_.end()) return false;
         replay_address = best->second;
@@ -2411,14 +2497,33 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                 kDisplayListReplayScratchSize - replay_data_cursor_) {
                 // Retire old host payloads as well as their optional replay
                 // blocks. Deferred reservations may not fill the arena soon.
-                flush_replay_quarantine(true);  // csrender F5: arena pressure
+                {
+                    ArenaTimer timer(g_arena_diag.quarantine_ns);
+                    flush_replay_quarantine(true);  // csrender F5: arena pressure
+                }
                 last_display_list_gc_swap_ = 0;
-                retire_stale_display_lists();
+                g_arena_diag.exhausted++;
+                g_arena_diag.free_blocks = arena_free_count();
+                g_arena_diag.lists = recorded_display_lists_.size();
+                {
+                    ArenaTimer timer(g_arena_diag.retire_ns);
+                    retire_stale_display_lists();
+                }
                 const auto coalesce = [&] {
+                ArenaTimer coalesce_timer(g_arena_diag.coalesce_ns);
+                ++g_arena_diag.coalesces;
                 // csrender F5: blocks released under pressure are quarantined;
                 // the arena is about to fail, so wait for the render thread
                 // and make them mergeable.
                 flush_replay_quarantine(true);
+                if (dl_arena_fast()) {
+                    // always coalesced: only the bump cursor can still drop
+                    replay_data_cursor_ =
+                        fast_free_.trim_tail(kDisplayListReplayScratch +
+                                             replay_data_cursor_) -
+                        kDisplayListReplayScratch;
+                    return;
+                }
                 std::vector<std::pair<uint32_t, uint32_t>> by_address;
                 by_address.reserve(replay_free_blocks_.size());
                 for (const auto& [capacity, address] : replay_free_blocks_) {
@@ -2454,7 +2559,10 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                 reused = reuse_free_block();
                 if (!reused &&
                     required > kDisplayListReplayScratchSize - replay_data_cursor_ &&
-                    release_display_list_blocks_under_pressure(address) != 0) {
+                    [&] {
+                        ArenaTimer timer(g_arena_diag.pressure_ns);
+                        return release_display_list_blocks_under_pressure(address);
+                    }() != 0) {
                     coalesce();
                     reused = reuse_free_block();
                 }
@@ -2489,10 +2597,9 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                     for (const auto& cmd : list.commands)
                         payload += cmd.data.size();
                 }
-                for (const auto& [bytes, address] : replay_free_blocks_) {
-                    (void)address;
+                arena_for_each_free([&](uint32_t bytes, uint32_t) {
                     free += bytes; largest = std::max(largest, bytes);
-                }
+                });
                 std::fprintf(stderr,
                     "DL-ARENA accounting: list=%08X payload_commands=%zu "
                     "largest_payload=%u largest_command=%s live=%llu "
@@ -2511,7 +2618,7 @@ void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                              "DL-ARENA exhausted: required=%u lists=%zu "
                              "free_blocks=%zu\n",
                              required, recorded_display_lists_.size(),
-                             replay_free_blocks_.size());
+                             arena_free_count());
                 report_replay_arena(true, address);
                 throw GuestFault(
                     "GX2 display list replay arena exhausted",
@@ -2611,6 +2718,61 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
     if (found == recorded_display_lists_.end()) {
         return;
     }
+    // hitch2 NWIIU_DL_SLOW: phase split of a slow replay (default off).
+    static const double slow_ms = dlslow::parse_threshold_ms(
+        NWII_CACHED_GETENV("NWIIU_DL_SLOW"));
+    struct SlowDiag {
+        bool on;
+        std::chrono::steady_clock::time_point t0{};
+        uint64_t cpu0{}, pre_ns{}, write_ns{};
+        dlslow::TopN top;
+        dlslow::Line line;
+        const std::vector<std::string>* names;
+        double threshold;
+        static uint64_t cpu_ns() {
+            timespec ts{};
+            clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts);
+            return uint64_t(ts.tv_sec) * 1000000000ull + uint64_t(ts.tv_nsec);
+        }
+        static std::chrono::steady_clock::time_point now() {
+            return std::chrono::steady_clock::now();
+        }
+        static uint64_t since(std::chrono::steady_clock::time_point a) {
+            return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                now() - a).count());
+        }
+        ~SlowDiag() {
+            if (!on) return;
+            line.wall_ns = since(t0);
+            line.cpu_ns = cpu_ns() - cpu0;
+            line.pre_ns = pre_ns;
+            line.write_ns = write_ns;
+            if (line.wall_ns >= static_cast<uint64_t>(threshold * 1e6)) {
+                std::string text = dlslow::format(line, top, *names);
+                if (g_arena_diag.exhausted != 0) {
+                    char extra[256];
+                    std::snprintf(extra, sizeof extra,
+                        " arena=exhausted:%u,free_blocks:%llu,lists:%llu,quarantine:%.3f,"
+                        "retire:%.3f,coalesce:%.3f(x%u),pressure:%.3f",
+                        g_arena_diag.exhausted,
+                        static_cast<unsigned long long>(g_arena_diag.free_blocks),
+                        static_cast<unsigned long long>(g_arena_diag.lists),
+                        g_arena_diag.quarantine_ns / 1e6, g_arena_diag.retire_ns / 1e6,
+                        g_arena_diag.coalesce_ns / 1e6, g_arena_diag.coalesces,
+                        g_arena_diag.pressure_ns / 1e6);
+                    text += extra;
+                }
+                std::fprintf(stderr, "%s\n", text.c_str());
+            }
+        }
+    } slow{slow_ms >= 0.0, {}, 0, 0, 0, {}, {}, &display_list_handler_names_, slow_ms};
+    if (slow.on) {
+        g_arena_diag = ArenaDiag{};
+        slow.t0 = SlowDiag::now();
+        slow.cpu0 = SlowDiag::cpu_ns();
+        slow.line.swap = state_.swap_count;
+        slow.line.list = address;
+    }
     refresh_prepared_replay();
     // Each active replay owns a disjoint scratch range. A nested call cannot
     // overwrite its caller's indices; capacity pressure uses the original path.
@@ -2644,6 +2806,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         found->second.live_barrier = 0;
     }
     reserve_display_list_replay(address, pc, transient_indices);
+    if (slow.on) slow.pre_ns = SlowDiag::since(slow.t0);
     found->second.last_used = state_.swap_count;
     ++stat_lists_replayed_;
     stat_replays_older_ += found->second.recorded_swap != state_.swap_count;
@@ -2690,7 +2853,23 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             replay_scratch_.push_back(std::make_unique<CPUContext>());
     }
 
+    if (slow.on) slow.line.cmds = static_cast<uint32_t>(display_list.commands.size());
+    uint32_t slow_index = 0;
     for (const auto& recorded : display_list.commands) {
+        struct SlowCmd {
+            SlowDiag& d; uint32_t index, command;
+            std::chrono::steady_clock::time_point t0{};
+            uint64_t cpu0{};
+            SlowCmd(SlowDiag& diag, uint32_t i, uint32_t c) : d(diag), index(i), command(c) {
+                if (d.on) t0 = SlowDiag::now();  // wall only: thread cpu time is a syscall
+            }
+            ~SlowCmd() {
+                if (d.on) {
+                    const uint64_t wall = SlowDiag::since(t0);
+                    d.top.add({wall, 0, index, command});
+                }
+            }
+        } slow_cmd{slow, slow_index++, recorded.command};
         const auto command_start = profile ? std::chrono::steady_clock::now()
             : std::chrono::steady_clock::time_point{};
         const uint64_t child_start = profile ? timings.completed_self_ns : 0;
@@ -2705,6 +2884,8 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
         }
         const uint32_t stack_words =
             display_list_stack_words_[command - 1];
+        const auto slow_w0 = slow.on ? SlowDiag::now()
+                                     : std::chrono::steady_clock::time_point{};
         if (stack_words != 0) {
             for (uint32_t index = 0; index < stack_words; ++index) {
                 memory_.write32(kDisplayListReplayScratch + index * 4,
@@ -2733,6 +2914,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
             if (!scratch_index)
                 replay_data_offset += static_cast<uint32_t>(recorded.data.size());
         }
+        if (slow.on) slow.write_ns += SlowDiag::since(slow_w0);
         try {
             const auto kind = display_list_prepared_commands_[command - 1];
             if (prepared_replay_ && !prepared_replay_diagnostics_ &&
@@ -4083,10 +4265,10 @@ runtime.register_handler(
                             }
                         }
                     }
-                    for (const auto& block : replay_free_blocks_) {
-                        free += block.first;
-                        largest = std::max(largest, block.first);
-                    }
+                    arena_for_each_free([&](uint32_t bytes, uint32_t) {
+                        free += bytes;
+                        largest = std::max(largest, bytes);
+                    });
                     std::fprintf(stderr,
                         "DL-ARENA swap=%llu cursor=%u lists=%zu live=%llu "
                         "payload=%llu free=%llu largest=%u\n",

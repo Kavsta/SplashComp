@@ -1,6 +1,7 @@
 #pragma once
 #include <array>
 #include "runtime/swap_pacer.h"
+#include "runtime/display_list_arena.h"
 #include "runtime/executor.h"
 #include <cstddef>
 #include <functional>
@@ -483,8 +484,23 @@ private:
     void flush_replay_quarantine(bool wait);
     void flush_replay_quarantine_all() {
         for (const auto& block : replay_quarantine_)
-            replay_free_blocks_.emplace(block.capacity, block.address);
+            arena_add_free(block.capacity, block.address);
         replay_quarantine_.clear();
+    }
+    // hitch2 NWIIU_DL_ARENA_FAST: replay-arena free blocks (see
+    // display_list_arena.h). Off = the multimap below, unchanged.
+    static bool dl_arena_fast();
+    void arena_add_free(uint32_t capacity, uint32_t address) {
+        if (dl_arena_fast()) fast_free_.add(address, capacity);
+        else replay_free_blocks_.emplace(capacity, address);
+    }
+    size_t arena_free_count() const {
+        return dl_arena_fast() ? fast_free_.size() : replay_free_blocks_.size();
+    }
+    template <typename Fn>
+    void arena_for_each_free(Fn fn) const {
+        if (dl_arena_fast()) fast_free_.for_each(fn);
+        else for (const auto& [bytes, address] : replay_free_blocks_) fn(bytes, address);
     }
     uint32_t live_frames_{};
     uint64_t live_frame_ticket_{};   // commands submitted at the last frame fence
@@ -598,5 +614,6 @@ private:
     // Replay blocks released by re-recorded display lists: (address, size).
     // capacity -> address, allowing a best-fit lookup without a full scan.
     std::multimap<uint32_t, uint32_t> replay_free_blocks_;
+    dlarena::FreeArena fast_free_;
 };
 } // namespace nwii::runtime
