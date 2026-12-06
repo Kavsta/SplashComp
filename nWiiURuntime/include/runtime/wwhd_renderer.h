@@ -1779,7 +1779,19 @@ private:
         // texture cache and reads guest memory like sync mode, so only the
         // snapshot ring (NWIIU_ASYNC_RENDER) skips the preload.
         if (snapshot_async() || gpu_ == nullptr) return;
-        for (const uint32_t d : texpreload::feed().drain()) {
+        const auto t_scan0 = std::chrono::steady_clock::now();
+        // texpre: per-swap time budget; the scan gets half, the checks + uploads the rest
+        texpreload::TimeBudget swap_budget(texpreload::budget_ns(), texpreload::steady_ns);
+        texpreload::TimeBudget scan_budget(texpreload::budget_ns() / 2, texpreload::steady_ns);
+        const std::vector<uint32_t> announced = texpreload::feed().drain();
+        for (size_t ai = 0; ai < announced.size(); ++ai) {
+            if (ai != 0 && scan_budget.exhausted()) {
+                texpreload::feed().requeue_front(announced.data() + ai,
+                                                 announced.data() + announced.size());
+                ++tex_preload_stats_.deferred_scans;
+                break;
+            }
+            const uint32_t d = announced[ai];
             ++tex_preload_stats_.inits;
             texpreload::SurfaceDesc sd;
             Surface value;
@@ -1860,6 +1872,7 @@ private:
                     return job;
                 });
         }
+        const auto t_scan1 = std::chrono::steady_clock::now();
         if (tex_preload_pool_) {
             for (auto& job : tex_preload_pool_->take_ready()) {
                 tex_preload_ready_.push_back(std::move(job));
@@ -1869,7 +1882,14 @@ private:
         texpreload::take_within_budget(
             tex_preload_ready_, texpreload::budget_bytes(),
             [](const TexPreloadJob& j) { return static_cast<uint64_t>(j.pixels.size()); }, batch);
-        for (auto& job : batch) {
+        for (size_t bi = 0; bi < batch.size(); ++bi) {
+            if (bi != 0 && swap_budget.exhausted()) {
+                // out of time: the rest waits for the next swaps (still announced, still checked then)
+                for (size_t r = batch.size(); r > bi; --r) tex_preload_ready_.push_front(std::move(batch[r - 1]));
+                ++tex_preload_stats_.deferred_adopts;
+                break;
+            }
+            auto& job = batch[bi];
             // still announced (not yet used): adopt; otherwise the draw won
             if (tex_preload_seen_.erase(job.key) == 0 || gpu_textures_.count(job.key) != 0) {
                 ++tex_preload_stats_.late;
@@ -1896,6 +1916,24 @@ private:
             tex_preload_adopted_.insert(job.key);
             ++tex_preload_stats_.adopted;
             tex_preload_stats_.adopted_bytes += job.pixels.size();
+        }
+        {
+            // texpre: what the swap-time work costs (scan = announcements, adopt = checks + uploads)
+            const auto t_end = std::chrono::steady_clock::now();
+            const uint64_t scan = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t_scan1 - t_scan0).count());
+            const uint64_t adopt = static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::nanoseconds>(t_end - t_scan1).count());
+            tex_preload_stats_.ns_scan += scan;
+            tex_preload_stats_.ns_adopt += adopt;
+            if (scan + adopt > 500000) {
+                ++tex_preload_stats_.slow_swaps;
+                if (mode == 1 && NWII_CACHED_GETENV("NWIIU_TEX_PRELOAD_SLOWLOG") != nullptr) {
+                    std::fprintf(stderr, "TEX-PRELOAD-SLOW swap=%llu scan_ms=%.2f adopt_ms=%.2f batch=%zu\n",
+                                 static_cast<unsigned long long>(swap_count_), scan / 1e6, adopt / 1e6,
+                                 batch.size());
+                }
+            }
         }
         if (swap_count_ % 60 == 0 && !(tex_preload_stats_ == tex_preload_logged_)) {
             tex_preload_logged_ = tex_preload_stats_;

@@ -33,7 +33,9 @@
 // This header holds the policy parts (env, eligibility, feed, worker pool,
 // budget, counters); the renderer holds the decode and GPU parts.
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -80,6 +82,39 @@ inline bool prefilter_on() {
         return !(v != nullptr && v[0] == '0' && v[1] == '\0');
     }();
     return on;
+}
+// NWIIU_TEX_PRELOAD_US=<n>: wall-clock budget (microseconds) of the swap-time
+// work (announcement scan + checks + uploads) per swap, default 400. The
+// preload runs after the flip on the paced path, so any time it spends adds to
+// that frame (texpre 12-06: 1-3 ms swaps showed up as 34-36 ms frames). Work
+// past the budget stays queued for the next swaps; 0 = unlimited (old behaviour).
+inline int64_t parse_budget_ns(const char* v) {
+    constexpr int64_t kDefault = 400 * 1000;
+    if (v == nullptr || v[0] == '\0') return kDefault;
+    char* end = nullptr;
+    const unsigned long us = std::strtoul(v, &end, 10);
+    if (end == v || *end != '\0' || us > 1000000) return kDefault;
+    return static_cast<int64_t>(us) * 1000;
+}
+inline int64_t budget_ns() {
+    static const int64_t b = parse_budget_ns(std::getenv("NWIIU_TEX_PRELOAD_US"));
+    return b;
+}
+// A started clock with a limit; limit 0 never runs out. now() is injectable (tests).
+class TimeBudget {
+public:
+    using Now = std::function<int64_t()>;
+    TimeBudget(int64_t limit_ns, Now now) : limit_(limit_ns), now_(std::move(now)), start_(now_()) {}
+    int64_t used() const { return now_() - start_; }
+    bool exhausted() const { return limit_ > 0 && used() >= limit_; }
+private:
+    int64_t limit_;
+    Now now_;
+    int64_t start_;
+};
+inline int64_t steady_ns() {
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+               std::chrono::steady_clock::now().time_since_epoch()).count();
 }
 inline uint32_t parse_threads(const char* v) {
     if (v == nullptr || v[0] == '\0') return 2;
@@ -134,6 +169,15 @@ public:
         std::vector<uint32_t> out;
         out.swap(items_);
         return out;
+    }
+    // The announcements a swap did not get to (time budget): back at the front, in order.
+    void requeue_front(const uint32_t* first, const uint32_t* last) {
+        std::lock_guard lock(mutex_);
+        const size_t room = kCap > items_.size() ? kCap - items_.size() : 0;
+        const size_t n = static_cast<size_t>(last - first);
+        const size_t keep = std::min(n, room);
+        dropped_ += n - keep;
+        items_.insert(items_.begin(), first, first + keep);
     }
     uint64_t dropped() const {
         std::lock_guard lock(mutex_);
@@ -453,7 +497,7 @@ inline size_t lead_bucket(uint64_t lead) {
 
 struct Stats {
     uint64_t inits{}, ineligible{}, known{}, unlisted{}, prefiltered{}, queued{}, failed{}, adopted{},
-        adopted_bytes{}, late{}, moved{}, stale{}, hits{}, miss_announced{}, miss_unknown{};
+        adopted_bytes{}, ns_scan{}, ns_adopt{}, slow_swaps{}, deferred_scans{}, deferred_adopts{}, late{}, moved{}, stale{}, hits{}, miss_announced{}, miss_unknown{};
     std::array<uint64_t, 5> lead{};
     // "TEX-PRELOAD swap=.. inits=.. ..." (one line, stable field order)
     std::string line(uint64_t swap, size_t pending, size_t unused, size_t list = 0) const {
@@ -462,7 +506,7 @@ struct Stats {
                       "TEX-PRELOAD swap=%llu inits=%llu inelig=%llu known=%llu unlisted=%llu prefiltered=%llu queued=%llu "
                       "failed=%llu adopted=%llu adopted_mb=%.1f late=%llu moved=%llu stale=%llu "
                       "hits=%llu miss_announced=%llu miss_unknown=%llu lead=%llu/%llu/%llu/%llu/%llu "
-                      "pending=%zu unused=%zu list=%zu",
+                      "pending=%zu unused=%zu list=%zu scan_ms=%.1f adopt_ms=%.1f slow_swaps=%llu deferred=%llu/%llu",
                       static_cast<unsigned long long>(swap), static_cast<unsigned long long>(inits),
                       static_cast<unsigned long long>(ineligible), static_cast<unsigned long long>(known),
                       static_cast<unsigned long long>(unlisted),
@@ -476,7 +520,11 @@ struct Stats {
                       static_cast<unsigned long long>(miss_unknown),
                       static_cast<unsigned long long>(lead[0]), static_cast<unsigned long long>(lead[1]),
                       static_cast<unsigned long long>(lead[2]), static_cast<unsigned long long>(lead[3]),
-                      static_cast<unsigned long long>(lead[4]), pending, unused, list);
+                      static_cast<unsigned long long>(lead[4]), pending, unused, list,
+                      static_cast<double>(ns_scan) / 1e6, static_cast<double>(ns_adopt) / 1e6,
+                      static_cast<unsigned long long>(slow_swaps),
+                      static_cast<unsigned long long>(deferred_scans),
+                      static_cast<unsigned long long>(deferred_adopts));
         return buf;
     }
     bool operator==(const Stats&) const = default;

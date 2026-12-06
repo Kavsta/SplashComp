@@ -386,6 +386,43 @@ void test_prefilter() {
     st.prefiltered = 9;
     test::require(st.line(1, 0, 0).find(" prefiltered=9 ") != std::string::npos, "stats count prefiltered");
 }
+
+// texpre: per-swap time budget and the requeue of deferred announcements.
+void test_time_budget() {
+    test::require(parse_budget_ns(nullptr) == 400000 && parse_budget_ns("") == 400000 &&
+                      parse_budget_ns("250") == 250000 && parse_budget_ns("0") == 0 &&
+                      parse_budget_ns("x") == 400000 && parse_budget_ns("2000000") == 400000,
+                  "budget us: default 400, 0 = unlimited, bad = default");
+    int64_t t = 1000;
+    TimeBudget b(500, [&] { return t; });
+    test::require(!b.exhausted() && b.used() == 0, "fresh budget");
+    t = 1499;
+    test::require(!b.exhausted() && b.used() == 499, "inside the limit");
+    t = 1500;
+    test::require(b.exhausted(), "limit reached");
+    TimeBudget unlimited(0, [&] { return t; });
+    t += 1000000000;
+    test::require(!unlimited.exhausted(), "limit 0 never runs out");
+
+    InitFeed f;
+    for (uint32_t i = 1; i <= 5; ++i) f.push(i);
+    auto got = f.drain();
+    test::require(got.size() == 5, "drained");
+    f.push(9);  // announced while the swap was busy
+    f.requeue_front(got.data() + 3, got.data() + 5);  // items 4, 5 not reached
+    auto next = f.drain();
+    test::require(next == std::vector<uint32_t>({4, 5, 9}), "deferred items come first, in order, before newer ones");
+    // the cap holds
+    InitFeed full;
+    for (size_t i = 0; i < InitFeed::kCap; ++i) full.push(1);
+    const uint32_t extra[3] = {7, 8, 9};
+    full.requeue_front(extra, extra + 3);
+    test::require(full.drain().size() == InitFeed::kCap && full.dropped() == 3, "requeue respects the cap and counts drops");
+    Stats st;
+    st.deferred_scans = 2;
+    st.deferred_adopts = 3;
+    test::require(st.line(1, 0, 0).find(" deferred=2/3") != std::string::npos, "stats count deferrals");
+}
 }  // namespace
 
 int main() {
@@ -398,6 +435,7 @@ int main() {
     test_content_key_and_list();
     test_list_journal();
     test_prefilter();
+    test_time_budget();
     std::puts("tex_preload_test passed");
     return 0;
 }
