@@ -30,6 +30,8 @@ public:
     // alloc / free / resize with identical results (addresses, guest block
     // headers, free-list order); -1 follows the env var.
     static void set_heap_fast(int mode);
+    // hitch2 NWIIU_HEAP_FREE_FAST: single-search free path (-1 follows the env var).
+    static void set_heap_free_fast(int mode);
 
     explicit CafeCoreinit(
         ExecutionImage& image,

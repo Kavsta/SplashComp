@@ -1852,6 +1852,23 @@ uint32_t CafeCoreinit::allocate_expanded_fast(ExpandedHeap& heap,
     return result;
 }
 
+namespace {
+std::atomic<int> g_free_fast{-1};
+bool free_fast_enabled() {
+    const int forced = g_free_fast.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_HEAP_FREE_FAST");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+} // namespace
+
+void CafeCoreinit::set_heap_free_fast(int mode) {
+    g_free_fast.store(mode, std::memory_order_relaxed);
+}
+
 void CafeCoreinit::free_expanded_fast(ExpandedHeap& heap, uint32_t address,
                                       uint32_t pc) {
     auto& free = heap.fast->free;
@@ -1869,6 +1886,41 @@ void CafeCoreinit::free_expanded_fast(ExpandedHeap& heap, uint32_t address,
     fast_mark_free(heap, free, position, 1, 0);
     if (delta_mirror_enabled()) {
         heap.mirror_dirty.push_back(released.address);
+    }
+    if (free_fast_enabled()) {
+        // Same final list and dirty set as the insert / merge / erase / find
+        // sequence below, with one search instead of four: the merge cases
+        // update the neighbour in place and the insert case reuses its position.
+        auto before = position;
+        const bool has_before = free.prev(before);
+        const bool merge_before =
+            has_before &&
+            free.at(before).address + free.at(before).size == released.address;
+        const bool has_after = !free.is_end(position);
+        const bool merge_after =
+            has_after &&
+            released.address + released.size == free.at(position).address;
+        FastFree::Pos at;
+        if (merge_before && merge_after) {
+            const FreeBlock b = free.at(before);
+            const FreeBlock n = free.at(position);
+            free.replace(before, {b.address, b.size + released.size + n.size});
+            free.erase(position);
+            at = free.find(b.address);  // the erase may have merged chunks
+        } else if (merge_before) {
+            const FreeBlock b = free.at(before);
+            free.replace(before, {b.address, b.size + released.size});
+            at = before;
+        } else if (merge_after) {
+            const FreeBlock n = free.at(position);
+            free.replace(position, {released.address, released.size + n.size});
+            at = position;
+        } else {
+            at = free.insert(position, released);
+        }
+        fast_mark_free(heap, free, at, 1, 1);
+        mirror_expanded(heap, pc);
+        return;
     }
     auto at = free.insert(position, released);
     uint32_t key = released.address;

@@ -374,6 +374,19 @@ int main() {
     run_sequence({0x21000000, 0x800000, 1, true, 30000, 99});
     test_guest_scribble();
     test_top_of_address_space();
+    // hitch2 NWIIU_HEAP_FREE_FAST: the single-search free path against the
+    // reference (results + guest heap image, same sequences, other seeds).
+    CafeCoreinit::set_heap_free_fast(1);
+    for (int delta : {1, 0}) {
+        for (bool incremental : {true, false}) {
+            run_sequence({0x20000000, 0x40000, delta, incremental, 4000, seed++});
+            run_sequence({0x20100003, 0x200000, delta, incremental, 6000, seed++});
+        }
+    }
+    run_sequence({0x21000000, 0x800000, 1, true, 30000, 199});
+    run_sequence({0x21000000, 0x10000, 1, true, 30000, 201});  // tiny heap: constant merging
+    test_guest_scribble();
+    CafeCoreinit::set_heap_free_fast(-1);
     CafeCoreinit::set_heap_fast(-1);
     CafeCoreinit::set_delta_mirror(-1);
     std::puts("heap_fast_test OK");
