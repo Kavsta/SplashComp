@@ -207,6 +207,14 @@ inline Vars profile_vars(std::string_view name) {
         // the load frame's FSReadFile 14.3 -> 5.1 ms. Same bytes
         // (fs_read_bulk_test). Env-overridable (=0).
         v.emplace_back("NWIIU_FS_READ_BULK", "1");
+        // hitches 2026-12-06: expanded-heap HLE on chunked lists (heapscan
+        // 12-05). Replay of the whole b2 prisma route's 382,528 heap ops:
+        // every result and the MEM2 guest image identical to the reference;
+        // alloc 546 -> 271 ns, free 408 -> 285 ns. Hitch frames: the 43.6k-free
+        // frame 21.9 -> 13.9 ms of heap work, the 10k-alloc frame 50.3 -> 49.1
+        // ms, the plaza guest frame 44.8 -> 43.6 ms (3 runs per arm). Env-
+        // overridable (=0).
+        v.emplace_back("NWIIU_HEAP_FAST", "1");
     }
     return v;
 }
