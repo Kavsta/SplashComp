@@ -259,7 +259,9 @@ struct VariantRecord {
     }
 };
 // Text: one record per line, `V <vs_id hex> <base program hex> <idx>=<hex>,<idx>=<hex>...`; a pixel variant is
-// `P <ps_full hex> <base ps_id hex> <cube hex> <idx>=<hex>,...`.
+// `P <ps_full hex> <base ps_id hex> <cube hex> <idx>=<hex>,...`. 1..kMaxVariantEdits edits, ascending word index.
+// write_variants refuses records the parser would refuse (returns false, writes nothing).
+inline constexpr size_t kMaxVariantEdits = 64;
 std::string serialize_variants(std::vector<VariantRecord> records);  // sorted, deduplicated
 std::string parse_variants(std::string_view text, std::vector<VariantRecord>& out);
 std::string read_variants(const std::filesystem::path& file, std::vector<VariantRecord>& out);

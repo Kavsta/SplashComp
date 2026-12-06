@@ -69,6 +69,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "nwiiu_shader_scan: --title-root and --profile are required\n");
         return 3;
     }
+    if (opt.variant_max_words == 0 || opt.variant_max_words > plist::kMaxVariantEdits) {
+        std::fprintf(stderr, "nwiiu_shader_scan: --variant-max must be 1..%zu (a variant file holds at most that many edits per record)\n",
+                     plist::kMaxVariantEdits);
+        return 3;
+    }
     if (!opt.emit_variants.empty() && opt.verify_journal.empty()) {  // would run a full scan and emit nothing
         std::fprintf(stderr, "nwiiu_shader_scan: --emit-variants needs --verify-journal DIR\n");
         return 3;

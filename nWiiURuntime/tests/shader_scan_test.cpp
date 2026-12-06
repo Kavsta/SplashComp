@@ -1435,6 +1435,20 @@ void E1_emit_variants_fails_loudly() {
     std::ofstream(tmp.path() / "plainfile") << "x";
     o.emit_variants = tmp.path() / "plainfile" / "sub.nwvr";
     check(!run_scan(o).emit_error.empty(), "E1 a failed write is reported");
+    {   // the writer never writes what the reader refuses: one such record would cost every variant of the file
+        plist::VariantRecord big{{1, 2}, {3, 4}, {}};
+        for (uint32_t i = 0; i < plist::kMaxVariantEdits; ++i) big.edits.emplace_back(i, i + 1);
+        std::vector<plist::VariantRecord> rb;
+        check(plist::write_variants(tmp.path() / "64.nwvr", {big}) &&
+                  plist::read_variants(tmp.path() / "64.nwvr", rb).empty() && rb.size() == 1 && rb[0] == big,
+              "E1 a record with the maximum edit count round-trips");
+        big.edits.emplace_back(plist::kMaxVariantEdits, 1);
+        check(!plist::write_variants(tmp.path() / "65.nwvr", {kept, big}) && !std::filesystem::exists(tmp.path() / "65.nwvr"),
+              "E1 a record over the edit cap is refused, nothing written");
+        plist::VariantRecord unsorted{{1, 2}, {3, 4}, {{5, 1}, {2, 1}}}, none{{1, 2}, {3, 4}, {}};
+        check(!plist::write_variants(tmp.path() / "u.nwvr", {unsorted}) && !plist::write_variants(tmp.path() / "n.nwvr", {none}),
+              "E1 unsorted or empty edit lists are refused");
+    }
     if (g_tool.empty()) return;
     std::ofstream(tmp.path() / "scan.toml") << "[shader_scan]\ncontainers = [\"nw4f_bfsha\"]\nroots = [\"content/shaders\"]\n"
                                                "compression = [\"lz11_wrapped\", \"none\"]\n";
@@ -1450,6 +1464,11 @@ void E1_emit_variants_fails_loudly() {
     check(exit_of(base + "--verify-journal \"" + journal.string() + "\" --emit-variants \"" + good.string() + "\"") == 0,
           "E1 CLI: a good harvest exits 0");
     check(exit_of(base + "--emit-variants \"" + good.string() + "\"") == 3, "E1 CLI: --emit-variants without a journal is a usage error");
+    check(exit_of(base + "--verify-journal \"" + journal.string() + "\" --emit-variants \"" + good.string() +
+                  "\" --variant-max 65") == 3 &&
+              exit_of(base + "--verify-journal \"" + journal.string() + "\" --emit-variants \"" + good.string() +
+                      "\" --variant-max 0") == 3,
+          "E1 CLI: --variant-max outside 1..64 is a usage error");
 }
 
 // review-shader: nwiiu_pipeline_merge CLI (the harvest's merge step)

@@ -986,7 +986,8 @@ std::string parse_variants(std::string_view text, std::vector<VariantRecord>& ou
             r.edits.emplace_back(static_cast<uint32_t>(idx), static_cast<uint32_t>(val));
             p = comma + 1;
         }
-        if (r.edits.empty() || r.edits.size() > 64) return "variant without edits";
+        if (r.edits.empty()) return "variant without edits";
+        if (r.edits.size() > kMaxVariantEdits) return "variant with more than 64 edits";
         recs.push_back(std::move(r));
     }
     out = std::move(recs);
@@ -1003,6 +1004,9 @@ std::string read_variants(const std::filesystem::path& file, std::vector<Variant
 
 bool write_variants(const std::filesystem::path& file, const std::vector<VariantRecord>& records) {
     const std::string text = serialize_variants(records);
+    // never write a file the reader refuses (one bad record would make every player's scan drop them all)
+    std::vector<VariantRecord> check;
+    if (!parse_variants(text, check).empty()) return false;
     return write_atomic(file, std::vector<uint8_t>(text.begin(), text.end()));
 }
 

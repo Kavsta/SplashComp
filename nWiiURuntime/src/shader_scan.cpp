@@ -832,6 +832,8 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
 
     // ---- register variants: scanned vertex stages the game submits with a few register words changed
     if (!opt.emit_variants.empty() && !opt.verify_journal.empty()) {
+        // a variant needs 1..kMaxVariantEdits edits (the reader's limit)
+        const size_t max_words = std::clamp<size_t>(opt.variant_max_words, 1, plist::kMaxVariantEdits);
         std::vector<shcache::ShaderSource> blobs;
         harvest(opt.verify_journal, blobs);
         std::map<shcache::ShaderKey, std::vector<size_t>> by_id;
@@ -856,7 +858,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 for (const size_t vi : it->second) {
                     const auto regs = pm4::vs_regs(vs_list[vi].obj);
                     exact |= shcache::vs_stage_id(vs_list[vi].program, regs, sig) == want;
-                    const auto d = plist::diff_words(regs, blob.vs_regs, opt.variant_max_words);
+                    const auto d = plist::diff_words(regs, blob.vs_regs, max_words);
                     if (d && (!best || d->size() < best->size())) best = d;
                 }
                 if (exact || !best || best->empty()) continue;
@@ -880,7 +882,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 for (const size_t pi : it->second) {
                     const auto regs = pm4::ps_regs(ps_list[pi].obj);
                     exact |= shcache::ps_stage_full_id(ps_list[pi].program, regs, cube) == want;
-                    const auto d = plist::diff_words(regs, blob.ps_regs, opt.variant_max_words);
+                    const auto d = plist::diff_words(regs, blob.ps_regs, max_words);
                     if (d && (!best || d->size() < best->size())) best = d;
                 }
                 if (exact || !best || best->empty()) continue;
