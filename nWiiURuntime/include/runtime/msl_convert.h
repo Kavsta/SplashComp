@@ -137,6 +137,16 @@ bool scalar_regs_apply(bool enabled, const ScalarRegsFilter& filter, uint64_t ha
 // env filters); logs when asked. `stage_name` is only for the log line.
 std::optional<std::string> scalarize_registers_filtered(std::string_view source,
                                                         const char* stage_name);
+// The Metal text passes of a pipeline build, in this order: NWIIU_MSL_OVERRIDE_DIR, the register
+// rewrite (scalar_regs_apply on `scalar_enabled` / `filter`), then the NWIIU_METAL_COLD_SALT comment
+// (`salt`, nullptr = none). The salt goes last: the override files, the required list and the
+// ONLY/SKIP/SLICE filters all match the hash of the unsalted text, so a salted (Metal-cold) run
+// compiles exactly the code an unsalted run does. `log` prints the [SCALAR-REGS] line.
+std::string metal_text_passes(std::string text, bool scalar_enabled, const ScalarRegsFilter& filter,
+                              const char* salt, const char* stage_name, bool log = false);
+// metal_text_passes with the process settings (env: NWIIU_MSL_SCALAR_REGS[_ONLY/_SKIP/_SLICE/_LOG],
+// NWIIU_METAL_COLD_SALT when `salt`; a caller with a later fingerprinting step salts itself, last).
+std::string metal_text_passes_env(std::string text, const char* stage_name, bool salt = true);
 
 // Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
 // backend tag and the converter stamp (bump kConverterVersion on any change

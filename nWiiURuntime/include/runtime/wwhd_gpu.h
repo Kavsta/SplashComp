@@ -2593,18 +2593,26 @@ private:
                     static_cast<uint32_t>(translated.ps_sampler_slots.size()),
                     has_depth_target);
             }
-            if (const char* salt = msl::cold_salt()) {  // diag: Metal compiler cache miss
+            // NWIIU_MSL_OVERRIDE_DIR and NWIIU_MSL_SCALAR_REGS (+ the required list) match
+            // the hash of the unsalted text; the NWIIU_METAL_COLD_SALT diag comment is added
+            // below, after the static vertex specialization (which fingerprints the text too).
+            vertex_msl = msl::metal_text_passes_env(std::move(vertex_msl), "vs", false);
+            fragment_msl = msl::metal_text_passes_env(std::move(fragment_msl), "ps", false);
+        }
+        static const bool specialize_vertex =
+            envparse::flag(std::getenv("NWIIU_MSL_STATIC_VS_REGS"));
+        const auto vs_hash = std::get<0>(key);
+        std::optional<std::string> specialized_vs;
+        if (metal && specialize_vertex &&
+            (vs_hash == 0xe88edb54 || vs_hash == 0xca1e7d00 || vs_hash == 0xd43292a4)) {
+            specialized_vs = msl::specialize_vertex_registers(vertex_msl);
+        }
+        if (metal) {
+            if (const char* salt = msl::cold_salt()) {  // diag: Metal compiler cache miss, last
                 msl::apply_cold_salt(vertex_msl, salt);
                 msl::apply_cold_salt(fragment_msl, salt);
+                if (specialized_vs) msl::apply_cold_salt(*specialized_vs, salt);
             }
-        }
-        if (metal) {  // csgpu diag NWIIU_MSL_OVERRIDE_DIR (default off)
-            if (auto v = msl::msl_override(vertex_msl)) vertex_msl = std::move(*v);
-            if (auto f = msl::msl_override(fragment_msl)) fragment_msl = std::move(*f);
-        }
-        if (metal) {  // csgpu NWIIU_MSL_SCALAR_REGS (+ the required list)
-            if (auto v = msl::scalarize_registers_filtered(vertex_msl, "vs")) vertex_msl = std::move(*v);
-            if (auto f = msl::scalarize_registers_filtered(fragment_msl, "ps")) fragment_msl = std::move(*f);
         }
         const SDL_GPUShaderCreateInfo vertex_info{
             metal ? vertex_msl.size()
@@ -2628,17 +2636,11 @@ private:
             static_cast<uint32_t>(translated.ps_sampler_slots.size()),
             0, 0, 1, 0};
         SDL_GPUShader* vertex = nullptr;
-        static const bool specialize_vertex =
-            envparse::flag(std::getenv("NWIIU_MSL_STATIC_VS_REGS"));
-        const auto vs_hash = std::get<0>(key);
-        if (metal && specialize_vertex &&
-            (vs_hash == 0xe88edb54 || vs_hash == 0xca1e7d00 || vs_hash == 0xd43292a4)) {
-            if (const auto source = msl::specialize_vertex_registers(vertex_msl)) {
-                auto specialized_info = vertex_info;
-                specialized_info.code = reinterpret_cast<const uint8_t*>(source->data());
-                specialized_info.code_size = source->size();
-                vertex = SDL_CreateGPUShader(device_, &specialized_info);
-            }
+        if (specialized_vs) {
+            auto specialized_info = vertex_info;
+            specialized_info.code = reinterpret_cast<const uint8_t*>(specialized_vs->data());
+            specialized_info.code_size = specialized_vs->size();
+            vertex = SDL_CreateGPUShader(device_, &specialized_info);
         }
         if (vertex == nullptr) vertex = SDL_CreateGPUShader(device_, &vertex_info);
         auto* fragment = SDL_CreateGPUShader(device_, &fragment_info);

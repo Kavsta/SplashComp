@@ -429,16 +429,22 @@ bool scalar_regs_apply(bool enabled, const ScalarRegsFilter& filter, uint64_t ha
     return (enabled || scalar_regs_required(hash)) && scalar_regs_allowed(filter, hash);
 }
 
-std::optional<std::string> scalarize_registers_filtered(std::string_view source,
-                                                        const char* stage_name) {
+namespace {
+const ScalarRegsFilter& env_scalar_regs_filter() {
     static const ScalarRegsFilter filter = parse_scalar_regs_filter(
         std::getenv("NWIIU_MSL_SCALAR_REGS_ONLY"), std::getenv("NWIIU_MSL_SCALAR_REGS_SKIP"),
         std::getenv("NWIIU_MSL_SCALAR_REGS_SLICE"));
+    return filter;
+}
+bool env_scalar_regs_log() {
     static const bool log = [] {
         const char* v = std::getenv("NWIIU_MSL_SCALAR_REGS_LOG");
         return v != nullptr && v[0] == '1';
     }();
-    const bool enabled = scalar_regs_enabled();
+    return log;
+}
+std::optional<std::string> scalarize_with(std::string_view source, bool enabled, const ScalarRegsFilter& filter,
+                                          const char* stage_name, bool log) {
     const uint64_t hash = msl_source_hash(source);
     const bool apply = scalar_regs_apply(enabled, filter, hash);
     std::optional<std::string> out;
@@ -448,6 +454,26 @@ std::optional<std::string> scalarize_registers_filtered(std::string_view source,
                      hex64(hash).c_str(), !apply ? "filtered" : (out ? "rewritten" : "kept"),
                      scalar_regs_required(hash) ? " required" : "");
     return out;
+}
+}  // namespace
+
+std::optional<std::string> scalarize_registers_filtered(std::string_view source,
+                                                        const char* stage_name) {
+    return scalarize_with(source, scalar_regs_enabled(), env_scalar_regs_filter(), stage_name,
+                          env_scalar_regs_log());
+}
+
+std::string metal_text_passes(std::string text, bool scalar_enabled, const ScalarRegsFilter& filter,
+                              const char* salt, const char* stage_name, bool log) {
+    if (auto o = msl_override(text)) text = std::move(*o);
+    if (auto r = scalarize_with(text, scalar_enabled, filter, stage_name, log)) text = std::move(*r);
+    apply_cold_salt(text, salt);  // last: never part of a hash a filter or the required list matches
+    return text;
+}
+
+std::string metal_text_passes_env(std::string text, const char* stage_name, bool salt) {
+    return metal_text_passes(std::move(text), scalar_regs_enabled(), env_scalar_regs_filter(),
+                             salt ? cold_salt() : nullptr, stage_name, env_scalar_regs_log());
 }
 
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,

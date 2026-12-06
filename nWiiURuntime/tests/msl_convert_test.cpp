@@ -5,6 +5,7 @@
 
 #include <shaderc/shaderc.hpp>
 
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 
@@ -409,6 +410,39 @@ void main() {
                           has(*out, "float4 guest_r127 = float4(0.0);") &&
                           has(*out, "execStack[0] = true;") && !has(*out, "R["),
                       "synthetic front-face/exec-stack shader scalarizes, other arrays untouched");
+    }
+    {   // review-shader: the Metal cold salt (NWIIU_METAL_COLD_SALT, every cold rig run) is the LAST
+        // text pass. Before, the salt went first, so the register rewrite hashed the salted text: the
+        // required list, ONLY/SKIP/SLICE and override files never matched in a salted run.
+        const std::string init =
+            "    spvUnsafeArray<float4, 128> R;\n"
+            "    for (int i = 0; i < 128; i++)\n"
+            "    {\n"
+            "        R[i] = float4(0.0);\n"
+            "    }\n";
+        const std::string src = "fragment main0_out main0(main0_in in [[stage_in]])\n{\n" + init +
+                                "    R[2] = in.v0;\n    out.c = R[2];\n}\n";
+        char hex[17];
+        std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(msl_source_hash(src)));
+        const std::string comment = "\n// nwiiu-metal-cold run-7\n";
+        const auto none = parse_scalar_regs_filter(nullptr, nullptr, nullptr);
+        const auto only = parse_scalar_regs_filter(hex, nullptr, nullptr);
+        const auto salted = metal_text_passes(src, true, only, "run-7", "ps");
+        test::require(has(salted, "guest_r2") && !has(salted, " R["),
+                      "salted run: ONLY (hash of the unsalted text) still selects the shader");
+        test::require(salted.size() > comment.size() &&
+                          salted.compare(salted.size() - comment.size(), comment.size(), comment) == 0,
+                      "salt comment is the last pass");
+        test::require(metal_text_passes(src, true, only, nullptr, "ps") + comment == salted,
+                      "salted text = unsalted result + the comment (same compiled code)");
+        test::require(metal_text_passes(src, true, parse_scalar_regs_filter(nullptr, hex, nullptr), "run-7", "ps") ==
+                          src + comment,
+                      "salted run: SKIP by hash still turns the rewrite off");
+        test::require(metal_text_passes(src, false, none, "run-7", "ps") == src + comment,
+                      "switch off, not required: only the salt");
+        test::require(metal_text_passes(src, false, none, nullptr, "ps") == src, "nothing on: text unchanged");
+        test::require(metal_text_passes(src, true, none, "", "ps") == metal_text_passes(src, true, none, nullptr, "ps"),
+                      "empty salt = no salt");
     }
     return 0;
 }
