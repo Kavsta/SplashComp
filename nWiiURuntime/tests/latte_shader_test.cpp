@@ -747,6 +747,74 @@ void test_get_texture_resinfo_translates() {
     test::require(supported, "GET_TEXTURE_RESINFO compiles to SPIR-V");
 }
 
+// TEX LD (opcode 3, tphd-gx2): texelFetch on the integer bits of src.xy, mip = src.w, clamped.
+void test_tex_ld_translates() {
+    const auto vs = vertex_program();
+    auto ps = pixel_program();
+    put_word(ps, 16, 0x00010203u); // LD, resource 2, src R1
+    put_word(ps, 20, (3u << 18) | (2u << 15) | (1u << 12) | (0u << 9) | 4u); // dst R4.xyzw
+    put_word(ps, 24, (2u << 15) | (0u << 20) | (1u << 23) | (2u << 26) | (3u << 29));
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    bool supported = false;
+    try {
+        const auto result = translate_latte(LatteShaderInput{
+            no_registers, vs, no_registers, ps, fs});
+        supported = result.fragment_glsl.find("texelFetch(tex2, ldCoord, ldMip)") != std::string::npos &&
+                    result.fragment_glsl.find("floatBitsToInt(R[1].x), floatBitsToInt(R[1].y)") !=
+                        std::string::npos &&
+                    result.fragment_glsl.find("ldMip = clamp(floatBitsToInt(R[1].w)") != std::string::npos &&
+                    result.ps_sampler_slots == std::vector<uint32_t>{2} &&
+                    result.fragment_spirv.front() == 0x07230203u;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "tex ld test: %s\n", error.what());
+    }
+    test::require(supported, "TEX LD compiles to texelFetch");
+    // the stage path (shader scan / stage cache) takes the same form
+    const auto stage = nwii::runtime::translate_pixel_stage(ps);
+    test::require(stage.glsl.find("texelFetch(tex2") != std::string::npos &&
+                      stage.sampler_slots == std::vector<uint32_t>{2},
+                  "TEX LD pixel stage");
+    // a texel offset is refused (not modelled), never silently dropped
+    auto off = ps;
+    put_word(off, 24, (2u << 15) | 1u | (1u << 23) | (2u << 26) | (3u << 29));
+    bool refused = false;
+    try {
+        (void)nwii::runtime::translate_pixel_stage(off);
+    } catch (const std::exception& error) {
+        refused = std::string(error.what()).find("texel offset") != std::string::npos;
+    }
+    test::require(refused, "TEX LD with an offset is refused");
+}
+
+void test_vertex_tex_ld_translates() {
+    auto vs = nop_vertex_program();
+    vs.resize(64);
+    put_word(vs, 16, 6);
+    put_word(vs, 20, cf_normal(0, 1, 1));
+    put_word(vs, 24, 0);
+    put_word(vs, 28, cf_normal(0, 0, 1, true));
+    put_word(vs, 48, 0x00050103u); // LD, resource 1, src R5
+    put_word(vs, 52, (3u << 18) | (2u << 15) | (1u << 12) | 1u);
+    put_word(vs, 56, (1u << 15) | (0u << 20) | (1u << 23) | (4u << 29)); // mip = literal 0
+    put_word(vs, 60, 0);
+    const auto ps = pixel_program();
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    bool supported = false;
+    try {
+        const auto result = translate_latte(LatteShaderInput{
+            no_registers, vs, no_registers, ps, fs});
+        supported = result.vertex_glsl.find("texelFetch(tex1, ldCoord, ldMip)") != std::string::npos &&
+                    result.vertex_glsl.find("floatBitsToInt(0.0)") != std::string::npos &&
+                    result.vs_sampler_slots == std::vector<uint32_t>{1} &&
+                    result.vertex_spirv.front() == 0x07230203u;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "vertex tex ld test: %s\n", error.what());
+    }
+    test::require(supported, "vertex TEX LD compiles and records the texture slot");
+}
+
 void test_vertex_texture_resinfo_translates_and_binds_sampler() {
     auto vs = nop_vertex_program();
     vs.resize(64);
@@ -1571,6 +1639,8 @@ int main() {
     test_get_gradients_h_translates();
     test_get_texture_resinfo_translates();
     test_vertex_texture_resinfo_translates_and_binds_sampler();
+    test_tex_ld_translates();
+    test_vertex_tex_ld_translates();
     test_pixel_export_secondary_color_compiles();
     test_integer_kill_discards_fragment();
     test_float_kill_discards_matching_fragments();

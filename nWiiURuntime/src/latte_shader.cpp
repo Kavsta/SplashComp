@@ -996,6 +996,29 @@ private:
                 output << "  }\n";
                 continue;
             }
+            if (opcode == 0x03) {  // LD: texel fetch, integer coordinates (src x/y), mip = src w
+                // Cemu LatteDecompilerEmitGLSL: texelFetch(tex, ivec2(x, y), w) on the raw
+                // integer register bits; no sampler state. The mip and the coordinates are
+                // clamped into the texture (GLSL leaves an out-of-range fetch undefined).
+                if (((cube_mask_ >> resource) & 1u) != 0) {
+                    throw std::runtime_error("Latte TEX LD on a cube texture unsupported");
+                }
+                if ((w2 & 0x7FFFu) != 0) {
+                    throw std::runtime_error("Latte TEX LD with a texel offset unsupported");
+                }
+                record_sampler();
+                const std::string rs = "R[" + std::to_string(source_gpr) + "]";
+                output << "  { int ldLevels = textureQueryLevels(tex" << resource
+                       << "); int ldMip = clamp(floatBitsToInt(" << selected(rs, (w2 >> 29) & 7u)
+                       << "), 0, max(ldLevels - 1, 0));\n"
+                       << "    ivec2 ldCoord = clamp(ivec2(floatBitsToInt(" << selected(rs, (w2 >> 20) & 7u)
+                       << "), floatBitsToInt(" << selected(rs, (w2 >> 23) & 7u)
+                       << ")), ivec2(0), max(textureSize(tex" << resource << ", ldMip) - 1, ivec2(0)));\n"
+                       << "    vec4 texel = texelFetch(tex" << resource << ", ldCoord, ldMip);\n";
+                emit_tex_result("texel", "float");
+                output << "  }\n";
+                continue;
+            }
             if (opcode == 0 && ((w0 >> 8) & 0xFFu) >= 0x80u) {
                 // VTX_INST_FETCH from a uniform block (resource 0x80+n)
                 const uint32_t block = ((w0 >> 8) & 0xFFu) - 0x80u;
