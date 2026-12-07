@@ -50,6 +50,11 @@ inline size_t parse_pass_align(const char* value, size_t soft) {
 inline bool parse_copy_dedup(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
+// pm18 NWIIU_COPY_DEDUP=2: the dedupe also looks through draws that cannot
+// change the depth/stencil attachment (depth write off, no stencil write).
+inline bool parse_copy_dedup_ds(const char* value) {
+    return value != nullptr && value[0] == '2' && value[1] == '\0';
+}
 
 // gbuf NWIIU_RT_LOADSTORE: unset, empty or '0' = off; anything else = on.
 inline bool parse_loadstore(const char* value) {
@@ -110,6 +115,14 @@ inline const char* pass_align_regs_warning(size_t pass_align_cap, bool metal,
            "set both or neither)";
 }
 
+// pm18: can a draw with this raster key change its depth/stencil attachment?
+// Conservative: any depth write, or stencil test with a non-zero write mask.
+// (No depth target: false. Callers pass the unpacked key.)
+template <class RasterInfo>
+inline bool raster_writes_ds(const RasterInfo& r) {
+    return r.has_depth && (r.depth_write || (r.stencil_test && r.stencil_write_mask != 0));
+}
+
 // Per-draw dynamic pass state. Default = what a fresh pass has (SDL sets the
 // full-target viewport/scissor and stencil reference 0).
 struct DynState {
@@ -139,6 +152,7 @@ struct DrawRec {
     uint32_t color_count{};
     Handle depth{};
     DepthClear depth_clear{};  // load-op clear this draw requires
+    bool ds_writes{true};      // pm18: may change the depth/stencil attachment (conservative default)
     uint32_t vs_first{}, vs_count{};  // into Stream::tex_pool
     uint32_t ps_first{}, ps_count{};  // into Stream::tex_pool / smp_pool
     DynState dyn;
@@ -277,8 +291,11 @@ public:
     // so a batch costs O(entries * kDedupScan), not O(entries^2), up to the
     // pass-align hard cap of 8192 entries.
     static constexpr size_t kDedupScan = 64;
+    // pm18 `ignore_readonly_ds`: a draw whose depth/stencil attachment is
+    // read-only (DrawRec::ds_writes false, no pending clear) leaves the depth
+    // texture unchanged, so it does not break the repeat for a depth source.
     bool repeats_pending_copy(Handle source, Handle destination, uint32_t width,
-                              uint32_t height) const {
+                              uint32_t height, bool ignore_readonly_ds = false) const {
         const auto writes = [&](Handle h) { return h == source || h == destination; };
         size_t left = kDedupScan;
         for (auto it = entries_.rbegin(); it != entries_.rend() && left != 0; ++it, --left) {
@@ -294,7 +311,10 @@ public:
             }
             case EntryKind::draw: {
                 const auto& d = draws_[it->index];
-                if (writes(d.depth)) return false;
+                if (writes(d.depth) &&
+                    !(ignore_readonly_ds && !d.ds_writes && !d.depth_clear.pending())) {
+                    return false;
+                }
                 for (uint32_t i = 0; i < d.color_count; ++i) {
                     if (writes(d.colors[i])) return false;
                 }

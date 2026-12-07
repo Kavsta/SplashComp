@@ -588,7 +588,7 @@ public:
         if (gpu_batch_mode() == 2) {
             if (const char* why = gate_.before_new_pass()) flush(why);
             if (copy_dedup_on() &&
-                stream_.repeats_pending_copy(source.handle, destination.handle, cw, ch)) {
+                stream_.repeats_pending_copy(source.handle, destination.handle, cw, ch, copy_dedup_ds())) {
                 ++copy_dedup_skipped_;
                 return;
             }
@@ -1029,6 +1029,7 @@ public:
         std::memcpy(mapped, stage_.data(), bytes);
         SDL_UnmapGPUTransferBuffer(device_, batch_transfer_);
         auto* command = command_buffer();
+        gpuenc::TagScope enc_tag("arena");  // pm18 diag: blit ms by kind in GPU-ENC-WIN
         auto* copy_pass = SDL_BeginGPUCopyPass(command);
         const SDL_GPUTransferBufferLocation source{batch_transfer_, 0};
         const SDL_GPUBufferRegion destination{
@@ -1150,6 +1151,9 @@ public:
         if (raster != nullptr && raster->depth.handle != nullptr) {
             rec.depth = raster->depth.handle;
             rec.depth_clear = raster->clear;
+            if (const auto info = unpack_raster_key(raster->key); info && (raster->key >> 63) != 0) {
+                rec.ds_writes = stream::raster_writes_ds(*info);
+            }
         }
         rec.dyn = dyn_state(raster);
         rec.width = target.width * target.scale;
@@ -1306,6 +1310,7 @@ public:
             }
             std::memcpy(mapped, stage_.data(), bytes);
             SDL_UnmapGPUTransferBuffer(device_, batch_transfer_);
+            gpuenc::TagScope enc_tag("arena");  // pm18 diag
             auto* copy_pass = SDL_BeginGPUCopyPass(command);
             const SDL_GPUTransferBufferLocation source{batch_transfer_, 0};
             const SDL_GPUBufferRegion destination{
@@ -1492,6 +1497,7 @@ public:
                 break;
             }
             case stream::StepKind::copy: {
+                gpuenc::TagScope enc_tag(passtrace::copy_why_name(step.copy_why));  // pm18 diag
                 auto* cp = SDL_BeginGPUCopyPass(command);
                 const SDL_GPUTextureLocation from{
                     const_cast<SDL_GPUTexture*>(
@@ -1559,6 +1565,10 @@ public:
     }
     static bool copy_dedup_on() {
         static const bool v = stream::parse_copy_dedup(std::getenv("NWIIU_COPY_DEDUP"));
+        return v;
+    }
+    static bool copy_dedup_ds() {
+        static const bool v = stream::parse_copy_dedup_ds(std::getenv("NWIIU_COPY_DEDUP"));
         return v;
     }
     static size_t pass_align_cap() {

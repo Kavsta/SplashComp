@@ -19,8 +19,9 @@ using namespace nwii::runtime::stream;
 Handle H(uintptr_t n) { return reinterpret_cast<Handle>(n); }
 
 void draw(Stream& s, std::vector<Handle> colors, Handle depth = nullptr,
-          std::vector<Handle> sampled = {}, DepthClear dclear = {}) {
+          std::vector<Handle> sampled = {}, DepthClear dclear = {}, bool ds_writes = true) {
     DrawRec d;
+    d.ds_writes = ds_writes;
     d.pipeline = H(900);
     for (auto c : colors) d.colors[d.color_count++] = c;
     d.depth = depth;
@@ -480,6 +481,103 @@ void test_copy_dedup_random_exact() {
     }
     test::require(yes > 100, "random dedupe streams exercise the yes path");
 }
+
+// pm18 NWIIU_COPY_DEDUP=2: draws whose depth/stencil attachment is read-only
+// do not break a depth-source repeat.
+void test_copy_dedup_readonly_ds() {
+    const Handle a = H(1), b = H(2), c = H(3);
+    test::require(!parse_copy_dedup_ds(nullptr) && !parse_copy_dedup_ds("") && !parse_copy_dedup_ds("1") &&
+                      parse_copy_dedup_ds("2") && !parse_copy_dedup_ds("22"),
+                  "level 2 parse");
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        draw(s, {c}, a, {b}, {}, false);  // depth test only
+        test::require(!s.repeats_pending_copy(a, b, 64, 64), "level 1: any depth attachment use breaks it");
+        test::require(s.repeats_pending_copy(a, b, 64, 64, true), "level 2: read-only depth draw looked through");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        draw(s, {c}, a, {b}, {}, true);
+        test::require(!s.repeats_pending_copy(a, b, 64, 64, true), "depth-writing draw breaks it");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        DepthClear dc;
+        dc.depth = true;
+        draw(s, {c}, a, {b}, dc, false);
+        test::require(!s.repeats_pending_copy(a, b, 64, 64, true), "pending load-op clear breaks it");
+        Stream s2;
+        s2.add_copy(a, b, 64, 64);
+        s2.add_clear_depth(a, {});
+        test::require(!s2.repeats_pending_copy(a, b, 64, 64, true), "standalone depth clear breaks it");
+    }
+    {
+        Stream s;
+        s.add_copy(a, b, 64, 64);
+        draw(s, {a}, nullptr, {}, {}, false);  // source as a colour target: ds flag is irrelevant
+        test::require(!s.repeats_pending_copy(a, b, 64, 64, true), "colour write to the source breaks it");
+        Stream s2;
+        s2.add_copy(a, b, 64, 64);
+        draw(s2, {b}, a, {}, {}, false);  // destination drawn to
+        test::require(!s2.repeats_pending_copy(a, b, 64, 64, true), "destination write breaks it");
+    }
+    {
+        RasterState r;
+        r.has_depth = true;
+        test::require(!raster_writes_ds(r), "depth test only");
+        r.depth_write = true;
+        test::require(raster_writes_ds(r), "depth write");
+        r.depth_write = false;
+        r.stencil_test = true;
+        r.stencil_write_mask = 0;
+        test::require(!raster_writes_ds(r), "stencil test, mask 0");
+        r.stencil_write_mask = 0x0F;
+        test::require(raster_writes_ds(r), "stencil test with a write mask");
+        r.has_depth = false;
+        test::require(!raster_writes_ds(r), "no depth target");
+    }
+    // random exactness: depth source 1 (D), colour targets 2..4; draws that
+    // use D as depth either write it (new token) or not; the level-2 answer
+    // must never skip a copy that changes the destination.
+    std::mt19937 rng(1207);
+    uint64_t tok = 100, yes = 0;
+    for (int iter = 0; iter < 4000; ++iter) {
+        Stream s;
+        std::map<Handle, uint64_t> content;
+        for (uintptr_t h = 1; h <= 4; ++h) content[H(h)] = tok++;
+        const int n = 2 + static_cast<int>(rng() % 14);
+        for (int k = 0; k < n; ++k) {
+            const Handle y = H(2 + rng() % 3);
+            switch (rng() % 4) {
+            case 0: {
+                const bool w = rng() % 2;
+                draw(s, {y}, H(1), {}, {}, w);
+                content[y] = tok++;
+                if (w) content[H(1)] = tok++;
+                break;
+            }
+            case 1:
+                s.add_clear_depth(H(1), {});
+                content[H(1)] = tok++;
+                break;
+            default: {
+                const uint64_t after = content[H(1)];
+                if (s.repeats_pending_copy(H(1), y, 64, 64, true)) {
+                    ++yes;
+                    test::require(after == content[y], "level 2 skipped a copy that changes bytes");
+                }
+                s.add_copy(H(1), y, 64, 64);
+                content[y] = after;
+                break;
+            }
+            }
+        }
+    }
+    test::require(yes > 100, "random streams exercise the level-2 yes path");
+}
 // Review round 1: the backward scan is bounded (kDedupScan entries), so a
 // batch of many unrelated copies is no longer quadratic. Beyond the bound the
 // answer is "no" (the copy is recorded again), never a wrong "yes".
@@ -685,6 +783,7 @@ int main() {
     test_copy_dedup();
     test_copy_dedup_random_exact();
     test_copy_dedup_bound();
+    test_copy_dedup_readonly_ds();
     test_batch_gate_labels();
     test_batch_gate_frames();
     test_pass_align_warning();
