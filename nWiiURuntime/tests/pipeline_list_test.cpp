@@ -892,6 +892,82 @@ void test_tail_hold() {
     job2->wait();
     test::require(!cache.prewarm_tail_pending(), "tail over");
 
+    // threaded mode: the miss is on another thread (guest / host), the pump owner (renderer main
+    // thread) is idle and draws the card through service_tail_hold(); the holder has no pump
+    {
+        cache.set_prewarm_priority(tier1);
+        std::atomic<bool> rel{false};
+        auto job4 = cache.prewarm_async(
+            [&](const PipelineRecord& r, const LatteTranslation&) {
+                while (!is_tier1(r) && !rel.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return true;
+            },
+            2);
+        for (int i = 0; i < 2500 && !cache.prewarm_priority_done(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::atomic<int> cards{0};
+        std::atomic<bool> hold_ret{false}, hold_done{false};
+        cache.set_tail_hold_pump([&] {
+            cards++;
+            return true;
+        });
+        test::require(!cache.service_tail_hold(), "no hold active: the service step does nothing");
+        std::thread guest([&] {
+            hold_ret = cache.hold_for_prewarm_tail(60000);
+            hold_done = true;
+        });
+        for (int i = 0; i < 1000 && !cache.tail_hold_active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        test::require(cache.tail_hold_active() && progress::counters().tail_hold.load(),
+                      "threaded: the off-thread holder is registered, card flag set");
+        int steps = 0;
+        while (steps < 6) {
+            if (cache.service_tail_hold()) ++steps;
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
+        test::require(cards.load() == 6 && !hold_done.load(),
+                      "threaded: the owner thread drew the card while the guest thread stayed held");
+        std::atomic<bool> other_serviced{true};
+        std::thread other([&] { other_serviced = cache.service_tail_hold(); });
+        other.join();
+        test::require(!other_serviced.load() && cards.load() == 6,
+                      "a non-owner thread never pumps (SDL stays on one thread)");
+        rel.store(true);
+        job4->wait();
+        guest.join();
+        test::require(hold_done.load() && hold_ret.load() && !cache.tail_hold_active() &&
+                          !progress::counters().tail_hold.load(),
+                      "threaded: released when the tail ends, card flag cleared");
+
+        // window quit seen by the owner's pump aborts an off-thread holder (no 120 s freeze)
+        cache.set_prewarm_priority(tier1);
+        std::atomic<bool> rel2{false};
+        auto job5 = cache.prewarm_async(
+            [&](const PipelineRecord& r, const LatteTranslation&) {
+                while (!is_tier1(r) && !rel2.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                return true;
+            },
+            2);
+        for (int i = 0; i < 2500 && !cache.prewarm_priority_done(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        std::atomic<bool> quit{false}, q_done{false};
+        cache.set_tail_hold_pump([&] { return !quit.load(); });
+        std::thread guest2([&] {
+            cache.hold_for_prewarm_tail(60000);
+            q_done = true;
+        });
+        for (int i = 0; i < 1000 && !cache.tail_hold_active(); ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        quit.store(true);
+        cache.service_tail_hold();
+        guest2.join();
+        test::require(q_done.load() && cache.prewarm_tail_pending(), "quit aborts the off-thread holder, tail still running");
+        test::require(!cache.hold_for_prewarm_tail(), "after a quit later misses never block");
+        cache.set_tail_hold_pump({});
+        rel2.store(true);
+        job5->wait();
+    }
+
     // warm cache: the tail is over almost at once, a later transition does not wait
     cache.set_prewarm_priority(tier1);
     cache.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 2);

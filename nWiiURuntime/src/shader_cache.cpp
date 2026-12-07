@@ -1395,15 +1395,30 @@ ShaderCache* ShaderCache::instance() {
 void ShaderCache::set_tail_hold_pump(std::function<bool()> pump) {
     std::lock_guard lock(tail_mutex_);
     tail_pump_ = std::move(pump);
+    tail_abort_.store(false, std::memory_order_release);  // a new pump owner: a past quit no longer applies
     tail_pump_thread_ = tail_pump_ ? std::this_thread::get_id() : std::thread::id{};
+}
+
+bool ShaderCache::service_tail_hold() {
+    if (!tail_hold_active()) return false;
+    std::function<bool()> pump;
+    {
+        std::lock_guard lock(tail_mutex_);
+        if (tail_pump_ && tail_pump_thread_ == std::this_thread::get_id()) pump = tail_pump_;
+    }
+    if (!pump) return false;
+    if (!pump()) tail_abort_.store(true, std::memory_order_release);
+    return true;
 }
 
 bool ShaderCache::hold_for_prewarm_tail(uint64_t max_wait_ms) {
     if (progress::t_replay_thread || !tail_pending_.load(std::memory_order_acquire)) {
         return false;
     }
+    if (tail_abort_.load(std::memory_order_acquire)) return false;  // window quit: never block again
     const uint64_t t0 = progress::now_ms();
     tail_holds_.fetch_add(1, std::memory_order_relaxed);
+    tail_holders_.fetch_add(1, std::memory_order_acq_rel);
     auto& c = progress::counters();
     c.tail_hold.store(true, std::memory_order_relaxed);
     std::function<bool()> pump;
@@ -1413,16 +1428,22 @@ bool ShaderCache::hold_for_prewarm_tail(uint64_t max_wait_ms) {
     }
     std::fprintf(stderr, "SHADER-PREWARM-TAIL-HOLD begin hold=%llu pump=%d\n",
                  static_cast<unsigned long long>(tail_holds_.load(std::memory_order_relaxed)), pump ? 1 : 0);
-    while (tail_pending_.load(std::memory_order_acquire) && progress::now_ms() - t0 < max_wait_ms) {
+    while (tail_pending_.load(std::memory_order_acquire) && progress::now_ms() - t0 < max_wait_ms &&
+           !tail_abort_.load(std::memory_order_acquire)) {
         if (pump) {
-            if (!pump()) break;
+            if (!pump()) {
+                tail_abort_.store(true, std::memory_order_release);
+                break;
+            }
         } else {
             std::unique_lock lock(tail_mutex_);
             tail_cv_.wait_for(lock, std::chrono::milliseconds(5),
                               [&] { return !tail_pending_.load(std::memory_order_acquire); });
         }
     }
-    c.tail_hold.store(false, std::memory_order_relaxed);
+    if (tail_holders_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+        c.tail_hold.store(false, std::memory_order_relaxed);
+    }
     std::fprintf(stderr, "SHADER-PREWARM-TAIL-HOLD end waited_ms=%llu pending=%d\n",
                  static_cast<unsigned long long>(progress::now_ms() - t0),
                  tail_pending_.load(std::memory_order_acquire) ? 1 : 0);
