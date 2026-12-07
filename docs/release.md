@@ -2,9 +2,9 @@
 
 ## macOS preview
 
-The current candidate adds GamePad layout and MetalFX controls to the window
-title bar. Color Splash can display its Wii U GamePad as a corner inset or a
-separate window, with mouse and trackpad touch in either layout. USB and
+The macOS menu bar shows **GamePad** and **Upscaler** next to **Window**.
+Color Splash can display its Wii U GamePad as a corner inset or a separate
+window, with mouse and trackpad touch in either layout. USB and
 Bluetooth controllers exposed to SDL use the shared runner's VPAD mapping.
 The original Wii U GamePad can send input over the network from RWUG on a
 powered Wii U. See the [controls guide](../README.md#controls).

@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Added native macOS **GamePad** and **Upscaler** title-bar menus. The shared
+- Added **GamePad** and **Upscaler** to the macOS menu bar. The shared
   runner accepts SDL controller mappings and Cemu-compatible RWUG input while
   preserving mouse touch. MetalFX can present Color Splash at up to 3840×2160
   under the same 30 FPS cap.

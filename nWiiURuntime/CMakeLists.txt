@@ -66,8 +66,8 @@ if(NWIIU_ENABLE_SHADER_OPTIMIZER)
     endif()
 endif()
 if(APPLE)
-    target_sources(nwiiu_runtime PRIVATE src/mac_window_controls.cpp)
-    set_source_files_properties(src/mac_window_controls.cpp PROPERTIES
+    target_sources(nwiiu_runtime PRIVATE src/mac_menu_controls.cpp)
+    set_source_files_properties(src/mac_menu_controls.cpp PROPERTIES
         COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"

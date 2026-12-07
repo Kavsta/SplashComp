@@ -39,7 +39,7 @@
 #include "runtime/sdl_gamepad_display.h"
 #include "runtime/sdl_controller.h"
 #include "runtime/dsu_controller.h"
-#include "runtime/mac_window_controls.h"
+#include "runtime/mac_menu_controls.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/first_launch.h"
@@ -147,11 +147,9 @@ public:
         gamepad_display_.initialize(window_, renderer_, NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden);
 #if defined(__APPLE__)
-        window_controls_.attach(SDL_GetPointerProperty(SDL_GetWindowProperties(window_),
-                                SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr),
-                                this, request_window_control,
-                                static_cast<int>(gamepad_display_.layout()), active_upscale(),
-                                !res_cfg_.on() && metalfx::available());
+        menu_controls_.attach(this, request_menu_control,
+                              static_cast<int>(gamepad_display_.layout()), active_upscale(),
+                              !res_cfg_.on() && metalfx::available());
 #endif
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
@@ -297,7 +295,7 @@ public:
             (void)key;
             SDL_DestroyTexture(texture);
         }
-        window_controls_.detach();
+        menu_controls_.detach();
         gamepad_display_.shutdown();
         controller_.shutdown();
         SDL_DestroyAudioStream(audio_);
@@ -328,7 +326,7 @@ public:
                 return false;
             }
             if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
-                event.key.scancode == SDL_SCANCODE_F1 && !window_controls_.attached() &&
+                event.key.scancode == SDL_SCANCODE_F1 && !menu_controls_.attached() &&
                 gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
             }
@@ -337,7 +335,7 @@ public:
                 handle_audio_button(event);
             }
         }
-        apply_window_controls();
+        apply_menu_controls();
         if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
             const int focused = gamepad_display_.focused();
@@ -9666,15 +9664,15 @@ private:
     metalfx::Spatial mfx_;
     uint32_t mfx_in_w_{}, mfx_in_h_{};
     bool mfx_failed_{};
-    MacWindowControls window_controls_;
+    MacMenuControls menu_controls_;
     std::optional<GamePadLayout> requested_layout_;
     std::optional<uint32_t> requested_upscale_;
     GamePadLayout shown_layout_{GamePadLayout::hidden};
     uint32_t shown_upscale_{};
 
-    static void request_window_control(void* context, WindowControl control, int value) {
+    static void request_menu_control(void* context, MenuControl control, int value) {
         auto& renderer = *static_cast<WwhdRenderer*>(context);
-        if (control == WindowControl::gamepad) {
+        if (control == MenuControl::gamepad) {
             renderer.requested_layout_ = static_cast<GamePadLayout>(value);
         } else {
             renderer.requested_upscale_ = static_cast<uint32_t>(value);
@@ -9683,7 +9681,7 @@ private:
 
     uint32_t active_upscale() const { return mfx_on_ && !mfx_failed_ ? mfx_scale_ : 1u; }
 
-    void apply_window_controls() {
+    void apply_menu_controls() {
         if (requested_layout_) {
             gamepad_display_.select_layout(*requested_layout_);
             requested_layout_.reset();
@@ -9709,7 +9707,7 @@ private:
         const auto layout = gamepad_display_.layout();
         const auto scale = active_upscale();
         if (layout != shown_layout_ || scale != shown_upscale_) {
-            window_controls_.update(static_cast<int>(layout), scale);
+            menu_controls_.update(static_cast<int>(layout), scale);
             shown_layout_ = layout;
             shown_upscale_ = scale;
         }

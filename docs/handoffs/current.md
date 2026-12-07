@@ -3,8 +3,8 @@
 Updated 2026-12-08. The `951fc63` gameplay baseline includes the merged
 fast-profile and battle corrections, the LZMA 9.20 decoder, and 1,540 shader
 pipeline records after the room and battle sweep. The controls update adds
-native macOS title-bar display controls and shared SDL and RWUG input. See the [release notes](../release.md) for verification and the
-[macOS build guide](../building/macos.md) for reproduction.
+macOS menu bar controls and shared SDL and RWUG input. See the
+[release notes](../release.md) and the [macOS build guide](../building/macos.md).
 
 The dated performance notes below describe earlier revisions. See the
 [documentation index](../README.md) for more history and the

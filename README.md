@@ -14,10 +14,10 @@ is independent of Nintendo. Build the runner from your own Wii U game dump.
   runner scans your own game files, prepares the listed pipelines and keeps a
   per-user cache. The verified routes had zero live compiles. A new cutscene,
   effect, or other unrecorded draw can still compile during play.
-- The macOS **GamePad** title-bar menu moves the Wii U screen between the
+- The macOS menu bar’s **GamePad** menu moves the Wii U screen between the
   corner inset, a separate window, and hidden. Click and drag in either
   visible GamePad display to touch it.
-- The **Upscaler** title-bar menu selects native presentation, MetalFX 2×,
+- The menu bar’s **Upscaler** menu selects native presentation, MetalFX 2×,
   or MetalFX 3×. With the game's 1280×720 TV image, 3× produces 3840×2160.
   The launcher's 30 FPS cap stays active at each scale. Demanding scenes
   can fall below 30 FPS.
