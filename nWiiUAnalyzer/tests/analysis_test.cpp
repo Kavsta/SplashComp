@@ -70,6 +70,314 @@ void require_basic_blocks(
     test::require(covered == function.instruction_count,
                   "basic blocks cover decoded instructions exactly once");
 }
+
+void append_be32(std::vector<uint8_t>& bytes, uint32_t word) {
+    bytes.push_back(static_cast<uint8_t>(word >> 24));
+    bytes.push_back(static_cast<uint8_t>(word >> 16));
+    bytes.push_back(static_cast<uint8_t>(word >> 8));
+    bytes.push_back(static_cast<uint8_t>(word));
+}
+
+// Synthetic code at 0x02000000 (entry) plus optional read-only data at
+// 0x03000000 and extra relocation roots.
+nwiiu::analyzer::RpxImage code_image(
+    std::initializer_list<uint32_t> code,
+    std::initializer_list<uint32_t> data = {},
+    std::initializer_list<uint32_t> relocated = {}) {
+    nwiiu::analyzer::RpxImage image;
+    image.entry_point = 0x02000000;
+    auto& text = image.sections.emplace_back();
+    text.name = ".text";
+    text.type = nwiiu::analyzer::kShtProgbits;
+    text.flags = nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfExec;
+    text.address = 0x02000000;
+    for (const uint32_t word : code) {
+        append_be32(text.data, word);
+    }
+    if (data.size() != 0) {
+        auto& rodata = image.sections.emplace_back();
+        rodata.name = ".rodata";
+        rodata.type = nwiiu::analyzer::kShtProgbits;
+        rodata.flags = nwiiu::analyzer::kShfAlloc;
+        rodata.address = 0x03000000;
+        for (const uint32_t word : data) {
+            append_be32(rodata.data, word);
+        }
+    }
+    for (const uint32_t target : relocated) {
+        image.relocations.emplace_back().target_address = target;
+    }
+    return image;
+}
+
+std::vector<std::string> transfer_kinds(
+    const nwiiu::analyzer::Function& function) {
+    std::vector<std::string> kinds;
+    for (const auto& transfer : function.dynamic_transfers) {
+        kinds.push_back(transfer.kind);
+    }
+    return kinds;
+}
+
+// The bctr shapes the Wii U toolchain emits for tail calls (TPHD/WWHD/Color
+// Splash, 2026-12-07). Each is an indirect tail call to a function entry, not
+// an unrecovered jump table.
+void test_indirect_tail_calls_are_classified() {
+    // Virtual tail call: lwz r12,0(r3); lwz r0,0x14(r12); mtctr r0; bctr.
+    {
+        const auto image = code_image(
+            {0x81830000, 0x800C0014, 0x7C0903A6, 0x4E800420});
+        const auto analysis = nwiiu::analyzer::analyze(image);
+        const auto& function = analysis.functions.at(0x02000000);
+        test::require(analysis.unresolved.empty(),
+                      "virtual tail call is not unresolved");
+        test::require(function.dynamic_transfers.size() == 1 &&
+                          function.dynamic_transfers[0].address == 0x0200000C &&
+                          function.dynamic_transfers[0].kind ==
+                              "indirect_tail_call",
+                      "virtual tail call is an indirect tail call");
+        test::require(function.jump_table_targets.empty(),
+                      "virtual tail call has no jump table targets");
+    }
+    // Pointer-to-member call: the non-virtual arm loads the function pointer
+    // from the member pointer, the virtual arm from a vtable slot reached by a
+    // taken branch. Both bctrs are tail calls.
+    {
+        const auto image = code_image({
+            0xA9430002, // lha   r10,2(r3)
+            0x2C0A0000, // cmpwi r10,0
+            0x40800010, // bge   0x02000018
+            0x81030004, // lwz   r8,4(r3)
+            0x7D0903A6, // mtctr r8
+            0x4E800420, // bctr
+            0x816C0004, // lwz   r11,4(r12)
+            0x7D6903A6, // mtctr r11
+            0x4E800420, // bctr
+        });
+        const auto analysis = nwiiu::analyzer::analyze(image);
+        const auto& function = analysis.functions.at(0x02000000);
+        test::require(analysis.unresolved.empty(),
+                      "member-pointer tail calls are not unresolved");
+        test::require(transfer_kinds(function) ==
+                          std::vector<std::string>{"indirect_tail_call",
+                                                   "indirect_tail_call"},
+                      "both member-pointer arms are indirect tail calls");
+    }
+    // Function pointer argument, moved with mr. across a conditional return.
+    {
+        const auto image = code_image({
+            0x7C601B79, // mr.   r0,r3
+            0x38600001, // li    r3,1
+            0x4D820020, // beqlr
+            0x7C0903A6, // mtctr r0
+            0x7C832378, // mr    r3,r4
+            0x4E800420, // bctr
+        });
+        const auto analysis = nwiiu::analyzer::analyze(image);
+        const auto& function = analysis.functions.at(0x02000000);
+        test::require(analysis.unresolved.empty(),
+                      "argument tail call is not unresolved");
+        test::require(transfer_kinds(function) ==
+                          std::vector<std::string>{"return",
+                                                   "indirect_tail_call"},
+                      "argument tail call is an indirect tail call");
+    }
+    // Both arms of a diamond after one mtctr: the second bctr's block is
+    // entered only by the beq, so the walk follows that branch back.
+    {
+        const auto image = code_image({
+            0x81830000, // lwz   r12,0(r3)
+            0x800C0014, // lwz   r0,0x14(r12)
+            0x2C040000, // cmpwi r4,0
+            0x7C0903A6, // mtctr r0
+            0x4182000C, // beq   0x0200001C
+            0x38800001, // li    r4,1
+            0x4E800420, // bctr
+            0x38800000, // li    r4,0
+            0x4E800420, // bctr
+        });
+        const auto analysis = nwiiu::analyzer::analyze(image);
+        test::require(analysis.unresolved.empty(),
+                      "both diamond arms are explained");
+        test::require(transfer_kinds(analysis.functions.at(0x02000000)) ==
+                          std::vector<std::string>{"indirect_tail_call",
+                                                   "indirect_tail_call"},
+                      "both diamond arms are indirect tail calls");
+    }
+    // Pointer returned by a call.
+    {
+        const auto image = code_image({
+            0x48000011, // bl    0x02000010
+            0x7C6903A6, // mtctr r3
+            0x4E800420, // bctr
+            0x60000000, // nop
+            0x4E800020, // blr
+        });
+        const auto analysis = nwiiu::analyzer::analyze(image);
+        test::require(analysis.unresolved.empty(),
+                      "call-result tail call is not unresolved");
+        test::require(transfer_kinds(analysis.functions.at(0x02000000)) ==
+                          std::vector<std::string>{"indirect_tail_call"},
+                      "call-result tail call is an indirect tail call");
+    }
+}
+
+void test_constant_ctr_target_becomes_a_root() {
+    const auto image = code_image({
+        0x3D400200, // lis   r10,0x0200
+        0x394A0010, // addi  r10,r10,0x10
+        0x7D4903A6, // mtctr r10
+        0x4E800420, // bctr
+        0x4E800020, // blr   <- 0x02000010
+    });
+    const auto analysis = nwiiu::analyzer::analyze(image);
+    test::require(analysis.unresolved.empty(),
+                  "constant ctr target is not unresolved");
+    const auto& caller = analysis.functions.at(0x02000000);
+    const auto target = analysis.functions.find(0x02000010);
+    test::require(target != analysis.functions.end() &&
+                      target->second.discovery_reasons ==
+                          std::set<std::string>{"ctr_constant"},
+                  "constant ctr target is discovered as a root");
+    test::require(caller.callees == std::set<uint32_t>{0x02000010} &&
+                      target->second.callers ==
+                          std::set<uint32_t>{0x02000000},
+                  "constant ctr target is a callee");
+    test::require(caller.instruction_count == 4 &&
+                      transfer_kinds(caller) ==
+                          std::vector<std::string>{"indirect_tail_call"},
+                  "constant ctr branch stays a register transfer");
+}
+
+void test_function_pointer_table_is_a_tail_call() {
+    // lis/addic base in rB, index in rA, rD != rA: a table of function
+    // entries (0x02000018 is a relocation root, so not this function's).
+    const auto image = code_image(
+        {
+            0x3C000300, // lis   r0,0x0300
+            0x546C103A, // slwi  r12,r3,2
+            0x30000010, // addic r0,r0,0x10
+            0x7D8C002E, // lwzx  r12,r12,r0
+            0x7D8903A6, // mtctr r12
+            0x4E800420, // bctr
+            0x4E800020, // blr   <- 0x02000018
+        },
+        {0, 0, 0, 0, 0x02000018, 0x02000018, 0}, {0x02000018});
+    const auto analysis = nwiiu::analyzer::analyze(image);
+    const auto& function = analysis.functions.at(0x02000000);
+    test::require(analysis.unresolved.empty(),
+                  "function-pointer table is not unresolved");
+    test::require(function.jump_table_targets.empty() &&
+                      transfer_kinds(function) ==
+                          std::vector<std::string>{"indirect_tail_call"},
+                  "function-pointer table is an indirect tail call");
+    test::require(function.instruction_count == 6,
+                  "function-pointer table entries are not decoded as blocks");
+}
+
+void test_indexed_jump_table_with_separate_destination() {
+    // lwzx r11,r12,r0: the matcher for lwzx rX,rX,rY misses it; the
+    // CTR-source walk recovers the base and the in-function entries.
+    const auto image = code_image(
+        {
+            0x3D800300, // lis   r12,0x0300
+            0x5460103A, // slwi  r0,r3,2
+            0x398C0010, // addi  r12,r12,0x10
+            0x7D6C002E, // lwzx  r11,r12,r0
+            0x7D6903A6, // mtctr r11
+            0x4E800420, // bctr
+            0x4E800020, // blr   <- case 0
+            0x4E800020, // blr   <- case 1
+        },
+        {0, 0, 0, 0, 0x02000018, 0x0200001C, 0});
+    const auto analysis = nwiiu::analyzer::analyze(image);
+    const auto& function = analysis.functions.at(0x02000000);
+    test::require(analysis.unresolved.empty(),
+                  "indexed jump table is recovered");
+    test::require(function.jump_table_targets ==
+                      std::set<uint32_t>{0x02000018, 0x0200001C},
+                  "indexed jump table targets");
+    test::require(function.instruction_count == 8,
+                  "indexed jump table cases are decoded");
+    test::require(function.dynamic_transfers.size() == 3 &&
+                      function.dynamic_transfers[0].address == 0x02000014 &&
+                      function.dynamic_transfers[0].kind == "jump_table",
+                  "indexed jump table transfer");
+    require_basic_blocks(function, image,
+                         {{0x02000000, 0x02000018, 6},
+                          {0x02000018, 0x0200001C, 1},
+                          {0x0200001C, 0x02000020, 1}});
+}
+
+void test_unexplained_ctr_values_stay_unresolved() {
+    const auto unresolved_at = [](const nwiiu::analyzer::Analysis& analysis,
+                                  uint32_t address) {
+        return analysis.unresolved.size() == 1 &&
+               analysis.unresolved[0].address == address &&
+               analysis.unresolved[0].category == "indirect_branch" &&
+               analysis.unresolved[0].reason ==
+                   "jump table base not recovered";
+    };
+    // A computed target (base + scaled index) is not explained.
+    {
+        const auto analysis = nwiiu::analyzer::analyze(
+            code_image({0x7C1EC214, 0x7C0903A6, 0x4E800420}));
+        test::require(unresolved_at(analysis, 0x02000008),
+                      "computed ctr value stays unresolved");
+        test::require(analysis.functions.at(0x02000000)
+                          .dynamic_transfers.empty(),
+                      "computed ctr value is no tail call");
+    }
+    // The mtctr starts a block reached only by the beq; the lwz before the
+    // blr is on the other path and must not be taken as its source. Along the
+    // beq path r0 is live-in, which explains nothing.
+    {
+        const auto analysis = nwiiu::analyzer::analyze(code_image({
+            0x2C030000, // cmpwi r3,0
+            0x4182000C, // beq   0x02000010
+            0x80040000, // lwz   r0,0(r4)
+            0x4E800020, // blr
+            0x7C0903A6, // mtctr r0
+            0x4E800420, // bctr
+        }));
+        test::require(unresolved_at(analysis, 0x02000014),
+                      "the def on the other path is not taken");
+    }
+    // Two branches join at the mtctr block: no single path to follow.
+    {
+        const auto analysis = nwiiu::analyzer::analyze(code_image({
+            0x2C030000, // cmpwi r3,0
+            0x41820014, // beq   0x02000018
+            0x2C040000, // cmpwi r4,0
+            0x4182000C, // beq   0x02000018
+            0x80050000, // lwz   r0,0(r5)
+            0x4E800020, // blr
+            0x7C0903A6, // mtctr r0
+            0x4E800420, // bctr
+        }));
+        test::require(unresolved_at(analysis, 0x0200001C),
+                      "a join of two branches is not walked through");
+    }
+    // A call between mtctr and bctr clobbers CTR.
+    {
+        const auto analysis = nwiiu::analyzer::analyze(code_image({
+            0x81830000, // lwz   r12,0(r3)
+            0x7D8903A6, // mtctr r12
+            0x48000009, // bl    0x02000010
+            0x4E800420, // bctr
+            0x4E800020, // blr
+        }));
+        test::require(unresolved_at(analysis, 0x0200000C),
+                      "a call clobbers the ctr value");
+    }
+    // A live-in register that is not an argument register.
+    {
+        const auto analysis = nwiiu::analyzer::analyze(
+            code_image({0x7C0903A6, 0x4E800420}));
+        test::require(unresolved_at(analysis, 0x02000004),
+                      "live-in r0 is not explained");
+    }
+}
 }
 
 int main() {
@@ -436,4 +744,10 @@ int main() {
     test::require(overlap_analysis.unresolved.empty(),
                   "a direct branch target is statically known, so nothing is "
                   "left unresolved");
+
+    test_indirect_tail_calls_are_classified();
+    test_constant_ctr_target_becomes_a_root();
+    test_function_pointer_table_is_a_tail_call();
+    test_indexed_jump_table_with_separate_destination();
+    test_unexplained_ctr_values_stay_unresolved();
 }
