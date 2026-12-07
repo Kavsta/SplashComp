@@ -9050,14 +9050,16 @@ private:
                 }
             }
             if (captured) {
-                const std::array<uint32_t, 4> words{op.a, op.b, op.mode, op.sub_resource_args};
+                // pmfix: content key, no descriptor addresses (a display-list
+                // replayed GX2CopySurface passes moving replay-block copies).
                 std::array<uint8_t, 2 * Gx2DescriptorCopy::kMaxBytes> bytes{};
                 std::memcpy(bytes.data(), descriptors[0].bytes.data(), descriptors[0].size);
                 std::memcpy(bytes.data() + descriptors[0].size, descriptors[1].bytes.data(),
                             descriptors[1].size);
-                key = rthread::surface_request_key(static_cast<uint32_t>(op.kind), words.data(),
-                                                   words.size(), bytes.data(),
-                                                   descriptors[0].size + descriptors[1].size);
+                key = rthread::surface_op_key(static_cast<uint32_t>(op.kind), op.mode,
+                                              op.sub_resource_args, descriptors[0].size != 0,
+                                              descriptors[1].size != 0, bytes.data(),
+                                              descriptors[0].size + descriptors[1].size);
             }
         }
         const bool kind_async = live_surf_async_ >= 2 ||

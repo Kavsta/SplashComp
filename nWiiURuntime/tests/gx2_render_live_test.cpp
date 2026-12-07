@@ -9,6 +9,7 @@
 #include "runtime/render_thread.h"
 #include "test_support.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <span>
@@ -331,6 +332,80 @@ void test_surface_fallback_by_value() {
                   "invalidate has no fallback");
 }
 
+// pmfix: a GX2CopySurface recorded in a display list (upstream e012ae8)
+// reaches the live surface request with copies of its two descriptors in the
+// list's replay block, behind the payload recorded in front of it, so their
+// address moves when that payload changes. The request key the renderer's
+// predictor uses (rthread::surface_op_key over the descriptor bytes) must
+// not move: it equals the key of the same copy issued directly. The
+// address-based key it replaces changed with the payload, so the replayed
+// copy was never predicted and waited for the render thread every time.
+void test_replayed_copy_request_key_is_stable() {
+    Fixture f(true);
+    const uint32_t src = kData + 0x200, dst = kData + 0x300;
+    const uint32_t src_image = kData + 0x900, dst_image = kData + 0xA00;
+    write_descriptor(f, src, 0x74, 4, 2, src_image, 0x20);
+    write_descriptor(f, dst, 0x74, 4, 2, dst_image, 0x20);
+    const auto bytes_of = [&](const Gx2SurfaceOp& op) {
+        std::array<uint8_t, 2 * 0x74> bytes{};
+        f.image.memory.read_bytes(op.a, std::span<uint8_t>(bytes.data(), 0x74), 0);
+        f.image.memory.read_bytes(op.b, std::span<uint8_t>(bytes.data() + 0x74, 0x74), 0);
+        return bytes;
+    };
+    const auto key_of = [&](const Gx2SurfaceOp& op) {
+        const auto bytes = bytes_of(op);
+        return rt::surface_op_key(static_cast<uint32_t>(op.kind), op.mode,
+                                  op.sub_resource_args, true, true, bytes.data(),
+                                  bytes.size());
+    };
+    f.issue(CopySurface, {src, 0, 0, dst, 0, 0});
+    test::require(f.requests.size() == 1 && f.requests[0].kind == Gx2SurfaceOp::Kind::copy &&
+                      f.requests[0].a == src && f.requests[0].b == dst,
+                  "a direct copy requests with the guest descriptors");
+    const uint64_t direct = key_of(f.requests[0]);
+    std::vector<uint32_t> sources;
+    std::vector<uint64_t> address_keys;
+    uint32_t frame = 0;
+    for (const uint32_t registers : {4u, 8u, 12u, 4u, 16u}) {
+        f.requests.clear();
+        for (uint32_t i = 0; i < 0x20; i += 4)
+            f.image.memory.write32(src_image + i, 0x5A000000u + frame * 0x100 + i, 0);
+        f.issue(Begin, {kListA, 0x1000});
+        f.issue(UniformReg, {0, registers, kData + 0x400});
+        f.issue(DrawEx, {4, 3, 0, 1});
+        f.issue(CopySurface, {src, 0, 0, dst, 0, 0});
+        const uint32_t size = f.issue(End, {kListA});
+        test::require(f.requests.empty(), "recording the copy issues no request");
+        f.issue(Call, {kListA, size});
+        test::require(f.requests.size() == 1 &&
+                          f.requests[0].kind == Gx2SurfaceOp::Kind::copy,
+                      "the replay issues the copy request");
+        const auto& op = f.requests[0];
+        test::require(op.a != src && op.b == op.a + 0x90,
+                      "the replayed copy passes the replay-block descriptor copies");
+        test::require(key_of(op) == direct,
+                      "the replayed copy has the key of the same direct copy");
+        // not handled by this fixture's renderer: the guest-RAM copy ran in
+        // replay order with the recorded descriptors
+        test::require(f.image.memory.read32(dst_image, 0) == 0x5A000000u + frame * 0x100,
+                      "the replayed copy copies this frame's source pixels");
+        sources.push_back(op.a);
+        const auto bytes = bytes_of(op);
+        const std::array<uint32_t, 4> words{op.a, op.b, op.mode, op.sub_resource_args};
+        address_keys.push_back(rt::surface_request_key(static_cast<uint32_t>(op.kind),
+                                                       words.data(), words.size(),
+                                                       bytes.data(), bytes.size()));
+        ++frame;
+    }
+    std::sort(sources.begin(), sources.end());
+    std::sort(address_keys.begin(), address_keys.end());
+    test::require(std::unique(sources.begin(), sources.end()) - sources.begin() >= 3,
+                  "the descriptor copies move with the payload in front of them");
+    test::require(std::unique(address_keys.begin(), address_keys.end()) -
+                          address_keys.begin() >= 3,
+                  "an address-based key would move with them");
+}
+
 // Default off: no fence, no request, same events.
 void test_off_is_unchanged() {
     Fixture off(false), on(true);
@@ -366,5 +441,6 @@ int main() {
     test_surface_request();
     test_surface_request_carries_fallback_args();
     test_surface_fallback_by_value();
+    test_replayed_copy_request_key_is_stable();
     test_off_is_unchanged();
 }

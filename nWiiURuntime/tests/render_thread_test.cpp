@@ -350,6 +350,57 @@ static void test_surface_request_key() {
                   "arguments are part of the key");
 }
 
+// pmfix: the renderer's request key is the request content (kind, mode,
+// sub-resource word, descriptor presence and bytes), not where the
+// descriptors live. A display-list replayed GX2CopySurface passes copies of
+// its two descriptors whose replay-block address moves with the list's other
+// payload; with the content key the predictor queues it without a fence from
+// its second replay on, while the address key kept fencing.
+static void test_surface_op_key_moving_replay_copy() {
+    std::array<uint8_t, 2 * 0x74> desc{};
+    for (size_t i = 0; i < desc.size(); ++i) desc[i] = static_cast<uint8_t>(i * 7 + 1);
+    const auto key = [](const std::array<uint8_t, 2 * 0x74>& d, uint32_t mode = 0,
+                        uint32_t sub = 0, uint32_t kind = 1) {
+        return rt::surface_op_key(kind, mode, sub, true, true, d.data(), d.size());
+    };
+    const uint64_t k = key(desc);
+    test::require(k != 0 && k == key(desc), "same content, same non-zero key");
+    auto moved_image = desc;
+    moved_image[0x24] ^= 1;  // source image address inside the descriptor
+    test::require(key(moved_image) != k, "descriptor bytes are part of the key");
+    auto other_destination = desc;
+    other_destination[0x74 + 0x24] ^= 1;
+    test::require(key(other_destination) != k, "both descriptors are part of the key");
+    test::require(key(desc, 1) != k, "mode is part of the key");
+    test::require(key(desc, 0, 1) != k, "sub-resource args are part of the key");
+    test::require(key(desc, 0, 0, 3) != k, "kind is part of the key");
+    test::require(rt::surface_op_key(1, 0, 0, true, false, desc.data(), 0x74) !=
+                      rt::surface_op_key(1, 0, 0, false, true, desc.data(), 0x74),
+                  "which descriptor is present is part of the key");
+
+    rt::SurfacePredictor by_content, by_address;
+    uint32_t content_fences = 0, address_fences = 0;
+    uint32_t seed = 99;
+    for (uint32_t frame = 0; frame < 120; ++frame) {
+        seed = seed * 1103515245u + 12345u;
+        // the list's index / uniform payload in front of the copy this frame
+        const uint32_t payload = 16u * ((seed >> 16) % 64u);
+        const uint32_t a = 0x10000000u + payload, b = a + 0x90;
+        const uint64_t content = key(desc);
+        const bool content_async = by_content.predict_handled(content);
+        content_fences += content_async ? 0 : 1;
+        test::require(!by_content.resolve(content, content_async, true), "handled: no mispredict");
+        const std::array<uint32_t, 4> words{a, b, 0, 0};  // the pre-fix key words
+        const uint64_t address =
+            rt::surface_request_key(1, words.data(), words.size(), desc.data(), desc.size());
+        const bool address_async = by_address.predict_handled(address);
+        address_fences += address_async ? 0 : 1;
+        by_address.resolve(address, address_async, true);
+    }
+    test::require(content_fences == 1, "content key: only the first replay waits");
+    test::require(address_fences > 30, "address key: a moving replayed copy keeps waiting");
+}
+
 // Two threads, a synthetic GX2 stream: draws make a surface GPU-resident,
 // evictions make it not resident, copy requests are handled on the "GPU"
 // only when the surface is resident, else the guest-RAM fallback runs. The
@@ -1417,6 +1468,7 @@ int main() {
     test_range_hash();
     test_surface_predictor();
     test_surface_request_key();
+    test_surface_op_key_moving_replay_copy();
     test_parse_surf_async();
     test_surface_async_stream(0, false);
     test_surface_async_stream(0, true);
