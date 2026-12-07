@@ -125,8 +125,8 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
             instruction.frc() == 0) {
             return;
         }
-        if (xo == 26 && instruction.ra() == 0) {
-            return;
+        if ((xo == 26 || xo == 24) && instruction.ra() == 0) {
+            return;  // ps_rsqrte / ps_res
         }
         if (xo == 32 && (instruction.rt() & 3) == 0) {
             return;
@@ -198,18 +198,15 @@ if ((xo == 72 || xo == 136 || xo == 264) && instruction.ra() == 0) {
         }
         throw std::invalid_argument("reserved update load form");
     case 57:
-        if (instruction.ra() != 0 && instruction.ps_i() == 0) {
+        if (instruction.ra() != 0) {
             return;
         }
         break;
     case 56:
     case 60:
-        if (instruction.ps_i() != 1 && instruction.ps_i() <= 5) {
-            return;
-        }
-        break;
+        return;  // any GQR: type and scale are read from cpu.gqr at run time
     case 61:
-        if (instruction.ra() != 0 && instruction.ps_i() == 0) {
+        if (instruction.ra() != 0) {
             return;
         }
         break;
@@ -370,15 +367,12 @@ case 599:
             }
             break;
         case 339:
-            if (!instruction.rc() &&
-                (instruction.spr() == 8 || instruction.spr() == 9)) {
-                return;
-            }
-            break;
         case 467:
+            // LR, CTR and the graphics quantization registers (GQR0..7 and
+            // their user-mode UGQR aliases).
             if (!instruction.rc() &&
                 (instruction.spr() == 8 || instruction.spr() == 9 ||
-                 (instruction.spr() >= 898 && instruction.spr() <= 901))) {
+                 nwii::runtime::ppc::spr_is_gqr(instruction.spr()))) {
                 return;
             }
             break;
@@ -527,6 +521,10 @@ void emit_instruction(std::ostringstream& output,
                    << instruction.rb() << ");\n";
         } else if (xo == 26) {
             output << "    nwii::runtime::ppc::ps_rsqrte(cpu, "
+                   << instruction.rt() << ", " << instruction.rb()
+                   << ");\n";
+        } else if (xo == 24) {
+            output << "    nwii::runtime::ppc::ps_res(cpu, "
                    << instruction.rt() << ", " << instruction.rb()
                    << ");\n";
         } else if (instruction.xo5() == 12 ||

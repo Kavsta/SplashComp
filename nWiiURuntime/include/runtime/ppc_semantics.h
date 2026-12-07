@@ -259,6 +259,7 @@ void ps_sel(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc,
             uint32_t frb);
 void ps_cmpo0(CPUContext& cpu, uint32_t bf, uint32_t fra, uint32_t frb);
 void ps_rsqrte(CPUContext& cpu, uint32_t frt, uint32_t frb);
+void ps_res(CPUContext& cpu, uint32_t frt, uint32_t frb);
 void ps_nmsub(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc,
               uint32_t frb);
 void ps_nmadd(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc,

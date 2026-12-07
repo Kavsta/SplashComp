@@ -359,8 +359,8 @@ void Executor::step(CPUContext& cpu) {
         case 31: // ps_nmadd
             break;
         default:
-            if (xo == 26 && instruction.ra() == 0) { // ps_rsqrte
-                break;
+            if ((xo == 26 || xo == 24) && instruction.ra() == 0) {
+                break;  // ps_rsqrte / ps_res
             }
             if (xo == 32) { // ps_cmpo0
                 if ((instruction.rt() & 3) != 0) {
@@ -435,18 +435,15 @@ void Executor::step(CPUContext& cpu) {
         }
         break;
     case 57:
-        if (instruction.ra() == 0 || instruction.ps_i() != 0) {
+        if (instruction.ra() == 0) {
             unsupported(pc, "reserved paired-single update load form");
         }
         break;
     case 56:
     case 60:
-        if (instruction.ps_i() == 1 || instruction.ps_i() > 5) {
-            unsupported(pc, "unsupported paired-single GQR index");
-        }
-        break;
+        break;  // any GQR: type and scale come from cpu.gqr
     case 61:
-        if (instruction.ra() == 0 || instruction.ps_i() != 0) {
+        if (instruction.ra() == 0) {
             unsupported(pc, "reserved paired-single update store form");
         }
         break;
@@ -596,13 +593,9 @@ void Executor::step(CPUContext& cpu) {
         if (xo == 1014 && instruction.rt() != 0) {
             unsupported(pc, "reserved dcbz field");
         }
-        if (xo == 339 && instruction.spr() != 8 &&
-            instruction.spr() != 9) {
-            unsupported(pc, "unsupported SPR");
-        }
-        if (xo == 467 && instruction.spr() != 8 &&
+        if ((xo == 339 || xo == 467) && instruction.spr() != 8 &&
             instruction.spr() != 9 &&
-            (instruction.spr() < 898 || instruction.spr() > 901)) {
+            !ppc::spr_is_gqr(instruction.spr())) {
             unsupported(pc, "unsupported SPR");
         }
         if (xo == 597 &&
@@ -712,6 +705,8 @@ void Executor::step(CPUContext& cpu) {
                           instruction.rb());
         } else if (xo == 26) {
             ppc::ps_rsqrte(cpu, instruction.rt(), instruction.rb());
+        } else if (xo == 24) {
+            ppc::ps_res(cpu, instruction.rt(), instruction.rb());
         } else if (instruction.xo5() == 25) {
             ppc::ps_mul(cpu, instruction.rt(), instruction.ra(),
                         instruction.frc());

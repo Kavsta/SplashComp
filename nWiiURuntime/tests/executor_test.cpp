@@ -1600,9 +1600,12 @@ void test_whole_wwhd_second_wave_forms() {
         for (const uint32_t word : words) {
             auto image = make_image({0});
             CPUContext cpu;
+            const uint32_t rs = (word >> 21) & 31;
+            const uint32_t gqr = (word >> 16) & 7;  // UGQR2..5
+            cpu.gpr[rs] = 0x00040004;
             step_word(word, cpu, image);
-            test::require(cpu.pc == kCode + 4,
-                          "exact WWHD implementation-control mtspr executes");
+            test::require(cpu.pc == kCode + 4 && cpu.gqr[gqr] == 0x00040004,
+                          "exact WWHD UGQR2..5 mtspr writes the GQR");
         }
     }
 }
@@ -1689,16 +1692,26 @@ void test_startup_float_forms() {
                       std::bit_cast<double>(cpu.fpr[7][1]) == 1.0,
                   "psq_l W=1 loads one element and sets the second lane to 1.0");
     {
-        auto quantized = make_image({0xE0E71000}); // psq_l with I=1 (GQR1)
+        // tphd: psq_l with I=1 reads the thread's GQR1 (Twilight Princess HD
+        // programs UGQR1/6/7). Default GQR1 = float; programmed = U8 here.
+        auto quantized = make_image({0xE0E71000}); // psq_l f7,0(r7),0,GQR1
+        quantized.memory.write32(kData, std::bit_cast<uint32_t>(2.5F), 0);
+        quantized.memory.write32(kData + 4, std::bit_cast<uint32_t>(-1.0F), 0);
         CPUContext quantized_cpu;
         quantized_cpu.pc = kCode;
         quantized_cpu.gpr[7] = kData;
-        const auto stop = Executor(quantized).run(quantized_cpu, 1);
-        require_guest_fault(stop, "non-zero psq_l GQR index is unsupported");
-        test::require(stop.fault_address == kCode &&
-                          stop.fault_access ==
-                              nwii::runtime::MemoryAccess::execute,
-                      "unmodeled psq_l GQR rejects before guest memory access");
+        Executor(quantized).run(quantized_cpu, 1);
+        test::require(lane0(quantized_cpu, 7) == 2.5 &&
+                          std::bit_cast<double>(quantized_cpu.fpr[7][1]) == -1.0,
+                      "psq_l GQR1 (default float) loads a float pair");
+        CPUContext u8_cpu;
+        u8_cpu.pc = kCode;
+        u8_cpu.gpr[7] = kData;
+        u8_cpu.gqr[1] = 0x00040000;  // LD_TYPE U8, scale 0
+        Executor(quantized).run(u8_cpu, 1);
+        test::require(lane0(u8_cpu, 7) == 64.0 &&
+                          std::bit_cast<double>(u8_cpu.fpr[7][1]) == 32.0,
+                      "psq_l GQR1 programmed as U8 loads bytes");
     }
 
     auto reserved_stfdu = make_image({d_form(55, 13, 0, 8)});
@@ -2037,16 +2050,18 @@ void test_startup_float_forms() {
                       image.memory.read32(kData + 0x74, 0) == 0xDEADBEEF,
                   "psq_st W=1 stores only the first lane");
     {
-        auto quantized = make_image({0xF1A11010}); // psq_st with I=1 (GQR1)
+        // tphd: psq_st with I=1 stores through the thread's GQR1.
+        auto quantized = make_image({0xF1A11010}); // psq_st f13,16(r1),0,GQR1
         CPUContext quantized_cpu;
         quantized_cpu.pc = kCode;
         quantized_cpu.gpr[1] = kData;
-        const auto stop = Executor(quantized).run(quantized_cpu, 1);
-        require_guest_fault(stop, "non-zero psq_st GQR index is unsupported");
-        test::require(stop.fault_address == kCode &&
-                          stop.fault_access ==
-                              nwii::runtime::MemoryAccess::execute,
-                      "unmodeled psq_st GQR rejects before guest memory access");
+        quantized_cpu.gqr[1] = 0x00000007;  // ST_TYPE S16, scale 0
+        quantized_cpu.fpr[13][0] = double_bits(-3.0);
+        quantized_cpu.fpr[13][1] = double_bits(300.0);
+        Executor(quantized).run(quantized_cpu, 1);
+        test::require(quantized.memory.read16(kData + 0x10, 0) == 0xFFFD &&
+                          quantized.memory.read16(kData + 0x12, 0) == 300,
+                      "psq_st GQR1 programmed as S16 stores halfwords");
     }
 }
 
@@ -2168,11 +2183,20 @@ void test_ps_sum1_operand_lanes() {
             "exact reached ps_muls1 multiplies in double then rounds once");
     }
     {
-        auto image = make_image({spr_form(3, 898, 339)});
+        auto image = make_image({spr_form(3, 1008, 339)});
         CPUContext cpu;
         cpu.pc = kCode;
         require_guest_fault(Executor(image).run(cpu, 1),
-                            "mfspr 898 remains unsupported");
+                            "mfspr of a supervisor SPR (HID0) remains unsupported");
+    }
+    {
+        // tphd: mfspr UGQR2 (898) reads the thread's GQR2.
+        auto image = make_image({spr_form(3, 898, 339)});
+        CPUContext cpu;
+        cpu.pc = kCode;
+        Executor(image).run(cpu, 1);
+        test::require(cpu.gpr[3] == 0x40004 && cpu.pc == kCode + 4,
+                      "mfspr UGQR2 reads the Cafe default GQR2");
     }
     for (const uint32_t word :
          {x_form(31, 3, 4, 1, 26), x_form(31, 3, 4, 1, 104)}) {
