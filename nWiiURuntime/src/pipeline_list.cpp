@@ -257,13 +257,71 @@ std::string save_key_value(std::string_view text, std::string_view key) {
     return {};
 }
 
-std::string priority_tag_from_spec(std::string_view spec, std::string* why) {
+std::string room_tag(std::string_view room_name) {
+    uint64_t h = 0xcbf29ce484222325ull;
+    for (const char ch : room_name) {
+        h ^= static_cast<unsigned char>(ch);
+        h *= 0x100000001b3ull;
+    }
+    char buf[20];
+    std::snprintf(buf, sizeof buf, "r%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
+
+std::string resume_tag_from_save_root(const std::filesystem::path& save_root, std::string* why) {
+    const auto fail = [&](const char* m) {
+        if (why != nullptr) *why = m;
+        return std::string();
+    };
+    if (save_root.empty()) return fail("no save root");
+    std::error_code ec;
+    std::vector<std::filesystem::path> slots;
+    slots.push_back(save_root / "slot-1");
+    std::vector<std::filesystem::path> others;
+    for (std::filesystem::directory_iterator it(save_root, ec), end; !ec && it != end; it.increment(ec)) {
+        const auto name = it->path().filename().string();
+        if (name.rfind("slot-", 0) == 0 && name != "slot-1") others.push_back(it->path());
+    }
+    std::sort(others.begin(), others.end());
+    slots.insert(slots.end(), others.begin(), others.end());
+    for (const auto& slot : slots) {
+        std::ifstream f(slot / "data00.bin", std::ios::binary);
+        if (!f) continue;
+        std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (text.size() > (4u << 20)) text.resize(4u << 20);
+        auto tag = save_key_value(text, "map_name");
+        if (!tag.empty()) return tag;
+    }
+    return fail("no save with a resume room");
+}
+
+size_t prune_priority(PriorityTags& tags, const std::vector<PipelineRecord>& list) {
+    std::set<uint64_t> in_list;
+    for (const auto& r : list) in_list.insert(record_identity(r));
+    size_t dropped = 0;
+    for (auto it = tags.begin(); it != tags.end();) {
+        auto& ids = it->second;
+        const size_t before = ids.size();
+        ids.erase(std::remove_if(ids.begin(), ids.end(), [&](uint64_t id) { return in_list.count(id) == 0; }),
+                  ids.end());
+        dropped += before - ids.size();
+        it = ids.empty() ? tags.erase(it) : std::next(it);
+    }
+    return dropped;
+}
+
+std::string priority_tag_from_spec(std::string_view spec, std::string* why,
+                                   const std::filesystem::path& save_root) {
     const auto fail = [&](const char* m) {
         if (why != nullptr) *why = m;
         return std::string();
     };
     std::string tag;
-    if (spec.substr(0, 5) == "save:") {
+    if (spec == "auto") {
+        const auto room = resume_tag_from_save_root(save_root, why);
+        if (room.empty()) return room;
+        tag = room_tag(room);
+    } else if (spec.substr(0, 5) == "save:") {
         const auto rest = spec.substr(5);
         const size_t colon = rest.rfind(':');
         if (colon == std::string_view::npos || colon == 0 || colon + 1 >= rest.size()) {
@@ -286,9 +344,10 @@ std::string priority_tag_from_spec(std::string_view spec, std::string* why) {
 }
 
 PrioritySelection select_priority(std::string_view spec, const std::filesystem::path& list,
-                                  const std::filesystem::path& file) {
+                                  const std::filesystem::path& file,
+                                  const std::filesystem::path& save_root) {
     PrioritySelection out;
-    out.tag = priority_tag_from_spec(spec, &out.why);
+    out.tag = priority_tag_from_spec(spec, &out.why, save_root);
     if (out.tag.empty()) return out;
     auto path = file;
     if (path.empty()) {

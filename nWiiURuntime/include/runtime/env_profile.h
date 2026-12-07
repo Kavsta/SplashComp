@@ -185,6 +185,12 @@ inline Vars profile_vars(std::string_view name) {
         // Metal-compiler bound, the cold 1297-record card went 16.4 s (4 threads)
         // -> ~10 s on a 12-core machine. Env-overridable (a number, e.g. =4).
         v.emplace_back("NWIIU_SHADER_PREWARM_THREADS", "auto");
+        // Tiered prewarm, USER decision 2026-12-07: the pipelines of the room the save resumes
+        // in are built first, the card closes when they are (cold 2.6-5.3 s instead of ~10 s),
+        // the rest of the list finishes behind the game. `auto` = the resume room of the save
+        // under --save-root (the runner exports NWIIU_SAVE_ROOT); no save, an unknown room or no
+        // sidecar (<list>.nwpr) = the ordinary full card. Env-overridable (=0).
+        v.emplace_back("NWIIU_SHADER_PREWARM_PRIORITY", "auto");
         // regall 2026-12-06: translated shaders keep the guest's register file as
         // plain scalars (every index is constant: 134/134 shaders qualify) instead
         // of float4 R[128], which Metal cannot keep in registers. Fountain GPU busy

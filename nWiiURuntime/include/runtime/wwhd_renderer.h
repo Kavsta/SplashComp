@@ -3211,7 +3211,9 @@ private:
             if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && list != nullptr &&
                 list[0] != '\0' && list[0] != '0') {
                 const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
-                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "");
+                const char* save_root = NWII_CACHED_GETENV("NWIIU_SAVE_ROOT");  // set by the runner (--save-root)
+                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "",
+                                                        save_root != nullptr ? save_root : "");
                 if (sel.on) {
                     prio_tag = sel.tag;
                     prio_ids = sel.ids.size();

@@ -19,11 +19,12 @@ def expect(cond, what, out=None):
 
 MERGE = """#!/bin/bash
 # stub nwiiu_pipeline_merge: merge/sigs write --out, info prints; STUB_MERGE_RC fails merge
-cmd=$1; shift; out=""
+cmd=$1; shift; out=""; all="$*"
 while [ $# -gt 0 ]; do [ "$1" = --out ] && { out=$2; shift; }; shift; done
 case $cmd in
   merge) [ "${STUB_MERGE_RC:-0}" = 0 ] || exit "$STUB_MERGE_RC"; echo new-list > "$out" ;;
   sigs) echo sigs > "$out" ;;
+  tiers) echo "tiers $all" >> "${STUB_TIERS_LOG:-/dev/null}"; echo "NWPR 1" > "$out" ;;
   info) echo "info ok" ;;
 esac
 """
@@ -75,6 +76,24 @@ with tempfile.TemporaryDirectory() as d:
     open(lst, "w").write("old-list\n")
     r = run(STUB_MERGE_RC="1")
     expect(r.returncode != 0 and open(lst).read() == "old-list\n", "a failed merge keeps the old list", r)
+
+    # prewarm priority sidecar: written only with PM_TIERS or next to an existing sidecar; kept + extended
+    tl = os.path.join(d, "tiers.log")
+    pri = os.path.join(d, "t.nwpr")
+    r = run(STUB_TIERS_LOG=tl)
+    expect(r.returncode == 0 and not os.path.exists(pri) and not os.path.exists(tl),
+           "no PM_TIERS and no sidecar: no tiers call", r)
+    r = run(STUB_TIERS_LOG=tl, PM_TIERS="Room_A=/c/a Room_B=/c/b")
+    expect(r.returncode == 0 and os.path.exists(pri), "PM_TIERS writes the sidecar next to the list", r)
+    logged = open(tl).read()
+    expect("--list " + lst in logged and "--out " + pri + ".new." in logged and "Room_A=/c/a Room_B=/c/b" in logged
+           and "--keep" not in logged and "--hash-tags" in logged,
+           "first sidecar: list, out, hashed tags, nothing to keep", r)
+    expect(os.listdir(tmpdir) == [] and sorted(f for f in os.listdir(d) if ".new." in f) == [],
+           "no temp files left by the sidecar step", r)
+    open(tl, "w").close()
+    r = run(STUB_TIERS_LOG=tl)
+    expect(r.returncode == 0 and "--keep " + pri in open(tl).read(), "an existing sidecar is kept and re-pruned", r)
 
     r = run(PM_PROFILE="")
     expect(r.returncode == 5, "PM_PROFILE is required", r)

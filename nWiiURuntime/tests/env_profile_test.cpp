@@ -311,6 +311,14 @@ void test_combo_rows() {
                   "color-splash-fast sets SHADER_LIST / SHADER_OPT_CACHE");
     test::require(has(profile_vars("color-splash-fast"), "NWIIU_SHADER_PREWARM_THREADS", "auto"),
                   "color-splash-fast prewarms with every core (auto)");
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_SHADER_PREWARM_PRIORITY", "auto"),
+                  "color-splash-fast builds the resume room first (tiered prewarm auto)");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_SHADER_PREWARM_PRIORITY",
+                          "other profiles keep the ordinary full card");
+        }
+    }
     for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
         for (const auto& [key, val] : profile_vars(name)) {
             test::require(key != "NWIIU_SHADER_PREWARM_THREADS",
