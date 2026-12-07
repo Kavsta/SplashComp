@@ -568,6 +568,10 @@ private:
     bool prepared_replay_trace_{};
     bool prepared_replay_diagnostics_{};
     bool registering_builtin_handlers_{};
+    // NWIIU_EABI_STACK_ARGS (gx2_runtime.cpp parse_stack_arg_offset): byte
+    // offset from r1 of the 9th integer argument (8 Cafe EABI, the default;
+    // 40 legacy with NWIIU_EABI_STACK_ARGS=0).
+    uint32_t stack_arg_offset_{8};
     std::string prepared_replay_control_;
     uint64_t prepared_replay_swap_{~uint64_t{0}};
     uint64_t prepared_replay_commands_{}, generic_replay_commands_{};
