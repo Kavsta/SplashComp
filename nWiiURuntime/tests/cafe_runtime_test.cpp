@@ -507,7 +507,9 @@ void test_vpad_touch_ring_overflow_cancel_and_threads() {
     producer.join();
     cafe.queue_vpad_touch(4000, 10, true, false);
     test::require(monotonic, "concurrent touch positions never go backwards");
-    test::require(read_x() == 4000, "final event is delivered after the race");
+    uint16_t got = 0;
+    for (int i = 0; i < 16 && got != 4000; ++i) got = read_x();  // drain any backlog (FIFO)
+    test::require(got == 4000, "final event is delivered after the race");
 }
 
 void test_vpad_touch_calibration_matches_drc_resolution() {
