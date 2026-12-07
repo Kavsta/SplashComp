@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 namespace nwii::runtime {
@@ -46,6 +47,12 @@ inline constexpr uint32_t kActResultInvalidPointer = 0xC0712C80;
 inline constexpr uint32_t kActResultAccountNotFound = 0xA071F480;
 //   nn::act::ResultNotInitialised { NN_ACT, LEVEL_USAGE, 0xFA80 }
 inline constexpr uint32_t kActResultNotInitialised = 0xC070FA80;
+
+// ACTUuid is 16 bytes. The default local account's UUID (version 4, variant 1).
+inline constexpr uint32_t kActUuidSize = 16;
+inline constexpr std::array<uint8_t, kActUuidSize> kActDefaultUuid{
+    0x6C, 0x6F, 0x63, 0x61, 0x6C, 0x00, 0x40, 0x00,
+    0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01};
 
 class CafeAct {
 public:

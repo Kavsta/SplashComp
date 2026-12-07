@@ -49,7 +49,7 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
                  const std::map<uint32_t, std::string>& hle_hooks)
     : image_(image), coreinit_(image, std::move(shared_font)),
       filesystem_(image, std::move(title_root), std::move(save_root)),
-      olv_(image), cafe_runtime_(image), executor_(image), native_hooks_(image.memory) {
+      olv_(image), nfp_(image), zlib_(image), cafe_runtime_(image), executor_(image), native_hooks_(image.memory) {
     if (const auto& root = filesystem_.save_root()) {
         // The renderer reads the resume room from the save the game boots (tiered prewarm, `auto`).
         setenv("NWIIU_SAVE_ROOT", root->c_str(), 1);
@@ -70,6 +70,13 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
     coreinit_.register_handlers(cafe_runtime_);
     filesystem_.register_handlers(cafe_runtime_);
     olv_.register_handlers(cafe_runtime_);
+    nfp_.register_handlers(cafe_runtime_);
+    zlib_.register_handlers(cafe_runtime_);
+    misc_.register_handlers(cafe_runtime_);
+    filesystem_.set_async_post(
+        [this](uint32_t queue, uint32_t message, uint32_t pc) {
+            return coreinit_.post_message(queue, message, pc);
+        });
     cafe_runtime_.register_imports(executor_);
     for (const auto& [address, name] : hle_hooks) {
         // Throws "unknown HLE hook" for a name the runtime does not know; an
@@ -169,6 +176,38 @@ void Machine::resume_thread(uint32_t thread_address) {
     if (resumed.state == ThreadState::suspended) {
         enqueue(resumed);
     }
+}
+
+bool Machine::suspend_thread(uint32_t thread_address) {
+    auto& target = thread(thread_address);
+    if (target.state != ThreadState::ready &&
+        target.state != ThreadState::running) {
+        return false;
+    }
+    target.state = ThreadState::suspended;
+    return true;
+}
+
+void Machine::set_thread_priority(uint32_t thread_address, int32_t priority) {
+    thread(thread_address).priority = priority;
+}
+
+void Machine::terminate_thread(uint32_t thread_address) {
+    auto& target = thread(thread_address);
+    if (target.state == ThreadState::moribund) {
+        return;
+    }
+    target.state = ThreadState::moribund;
+    target.sleeping = false;
+    target.wait_object = 0;
+    coreinit_.set_thread_state(target.address, abi::kThreadMoribund);
+}
+
+uint32_t Machine::active_thread_count() const {
+    return static_cast<uint32_t>(std::count_if(
+        threads_.begin(), threads_.end(), [](const Thread& candidate) {
+            return candidate.state != ThreadState::moribund;
+        }));
 }
 
 

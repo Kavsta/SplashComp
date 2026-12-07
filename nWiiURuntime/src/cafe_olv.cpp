@@ -103,5 +103,30 @@ void CafeOlv::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = self;
             return HleAction::return_to_lr;
         });
+    // Miiverse upload parameters. Nothing can be uploaded (no network), so the
+    // local building blocks only need to accept their input.
+    runtime.register_handler(
+        "nn_olv", "AddCommonData__Q3_2nn3olv15UploadParamBaseFUiPCUcT1",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;  // nn::Result success
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_olv", "GetDataTypeNum__Q3_2nn3olv15UploadParamBaseCFUi",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;  // no data of any type has been added
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_olv", "SetWork__Q3_2nn3olv28UploadPostDataByPostAppParamFPUcUi",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "nn_olv", "__dt__Q3_2nn3olv28UploadPostDataByPostAppParamFv",
+        [](CPUContext& cpu, GuestMemory&) {
+            return HleAction::return_to_lr;  // destructor returns `this`
+        });
 }
 } // namespace nwii::runtime

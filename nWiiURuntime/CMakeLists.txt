@@ -19,7 +19,8 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/cafe_runtime.cpp src/cafe_proc_ui.cpp src/dsu_controller.cpp
                                   src/gx2_runtime.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
-                                  src/cafe_coreinit.cpp
+                                  src/cafe_coreinit.cpp src/cafe_coreinit_extra.cpp
+                                  src/cafe_nfp.cpp src/cafe_zlib.cpp src/cafe_misc.cpp
                                   src/cafe_filesystem.cpp src/cafe_olv.cpp
                                   src/cafe_padscore.cpp src/cafe_swkbd.cpp src/cafe_act.cpp
                                   src/machine.cpp src/machine_host_threads.cpp

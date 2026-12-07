@@ -2,6 +2,9 @@
 
 #include "runtime/cafe_coreinit.h"
 #include "runtime/cafe_olv.h"
+#include "runtime/cafe_nfp.h"
+#include "runtime/cafe_zlib.h"
+#include "runtime/cafe_misc.h"
 #include "runtime/cafe_filesystem.h"
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
@@ -50,12 +53,24 @@ public:
     bool has_thread(uint32_t address) const;
     void set_thread_affinity(uint32_t thread_address, uint8_t affinity);
     void resume_thread(uint32_t thread_address);
+    // tphd-hle: OSSuspendThread / OSSetThreadPriority / OSCancelThread /
+    // OSCheckActiveThreads support. suspend_thread takes a ready or running
+    // thread out of dispatch (resume_thread brings it back) and returns true;
+    // a waiting or moribund thread is left alone (false).
+    bool suspend_thread(uint32_t thread_address);
+    void set_thread_priority(uint32_t thread_address, int32_t priority);
+    // Ends any non-current thread now (state moribund); no-op if already so.
+    void terminate_thread(uint32_t thread_address);
+    uint32_t active_thread_count() const;
     CPUContext& context(uint32_t thread_address);
     const CPUContext& context(uint32_t thread_address) const;
 
     ExecutionStop run(uint64_t global_instruction_budget,
                       uint64_t quantum);
 
+    const CafeNfp& nfp() const { return nfp_; }
+    const CafeMisc& misc() const { return misc_; }
+    size_t zlib_open_streams() const { return zlib_.open_streams(); }
     CafeCoreinit& coreinit() { return coreinit_; }
     const CafeCoreinit& coreinit() const { return coreinit_; }
     CafeRuntime& cafe_runtime() { return cafe_runtime_; }
@@ -190,6 +205,9 @@ private:
     CafeCoreinit coreinit_;
     CafeFilesystem filesystem_;
     CafeOlv olv_;
+    CafeNfp nfp_;
+    CafeZlib zlib_;
+    CafeMisc misc_;
     GuestClockTie* clock_tie_{};
     CafeRuntime cafe_runtime_;
     Executor executor_;

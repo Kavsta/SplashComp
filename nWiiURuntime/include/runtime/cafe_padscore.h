@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 namespace nwii::runtime {
@@ -19,6 +20,11 @@ struct PadscoreState {
     uint32_t kpad_ring_count{};
     // MotionPlus work area registered by KPADSetMplsWorkarea (pointer only).
     uint32_t kpad_mpls_workarea{};
+    // tphd-hle: per-channel (4 Wii Remote channels) feature flags and connect
+    // callbacks; no remote ever connects so the callbacks are only recorded.
+    std::array<bool, 4> kpad_dpd{};
+    std::array<bool, 4> kpad_mpls{};
+    std::array<uint32_t, 4> kpad_connect_callback{};
 
     bool operator==(const PadscoreState&) const = default;
 };
