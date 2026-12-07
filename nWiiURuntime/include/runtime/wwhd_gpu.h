@@ -2785,7 +2785,11 @@ private:
             if (card_fragment == msl::ColorSplashCardFragment::tv && has_depth_target &&
                 raster_info->depth_test &&
                 (raster_info->depth_func == 2 || raster_info->depth_func == 3)) {
-                fragment_msl = msl::with_incoming_fragment_depth(std::move(fragment_msl));
+                // The gray card face and its pre-pass can differ by a few depth
+                // steps on Metal. Use the paper depth tolerance for LEQUAL.
+                // EQUAL still needs the exact exported depth.
+                fragment_msl = msl::with_incoming_fragment_depth(
+                    std::move(fragment_msl), raster_info->depth_func == 3);
             } else if (injected_depth && has_depth_target && raster_info->depth_test &&
                        raster_info->depth_func == 3) {
                 fragment_msl = msl::bias_paper_fragment_depth(std::move(fragment_msl));

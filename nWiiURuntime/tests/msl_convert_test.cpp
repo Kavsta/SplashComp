@@ -106,6 +106,12 @@ int main() {
     test::require(with_incoming_fragment_depth(late_depth) == late_depth &&
                       with_incoming_fragment_depth(vmsl) == vmsl,
                   "explicit depth is added once to supported fragment entry points");
+    const auto tolerant_card = with_incoming_fragment_depth(pmsl, true);
+    test::require(has(tolerant_card, "min(card_z, 16u)") &&
+                      has(tolerant_card, "cardDepth [[depth(any)]]") &&
+                      has(tolerant_card, "out.outColor =") &&
+                      with_incoming_fragment_depth(tolerant_card, true) == tolerant_card,
+                  "the LEQUAL card depth export tolerates pre-pass rounding once");
     constexpr std::string_view paper_fragment =
         "float4 outColor4 [[color(4)]];\n"
         "out.gl_FragDepth = gl_FragCoord.z;\n";

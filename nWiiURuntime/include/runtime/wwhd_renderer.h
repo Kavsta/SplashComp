@@ -36,6 +36,7 @@
 #include "runtime/res_scale.h"
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
+#include "runtime/sdl_gamepad_display.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/first_launch.h"
@@ -86,7 +87,7 @@ namespace nwii::runtime {
 class WwhdRenderer {
 public:
     WwhdRenderer(ExecutionImage& image, CafeRuntime& cafe)
-        : image_(image), cafe_(cafe), gx2_(cafe.gx2()) {
+        : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
         }
@@ -135,6 +136,8 @@ public:
         gpu_ = std::make_unique<WwhdGpu>();
         run_startup_prewarm();
         cafe_.set_vpad_buttons(0);
+        gamepad_display_.initialize(window_, renderer_, NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
+            ? GamePadLayout::corner : GamePadLayout::hidden);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
@@ -279,6 +282,7 @@ public:
             (void)key;
             SDL_DestroyTexture(texture);
         }
+        gamepad_display_.shutdown();
         SDL_DestroyAudioStream(audio_);
         SDL_DestroyRenderer(renderer_);
         gpu_.reset();
@@ -301,16 +305,22 @@ public:
         }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
-            if (event.type == SDL_EVENT_QUIT) {
+            if (event.type == SDL_EVENT_QUIT ||
+                (event.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED &&
+                 event.window.windowID == SDL_GetWindowID(window_))) {
                 return false;
             }
-            if (!handle_drc_touch(event)) {
+            if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
+                event.key.scancode == SDL_SCANCODE_F1 && gamepad_display_.focused()) {
+                gamepad_display_.cycle_layout();
+            }
+            if (!gamepad_display_.handle(event)) {
                 handle_audio_button(event);
             }
         }
         if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
-            const int focused = (SDL_GetWindowFlags(window_) & SDL_WINDOW_INPUT_FOCUS) != 0;
+            const int focused = gamepad_display_.focused();
             if (focused != capture_focus_last_) {
                 capture_focus_last_ = focused;
                 std::fprintf(stderr, "CAPTURE-FOCUS swap=%llu focused=%d\n",
@@ -365,84 +375,6 @@ public:
     }
 
 private:
-    static constexpr float kDrcWidthFraction = 1.0f / 3.0f;
-
-    bool handle_drc_touch(const SDL_Event& event) {
-        switch (event.type) {
-        case SDL_EVENT_WINDOW_FOCUS_LOST:
-            if (event.window.windowID == SDL_GetWindowID(window_)) {
-                drc_mouse_down_ = false;
-                cafe_.cancel_vpad_touch();
-            }
-            return false;
-        case SDL_EVENT_MOUSE_MOTION:
-            if (!drc_mouse_down_ || event.motion.windowID != SDL_GetWindowID(window_)) {
-                return false;
-            }
-            break;
-        case SDL_EVENT_MOUSE_BUTTON_DOWN:
-        case SDL_EVENT_MOUSE_BUTTON_UP:
-            if (event.button.button != SDL_BUTTON_LEFT ||
-                event.button.windowID != SDL_GetWindowID(window_)) {
-                return false;
-            }
-            break;
-        default:
-            return false;
-        }
-
-        const bool motion = event.type == SDL_EVENT_MOUSE_MOTION;
-        const bool release = event.type == SDL_EVENT_MOUSE_BUTTON_UP;
-        if ((release && !drc_mouse_down_) ||
-            NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr) {
-            return false;
-        }
-
-        const float inset_height = drc_visible_height_.load(std::memory_order_relaxed);
-        int width = 0, height = 0;
-        if (inset_height <= 0 || !SDL_GetWindowSize(window_, &width, &height) ||
-            width <= 0 || height <= 0) {
-            if (drc_mouse_down_) {
-                drc_mouse_down_ = false;
-                cafe_.cancel_vpad_touch();
-                return true;
-            }
-            return false;
-        }
-
-        // Mouse events use window points. The inset covers the same fraction
-        // of the window in points and drawable pixels, including on Retina.
-        const float window_x = motion ? event.motion.x : event.button.x;
-        const float window_y = motion ? event.motion.y : event.button.y;
-        const float x = (window_x / width - (1.0f - kDrcWidthFraction)) / kDrcWidthFraction;
-        const float y = (window_y / height - (1.0f - inset_height)) / inset_height;
-        if (!drc_mouse_down_ && (x < 0 || x >= 1 || y < 0 || y >= 1)) {
-            return false;
-        }
-
-        // SDL captures the mouse during a drag. Clamp outside movement to the
-        // edge so an upward flick can finish even when it leaves the inset.
-        const auto raw_x = static_cast<uint16_t>(std::lround(std::clamp(x, 0.0f, 1.0f) * 4095.0f));
-        const auto raw_y = static_cast<uint16_t>(std::lround((1.0f - std::clamp(y, 0.0f, 1.0f)) *
-                                                             4094.0f + 1.0f));
-        drc_mouse_down_ = !release;
-        uint64_t arrival_us = 0;
-        if (NWII_CACHED_GETENV("NWIIU_DRC_TOUCH_TRACE") != nullptr) {
-            arrival_us = std::chrono::duration_cast<std::chrono::microseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-            const uint64_t now_ns = SDL_GetTicksNS();
-            const uint64_t pending_us = event.common.timestamp <= now_ns ?
-                (now_ns - event.common.timestamp) / 1000 : 0;
-            std::fprintf(stderr, "DRC-TOUCH-EVENT down=%u motion=%u raw=%u,%u "
-                                 "arrival_us=%llu pending_us=%llu\n",
-                         unsigned(drc_mouse_down_), unsigned(motion), unsigned(raw_x),
-                         unsigned(raw_y), static_cast<unsigned long long>(arrival_us),
-                         static_cast<unsigned long long>(pending_us));
-        }
-        cafe_.queue_vpad_touch(raw_x, raw_y, drc_mouse_down_, motion, arrival_us);
-        return true;
-    }
-
     SDL_FRect audio_button_rect() const {
         int width = 0, height = 0;
         SDL_GetWindowSize(window_, &width, &height);
@@ -495,6 +427,7 @@ private:
         // (non-owning) IOSurface ring texture instead of `texture`; `pixels`
         // then hold the 1x frame (dumps read the surface back).
         SDL_Texture* present{};
+        uint64_t revision{};
     };
 
     struct Surface {
@@ -6719,6 +6652,9 @@ private:
                                static_cast<int>(slot.width * slot.up * 4))) {
             fail("SDL GPU scan async upload");
         }
+        if (keep) {
+            ++destination.revision;
+        }
     }
     // Brings the scan textures/pixels fully up to date (frame dumps, shutdown,
     // any synchronous scan writer).
@@ -6745,11 +6681,11 @@ private:
             load_tv_copied_ = true;  // pmload: the TV scan target got a frame this swap
         }
         // pmspeed NWIIU_SCAN_SKIP_DRC=1: nothing presents or dumps the GamePad
-        // scan target unless NWIIU_DRC_PRESENT / NWIIU_DRC_DUMP is set, so its
+        // scan target when it is hidden and NWIIU_DRC_DUMP is absent, so its
         // GPU readback (a device-wide wait + CPU encode, ~half of the scan
         // copy cost) is skipped.
         if (scan_target == 4 && scan_skip_drc_on() &&
-            NWII_CACHED_GETENV("NWIIU_DRC_PRESENT") == nullptr &&
+            !gamepad_display_.visible() &&
             NWII_CACHED_GETENV("NWIIU_DRC_DUMP") == nullptr) {
             return;
         }
@@ -6881,6 +6817,7 @@ private:
                                    static_cast<int>(scan_w * 4))) {
                 fail("SDL GPU scan download");
             }
+            ++destination.revision;
             return;
         }
         for (const auto& [candidate_key, candidate] : gpu_targets_) {
@@ -6926,6 +6863,7 @@ private:
                     static_cast<int>(std::get<1>(candidate_key) * 4u))) {
                 fail("SDL GPU scan view upload");
             }
+            ++destination.revision;
             if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
                 std::fprintf(stderr,
                              "GPU-SCANCOPY-ALIAS image=%08X source=%ux%u scan=%ux%u allocated=%ux%u bytes=%zu scan=%u\n",
@@ -7006,6 +6944,7 @@ private:
                                      SDL_BLENDMODE_BLEND)) {
             fail("SDL GX2 scan copy");
         }
+        ++destination.revision;
         if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr && scan_target == 1 &&
             (scan_probe_logs_ < 8 || state.scan_copy_count % 500 == 0)) {
             ++scan_probe_logs_;
@@ -7223,7 +7162,7 @@ private:
         const SDL_FRect destination{
             0.0f, 0.0f, static_cast<float>(output_width),
             static_cast<float>(output_height)};
-        drc_visible_height_.store(0, std::memory_order_relaxed);
+        gamepad_display_.clear_touch_area();
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
@@ -7316,6 +7255,7 @@ private:
             std::fputc('\n', stderr);
         }
         auto& source = scan_targets_[1];
+        const auto& drc = scan_targets_[4];
         static const uint64_t dump_interval = [] {
             const char* value = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
             return value == nullptr
@@ -7423,7 +7363,8 @@ private:
              !SDL_RenderTexture(renderer_,
                                 source.present != nullptr ? source.present : source.texture,
                                 nullptr, &destination)) ||
-            !draw_drc_inset(output_width, output_height)) {
+            !gamepad_display_.draw_corner(drc.texture, drc.width, drc.height,
+                                         output_width, output_height)) {
             fail("SDL GX2 present");
         }
         if (load_view.show) {
@@ -7437,6 +7378,8 @@ private:
         if (!SDL_RenderPresent(renderer_)) {
             fail("SDL GX2 present");
         }
+        gamepad_display_.present_popup(drc.texture, drc.width, drc.height,
+                                       drc.pixels, drc.revision);
     }
 
     // pmload NWIIU_PRESENT_DUMP=dir: the composited window frame (what the user
@@ -7535,32 +7478,6 @@ private:
         progress::draw_loading(renderer_, title, caption, fraction, view.alpha,
                                progress::now_ms());
     }
-
-    // wwhd3: NWIIU_DRC_PRESENT=1 draws the GamePad scan target as an inset
-    // (lower right, one third of the window width) over the TV image.
-    bool draw_drc_inset(int output_width, int output_height) {
-        if (NWII_CACHED_GETENV("NWIIU_DRC_PRESENT") == nullptr) {
-            return true;
-        }
-        Target& drc = scan_targets_[4];
-        if (drc.texture == nullptr || drc.width == 0 || drc.height == 0) {
-            drc_visible_height_.store(0, std::memory_order_relaxed);
-            return true;
-        }
-        const float w = static_cast<float>(output_width) * kDrcWidthFraction;
-        const float h = w * static_cast<float>(drc.height) /
-                        static_cast<float>(drc.width);
-        const SDL_FRect rect{static_cast<float>(output_width) - w,
-                             static_cast<float>(output_height) - h, w, h};
-        if (!SDL_RenderTexture(renderer_, drc.texture, nullptr, &rect)) {
-            return false;
-        }
-        drc_visible_height_.store(h / output_height, std::memory_order_relaxed);
-        return true;
-    }
-
-    std::atomic<float> drc_visible_height_{};
-    bool drc_mouse_down_{};
 
     void dump_draw(const Gx2State& state) {
         const char* dir = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP");
@@ -9405,6 +9322,7 @@ private:
     ExecutionImage& image_;
     CafeRuntime& cafe_;
     Gx2Runtime& gx2_;
+    SdlGamePadDisplay gamepad_display_;
     // all renderer guest reads go through mem_ (live in sync mode,
     // the command's snapshot in async mode).
     RenderMemory mem_{image_.memory};
