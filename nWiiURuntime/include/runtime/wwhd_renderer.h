@@ -955,6 +955,39 @@ private:
         }
     }
 
+    // tphd-gx2: R4_G4 (0x02) / R5_G6_B5 (0x08), gx2_format.h converters.
+    void decode_r4g4(const Surface& surface, std::vector<uint8_t>& pixels) const {
+        for (uint32_t y = 0; y < surface.height; ++y) {
+            for (uint32_t x = 0; x < surface.width; ++x) {
+                const uint32_t source = tiled_offset(
+                    x, y, surface.pitch, surface.mode, surface.swizzle, 1);
+                if (source >= surface.image_size) {
+                    throw std::runtime_error("R4G4 pixel exceeds GX2 surface");
+                }
+                const auto rgba = r4g4_to_rgba8(src8(surface.image + source));
+                std::memcpy(pixels.data() + (static_cast<size_t>(y) * surface.width + x) * 4,
+                            rgba.data(), 4);
+            }
+        }
+    }
+
+    void decode_r5g6b5(const Surface& surface, std::vector<uint8_t>& pixels) const {
+        for (uint32_t y = 0; y < surface.height; ++y) {
+            for (uint32_t x = 0; x < surface.width; ++x) {
+                const uint32_t source = tiled_offset(
+                    x, y, surface.pitch, surface.mode, surface.swizzle, 2);
+                if (source + 2 > surface.image_size) {
+                    throw std::runtime_error("R5G6B5 pixel exceeds GX2 surface");
+                }
+                const auto texel = static_cast<uint16_t>(
+                    src8(surface.image + source) | (src8(surface.image + source + 1) << 8));
+                const auto rgba = r5g6b5_to_rgba8(texel);
+                std::memcpy(pixels.data() + (static_cast<size_t>(y) * surface.width + x) * 4,
+                            rgba.data(), 4);
+            }
+        }
+    }
+
     void decode_r16(const Surface& surface,
                     std::vector<uint8_t>& pixels) const {
         for (uint32_t y = 0; y < surface.height; ++y) {
@@ -1179,6 +1212,12 @@ private:
             break;
         case 0x07:
             decode_rg8(value, pixels);
+            break;
+        case 0x02:
+            decode_r4g4(value, pixels);
+            break;
+        case 0x08:
+            decode_r5g6b5(value, pixels);
             break;
         case 0x05:
             if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
@@ -2101,6 +2140,8 @@ private:
         switch (value.format & 0x3Fu) {
         case 0x01: decode_r8(value, pixels); break;
         case 0x07: decode_rg8(value, pixels); break;
+        case 0x02: decode_r4g4(value, pixels); break;
+        case 0x08: decode_r5g6b5(value, pixels); break;
         case 0x05:
             if (!tex_r16_on_ || (value.format & ~0x3Fu) != 0) {
                 throw std::runtime_error("unsupported sampled GX2 texture format " + std::to_string(value.format));

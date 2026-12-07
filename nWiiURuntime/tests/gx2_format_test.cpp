@@ -165,6 +165,23 @@ void test_comp_sel_replicate() {
                   "component word replicate");
 }
 
+void test_r4g4_r5g6b5_texels() {
+    // R4G4: R high nibble, G low nibble
+    test::require(r4g4_to_rgba8(0xF0) == std::array<uint8_t, 4>{255, 0, 0, 255}, "R4G4 red = high nibble");
+    test::require(r4g4_to_rgba8(0x0F) == std::array<uint8_t, 4>{0, 255, 0, 255}, "R4G4 green = low nibble");
+    test::require(r4g4_to_rgba8(0x5A) == std::array<uint8_t, 4>{0x55, 0xAA, 0, 255}, "R4G4 x17 replication");
+    // R5G6B5 little-endian texel: R bits 0-4, G 5-10, B 11-15
+    test::require(r5g6b5_to_rgba8(0x001F) == std::array<uint8_t, 4>{255, 0, 0, 255}, "R5G6B5 red = low 5 bits");
+    test::require(r5g6b5_to_rgba8(0x07E0) == std::array<uint8_t, 4>{0, 255, 0, 255}, "R5G6B5 green = middle 6 bits");
+    test::require(r5g6b5_to_rgba8(0xF800) == std::array<uint8_t, 4>{0, 0, 255, 255}, "R5G6B5 blue = high 5 bits");
+    test::require(r5g6b5_to_rgba8(0x0000) == std::array<uint8_t, 4>{0, 0, 0, 255} &&
+                      r5g6b5_to_rgba8(0xFFFF) == std::array<uint8_t, 4>{255, 255, 255, 255},
+                  "R5G6B5 extremes");
+    // mid values: 5-bit 16 -> 132, 6-bit 32 -> 130
+    test::require(r5g6b5_to_rgba8(16u | (32u << 5) | (16u << 11)) == std::array<uint8_t, 4>{132, 130, 132, 255},
+                  "R5G6B5 bit replication");
+}
+
 int main() {
     test_comp_sel_replicate();
     test_array_slice_swizzle();
@@ -174,5 +191,6 @@ int main() {
     test_sampler_decode();
     test_lod_clamp_and_key();
     test_mip_layout();
+    test_r4g4_r5g6b5_texels();
     return 0;
 }
