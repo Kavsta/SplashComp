@@ -2,6 +2,8 @@
 #include "runtime/executor.h"
 #include "test_support.h"
 
+#include <atomic>
+#include <thread>
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -457,6 +459,57 @@ void test_vpad_touch_preserves_edges_and_latest_drag_point() {
     expect_sample(120, 400, false);
 }
 
+void test_vpad_touch_ring_overflow_cancel_and_threads() {
+    auto image = make_image();
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    const auto read_x = [&]() {
+        CPUContext cpu;
+        cpu.pc = kVpadRead;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0;
+        cpu.gpr[4] = kData;
+        cpu.gpr[5] = 1;
+        executor.run(cpu, 1);
+        return image.memory.read16(kData + 0x52, 0);
+    };
+    // Idle polls keep the held sample (lock-free path).
+    test::require(read_x() == 0 && read_x() == 0, "idle poll reads the neutral sample");
+    // Ninth distinct event overflows: the backlog drops, the newest is kept.
+    for (uint16_t i = 1; i <= 9; ++i) {
+        cafe.queue_vpad_touch(i, 10, i % 2 != 0, false);
+    }
+    test::require(read_x() == 9, "overflowing the ring resumes with the newest event");
+    test::require(read_x() == 9, "drained ring holds the last sample");
+    // Cancel drops queued events, a later event still wins over the cancel.
+    cafe.queue_vpad_touch(50, 10, true, false);
+    cafe.cancel_vpad_touch();
+    cafe.queue_vpad_touch(60, 10, true, false);
+    test::require(read_x() == 60, "an event queued after cancel is delivered");
+    // Producer and consumer on different threads: positions never go backwards
+    // and the final state is the last event (no crash, no torn queue).
+    std::atomic<bool> done{false};
+    std::thread producer([&] {
+        for (uint16_t i = 100; i < 3100; ++i) {
+            cafe.queue_vpad_touch(i, 10, true, i % 3 == 0);
+            if (i % 7 == 0) cafe.cancel_vpad_touch();
+        }
+        done = true;
+    });
+    uint16_t last = 0;
+    bool monotonic = true;
+    while (!done) {
+        const uint16_t x = read_x();
+        if (x >= 100 && x < last) monotonic = false;
+        if (x >= 100) last = x;
+    }
+    producer.join();
+    cafe.queue_vpad_touch(4000, 10, true, false);
+    test::require(monotonic, "concurrent touch positions never go backwards");
+    test::require(read_x() == 4000, "final event is delivered after the race");
+}
+
 void test_vpad_touch_calibration_matches_drc_resolution() {
     auto image = make_image();
     image.memory.write16(kData + 0x80, 4095, 0);
@@ -744,6 +797,7 @@ int main(int argc, char** argv) {
     test_vpad_read_reports_live_sticks_and_release();
     test_vpad_scripted_left_stick();
     test_vpad_touch_preserves_edges_and_latest_drag_point();
+    test_vpad_touch_ring_overflow_cancel_and_threads();
     test_vpad_touch_calibration_matches_drc_resolution();
     test_final_mix_capture_interleaves_guest_stereo();
     test_ax_voice_mixes_pcm16_into_final_output();

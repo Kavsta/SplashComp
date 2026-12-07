@@ -8,7 +8,7 @@
 
 #include <array>
 #include <atomic>
-#include <deque>
+#include <mutex>
 #include <map>
 #include <memory>
 #include <string>
@@ -139,8 +139,18 @@ private:
         bool down{}, motion{};
         uint64_t arrival_us{};
     };
-    VpadTouch vpad_touch_{};
-    std::deque<VpadTouch> vpad_touch_events_;
+    // The host event thread produces, the guest VPADRead consumes: a fixed
+    // ring under a mutex (no heap), and an atomic flag so an idle poll (the
+    // normal case) takes no lock.
+    static constexpr size_t kVpadTouchRing = 8;
+    VpadTouch vpad_touch_{};  // consumer-owned
+    std::mutex vpad_touch_mutex_;
+    std::array<VpadTouch, kVpadTouchRing> vpad_touch_ring_{};
+    size_t vpad_touch_head_{}, vpad_touch_count_{};
+    bool vpad_touch_cancel_{};
+    std::atomic<bool> vpad_touch_pending_{false};
+    // Advance vpad_touch_ to the next queued event; true if one was taken.
+    bool next_vpad_touch();
     CafeProcUi proc_ui_;
     CafePadscore padscore_;
     CafeAct act_;
