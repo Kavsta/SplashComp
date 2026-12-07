@@ -3383,10 +3383,27 @@ private:
             progress::draw_card(renderer_, view, progress::now_ms());
         }
         draw_audio_button();
+        // Evidence for the leave gates: the card frames really are drawn (not a frozen frame).
+        // SHADER-TAIL-CARD n=<frames> on the 1st and every 30th card frame; with NWIIU_PRESENT_DUMP
+        // the 1st, 30th and 90th card frames are saved as tailcard_<n>.bmp.
+        const uint64_t n = ++tail_card_frames_;
+        if (n == 1 || n % 30 == 0) {
+            std::fprintf(stderr, "SHADER-TAIL-CARD n=%llu frac=%.3f\n", static_cast<unsigned long long>(n),
+                         static_cast<double>(view.fraction));
+        }
+        if (const char* dir = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP");
+            dir != nullptr && (n == 1 || n == 30 || n == 90)) {
+            std::filesystem::create_directories(dir);
+            if (SDL_Surface* shot = SDL_RenderReadPixels(renderer_, nullptr)) {
+                SDL_SaveBMP(shot, (std::filesystem::path(dir) / ("tailcard_" + std::to_string(n) + ".bmp")).string().c_str());
+                SDL_DestroySurface(shot);
+            }
+        }
         SDL_RenderPresent(renderer_);
         SDL_Delay(16);
         return true;
     }
+    uint64_t tail_card_frames_{};
 
     // Progress card / badge on top of the presented frame.
     bool draw_progress_overlay() {
