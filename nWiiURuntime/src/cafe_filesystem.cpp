@@ -936,9 +936,46 @@ int32_t CafeFilesystem::open_directory(
     return success(client);
 }
 
+int32_t CafeFilesystem::complete_async(CPUContext& cpu, uint32_t client,
+                                       uint32_t block, uint32_t async_data,
+                                       int32_t result) {
+    if (!fs_initialized_ || block == 0 || async_data == 0) {
+        return result < 0 ? result : kStatusFatal;
+    }
+    const uint32_t callback = memory_.read32(async_data, cpu.pc);
+    const uint32_t param = memory_.read32(async_data + 4, cpu.pc);
+    const uint32_t queue = memory_.read32(async_data + 8, cpu.pc);
+    if (queue == 0) {
+        // Callback completion needs a four-argument guest call from the
+        // scheduler; no title has needed it yet, so fail loudly.
+        throw GuestFault(callback != 0 ? "FS async callback completion is not supported"
+                                        : "FS async command without callback or queue",
+                         async_data, 12, cpu.pc, MemoryAccess::read);
+    }
+    const uint32_t record = block + kAsyncResultOffset;
+    memory_.validate_range(record, kAsyncResultSize, cpu.pc,
+                           MemoryAccess::write);
+    abi::write_u32(memory_, record, 0x00, callback, cpu.pc);
+    abi::write_u32(memory_, record, 0x04, param, cpu.pc);
+    abi::write_u32(memory_, record, 0x08, queue, cpu.pc);
+    // ioMsg: {message = result record, 0, 0, type}.
+    abi::write_u32(memory_, record, 0x0C, record, cpu.pc);
+    abi::write_u32(memory_, record, 0x10, 0, cpu.pc);
+    abi::write_u32(memory_, record, 0x14, 0, cpu.pc);
+    abi::write_u32(memory_, record, 0x18, kAsyncMessageType, cpu.pc);
+    abi::write_u32(memory_, record, 0x1C, client, cpu.pc);
+    abi::write_u32(memory_, record, 0x20, block, cpu.pc);
+    abi::write_u32(memory_, record, 0x24, as_guest(result), cpu.pc);
+    if (async_post_) {
+        async_post_(queue, record + 0x0C, cpu.pc);
+    }
+    return kStatusOk;
+}
+
 void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
     auto bind = [this, &runtime](std::string module, std::string symbol,
                                  auto operation) {
+        sync_ops_[symbol] = operation;
         runtime.register_handler(
             std::move(module), symbol,
             [this, name = symbol, operation = std::move(operation)](CPUContext& cpu,
@@ -1704,6 +1741,103 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                          result, cpu.gpr[5], path->c_str(), cpu.lr);
         }
         return result;
+    });
+
+    // tphd-hle: SAVERemove (nn_save): delete a file or empty directory in the
+    // writable save slot (client r3, block r4, slot r5, path r6, mask r7).
+    bind("nn_save", "SAVERemove", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[7];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        const auto path = guest_string(cpu.gpr[6], kPathLimit, cpu.pc);
+        if (!path) {
+            return finish(client, kErrorInvalidPath, mask);
+        }
+        int32_t detail{};
+        const auto resolved = resolve_save(static_cast<uint8_t>(cpu.gpr[5]),
+                                           *path, false, detail);
+        if (!resolved) {
+            return finish(client, detail, mask);
+        }
+        std::error_code error;
+        if (std::filesystem::equivalent(resolved->path,
+                                        save_slot(static_cast<uint8_t>(cpu.gpr[5]),
+                                                  detail).value_or(std::filesystem::path{}),
+                                        error)) {
+            return finish(client, kErrorPermission, mask);  // never the slot root
+        }
+        const auto removed = std::filesystem::remove(resolved->path, error);
+        if (error) {
+            return finish(client, error_from_code(error), mask);
+        }
+        if (!removed) {
+            return finish(client, kErrorNotFound, mask);
+        }
+        return success(client);
+    });
+    // SAVERollbackQuota: this runtime keeps no save quota journal, so there is
+    // nothing to roll back; a valid command succeeds.
+    bind("nn_save", "SAVERollbackQuota", [this](CPUContext& cpu) {
+        const auto client = cpu.gpr[3];
+        const auto mask = cpu.gpr[6];
+        if (const auto failure = command_failure(client, cpu.gpr[4], mask)) {
+            return *failure;
+        }
+        int32_t detail{};
+        const auto root = resolve_save(static_cast<uint8_t>(cpu.gpr[5]), "",
+                                       false, detail);
+        return root ? success(client) : finish(client, detail, mask);
+    });
+
+    // tphd-hle: FS*Async. Each async command is its synchronous twin with one
+    // more argument (FSAsyncData* in the next register / stack slot, after
+    // the error mask). The command completes immediately; the result goes to
+    // the ioMsgQueue of the FSAsyncData (see complete_async).
+    auto bind_async = [this, &runtime](const char* name, const char* twin,
+                                       int data_register) {
+        runtime.register_handler(
+            "coreinit", name,
+            [this, twin, data_register](CPUContext& cpu, GuestMemory&) {
+                const uint32_t client = cpu.gpr[3];
+                const uint32_t block = cpu.gpr[4];
+                uint32_t async_data = 0;
+                if (data_register >= 0) {
+                    async_data = cpu.gpr[data_register];
+                } else {
+                    async_data = memory_.read32(cpu.gpr[1] + 0xC, cpu.pc);
+                }
+                int32_t result{};
+                try {
+                    result = sync_ops_.at(twin)(cpu);
+                } catch (const GuestFault&) {
+                    throw;
+                } catch (...) {
+                    result = kStatusFatal;
+                }
+                cpu.gpr[3] = as_guest(complete_async(cpu, client, block,
+                                                     async_data, result));
+                return HleAction::return_to_lr;
+            });
+    };
+    bind_async("FSOpenFileAsync", "FSOpenFile", 9);
+    bind_async("FSCloseFileAsync", "FSCloseFile", 7);
+    bind_async("FSReadFileWithPosAsync", "FSReadFileWithPos", -1);
+    // FSGetAsyncResult(OSMessage*) -> FSAsyncResult* (the message payload).
+    runtime.register_handler(
+        "coreinit", "FSGetAsyncResult",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = memory_.read32(cpu.gpr[3], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    // FSGetErrorCodeForViewer: like FSGetLastErrorCodeForViewer, no viewer
+    // error code (Cemu returns none for ordinary command failures).
+    bind("coreinit", "FSGetErrorCodeForViewer", [this](CPUContext& cpu) {
+        if (!fs_initialized_) {
+            return kErrorNotInit;
+        }
+        return clients_.contains(cpu.gpr[3]) ? kErrorOk : kErrorInvalidClient;
     });
 }
 } // namespace nwii::runtime

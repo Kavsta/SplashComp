@@ -114,5 +114,50 @@ void CafePadscore::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // tphd-hle: the KPAD lifecycle and feature switches a title issues around
+    // its pad setup. No Wii Remote exists, so these record state only.
+    runtime.register_handler(
+        "padscore", "KPADInit", [this](CPUContext&, GuestMemory&) {
+            state_.kpad_initialized = true;  // KPADInitEx(NULL, 0)
+            state_.kpad_ring_buffer = 0;
+            state_.kpad_ring_count = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "padscore", "KPADShutdown", [this](CPUContext&, GuestMemory&) {
+            state_.kpad_initialized = false;
+            return HleAction::return_to_lr;
+        });
+    const auto channel_flag = [this](std::array<bool, 4> PadscoreState::*flags,
+                                     bool value) {
+        return [this, flags, value](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] < 4) {
+                (state_.*flags)[cpu.gpr[3]] = value;
+            }
+            return HleAction::return_to_lr;
+        };
+    };
+    runtime.register_handler("padscore", "KPADEnableDPD",
+                             channel_flag(&PadscoreState::kpad_dpd, true));
+    runtime.register_handler("padscore", "KPADDisableDPD",
+                             channel_flag(&PadscoreState::kpad_dpd, false));
+    runtime.register_handler("padscore", "KPADEnableMpls",
+                             channel_flag(&PadscoreState::kpad_mpls, true));
+    runtime.register_handler("padscore", "KPADDisableMpls",
+                             channel_flag(&PadscoreState::kpad_mpls, false));
+    // KPADConnectCallback KPADSetConnectCallback(chan, callback): returns the
+    // previously registered callback.
+    runtime.register_handler(
+        "padscore", "KPADSetConnectCallback",
+        [this](CPUContext& cpu, GuestMemory&) {
+            if (cpu.gpr[3] >= 4) {
+                cpu.gpr[3] = 0;
+                return HleAction::return_to_lr;
+            }
+            const uint32_t previous = state_.kpad_connect_callback[cpu.gpr[3]];
+            state_.kpad_connect_callback[cpu.gpr[3]] = cpu.gpr[4];
+            cpu.gpr[3] = previous;
+            return HleAction::return_to_lr;
+        });
 }
 } // namespace nwii::runtime

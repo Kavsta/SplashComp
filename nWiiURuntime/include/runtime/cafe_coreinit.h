@@ -59,6 +59,9 @@ public:
 
     void attach_machine(Machine& machine);
     void register_handlers(CafeRuntime& runtime);
+    // tphd-hle: non-blocking OSSendMessage from the host (FS async results).
+    // False when the queue is full. Faults on a queue that was never inited.
+    bool post_message(uint32_t queue, uint32_t message, uint32_t pc);
 
     uint32_t base_heap(uint32_t type, uint32_t pc = 0) const;
     uint32_t create_expanded_heap(uint32_t base, uint32_t size,
@@ -361,6 +364,37 @@ std::vector<DynloadNotifyCallback> dynload_notify_callbacks_;
     uint16_t next_thread_id_{2};
     uint64_t ticks_{};
     std::map<uint32_t, EventState> events_;
+    // tphd-hle (cafe_coreinit_extra.cpp): semaphores, condition variables,
+    // thread sleep queues, locked cache, calendar time and thread control.
+    struct SemaphoreState {
+        std::vector<MutexWaiter> waiters;
+    };
+    struct CondRelock {
+        uint32_t mutex{};
+        uint32_t recursion{};
+        bool signaled{};
+    };
+    struct CondState {
+        std::vector<MutexWaiter> waiters;
+        std::map<uint32_t, CondRelock> relock;  // by waiting thread
+    };
+    struct SleepQueueState {
+        std::vector<uint32_t> sleepers;
+        std::vector<uint32_t> woken;
+    };
+    void register_extra_handlers(CafeRuntime& runtime);
+    void init_message_queue(uint32_t queue, uint32_t buffer, uint32_t count,
+                            uint32_t name, uint32_t pc);
+    HleAction wait_semaphore(CPUContext& cpu);
+    HleAction signal_semaphore(CPUContext& cpu);
+    HleAction wait_cond(CPUContext& cpu);
+    HleAction signal_cond(CPUContext& cpu);
+    HleAction sleep_thread(CPUContext& cpu);
+    HleAction wakeup_thread(CPUContext& cpu);
+    std::map<uint32_t, SemaphoreState> semaphores_;
+    std::map<uint32_t, CondState> conds_;
+    std::map<uint32_t, SleepQueueState> sleep_queues_;
+    uint32_t locked_cache_{};
     uint64_t wait_sequence_{};
     bool home_button_menu_enabled_{true};
     bool dim_enabled_{true};

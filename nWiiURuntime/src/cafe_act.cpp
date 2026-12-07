@@ -57,5 +57,25 @@ void CafeAct::register_handlers(CafeRuntime& runtime) {
             cpu.gpr[3] = kNnResultSuccess;
             return HleAction::return_to_lr;
         });
+    // nn::Result nn::act::GetUuid(ACTUuid*) -- GetUuid__Q2_2nn3actFP7ACTUuid.
+    // The 16-byte UUID of the current (local, non-network) account. Decaf's
+    // IOS fpd server derives it from account data; this runtime has none, so
+    // the default local account reports a fixed, non-zero version-4 UUID.
+    runtime.register_handler(
+        "nn_act", "GetUuid__Q2_2nn3actFP7ACTUuid",
+        [](CPUContext& cpu, GuestMemory& memory) {
+            if (cpu.gpr[3] == 0) {
+                cpu.gpr[3] = kActResultInvalidPointer;
+                return HleAction::return_to_lr;
+            }
+            memory.validate_range(cpu.gpr[3], kActUuidSize, cpu.pc,
+                                  MemoryAccess::write);
+            for (uint32_t index = 0; index < kActUuidSize; ++index) {
+                memory.write8(cpu.gpr[3] + index, kActDefaultUuid[index],
+                              cpu.pc);
+            }
+            cpu.gpr[3] = kNnResultSuccess;
+            return HleAction::return_to_lr;
+        });
 }
 } // namespace nwii::runtime

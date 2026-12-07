@@ -5343,5 +5343,6 @@ runtime.register_handler(
             cpu.gpr[3] = destination;
             return HleAction::return_to_lr;
         });
+    register_extra_handlers(runtime);
 }
 } // namespace nwii::runtime
