@@ -720,11 +720,18 @@ inline void extsh(CPUContext& cpu, uint32_t ra, uint32_t rs, bool rc) {
 }
 
 
+// GQR0..7: SPR 912-919, user-mode aliases UGQR0..7 at SPR 896-903.
+inline bool spr_is_gqr(uint32_t spr) {
+    return (spr >= 896 && spr <= 903) || (spr >= 912 && spr <= 919);
+}
+
 inline void mfspr(CPUContext& cpu, uint32_t rt, uint32_t spr) {
     if (spr == 8) {
         cpu.gpr[rt] = cpu.lr;
     } else if (spr == 9) {
         cpu.gpr[rt] = cpu.ctr;
+    } else if (spr_is_gqr(spr)) {
+        cpu.gpr[rt] = cpu.gqr[spr & 7];
     } else {
         throw GuestFault("unsupported SPR", cpu.pc, 4, cpu.pc,
                          MemoryAccess::execute);
@@ -737,12 +744,14 @@ inline void mtspr(CPUContext& cpu, uint32_t rs, uint32_t spr) {
         cpu.lr = cpu.gpr[rs];
     } else if (spr == 9) {
         cpu.ctr = cpu.gpr[rs];
-    } else if (spr < 898 || spr > 901) {
+    } else if (spr_is_gqr(spr)) {
+        // Startup code of WWHD / Color Splash writes the Cafe defaults to
+        // UGQR2..5; Twilight Princess HD reprograms UGQR1/6/7 at run time.
+        cpu.gqr[spr & 7] = cpu.gpr[rs];
+    } else {
         throw GuestFault("unsupported SPR", cpu.pc, 4, cpu.pc,
                          MemoryAccess::execute);
     }
-    // Reached Espresso implementation-control writes have no user-visible
-    // effect in the unified-memory HLE runtime.
     cpu.pc += 4;
 }
 
@@ -1630,6 +1639,17 @@ inline void ps_cmpo0(CPUContext& cpu, uint32_t bf, uint32_t fra, uint32_t frb) {
                  !unordered && a == b, unordered);
     cpu.pc += 4;
 }
+inline void ps_res(CPUContext& cpu, uint32_t frt, uint32_t frb) {
+    // Per-lane reciprocal estimate, the same Espresso table as fres.
+    for (uint32_t lane = 0; lane < 2; ++lane) {
+        const float result = static_cast<float>(
+            approximate_reciprocal(std::bit_cast<double>(cpu.fpr[frb][lane])));
+        cpu.fpr[frt][lane] =
+            std::bit_cast<uint64_t>(static_cast<double>(result));
+    }
+    cpu.pc += 4;
+}
+
 inline void ps_rsqrte(CPUContext& cpu, uint32_t frt, uint32_t frb) {
     for (uint32_t lane = 0; lane < 2; ++lane) {
         const float result = static_cast<float>(
@@ -1666,55 +1686,75 @@ inline void ps_nmadd(CPUContext& cpu, uint32_t frt, uint32_t fra, uint32_t frc,
     cpu.pc += 4;
 }
 
+// GQR fields (Gekko/Espresso): ST_TYPE bits 0-2, ST_SCALE bits 8-13,
+// LD_TYPE bits 16-18, LD_SCALE bits 24-29. Types: 4 U8, 5 U16, 6 S8, 7 S16;
+// 0 and the reserved 1-3 move 32-bit floats and ignore the scale (as Cemu).
+// The scale is a signed 6-bit power of two: loads multiply by 2^-scale,
+// stores by 2^scale. Cafe OS defaults (GQR2..5) give the old fixed table.
+inline uint32_t psq_type(uint32_t gqr_value, bool load) {
+    return (gqr_value >> (load ? 16 : 0)) & 7;
+}
+inline int psq_scale(uint32_t gqr_value, bool load) {
+    const int raw = static_cast<int>((gqr_value >> (load ? 24 : 8)) & 0x3F);
+    return raw >= 32 ? raw - 64 : raw;
+}
+inline uint32_t psq_type_width(uint32_t type) {
+    return type == 4 || type == 6 ? 1 : type == 5 || type == 7 ? 2 : 4;
+}
+
 static uint32_t psq_width(const CPUContext& cpu, uint32_t gqr,
                           MemoryAccess access) {
-    if (gqr == 0) {
-        return 4;
-    }
-    if (gqr == 2 || gqr == 4) {
-        return 1;
-    }
-    if (gqr == 3 || gqr == 5) {
-        return 2;
-    }
-    throw GuestFault("unsupported paired-single GQR index", cpu.pc, 4, cpu.pc,
-                     access);
+    return psq_type_width(
+        psq_type(cpu.gqr[gqr & 7], access == MemoryAccess::read));
 }
 
 static double psq_read(const CPUContext& cpu, GuestMemory& memory,
                        uint32_t address, uint32_t gqr) {
-    if (gqr == 0) {
+    const uint32_t value = cpu.gqr[gqr & 7];
+    const uint32_t type = psq_type(value, true);
+    float raw;
+    switch (type) {
+    case 4: raw = static_cast<float>(memory.read8(address, cpu.pc)); break;
+    case 5: raw = static_cast<float>(memory.read16(address, cpu.pc)); break;
+    case 6:
+        raw = static_cast<float>(static_cast<int8_t>(memory.read8(address, cpu.pc)));
+        break;
+    case 7:
+        raw = static_cast<float>(
+            static_cast<int16_t>(memory.read16(address, cpu.pc)));
+        break;
+    default:
         return static_cast<double>(
             std::bit_cast<float>(memory.read32(address, cpu.pc)));
     }
-    if (gqr == 2) {
-        return memory.read8(address, cpu.pc);
-    }
-    if (gqr == 3) {
-        return memory.read16(address, cpu.pc);
-    }
-    if (gqr == 4) {
-        return static_cast<int8_t>(memory.read8(address, cpu.pc));
-    }
-    return static_cast<int16_t>(memory.read16(address, cpu.pc));
+    const int scale = psq_scale(value, true);
+    return static_cast<double>(scale == 0 ? raw
+                                          : raw * std::ldexp(1.0f, -scale));
 }
 
 static void psq_write(const CPUContext& cpu, GuestMemory& memory,
                       uint32_t address, uint32_t gqr, double value) {
-    if (gqr == 0) {
+    const uint32_t gqr_value = cpu.gqr[gqr & 7];
+    const uint32_t type = psq_type(gqr_value, false);
+    if (type < 4) {
         const float converted = static_cast<float>(value);
         memory.write32(address, std::bit_cast<uint32_t>(converted), cpu.pc);
         return;
     }
-    value = static_cast<float>(value);
+    float single = static_cast<float>(value);
+    const int scale = psq_scale(gqr_value, false);
+    if (scale != 0) {
+        single *= std::ldexp(1.0f, scale);
+    }
+    value = single;
     value = std::isnan(value) ? 0.0 : std::trunc(value);
-    if (gqr == 2) {
+    if (type == 4) {
         memory.write8(address, static_cast<uint8_t>(
                                    std::clamp(value, 0.0, 255.0)), cpu.pc);
-    } else if (gqr == 3) {
+    } else if (type == 5) {
         memory.write16(address, static_cast<uint16_t>(
                                     std::clamp(value, 0.0, 65535.0)), cpu.pc);
-    } else if (gqr == 4) {
+    } else if (type == 6) {
         const auto converted = static_cast<int8_t>(
             std::clamp(value, -128.0, 127.0));
         memory.write8(address, static_cast<uint8_t>(converted), cpu.pc);
@@ -1727,7 +1767,7 @@ static void psq_write(const CPUContext& cpu, GuestMemory& memory,
 
 inline void psq_l(CPUContext& cpu, GuestMemory& memory, uint32_t frt, uint32_t ra,
            bool w, uint32_t gqr, int32_t displacement) {
-    // Cafe OS fixes GQR2..5 to U8/U16/S8/S16 with scale zero.
+    // Width, type and scale come from the thread's GQR (see psq_type).
     const uint32_t width = psq_width(cpu, gqr, MemoryAccess::read);
     const uint32_t address = effective_address(cpu, ra, displacement);
     memory.validate_range(address, width * (w ? 1 : 2), cpu.pc,

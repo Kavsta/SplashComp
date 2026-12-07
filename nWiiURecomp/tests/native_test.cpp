@@ -1433,10 +1433,23 @@ void test_startup_surface_generation() {
     require_rejected(
         [] {
             generate_native_block(
-                "mfspr_898_reserved", kProgramAddress,
-                std::array<uint32_t, 1>{spr_form(3, 898, 339)}, {});
+                "mfspr_1008_reserved", kProgramAddress,
+                std::array<uint32_t, 1>{spr_form(3, 1008, 339)}, {});
         },
-        "mfspr 898 remains unsupported");
+        "mfspr of a supervisor SPR (HID0) remains unsupported");
+    // tphd: GQR reads/writes, psq with any GQR, psq_lu/stu with I != 0, ps_res.
+    for (const uint32_t word :
+         {spr_form(3, 898, 339), spr_form(5, 903, 467), spr_form(5, 919, 339),
+          uint32_t{0xE00B7000}, uint32_t{0xF1841000}, uint32_t{0xE4C47004},
+          uint32_t{0xF5857004}, uint32_t{0x10A03830}}) {
+        const auto generated = generate_native_block(
+            "tphd_forms", kProgramAddress, std::array<uint32_t, 1>{word}, {});
+        test::require(generated.find("::mfspr(") != std::string::npos ||
+                          generated.find("::mtspr(") != std::string::npos ||
+                          generated.find("::psq_") != std::string::npos ||
+                          generated.find("::ps_res(") != std::string::npos,
+                      "GQR / any-GQR psq / ps_res forms generate");
+    }
     require_rejected(
         [] {
             generate_native_block(
