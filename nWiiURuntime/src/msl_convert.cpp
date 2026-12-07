@@ -554,6 +554,21 @@ std::string with_incoming_fragment_depth(std::string source) {
     return source;
 }
 
+std::string bias_paper_fragment_depth(std::string source) {
+    constexpr std::string_view incoming_depth = "out.gl_FragDepth = gl_FragCoord.z;";
+    const auto assignment = source.find(incoming_depth);
+    if (assignment == std::string::npos ||
+        source.find("outColor4 [[color(4)]]") == std::string::npos) {
+        return source;
+    }
+    // Allow the paper G-buffer draw to pass its own depth pre-pass when
+    // Metal's interpolated depth differs slightly. Saturate at zero.
+    source.replace(assignment, incoming_depth.size(),
+                   "const uint paper_depth_bits = as_type<uint>(gl_FragCoord.z);\n"
+                   "    out.gl_FragDepth = as_type<float>(paper_depth_bits - min(paper_depth_bits, 16u));");
+    return source;
+}
+
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                          uint32_t sampler_count, bool frag_depth) {
     Ctx c;

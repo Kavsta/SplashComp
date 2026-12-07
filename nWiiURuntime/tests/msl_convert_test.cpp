@@ -106,6 +106,18 @@ int main() {
     test::require(with_incoming_fragment_depth(late_depth) == late_depth &&
                       with_incoming_fragment_depth(vmsl) == vmsl,
                   "explicit depth is added once to supported fragment entry points");
+    constexpr std::string_view paper_fragment =
+        "float4 outColor4 [[color(4)]];\n"
+        "out.gl_FragDepth = gl_FragCoord.z;\n";
+    const auto biased = bias_paper_fragment_depth(std::string{paper_fragment});
+    test::require(has(biased, "min(paper_depth_bits, 16u)") &&
+                      has(biased, "outColor4 [[color(4)]]") &&
+                      bias_paper_fragment_depth(biased) == biased,
+                  "paper color pass biases the incoming depth once");
+    test::require(bias_paper_fragment_depth(late_depth) == late_depth &&
+                      bias_paper_fragment_depth("out.gl_FragDepth = gl_FragCoord.z;") ==
+                          "out.gl_FragDepth = gl_FragCoord.z;",
+                  "depth tolerance leaves the TV card and single-target passes alone");
     bool threw = false;
     try { spirv_to_msl({1, 2, 3}, Stage::vertex, 0); } catch (const std::exception&) { threw = true; }
     test::require(threw, "garbage SPIR-V throws");

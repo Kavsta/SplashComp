@@ -2786,6 +2786,9 @@ private:
                 raster_info->depth_test &&
                 (raster_info->depth_func == 2 || raster_info->depth_func == 3)) {
                 fragment_msl = msl::with_incoming_fragment_depth(std::move(fragment_msl));
+            } else if (injected_depth && has_depth_target && raster_info->depth_test &&
+                       raster_info->depth_func == 3) {
+                fragment_msl = msl::bias_paper_fragment_depth(std::move(fragment_msl));
             }
         }
         if (metal) {
