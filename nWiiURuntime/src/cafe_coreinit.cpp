@@ -677,6 +677,10 @@ uint32_t CafeCoreinit::create_expanded_heap_impl(uint32_t base, uint32_t size,
 
 uint32_t CafeCoreinit::destroy_expanded_heap_impl(uint32_t handle, uint32_t pc) {
     const auto& heap = expanded_heap(handle, pc);
+    if (heap.fast) {
+        // pm22: the guest owns the memory again; leave the reference image.
+        flush_deferred_mirror(heap, pc);
+    }
     // Cemu MEMDestroyExpHeap (coreinit_MEM_ExpHeap.cpp:439) only
     // validates the handle and unlinks the heap; blocks still allocated die
     // with it (games tear down whole scene heaps this way).
@@ -1330,6 +1334,9 @@ uint32_t CafeCoreinit::frame_allocatable(uint32_t handle, int32_t alignment,
 uint32_t CafeCoreinit::allocate_expanded_impl(uint32_t handle, uint32_t size,
                                          int32_t alignment, uint32_t pc) {
     auto& heap = expanded_heap(handle, pc);
+    if (heap.fast) {
+        flush_deferred_mirror(heap, pc);  // pm22: every alloc ends a free run
+    }
     uint32_t magnitude = alignment_magnitude(alignment, pc, handle);
     const uint32_t header =
         heap.mirror_blocks ? abi::kExpandedBlockSize : 0;
@@ -1660,29 +1667,41 @@ void fast_mark_used(const Heap& heap, const Used& used, typename Used::Pos p) {
 }
 } // namespace
 
+// Free head/tail then used head/tail: 0x40..0x4F, one bulk write (same bytes
+// as the reference's four write_u32). `cached` (pm22 deferred frees only)
+// skips the write when these exact values were the last ones written, the
+// same rule the header shadow applies to block headers.
+void CafeCoreinit::write_lists_fast(const ExpandedHeap& heap, uint32_t pc,
+                                    bool cached) {
+    const auto& free = heap.fast->free;
+    const auto& used = heap.fast->used;
+    const std::array<uint32_t, 4> v = {
+        free.empty() ? 0 : free.at(free.first()).address,
+        free.empty() ? 0 : free.at(free.last()).address,
+        used.empty() ? 0 : used.at(used.first()).key - abi::kExpandedBlockSize,
+        used.empty() ? 0 : used.at(used.last()).key - abi::kExpandedBlockSize};
+    if (cached && heap.lists_valid && heap.lists_written == v) {
+        return;
+    }
+    static_assert(abi::kExpandedHeapUsedListOffset ==
+                  abi::kExpandedHeapFreeListOffset + 8);
+    uint8_t bytes[16];
+    for (int i = 0; i < 4; ++i) {
+        bytes[i * 4] = static_cast<uint8_t>(v[i] >> 24);
+        bytes[i * 4 + 1] = static_cast<uint8_t>(v[i] >> 16);
+        bytes[i * 4 + 2] = static_cast<uint8_t>(v[i] >> 8);
+        bytes[i * 4 + 3] = static_cast<uint8_t>(v[i]);
+    }
+    memory_.write_bytes(heap.handle + abi::kExpandedHeapFreeListOffset, bytes,
+                        pc);
+    heap.lists_written = v;
+    heap.lists_valid = true;
+}
+
 void CafeCoreinit::mirror_expanded_fast(const ExpandedHeap& heap, uint32_t pc) {
     const auto& free = heap.fast->free;
     const auto& used = heap.fast->used;
-    auto write_lists = [&] {
-        // Free head/tail then used head/tail: 0x40..0x4F, one bulk write
-        // (same bytes as the reference's four write_u32).
-        const uint32_t v[4] = {
-            free.empty() ? 0 : free.at(free.first()).address,
-            free.empty() ? 0 : free.at(free.last()).address,
-            used.empty() ? 0 : used.at(used.first()).key - abi::kExpandedBlockSize,
-            used.empty() ? 0 : used.at(used.last()).key - abi::kExpandedBlockSize};
-        static_assert(abi::kExpandedHeapUsedListOffset ==
-                      abi::kExpandedHeapFreeListOffset + 8);
-        uint8_t bytes[16];
-        for (int i = 0; i < 4; ++i) {
-            bytes[i * 4] = static_cast<uint8_t>(v[i] >> 24);
-            bytes[i * 4 + 1] = static_cast<uint8_t>(v[i] >> 16);
-            bytes[i * 4 + 2] = static_cast<uint8_t>(v[i] >> 8);
-            bytes[i * 4 + 3] = static_cast<uint8_t>(v[i]);
-        }
-        memory_.write_bytes(heap.handle + abi::kExpandedHeapFreeListOffset,
-                            bytes, pc);
-    };
+    auto write_lists = [&] { write_lists_fast(heap, pc, false); };
     auto mirror_free = [&](FastFree::Pos p) {
         const auto f = fast_free_rec(free, p);
         mirror_block_fast(heap, free.at(p).address,
@@ -1869,8 +1888,297 @@ void CafeCoreinit::set_heap_free_fast(int mode) {
     g_free_fast.store(mode, std::memory_order_relaxed);
 }
 
+// ---------------------------------------------------------------------------
+// pm22 NWIIU_HEAP_MIRROR_DEFER (default off). The reference rewrites the
+// headers of the free blocks a free touched after every free. In a run of
+// frees on one heap most of those writes are overwritten by the next free
+// (a block that keeps growing) or end up inside a merged block. Here a free
+// writes only what is not free memory: the used-list neighbours' headers
+// (live allocations, written as the reference does) and the heap's list
+// head/tail words. The free-block headers are written once when the run ends:
+// at the next alloc / resize / destroy of the heap, a free in a later swap, a
+// mode change, a fault, or flush_deferred_heap_mirrors(). A free block about
+// to be merged away gets its previous header written first ("absorb"), so the
+// bytes it leaves behind inside the merged block are the reference's.
+// Result: at every flush the guest image is the reference's byte for byte;
+// between the frees of a run only free-block header bytes (inside free
+// memory) are stale. Nothing reads them: every expanded-heap HLE entry that
+// depends on free-block state flushes first or reads the host lists
+// (allocatable / total free), MEMVisitAllocatedForExpHeap is a STOP, and no
+// guest code owns free memory. Mode 2 checks every pending range is inside a
+// free block; mode 3 also poisons the pending headers until the flush, so a
+// guest that did read them would see garbage (diagnostic).
+namespace {
+std::atomic<int> g_heap_defer{-1};
+int heap_defer_mode() {
+    const int forced = g_heap_defer.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced;
+    static const int mode = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_HEAP_MIRROR_DEFER");
+        return v != nullptr && v[0] >= '1' && v[0] <= '3' && v[1] == '\0'
+                   ? v[0] - '0'
+                   : 0;
+    }();
+    return mode;
+}
+bool heap_defer_trace() {
+    static const bool on =
+        NWII_CACHED_GETENV("NWIIU_HEAP_MIRROR_DEFER_TRACE") != nullptr;
+    return on;
+}
+struct DeferCounters {
+    std::atomic<uint64_t> frees{}, flushes{}, absorbed{}, violations{},
+        poisoned{}, max_run{};
+};
+DeferCounters& defer_counters() {
+    static DeferCounters c;
+    return c;
+}
+// A run whose marks outgrow the free list flushes by walking the free list
+// instead of sorting its marks; runs this long flush anyway.
+constexpr size_t kDeferMaxRun = 1u << 20;
+constexpr uint8_t kDeferPoison[abi::kExpandedBlockTagOffset + 2] = {
+    0xD0, 0xD0, 0xD0, 0xD0, 0xFF, 0xFF, 0xFF, 0xF0, 0xDE,
+    0xAD, 0xDE, 0xAD, 0xDE, 0xAD, 0xDE, 0xAD, 0x58, 0x58};
+} // namespace
+
+void CafeCoreinit::set_heap_mirror_defer(int mode) {
+    g_heap_defer.store(mode, std::memory_order_relaxed);
+}
+
+CafeCoreinit::DeferStats CafeCoreinit::heap_mirror_defer_stats() {
+    auto& c = defer_counters();
+    DeferStats s;
+    s.frees = c.frees.load(std::memory_order_relaxed);
+    s.flushes = c.flushes.load(std::memory_order_relaxed);
+    s.absorbed = c.absorbed.load(std::memory_order_relaxed);
+    s.violations = c.violations.load(std::memory_order_relaxed);
+    s.poisoned = c.poisoned.load(std::memory_order_relaxed);
+    s.max_run = c.max_run.load(std::memory_order_relaxed);
+    return s;
+}
+
+void CafeCoreinit::flush_deferred_heap_mirrors(uint32_t pc) {
+    for (const auto& [handle, heap] : expanded_heaps_) {
+        if (heap.fast) flush_deferred_mirror(heap, pc);
+    }
+}
+
+void CafeCoreinit::flush_deferred_mirror(const ExpandedHeap& heap,
+                                         uint32_t pc) {
+    if (heap.defer_run == 0) {
+        return;
+    }
+    const uint32_t run = heap.defer_run;
+    const bool trace = heap_defer_trace() && run >= 256;
+    const uint64_t t0 = trace ? framecost::now_ns() : 0;
+    const size_t marks = heap.defer_pending.size();
+    const bool walk = heap.defer_walk;
+    // Reset first: the mirror calls below must not see a pending run.
+    heap.defer_run = 0;
+    heap.defer_walk = false;
+    if (walk) {
+        // Dropped block starts lose their shadow first (as the reference does
+        // in the free that dropped them); then every free block's header is
+        // written unless the shadow shows it is already in guest memory.
+        for (const uint32_t a : heap.defer_dead) heap.mirror_shadow.erase(a);
+        const auto& free = heap.fast->free;
+        if (!free.empty()) {
+            auto p = free.first();
+            do {
+                const auto f = fast_free_rec(free, p);
+                mirror_block_fast(heap, free.at(p).address,
+                                  ExpandedHeap::MirrorRec{f[0], f[1], f[2], f[3],
+                                                          abi::kExpandedFreeTag, 0},
+                                  pc);
+            } while (free.next(p));
+        }
+        write_lists_fast(heap, pc, true);
+    } else {
+        // The reference's delta mirror over the run's marks (sorted, unique;
+        // an address that is no longer a block drops its shadow entry).
+        heap.mirror_dirty.insert(heap.mirror_dirty.end(),
+                                 heap.defer_pending.begin(),
+                                 heap.defer_pending.end());
+        mirror_expanded_fast(heap, pc);
+    }
+    heap.defer_pending.clear();
+    heap.defer_dead.clear();
+    auto& c = defer_counters();
+    c.flushes.fetch_add(1, std::memory_order_relaxed);
+    if (run > c.max_run.load(std::memory_order_relaxed)) {
+        c.max_run.store(run, std::memory_order_relaxed);
+    }
+    if (trace) {
+        std::fprintf(stderr,
+                     "HEAP-DEFER flush heap=%08X frees=%u marks=%zu walk=%d "
+                     "free_blocks=%zu ns=%llu swap=%u\n",
+                     heap.handle, run, marks, walk ? 1 : 0,
+                     heap.fast->free.size(),
+                     static_cast<unsigned long long>(framecost::now_ns() - t0),
+                     heap.defer_swap);
+    }
+}
+
+void CafeCoreinit::free_expanded_defer(ExpandedHeap& heap, uint32_t address,
+                                       uint32_t pc, int mode) {
+    auto& free = heap.fast->free;
+    auto& used = heap.fast->used;
+    const auto allocation = used.find(address);
+    if (used.is_end(allocation)) {
+        flush_deferred_mirror(heap, pc);  // the guest stops on the reference image
+        fault("invalid expanded allocation", address, 4, pc);
+    }
+    const uint32_t swap = oplog::swap_counter().load(std::memory_order_relaxed);
+    if (heap.defer_run != 0 &&
+        (swap != heap.defer_swap || heap.defer_run >= kDeferMaxRun)) {
+        flush_deferred_mirror(heap, pc);
+    }
+    if (heap.defer_run == 0) {
+        heap.defer_swap = swap;
+    }
+    ++heap.defer_run;
+    defer_counters().frees.fetch_add(1, std::memory_order_relaxed);
+    const FreeBlock released{used.at(allocation).a.raw_address,
+                             used.at(allocation).a.raw_size};
+    used.erase(allocation);
+    // The used-list neighbours' link fields changed: live allocations' headers
+    // are written now, exactly as the reference writes them.
+    {
+        const auto next = used.lower_bound(address);
+        auto prev = next;
+        const bool has_prev = used.prev(prev);
+        auto put_used = [&](FastUsed::Pos p) {
+            const auto u = fast_used_rec(used, p);
+            mirror_block_fast(heap, used.at(p).key - abi::kExpandedBlockSize,
+                              ExpandedHeap::MirrorRec{u[0], u[1], u[2], u[3],
+                                                      abi::kExpandedUsedTag, 0},
+                              pc);
+        };
+        if (has_prev) put_used(prev);
+        if (!used.is_end(next)) put_used(next);
+    }
+    // Free list: the single-search merge of NWIIU_HEAP_FREE_FAST (same lists
+    // as the reference's insert / merge / erase sequence).
+    auto position = free.lower_bound(released.address);
+    auto before = position;
+    const bool has_before = free.prev(before);
+    const bool merge_before =
+        has_before &&
+        free.at(before).address + free.at(before).size == released.address;
+    const bool has_after = !free.is_end(position);
+    const bool merge_after =
+        has_after && released.address + released.size == free.at(position).address;
+    // Addresses that stop being block starts: the freed block's used header
+    // when alignment padding put it after the raw start, the raw start when it
+    // merges into the block before, and the absorbed block.
+    uint32_t dead[3];
+    int ndead = 0;
+    if (address - abi::kExpandedBlockSize != released.address) {
+        dead[ndead++] = address - abi::kExpandedBlockSize;
+    }
+    if (merge_before) dead[ndead++] = released.address;
+    if (merge_after) {
+        // Absorb: the free block about to be merged away keeps, inside the
+        // merged block, the header the reference last wrote for it, which is
+        // its header as of the previous operation.
+        const uint32_t x = free.at(position).address;
+        const auto f = fast_free_rec(free, position);
+        mirror_block_fast(heap, x,
+                          ExpandedHeap::MirrorRec{f[0], f[1], f[2], f[3],
+                                                  abi::kExpandedFreeTag, 0},
+                          pc);
+        defer_counters().absorbed.fetch_add(1, std::memory_order_relaxed);
+        dead[ndead++] = x;
+    }
+    FastFree::Pos at;
+    if (merge_before && merge_after) {
+        const FreeBlock b = free.at(before);
+        const FreeBlock n = free.at(position);
+        free.replace(before, {b.address, b.size + released.size + n.size});
+        free.erase(position);
+        at = free.find(b.address);  // the erase may have merged chunks
+    } else if (merge_before) {
+        const FreeBlock b = free.at(before);
+        free.replace(before, {b.address, b.size + released.size});
+        at = before;
+    } else if (merge_after) {
+        const FreeBlock n = free.at(position);
+        free.replace(position, {released.address, released.size + n.size});
+        at = position;
+    } else {
+        at = free.insert(position, released);
+    }
+    // Live free headers this free may have changed: the block and its list
+    // neighbours (the reference's marks are these plus the dropped starts).
+    uint32_t live[3];
+    int nlive = 0;
+    {
+        auto q = at;
+        if (free.prev(q)) live[nlive++] = free.at(q).address;
+        live[nlive++] = free.at(at).address;
+        q = at;
+        if (free.next(q)) live[nlive++] = free.at(q).address;
+    }
+    for (int i = 0; i < ndead; ++i) heap.defer_dead.push_back(dead[i]);
+    if (!heap.defer_walk) {
+        auto& marks = heap.defer_pending;
+        marks.insert(marks.end(), live, live + nlive);
+        marks.insert(marks.end(), dead, dead + ndead);
+        if (marks.size() > free.size() + 64) {
+            heap.defer_walk = true;  // cheaper to rewrite every free header
+            marks.clear();
+        }
+    }
+    if (mode >= 2) {
+        // Check: every pending header range lies inside one free block (so no
+        // allocation, used header or heap handle byte is ever stale).
+        auto inside_free = [&](uint32_t a) {
+            auto p = free.lower_bound(a);
+            if (free.is_end(p) || free.at(p).address != a) {
+                if (!free.prev(p)) return false;
+            }
+            const auto& b = free.at(p);
+            return a >= b.address &&
+                   uint64_t{a} + abi::kExpandedBlockTagOffset + 2 <=
+                       uint64_t{b.address} + b.size;
+        };
+        for (int i = 0; i < nlive + ndead; ++i) {
+            const uint32_t a = i < nlive ? live[i] : dead[i - nlive];
+            if (!inside_free(a)) {
+                const uint64_t v = defer_counters().violations.fetch_add(
+                    1, std::memory_order_relaxed);
+                if (v < 8) {
+                    std::fprintf(stderr,
+                                 "HEAP-DEFER-CHECK violation heap=%08X "
+                                 "addr=%08X free=%08X pc=%08X\n",
+                                 heap.handle, a, address, pc);
+                }
+            }
+        }
+        if (mode >= 3) {
+            // Poison the live pending headers until the flush (their shadow is
+            // dropped and they are marked, so the flush rewrites them).
+            for (int i = 0; i < nlive; ++i) {
+                memory_.write_bytes(live[i], kDeferPoison, pc);
+                heap.mirror_shadow.erase(live[i]);
+            }
+            defer_counters().poisoned.fetch_add(static_cast<uint64_t>(nlive),
+                                                std::memory_order_relaxed);
+        }
+    }
+    write_lists_fast(heap, pc, true);
+}
+
 void CafeCoreinit::free_expanded_fast(ExpandedHeap& heap, uint32_t address,
                                       uint32_t pc) {
+    if (const int mode = heap_defer_mode();
+        mode != 0 && heap.mirror_blocks && heap.mirror_primed &&
+        delta_mirror_enabled() && incremental_mirror_enabled()) {
+        free_expanded_defer(heap, address, pc, mode);
+        return;
+    }
+    flush_deferred_mirror(heap, pc);  // a run left over from a mode change
     auto& free = heap.fast->free;
     auto& used = heap.fast->used;
     const auto allocation = used.find(address);
@@ -1948,6 +2256,7 @@ void CafeCoreinit::free_expanded_fast(ExpandedHeap& heap, uint32_t address,
 uint32_t CafeCoreinit::resize_expanded_fast(ExpandedHeap& heap,
                                             uint32_t address,
                                             uint32_t new_size, uint32_t pc) {
+    flush_deferred_mirror(heap, pc);  // pm22
     auto& free = heap.fast->free;
     auto& used = heap.fast->used;
     const auto found = used.find(address);

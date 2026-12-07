@@ -304,6 +304,11 @@ target_link_libraries(heap_fast_test PRIVATE nwiiu_runtime)
 target_include_directories(heap_fast_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME heap_fast_test COMMAND heap_fast_test)
 
+add_executable(heap_defer_test tests/heap_defer_test.cpp)
+target_link_libraries(heap_defer_test PRIVATE nwiiu_runtime)
+target_include_directories(heap_defer_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME heap_defer_test COMMAND heap_defer_test)
+
 add_executable(machine_test tests/machine_test.cpp)
 target_link_libraries(machine_test PRIVATE nwiiu_runtime)
 target_include_directories(machine_test PRIVATE ../nWiiUAnalyzer/tests)
