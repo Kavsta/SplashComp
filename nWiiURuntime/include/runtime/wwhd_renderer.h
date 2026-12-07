@@ -8520,7 +8520,18 @@ private:
 
     // Main thread: consume ring commands until woken (a main-thread wait
     // predicate may have changed) or the timeout passes with nothing queued.
+    // Threaded mode: a guest / host thread may be held behind the prewarm tail; this (presenting)
+    // thread then draws the compile card from its idle service loop. Returns the timeout to use.
+    int service_tail_hold_card(int timeout_us) {
+        if (auto* c = shcache::ShaderCache::instance(); c != nullptr && c->tail_hold_active()) {
+            c->service_tail_hold();
+            return std::min(timeout_us, 16000);
+        }
+        return timeout_us;
+    }
+
     void async_service(int timeout_us) {
+        timeout_us = service_tail_hold_card(timeout_us);
         std::unique_lock lock(async_mutex_);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
@@ -9147,6 +9158,7 @@ private:
     // (the machine's main-thread wait predicate may have changed) or the
     // timeout passes with nothing queued.
     void live_service(int timeout_us) {
+        timeout_us = service_tail_hold_card(timeout_us);
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::microseconds(timeout_us);
         for (;;) {

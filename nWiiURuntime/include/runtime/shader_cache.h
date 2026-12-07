@@ -465,6 +465,13 @@ public:
     // that registered the pump (the renderer's, so it can present the card); other threads sleep.
     void set_tail_hold_pump(std::function<bool()> pump);  // returns false = stop holding (window quit)
     uint64_t tail_holds() const { return tail_holds_.load(std::memory_order_relaxed); }
+    // Threaded mode: a miss on a thread that cannot present (a guest / host thread) waits on the
+    // condition variable while the pump owner (the renderer's main thread, idle in its command
+    // service loop) calls service_tail_hold() every few ms: it runs one pump step (card frame)
+    // when a hold is active and the caller is the pump thread. A pump that returns false (quit)
+    // aborts every holder. Returns true when a step ran.
+    bool tail_hold_active() const { return tail_holders_.load(std::memory_order_acquire) > 0; }
+    bool service_tail_hold();
 
     // Enable stage assembly with custom stage translators (tests).
     void set_stage_translators(const StageTranslators& s) {
@@ -503,6 +510,8 @@ private:
     std::atomic<bool> prio_finished_{false};
     std::atomic<bool> tail_pending_{false};
     std::atomic<uint64_t> tail_holds_{0};
+    std::atomic<int> tail_holders_{0};
+    std::atomic<bool> tail_abort_{false};
     std::mutex tail_mutex_;
     std::condition_variable tail_cv_;
     std::function<bool()> tail_pump_;
