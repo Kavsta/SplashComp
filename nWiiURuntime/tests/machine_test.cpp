@@ -107,11 +107,12 @@ void test_quantum_global_budget_ticks_and_fifo() {
 void test_save_root_exported_for_prewarm() {
     test::TempDir tmp;
     unsetenv("NWIIU_SAVE_ROOT");
-    auto image = make_image();
     {
+        auto image = make_image();
         Machine none(image);
         test::require(std::getenv("NWIIU_SAVE_ROOT") == nullptr, "no save root: nothing exported");
     }
+    auto image = make_image();
     Machine machine(image, tmp.path(), tmp.path() / "saves", std::nullopt);
     const char* v = std::getenv("NWIIU_SAVE_ROOT");
     test::require(v != nullptr && std::filesystem::path(v) == std::filesystem::weakly_canonical(tmp.path() / "saves"),

@@ -959,7 +959,8 @@ void test_priority_auto_resume_room() {
         o << "map_name=Bad Room\n";
     }
     sel = plist::select_priority("auto", list, {}, root);
-    test::require(!sel.on && sel.tag.empty() && !sel.why.empty(), "tag with whitespace: full card");
+    test::require(!sel.on && sel.tag == plist::room_tag("Bad Room") && sel.why == "tag not in file",
+                  "an odd room name is hashed, not in the sidecar: full card");
 }
 
 // a sidecar made against an older list loses the ids the list no longer has
