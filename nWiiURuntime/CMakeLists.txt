@@ -484,6 +484,11 @@ target_link_libraries(cafe_offline_stubs_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_offline_stubs_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_offline_stubs_test COMMAND cafe_offline_stubs_test)
 
+add_executable(missing_hle_stub_test tests/missing_hle_stub_test.cpp)
+target_link_libraries(missing_hle_stub_test PRIVATE nwiiu_runtime)
+target_include_directories(missing_hle_stub_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME missing_hle_stub_test COMMAND missing_hle_stub_test)
+
 add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_act_test PRIVATE ../nWiiUAnalyzer/tests)
