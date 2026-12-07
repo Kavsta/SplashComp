@@ -81,6 +81,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef NWIIU_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 namespace nwii::runtime {
 
 class WwhdRenderer {
@@ -7888,6 +7892,10 @@ private:
                                  static_cast<unsigned long long>(swap_count_));
                     std::fflush(stderr);
                     std::fflush(stdout);
+#ifdef NWIIU_PGO_GEN
+                    // NWIIU_PGO=gen: _Exit skips the profile writer, so write it here.
+                    __llvm_profile_write_file();
+#endif
                     std::_Exit(0);
                 }
                 if (current_live_ != nullptr) {
