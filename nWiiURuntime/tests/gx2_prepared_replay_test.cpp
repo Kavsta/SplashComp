@@ -117,7 +117,7 @@ Outcome run(bool prepared, unsigned scenario, bool diagnostics = false) {
     case 3: issue(3, {0x40000000}); break;
     case 4: issue(12, {16, 64, 16, kData}); break;
     case 5: issue(6, {1023, 2, kData}); break;
-    case 6: issue(8, {1, 0, kData}); break;
+    case 6: issue(8, {16, 64, kData}); break;  // slot out of range (size 0 unbinds since tphd)
     case 7: issue(11, {kData, 32}); break;
     case 8: issue(10, {0x40000000, 1}); break;
     case 10: issue(6, {1024, 0, 0x40000000}); break;

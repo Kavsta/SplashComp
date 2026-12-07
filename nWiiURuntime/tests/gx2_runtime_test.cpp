@@ -3950,6 +3950,19 @@ void test_set_vertex_uniform_block_tracks_guest_buffer() {
             runtime.gx2().state().vertex_uniform_blocks[3] ==
                 Gx2UniformBlockState{true, kUniformData, 64},
         "GX2SetVertexUniformBlock records its guest buffer");
+
+    // tphd: (location, 0, NULL) unbinds the slot instead of faulting.
+    cpu.pc = kSetVertexUniformBlockImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = 3;
+    cpu.gpr[4] = 0;
+    cpu.gpr[5] = 0;
+    const auto unbind = executor.run(cpu, cpu.instruction_count + 1);
+    test::require(
+        unbind.category == StopCategory::instruction_budget &&
+            runtime.gx2().state().vertex_uniform_blocks[3] ==
+                Gx2UniformBlockState{},
+        "GX2SetVertexUniformBlock with size 0 unbinds the slot");
 }
 
 

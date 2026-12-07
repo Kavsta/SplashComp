@@ -328,9 +328,15 @@ void bind_uniform_block(
     GuestMemory& memory, uint32_t index, uint32_t size, uint32_t address,
     uint32_t pc,
     std::array<Gx2UniformBlockState, 16>& blocks) {
-    if (index >= blocks.size() || size == 0) {
+    if (index >= blocks.size()) {
         throw GuestFault("invalid GX2 uniform block", address, size, pc,
                          MemoryAccess::read);
+    }
+    if (size == 0) {
+        // Twilight Princess HD unbinds a slot with (location, 0, NULL); on
+        // hardware this only writes the resource registers (as Cemu).
+        blocks[index] = {};
+        return;
     }
     memory.validate_range(address, size, pc, MemoryAccess::read);
     blocks[index] = {true, address, size};
