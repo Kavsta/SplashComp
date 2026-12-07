@@ -163,7 +163,9 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | Gate | What it does |
 | --- | --- |
 | `NWIIU_PAD_SCRIPT=<file>` | Scripted input, lines `<swap> <buttons> <frames>` (`A`, `PLUS`, ...; left stick `LSU/LSD/LSL/LSR`, right stick `RS*`, or `LS:<x>:<y>`). Samples: `tools/wwhd-pad-*.txt`. |
-| `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: ignore live host buttons/sticks and use only the pad script, with neutral input outside its intervals. Unset for normal keyboard play. |
+| `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: use only the pad script, with neutral input outside its intervals. Unset for live keyboard and pointer input. |
+| `NWIIU_DRC_PRESENT=1` | Show the Wii U GamePad in the lower-right corner. Click, hold, or drag with the primary mouse or trackpad button inside the GamePad to send touch input. |
+| `NWIIU_DRC_TOUCH_TRACE=1` | Log pointer events accepted by the GamePad and the guest VPAD reads that consume them. |
 | `NWIIU_HLE_TIME_PROFILE=1` | Bounded per-worker import timing: acquisition wait, handler wall duration and measured HLE-gate ownership. Excludes intervals released through host sleeps. Diagnostic overhead affects FPS; do not use timing-enabled runs as performance baselines. |
 | `NWIIU_HLE_TIME_START_MS=<ms>` | Delay collection after each worker's first profiled import; default 0. At most 32 reports per worker, top 12 imports every two seconds. The thread field identifies the last reporting guest thread, not a grouping key. |
 | `NWIIU_TEX_SAMPLE_CACHE=1` | Opt-in async texture validation: compare the existing signature samples exactly before reusing their hash. Keeps current sample coverage and invalidation behavior; split-page textures retain hashing. Bounded to 128 textures and at most 8 MiB of sample storage. |

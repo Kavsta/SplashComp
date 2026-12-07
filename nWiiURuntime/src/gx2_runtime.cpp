@@ -95,6 +95,9 @@ constexpr uint32_t kDefaultAppIoStackSize = 0x1000;
 constexpr uint32_t kContextStateSize = 0xA100;
 constexpr uint32_t kColorBufferSize = 0x9C;
 constexpr uint32_t kTextureSize = 0x9C;
+constexpr uint32_t kCopySurfaceDescriptorSize = 0x74;
+// The renderer's shared surface reader also reads the component map at +0x84.
+constexpr uint32_t kCopySurfaceReplayStride = 0x90;
 constexpr uint32_t kDepthBufferSize = 0xAC;
 constexpr uint32_t kContextProfilingOffset = 0x9800;
 constexpr uint32_t kContextDisplayListSizeOffset = 0x9804;
@@ -1965,6 +1968,7 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
         name == "GX2DrawIndexedEx" ? PayloadArg::indices_r6
         : (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg")
             ? PayloadArg::uniforms_r5
+        : name == "GX2CopySurface" ? PayloadArg::surface_pair_r3_r6
             : PayloadArg::r3);
     display_list_handler_names_.push_back(std::move(name));
     display_list_handlers_.push_back(std::move(handler));
@@ -2036,7 +2040,15 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
     // classification as the name compares below).
     const bool lean_record = gx2lean::on(gx2lean::kRecord);
     const PayloadArg payload_arg = display_list_payload_arg_[command - 1];
-    if (lean_record ? payload_arg == PayloadArg::indices_r6
+    if (payload_arg == PayloadArg::surface_pair_r3_r6) {
+        // The application can reuse temporary GX2Surface descriptors while
+        // the recorded copy must continue to refer to the two original images.
+        recorded.data.resize(2u * kCopySurfaceReplayStride);
+        auto data = std::span<uint8_t>(recorded.data);
+        memory_.read_bytes(cpu.gpr[3], data.first(kCopySurfaceDescriptorSize), cpu.pc);
+        memory_.read_bytes(cpu.gpr[6], data.subspan(kCopySurfaceReplayStride,
+                                                   kCopySurfaceDescriptorSize), cpu.pc);
+    } else if (lean_record ? payload_arg == PayloadArg::indices_r6
                     : name == "GX2DrawIndexedEx") {
         const uint32_t index_size =
             cpu.gpr[5] == 0 || cpu.gpr[5] == 4 ? 2u : 4u;
@@ -2952,6 +2964,10 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     switch (display_list_payload_arg_[command - 1]) {
                     case PayloadArg::indices_r6: replay.gpr[6] = data_address; break;
                     case PayloadArg::uniforms_r5: replay.gpr[5] = data_address; break;
+                    case PayloadArg::surface_pair_r3_r6:
+                        replay.gpr[3] = data_address;
+                        replay.gpr[6] = data_address + kCopySurfaceReplayStride;
+                        break;
                     case PayloadArg::r3: replay.gpr[3] = data_address; break;
                     }
                 }
@@ -2972,7 +2988,10 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     replay.gpr[1] = kDisplayListReplayScratch - 40;
                 if (!recorded.data.empty()) {
                     const auto& name = display_list_handler_names_[command - 1];
-                    if (name == "GX2DrawIndexedEx") {
+                    if (name == "GX2CopySurface") {
+                        replay.gpr[3] = data_address;
+                        replay.gpr[6] = data_address + kCopySurfaceReplayStride;
+                    } else if (name == "GX2DrawIndexedEx") {
                         replay.gpr[6] = data_address;
                     }
                     else if (name == "GX2SetVertexUniformReg" ||
@@ -3148,8 +3167,10 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2QueryGetOcclusionResult",
         [](CPUContext& cpu, GuestMemory& memory) {
-            if (cpu.gpr[5] != 0) {
-                memory.write64(cpu.gpr[5], 0, cpu.pc);
+            // The result is the second argument. Color Splash's Disco Ball
+            // effect passes a stack uint64_t in r4 and leaves r5 unspecified.
+            if (cpu.gpr[4] != 0) {
+                memory.write64(cpu.gpr[4], 0, cpu.pc);
             }
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
@@ -4392,6 +4413,8 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "gx2", "GX2CopySurface", [this](CPUContext& cpu, GuestMemory&) {
+            // When called from a display list this must run in replay order,
+            // after the draws whose output the copy is meant to consume.
             // GPU-resident source: the renderer copies on the GPU and the
             // guest-memory copy (8-10 ms/swap in Color Splash) is skipped.
             if (surface_op({Gx2SurfaceOp::Kind::copy, cpu.gpr[3], cpu.gpr[6],

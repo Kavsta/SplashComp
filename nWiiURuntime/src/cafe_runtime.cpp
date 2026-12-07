@@ -170,6 +170,25 @@ void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
     }
 }
 
+void CafeRuntime::queue_vpad_touch(uint16_t x, uint16_t y, bool down,
+                                   bool motion, uint64_t arrival_us) {
+    const VpadTouch touch{x, y, down, motion, arrival_us};
+    if (motion && !vpad_touch_events_.empty() && vpad_touch_events_.back().motion) {
+        vpad_touch_events_.back() = touch;
+        return;
+    }
+    // Cap the backlog if a title stops polling. Resume with the newest event.
+    if (vpad_touch_events_.size() == 8) {
+        vpad_touch_events_.clear();
+    }
+    vpad_touch_events_.push_back(touch);
+}
+
+void CafeRuntime::cancel_vpad_touch() {
+    vpad_touch_events_.clear();
+    vpad_touch_.down = false;
+}
+
 CafeRuntime::CafeRuntime(ExecutionImage& image)
     : image_(image), proc_ui_(image), gx2_(image) {
     if (const char* path = NWII_CACHED_GETENV("NWIIU_AUDIO_CAPTURE_DIR"); path && *path)
@@ -1050,10 +1069,34 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
                                        vpad_last_buttons_ & ~held, cpu.pc);
-                        // touch validity 3 (INVALID_XY), identity dir matrix
-                        memory.write16(cpu.gpr[4] + 0x58, 3, cpu.pc);
-                        memory.write16(cpu.gpr[4] + 0x60, 3, cpu.pc);
-                        memory.write16(cpu.gpr[4] + 0x68, 3, cpu.pc);
+                        if (!script_only && !vpad_touch_events_.empty()) {
+                            vpad_touch_ = vpad_touch_events_.front();
+                            vpad_touch_events_.pop_front();
+                            if (vpad_touch_.arrival_us != 0) {
+                                const auto read_us = std::chrono::duration_cast<
+                                    std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now().time_since_epoch()).count();
+                                std::fprintf(stderr, "DRC-TOUCH-READ swap=%u down=%u motion=%u "
+                                                     "raw=%u,%u arrival_us=%llu read_us=%lld\n",
+                                             input_swap, unsigned(vpad_touch_.down),
+                                             unsigned(vpad_touch_.motion), unsigned(vpad_touch_.x),
+                                             unsigned(vpad_touch_.y),
+                                             static_cast<unsigned long long>(vpad_touch_.arrival_us),
+                                             static_cast<long long>(read_us));
+                            }
+                        }
+                        const VpadTouch touch = script_only ? VpadTouch{} : vpad_touch_;
+                        // Normal plus two filtered touch slots. A pointer already
+                        // gives stable positions, so all three use the same sample.
+                        for (const uint32_t offset : {0x52u, 0x5Au, 0x62u}) {
+                            if (touch.x != 0 || touch.y != 0 || touch.down) {
+                                memory.write16(cpu.gpr[4] + offset, touch.x, cpu.pc);
+                                memory.write16(cpu.gpr[4] + offset + 2, touch.y, cpu.pc);
+                                memory.write16(cpu.gpr[4] + offset + 4, touch.down ? 1 : 0, cpu.pc);
+                            }
+                            memory.write16(cpu.gpr[4] + offset + 6, touch.down ? 0 : 3, cpu.pc);
+                        }
+                        // Neutral orientation for keyboard and pointer input.
                         memory.write32(cpu.gpr[4] + 0x6C, 0x3F800000, cpu.pc);
                         memory.write32(cpu.gpr[4] + 0x7C, 0x3F800000, cpu.pc);
                         memory.write32(cpu.gpr[4] + 0x8C, 0x3F800000, cpu.pc);
@@ -1869,7 +1912,7 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
         symbol == "GX2SetDefaultAllocator" ||
         symbol == "GX2CopyDisplayList" ||
         symbol == "GX2SetSurfaceSwizzle" ||
-        symbol == "GX2CopySurface" || symbol == "GX2Flush" ||
+        symbol == "GX2Flush" ||
         symbol == "GX2DrawDone" || symbol == "GX2WaitForVsync" ||
         symbol == "GX2SwapScanBuffers" || symbol == "GX2SetTVBuffer" ||
         symbol == "GX2SetDRCBuffer" || symbol == "GX2SetTVEnable" ||

@@ -86,6 +86,22 @@ static void test_bc1_narrow() {
     }
 }
 
+static void test_bc2_alpha_and_color() {
+    const std::array<uint8_t, 16> block{
+        0x10, 0x32, 0x54, 0x76, 0x98, 0xBA, 0xDC, 0xFE,
+        0x1F, 0x00, 0x00, 0xF8, 0xE4, 0xE4, 0xE4, 0xE4,
+    };
+    const auto texels = nwii::runtime::bc2_block_rgba(block.data());
+    const std::array<std::array<uint8_t, 3>, 4> colors{
+        {{0, 0, 255}, {255, 0, 0}, {85, 0, 170}, {170, 0, 85}}};
+    for (size_t i = 0; i < texels.size(); ++i) {
+        const auto& rgb = colors[i % 4];
+        require(std::equal(rgb.begin(), rgb.end(), texels[i].begin()),
+                "bc2 always uses four opaque color endpoints/interpolants");
+        require(texels[i][3] == i * 17, "bc2 low nibble first and full alpha range");
+    }
+}
+
 // cscemu NWIIU_TEX_BC_NATIVE: component maps the native BCn path may take
 // (CPU decode + map == native sampler), host format choice, block detile.
 static void test_bc_native() {
@@ -158,6 +174,7 @@ static void test_bc_native() {
 }
 
 int main() {
+    test_bc2_alpha_and_color();
     test_bc_native();
     test_bcn_bands();
     test_bc1_narrow();

@@ -2079,6 +2079,27 @@ void test_shader_resource_queries_read_packed_resource_word() {
     }
 }
 
+void test_occlusion_query_writes_second_argument() {
+    auto image = make_image();
+    constexpr uint32_t query_import = 0xC0004F90;
+    image.imports.emplace(query_import,
+        nwii::runtime::ImportTarget{"gx2", "GX2QueryGetOcclusionResult"});
+    image.memory.map(kOutputs, 8, {true, true, false});
+    image.memory.write64(kOutputs, 0xFEDCBA9876543210ull, 0);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    CPUContext cpu;
+    cpu.pc = query_import;
+    cpu.lr = kReturn;
+    cpu.gpr[4] = kOutputs;
+    cpu.gpr[5] = 0x80000000;
+    const auto stop = executor.run(cpu, 1);
+    test::require(stop.category == StopCategory::instruction_budget &&
+                      cpu.gpr[3] == 1 && image.memory.read64(kOutputs, 0) == 0,
+                  "occlusion result is written to r4 with r5 unused");
+}
+
 void test_begin_display_list_tracks_user_buffer() {
     auto image = make_image();
     image.memory.map(kDisplayList, 0x200, {true, true, false});
@@ -3164,6 +3185,13 @@ void test_copy_surface_linear_special_to_micro_tiled() {
     image.imports.emplace(
         kCopySurfaceImport,
         nwii::runtime::ImportTarget{"gx2", "GX2CopySurface"});
+    image.memory.map(kDisplayList, 0x200, {true, true, false});
+    image.imports.emplace(kBeginDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2BeginDisplayListEx"});
+    image.imports.emplace(kEndDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2EndDisplayList"});
+    image.imports.emplace(kCallDisplayListImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2CallDisplayList"});
 
     for (const auto [surface, pixels, tile_mode, alignment] :
          std::array{
@@ -3233,6 +3261,35 @@ void test_copy_surface_linear_special_to_micro_tiled() {
     executor.run(cpu, 1);
     test::require(image.memory.read32(kCopyDestination + 4, 0) == 2,
                   "surface copy layout changes rebuild the scaled pixel mapping");
+
+    const auto invoke = [&](uint32_t entry, uint32_t r3 = 0,
+                            uint32_t r4 = 0, uint32_t r6 = 0) {
+        CPUContext call;
+        call.pc = entry;
+        call.lr = kReturn;
+        call.gpr[3] = r3;
+        call.gpr[4] = r4;
+        call.gpr[6] = r6;
+        test::require(executor.run(call, 1).category == StopCategory::instruction_budget,
+                      "display list copy import returns to caller");
+        return call.gpr[3];
+    };
+    constexpr uint32_t sentinel = 0xABCDEF01;
+    constexpr uint32_t rendered = 0xC0FFEE12;
+    image.memory.write32(kCopyDestination, sentinel, 0);
+    invoke(kBeginDisplayListImport, kDisplayList, 0x200);
+    invoke(kCopySurfaceImport, kSurface, 0, destination_surface);
+    const auto list_size = invoke(kEndDisplayListImport);
+    test::require(image.memory.read32(kCopyDestination, 0) == sentinel,
+                  "recording GX2CopySurface leaves the destination untouched");
+
+    // Descriptors are temporary, but the source image is live at replay time.
+    image.memory.write32(kSurface + 0x24, 0, 0);
+    image.memory.write32(destination_surface + 0x24, 0, 0);
+    image.memory.write32(kCopySource, rendered, 0);
+    invoke(kCallDisplayListImport, kDisplayList, list_size);
+    test::require(image.memory.read32(kCopyDestination, 0) == rendered,
+                  "replay uses both captured descriptors and the latest source pixels");
 }
 void test_copy_surface_reached_rg8_linear_special_to_micro_tiled() {
     auto image = make_image();
@@ -4476,6 +4533,7 @@ void test_swap_scan_buffers_advances_status() {
 } // namespace
 
 int main() {
+    test_occlusion_query_writes_second_argument();
     test_index_scratch_nested_capture(4);
     test_index_scratch_nested_capture(8u << 20);
     test_index_scratch_nested_capture(9u << 20);

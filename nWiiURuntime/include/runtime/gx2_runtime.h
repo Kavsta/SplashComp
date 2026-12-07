@@ -574,7 +574,7 @@ private:
     std::vector<std::string> display_list_handler_names_;
     // gx2lean: which argument register carries the recorded payload address
     // (precomputed from the name; replaces per-command string compares).
-    enum class PayloadArg : uint8_t { r3, indices_r6, uniforms_r5 };
+    enum class PayloadArg : uint8_t { r3, indices_r6, uniforms_r5, surface_pair_r3_r6 };
     std::vector<PayloadArg> display_list_payload_arg_;
     // gx2lean replay: one scratch context per nesting depth (replays nest
     // through GX2CallDisplayList), reset per command instead of rebuilt.

@@ -304,7 +304,9 @@ public:
             if (event.type == SDL_EVENT_QUIT) {
                 return false;
             }
-            handle_audio_button(event);
+            if (!handle_drc_touch(event)) {
+                handle_audio_button(event);
+            }
         }
         if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
@@ -363,6 +365,84 @@ public:
     }
 
 private:
+    static constexpr float kDrcWidthFraction = 1.0f / 3.0f;
+
+    bool handle_drc_touch(const SDL_Event& event) {
+        switch (event.type) {
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            if (event.window.windowID == SDL_GetWindowID(window_)) {
+                drc_mouse_down_ = false;
+                cafe_.cancel_vpad_touch();
+            }
+            return false;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (!drc_mouse_down_ || event.motion.windowID != SDL_GetWindowID(window_)) {
+                return false;
+            }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (event.button.button != SDL_BUTTON_LEFT ||
+                event.button.windowID != SDL_GetWindowID(window_)) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+
+        const bool motion = event.type == SDL_EVENT_MOUSE_MOTION;
+        const bool release = event.type == SDL_EVENT_MOUSE_BUTTON_UP;
+        if ((release && !drc_mouse_down_) ||
+            NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr) {
+            return false;
+        }
+
+        const float inset_height = drc_visible_height_.load(std::memory_order_relaxed);
+        int width = 0, height = 0;
+        if (inset_height <= 0 || !SDL_GetWindowSize(window_, &width, &height) ||
+            width <= 0 || height <= 0) {
+            if (drc_mouse_down_) {
+                drc_mouse_down_ = false;
+                cafe_.cancel_vpad_touch();
+                return true;
+            }
+            return false;
+        }
+
+        // Mouse events use window points. The inset covers the same fraction
+        // of the window in points and drawable pixels, including on Retina.
+        const float window_x = motion ? event.motion.x : event.button.x;
+        const float window_y = motion ? event.motion.y : event.button.y;
+        const float x = (window_x / width - (1.0f - kDrcWidthFraction)) / kDrcWidthFraction;
+        const float y = (window_y / height - (1.0f - inset_height)) / inset_height;
+        if (!drc_mouse_down_ && (x < 0 || x >= 1 || y < 0 || y >= 1)) {
+            return false;
+        }
+
+        // SDL captures the mouse during a drag. Clamp outside movement to the
+        // edge so an upward flick can finish even when it leaves the inset.
+        const auto raw_x = static_cast<uint16_t>(std::lround(std::clamp(x, 0.0f, 1.0f) * 4095.0f));
+        const auto raw_y = static_cast<uint16_t>(std::lround((1.0f - std::clamp(y, 0.0f, 1.0f)) *
+                                                             4094.0f + 1.0f));
+        drc_mouse_down_ = !release;
+        uint64_t arrival_us = 0;
+        if (NWII_CACHED_GETENV("NWIIU_DRC_TOUCH_TRACE") != nullptr) {
+            arrival_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const uint64_t now_ns = SDL_GetTicksNS();
+            const uint64_t pending_us = event.common.timestamp <= now_ns ?
+                (now_ns - event.common.timestamp) / 1000 : 0;
+            std::fprintf(stderr, "DRC-TOUCH-EVENT down=%u motion=%u raw=%u,%u "
+                                 "arrival_us=%llu pending_us=%llu\n",
+                         unsigned(drc_mouse_down_), unsigned(motion), unsigned(raw_x),
+                         unsigned(raw_y), static_cast<unsigned long long>(arrival_us),
+                         static_cast<unsigned long long>(pending_us));
+        }
+        cafe_.queue_vpad_touch(raw_x, raw_y, drc_mouse_down_, motion, arrival_us);
+        return true;
+    }
+
     SDL_FRect audio_button_rect() const {
         int width = 0, height = 0;
         SDL_GetWindowSize(window_, &width, &height);
@@ -519,23 +599,25 @@ private:
         };
     }
 
-    void decode_bc1(const Surface& surface, std::vector<uint8_t>& pixels) const {
+    template <uint32_t BlockBytes, typename Decode>
+    void decode_bc_blocks(const Surface& surface, std::vector<uint8_t>& pixels,
+                          Decode decode) const {
         const uint32_t block_pitch = surface.pitch;
         const uint32_t block_width = (surface.width + 3) / 4;
         const uint32_t block_height = (surface.height + 3) / 4;
         for (uint32_t by = band_lo(); by < std::min(block_height, band_hi()); ++by) {
             for (uint32_t bx = 0; bx < block_width; ++bx) {
                 const uint32_t offset = tiled_offset(
-                    bx, by, block_pitch, surface.mode, surface.swizzle, 8);
-                if (offset + 8 > surface.image_size) {
-                    throw std::runtime_error("BC1 block exceeds GX2 surface");
+                    bx, by, block_pitch, surface.mode, surface.swizzle, BlockBytes);
+                if (offset > surface.image_size || BlockBytes > surface.image_size - offset) {
+                    throw std::runtime_error("BC color block exceeds GX2 surface");
                 }
-                std::array<uint8_t, 8> block{};
+                std::array<uint8_t, BlockBytes> block{};
                 for (uint32_t i = 0; i < block.size(); ++i) {
                     block[i] =
                         src8(surface.image + offset + i);
                 }
-                bcn_store_block(bc1_block_rgba(block.data()), bx, by, surface.width,
+                bcn_store_block(decode(block.data()), bx, by, surface.width,
                                 surface.height, pixels.data());
             }
         }
@@ -1140,7 +1222,10 @@ private:
             decode_r11g11b10_float(value, pixels);
             break;
         case 0x31:
-            decode_bc1(value, pixels);
+            decode_bc_blocks<8>(value, pixels, bc1_block_rgba);
+            break;
+        case 0x32:
+            decode_bc_blocks<16>(value, pixels, bc2_block_rgba);
             break;
         case 0x33:
             decode_bc3(value, pixels);
@@ -1681,8 +1766,8 @@ private:
             << value.swizzle << std::dec << " pitch=" << value.pitch << " comp=" << std::hex
             << value.component_map << std::dec << " legacy=" << latte::tile_legacy() << "\n";
         const uint32_t hw = value.format & 0x3Fu;
-        const uint32_t bpe = hw == 0x31 || hw == 0x34 ? 8u : (hw == 0x33 || hw == 0x35) ? 16u : 4u;
-        const bool bc = bpe != 4u || hw == 0x31;
+        const bool bc = hw >= 0x31 && hw <= 0x35;
+        const uint32_t bpe = !bc ? 4u : (hw == 0x31 || hw == 0x34) ? 8u : 16u;
         const uint32_t bw = bc ? (value.width + 3) / 4 : value.width;
         const uint32_t bh = bc ? (value.height + 3) / 4 : value.height;
         for (uint32_t by = 0; by < std::min(bh, 64u); ++by) {
@@ -2040,7 +2125,8 @@ private:
         case 0x11: decode_r24_unorm_x8(value, pixels); break;
         case 0x10: decode_r16g16_float(value, pixels); break;
         case 0x16: decode_r11g11b10_float(value, pixels); break;
-        case 0x31: decode_bc1(value, pixels); break;
+        case 0x31: decode_bc_blocks<8>(value, pixels, bc1_block_rgba); break;
+        case 0x32: decode_bc_blocks<16>(value, pixels, bc2_block_rgba); break;
         case 0x33: decode_bc3(value, pixels); break;
         case 0x34: decode_bc4(value, pixels); break;
         case 0x35: decode_bc5(value, pixels); break;
@@ -2060,8 +2146,7 @@ private:
         }
         const auto decode = [&] { decode_format(value, pixels); };
         const uint32_t hw_format = value.format & 0x3Fu;
-        const bool bc = hw_format == 0x31 || hw_format == 0x33 || hw_format == 0x34 ||
-                        hw_format == 0x35;
+        const bool bc = hw_format >= 0x31 && hw_format <= 0x35;
         if (tex_fast_decode_on() &&
             (bc || hw_format == 0x1A || hw_format == 0x19 || hw_format == 0x01) &&
             value.image_size != 0 && value.image_size <= (64u << 20)) {
@@ -6723,13 +6808,11 @@ private:
             // pm-mfx step 3 NWIIU_UPSCALE_GPU_INPUT: no readback at all; the
             // scaler reads the target on the shared SDL_GPU Metal device.
             if (SDL_Texture* zc = present_upscale_gpu(
-                    gpu_source->second, value.width * gpu_source->second.scale,
-                    value.height * gpu_source->second.scale, scan_up, scan_xfer)) {
+                    gpu_source->second, scan_size.in_w, scan_size.in_h, scan_up, scan_xfer)) {
                 destination.present = zc;
                 // 1x-size placeholder (dumps read the ring surface back)
-                destination.pixels.resize(static_cast<size_t>(value.width) *
-                                          gpu_source->second.scale * value.height *
-                                          gpu_source->second.scale * 4);
+                destination.pixels.resize(static_cast<size_t>(scan_size.in_w) *
+                                          scan_size.in_h * 4);
                 return;
             }
             std::vector<uint8_t> pixels;
@@ -7138,6 +7221,7 @@ private:
         const SDL_FRect destination{
             0.0f, 0.0f, static_cast<float>(output_width),
             static_cast<float>(output_height)};
+        drc_visible_height_.store(0, std::memory_order_relaxed);
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
@@ -7458,15 +7542,23 @@ private:
         }
         Target& drc = scan_targets_[4];
         if (drc.texture == nullptr || drc.width == 0 || drc.height == 0) {
+            drc_visible_height_.store(0, std::memory_order_relaxed);
             return true;
         }
-        const float w = static_cast<float>(output_width) / 3.0f;
+        const float w = static_cast<float>(output_width) * kDrcWidthFraction;
         const float h = w * static_cast<float>(drc.height) /
                         static_cast<float>(drc.width);
         const SDL_FRect rect{static_cast<float>(output_width) - w,
                              static_cast<float>(output_height) - h, w, h};
-        return SDL_RenderTexture(renderer_, drc.texture, nullptr, &rect);
+        if (!SDL_RenderTexture(renderer_, drc.texture, nullptr, &rect)) {
+            return false;
+        }
+        drc_visible_height_.store(h / output_height, std::memory_order_relaxed);
+        return true;
     }
+
+    std::atomic<float> drc_visible_height_{};
+    bool drc_mouse_down_{};
 
     void dump_draw(const Gx2State& state) {
         const char* dir = NWII_CACHED_GETENV("NWIIU_SHADER_DUMP");
