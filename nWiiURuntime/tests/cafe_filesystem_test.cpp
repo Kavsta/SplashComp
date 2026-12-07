@@ -774,7 +774,58 @@ void test_bulk_read_multi_chunk() {
     test::require(images[0] == images[1], "bulk on = bulk off, whole buffer");
 }
 
+void test_system_language_resource() {
+    TempTree tree;
+    Fixture fixture(tree.title, tree.save);
+    fixture.initialize();
+    constexpr std::string_view directory =
+        "/vol/storage_mlc01/sys/title/0005001b/1005c000/content";
+    const std::string path = std::string{directory} + "/language.txt";
+    fixture.string(kPath, directory);
+    test::require(fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat,
+                                             kAllErrors}) == kOk,
+                  "system language directory is available");
+    require_stat(fixture, kStat, 0x80000000, 0555, 0, "system directory stat");
+    test::require(fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle,
+                                             kAllErrors}) == kOk,
+                  "SDK probes the system language directory");
+    const auto directory_handle = fixture.handle();
+    test::require(fixture.call("FSReadDir", {kClientA, kCmdA, directory_handle,
+                                             kBuffer, kAllErrors}) == kOk &&
+                      fixture.guest_string(kBuffer + 0x64) == "language.txt",
+                  "system directory exposes its language file");
+    test::require(fixture.call("FSCloseDir", {kClientA, kCmdA, directory_handle,
+                                              kAllErrors}) == kOk,
+                  "system language directory closes normally");
+
+    fixture.string(kPath, path);
+    fixture.string(kMode, "r");
+    test::require(fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode,
+                                              kHandle, kAllErrors}) == kOk,
+                  "SDK can open its language table");
+    const auto handle = fixture.handle();
+    test::require(fixture.call("FSGetStatFile", {kClientA, kCmdA, handle, kStat,
+                                                 kAllErrors}) == kOk,
+                  "system language handle supports stat");
+    require_stat(fixture, kStat, 0x01000000, 0444, 72, "language file stat");
+    test::require(fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 512,
+                                              handle, 0, kAllErrors}) == 72,
+                  "language file returns its exact length");
+    test::require(fixture.guest_string(kBuffer).starts_with("\"ja\",\n\"en\",\n"),
+                  "Cafe language index 1 resolves to English");
+    test::require(fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 1,
+                                              handle, 0, kAllErrors}) == 0,
+                  "language file returns EOF after its last entry");
+    test::require(fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1, 1,
+                                               handle, 0, kAllErrors}) == kPermission,
+                  "system language handle is read-only");
+    test::require(fixture.call("FSCloseFile", {kClientA, kCmdA, handle,
+                                               kAllErrors}) == kOk,
+                  "system language file closes normally");
+}
+
 int main() {
+    test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
     test_path_validation_containment_and_deterministic_directories();
     test_typed_owned_monotonic_handles_and_client_errors();
