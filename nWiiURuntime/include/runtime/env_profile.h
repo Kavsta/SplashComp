@@ -64,6 +64,13 @@ inline Vars profile_vars(std::string_view name) {
         v.emplace_back(k, "1");
     }
     v.emplace_back("NWIIU_POS_INVARIANT", "2");
+    // pm31 2026-12-07 (tphd-gx2 finding): GX2 import arguments 9+ from r1+8, where
+    // the Cafe EABI caller stores them (all 66 GX2SetDepthStencilControl and 13
+    // GX2SetPolygonControl call sites of Color Splash), instead of r1+40 (caller
+    // locals): the front stencil fail op and the back-face stencil ops are the
+    // game's. Stencil draws get new raster keys: the shipped pipeline list holds
+    // both forms. Correctness set (both Color Splash profiles); env-overridable (=0).
+    v.emplace_back("NWIIU_EABI_STACK_ARGS", "1");
     // pm-silhouette: only the paper-character G-buffer PS gets the explicit depth
     // write (all discarding PS: 30 -> 20 fps on Metal, GPU bound). Hash list from
     // the harbour + Plaza; extend with NWIIU_FRAGDEPTH_LOG=1 PS-HASH lines.
