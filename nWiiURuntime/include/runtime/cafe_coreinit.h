@@ -32,6 +32,22 @@ public:
     static void set_heap_fast(int mode);
     // hitch2 NWIIU_HEAP_FREE_FAST: single-search free path (-1 follows the env var).
     static void set_heap_free_fast(int mode);
+    // pm22 NWIIU_HEAP_MIRROR_DEFER (default off; needs NWIIU_HEAP_FAST and the
+    // delta mirror): during a run of frees on one heap the free-block headers
+    // are written once at the end of the run instead of after every free.
+    // 1 = on; 2 = on + check (pending ranges must lie inside free blocks);
+    // 3 = check + poison the pending free headers until the flush (diagnostic).
+    // -1 follows the env var.
+    static void set_heap_mirror_defer(int mode);
+    struct DeferStats {
+        uint64_t frees{};       // frees taken by the deferred path
+        uint64_t flushes{};     // flushes that wrote a non-empty pending set
+        uint64_t absorbed{};    // write-on-absorb header writes
+        uint64_t violations{};  // check mode: pending range outside a free block
+        uint64_t poisoned{};    // poison mode: headers poisoned until the flush
+        uint64_t max_run{};     // longest run of deferred frees
+    };
+    static DeferStats heap_mirror_defer_stats();
 
     explicit CafeCoreinit(
         ExecutionImage& image,
@@ -81,6 +97,9 @@ uint32_t block_allocatable(uint32_t handle, int32_t alignment,
     uint32_t expanded_allocatable(uint32_t handle, int32_t alignment,
                                   uint32_t pc) const;
     uint32_t expanded_total_free(uint32_t handle, uint32_t pc) const;
+    // pm22: writes every expanded heap's deferred free-block headers now
+    // (no-op when nothing is pending). Heap entry points do this themselves.
+    void flush_deferred_heap_mirrors(uint32_t pc);
 
     void init_mutex(uint32_t address, uint32_t pc);
 void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
@@ -168,6 +187,20 @@ private:
         // heapscan: set when the heap was created with NWIIU_HEAP_FAST; then
         // `free` / `allocated` stay empty and these lists hold the state.
         std::shared_ptr<FastLists> fast{};
+        // pm22 NWIIU_HEAP_MIRROR_DEFER, state of the current run of frees:
+        // free-list header addresses whose guest header may be stale (the
+        // reference's free-list dirty marks; not kept once the run switches
+        // to `defer_walk`, where the flush walks the whole free list),
+        // addresses that stopped being block starts (their shadow entry is
+        // dropped at the flush), the swap the run started in, its length,
+        // and the last list head/tail values written to the heap handle.
+        mutable std::vector<uint32_t> defer_pending{};
+        mutable std::vector<uint32_t> defer_dead{};
+        mutable bool defer_walk{false};
+        mutable uint32_t defer_swap{};
+        mutable uint32_t defer_run{};
+        mutable std::array<uint32_t, 4> lists_written{};
+        mutable bool lists_valid{false};
     };
     struct UnitHeap {
         uint32_t handle;
@@ -240,6 +273,11 @@ struct FastMutexState {
     void mirror_expanded_fast(const ExpandedHeap& heap, uint32_t pc);
     void mirror_block_fast(const ExpandedHeap& heap, uint32_t block,
                            const ExpandedHeap::MirrorRec& rec, uint32_t pc);
+    // pm22 NWIIU_HEAP_MIRROR_DEFER
+    void free_expanded_defer(ExpandedHeap& heap, uint32_t address,
+                             uint32_t pc, int mode);
+    void flush_deferred_mirror(const ExpandedHeap& heap, uint32_t pc);
+    void write_lists_fast(const ExpandedHeap& heap, uint32_t pc, bool cached);
     [[noreturn]] void fault(const char* reason, uint32_t address,
                             uint32_t width, uint32_t pc,
                             MemoryAccess access = MemoryAccess::read) const;
