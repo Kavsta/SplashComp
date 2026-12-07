@@ -15,7 +15,6 @@ uint32_t g_patch_hi = 0u;
 uint32_t g_patched_count = 0;
 bool g_disable_range_active = false;
 bool g_patch_any = false;
-ChainGate g_chain_gate{false, 0xFFFFFFFFu, 0u};  // constant-initialised
 extern const bool g_reloc_blocks_enabled =
     std::getenv("NWIIU_RELOC_BLOCKS") != nullptr;
 

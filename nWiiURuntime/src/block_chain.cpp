@@ -32,6 +32,10 @@ bool block_chain_wanted(const char* block_chain, const char* profile) {
     return false;
 }
 
+// Constant-initialised (no bracket: empty); defined here, before g_block_chain,
+// so the dynamic initialiser below is ordered after it within this unit.
+ChainGate g_chain_gate{false, 0xFFFFFFFFu, 0u};
+
 bool g_block_chain = block_chain_wanted(std::getenv("NWIIU_BLOCK_CHAIN"),
                                         std::getenv("NWIIU_PROFILE")) &&
                      !dispatch_diagnostics_enabled();

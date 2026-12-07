@@ -7,6 +7,7 @@
 #include "nwiiu/recomp/shader_corpus.h"
 #include "nwiiu/recomp/shader_identity.h"
 
+#include <cstdio>
 #include <exception>
 #include <iomanip>
 #include <locale>
@@ -182,6 +183,11 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             batch_accounting.value_or(config.generator_batch_accounting);
         project_options.lean_guard =
             lean_guard.value_or(config.generator_lean_guard);
+        if (project_options.lean_guard && !project_options.chain_blocks) {
+            std::fprintf(stderr,
+                         "warning: --lean-guard has no effect without "
+                         "--chain-blocks\n");
+        }
         const auto image = analyzer::load_rpx(positional[0], config.target);
         const auto analysis = analyzer::analyze(image);
         const auto summary =
@@ -203,7 +209,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.chain_blocks ? "on" : "off")
              << " batch-accounting="
              << (project_options.batch_accounting ? "on" : "off")
-             << (project_options.lean_guard ? " lean-guard=on" : "") << '\n';
+             << (project_options.lean_guard
+                    ? (project_options.chain_blocks ? " lean-guard=on"
+                                                    : " lean-guard=on (inactive)")
+                    : "") << '\n';
         for (const uint32_t hook : summary.uncovered_hooks) {
             text << "WARNING: hook " << std::hex << std::uppercase
                  << std::setw(8) << std::setfill('0') << hook << std::dec

@@ -135,6 +135,16 @@ void test_disable_range() {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "env_chain") == 0) {
+        // NWIIU_BLOCK_CHAIN=1 in the environment: the gate mirrors the switch
+        // from the first line of main (static initialisation order).
+        test::require(nwii::runtime::g_block_chain,
+                      "NWIIU_BLOCK_CHAIN=1 turns g_block_chain on");
+        test::require(g_chain_gate.enabled == nwii::runtime::g_block_chain,
+                      "g_chain_gate.enabled == g_block_chain at start of main");
+        std::puts("chain_gate_test env_chain ok");
+        return 0;
+    }
     if (argc > 1 && std::strcmp(argv[1], "disable") == 0) {
         test_disable_range();
         std::puts("chain_gate_test disable ok");

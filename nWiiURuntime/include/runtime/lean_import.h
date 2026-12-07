@@ -5,6 +5,8 @@
 // its own loop instead of returning to the full Executor::run_slice iteration.
 // Kept out of runtime/executor.h on purpose: every generated block includes
 // that header.
+#include <cstdint>
+
 namespace nwii::runtime {
 // Process-cached NWIIU_LEAN_IMPORT (any value but "" / "0" = on), read on first
 // use so a profile that exports it from a static constructor is seen.
