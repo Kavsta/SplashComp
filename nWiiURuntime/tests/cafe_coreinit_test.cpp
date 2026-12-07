@@ -457,6 +457,27 @@ void test_iob_import_tail_past_section_end() {
     image.memory.validate_range(data_import, 0x30, 0, nwii::runtime::MemoryAccess::write);
 }
 
+// Twilight Princess HD: .dimport_coreinit is 0x48 bytes with _iob at +0x40, so
+// the section ends in the middle of the first 16-byte entry. Only the uncovered
+// words may be mapped (a whole-entry map collides with the section itself).
+void test_iob_import_section_ends_mid_entry() {
+    auto image = make_image();
+    constexpr uint32_t section = 0xC000A940;
+    constexpr uint32_t data_import = section + 0x40;
+    image.memory.map(section, 0x48, {true, true, false});
+    image.memory.map(0xC000A9C0, 0x40, {true, true, false});  // next import section
+    image.memory.write32(data_import, data_import, 0);
+    image.imports.emplace(
+        data_import, nwii::runtime::ImportTarget{"coreinit", "_iob"});
+    Machine machine(image);
+    test::require(image.memory.read32(data_import, 0) == abi::kGhsIob,
+                  "_iob data import patched when the section ends mid-entry");
+    image.memory.validate_range(data_import, 0x30, 0, nwii::runtime::MemoryAccess::write);
+    image.memory.write32(data_import + 0x2C, 0x12345678, 0);
+    test::require(image.memory.read32(data_import + 0x2C, 0) == 0x12345678,
+                  "_iob tail words past a mid-entry section end are writable");
+}
+
 void test_thread_time_exception_and_debug_handlers() {
     auto image = make_image();
     constexpr uint32_t current = kImportBase;
@@ -2596,6 +2617,7 @@ int main() {
     test_thread_time_exception_and_debug_handlers();
     test_ghs_file_lock_pointer();
     test_iob_import_tail_past_section_end();
+    test_iob_import_section_ends_mid_entry();
     test_memcpy_memset_and_ghs_pointer_abi();
     test_scalar_preflights_reject_split_objects_atomically();
     test_os_get_system_info();

@@ -202,18 +202,29 @@ CafeCoreinit::CafeCoreinit(
     for (const auto& [address, import] : image_.imports) {
         if (import.module == "coreinit" && import.symbol == "_iob") {
           // _iob needs three 16-byte entries of data-import space. Map only
-// the entries the image's own .dimport_coreinit section does not
-// already cover, so a section that ends mid-array (Wind Waker HD:
-// 0x90 bytes, _iob at +0x70) does not collide with itself.
-for (uint32_t entry = 0; entry < 3; ++entry) {
-    const uint32_t entry_address =
-        address + entry * abi::kGhsIobEntrySize;
-    try {
-        memory_.validate_range(entry_address, abi::kGhsIobEntrySize, 0,
-                               MemoryAccess::write);
-    } catch (const GuestFault&) {
-        memory_.map(entry_address, abi::kGhsIobEntrySize,
-                    {true, true, false});
+// the words the image's own .dimport_coreinit section does not
+// already cover, so a section that ends mid-array does not collide
+// with itself: Wind Waker HD (0x90 bytes, _iob at +0x70) ends on an
+// entry boundary, Twilight Princess HD (0x48 bytes, _iob at +0x40)
+// ends in the middle of entry 0. Import sections are word aligned.
+const uint32_t iob_bytes = 3 * abi::kGhsIobEntrySize;
+uint32_t run_start = 0, run_bytes = 0;
+for (uint32_t offset = 0; offset <= iob_bytes; offset += 4) {
+    bool mapped = true;
+    if (offset < iob_bytes) {
+        try {
+            memory_.validate_range(address + offset, 4, 0,
+                                   MemoryAccess::write);
+        } catch (const GuestFault&) {
+            mapped = false;
+        }
+    }
+    if (!mapped) {
+        if (run_bytes == 0) run_start = address + offset;
+        run_bytes += 4;
+    } else if (run_bytes != 0) {
+        memory_.map(run_start, run_bytes, {true, true, false});
+        run_bytes = 0;
     }
 }
 memory_.patch32(address, abi::kGhsIob);
