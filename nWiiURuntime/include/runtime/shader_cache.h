@@ -52,6 +52,7 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
 #include <thread>
 #include <cstdint>
@@ -450,6 +451,20 @@ public:
     void set_prewarm_priority(std::vector<uint64_t> identities);
     bool prewarm_priority_done() const { return prio_finished_.load(std::memory_order_acquire); }
     uint64_t prewarm_priority_count() const { return prio_total_.load(std::memory_order_relaxed); }
+    // Tier-2 tail guard (default on with the tiered prewarm; NWIIU_PREWARM_TAIL_HOLD=0 opts out):
+    // between "tier 1 built" and "whole list built" prewarm_tail_pending() is true. An on-demand
+    // compile (a draw whose pipeline / stage is not built yet) calls hold_for_prewarm_tail() first:
+    // it blocks the caller until the tail is done (the compile card shows the progress, via the
+    // pump below) so the pipeline the tail was about to build is a hit instead of a live compile.
+    // Returns true when it waited (the caller looks the pipeline up again). Never waits on a
+    // prewarm thread, with no tail running (warm cache, opt-out, tiering off), or longer than
+    // `max_wait_ms` (a wedged tail must not hang the game).
+    bool prewarm_tail_pending() const { return tail_pending_.load(std::memory_order_acquire); }
+    bool hold_for_prewarm_tail(uint64_t max_wait_ms = 120000);
+    // Optional: called repeatedly while holding, from the holding thread only if it is the thread
+    // that registered the pump (the renderer's, so it can present the card); other threads sleep.
+    void set_tail_hold_pump(std::function<bool()> pump);  // returns false = stop holding (window quit)
+    uint64_t tail_holds() const { return tail_holds_.load(std::memory_order_relaxed); }
 
     // Enable stage assembly with custom stage translators (tests).
     void set_stage_translators(const StageTranslators& s) {
@@ -486,6 +501,12 @@ private:
     std::vector<uint64_t> prio_ids_;  // sorted
     std::atomic<uint64_t> prio_total_{0};
     std::atomic<bool> prio_finished_{false};
+    std::atomic<bool> tail_pending_{false};
+    std::atomic<uint64_t> tail_holds_{0};
+    std::mutex tail_mutex_;
+    std::condition_variable tail_cv_;
+    std::function<bool()> tail_pump_;
+    std::thread::id tail_pump_thread_{};
 };
 
 // Worker count of a prewarm: `env` is NWIIU_SHADER_PREWARM_THREADS (nullptr = unset): a number

@@ -796,6 +796,144 @@ void test_tiered_prewarm() {
                   "finished: no background badge");
 }
 
+// Tail guard: an on-demand compile during the background tail waits for the tail; none otherwise.
+void test_tail_hold() {
+    test::TempDir tmp, listdir;
+    ShaderCache cache(tmp.path(), "s", &stub);
+    const ShaderKey vs_id{21, 22}, ps_id{23, 24}, vs_stage{31, 32}, ps_stage{33, 34};
+    std::vector<PipelineRecord> list;
+    for (uint64_t h = 50; h < 56; ++h) {
+        auto r = rec(h, 1, 0, 0, h);
+        r.vs_id = vs_id;
+        r.ps_id = ps_id;
+        list.push_back(r);
+    }
+    const auto list_file = listdir.path() / "pm.nwpl";
+    test::require(plist::write_list(list_file, list, {}), "write list");
+    test::require(cache.disk().store_stage(vs_stage, stage(1)) && cache.disk().store_stage(ps_stage, stage(2)),
+                  "stages stored");
+    plist::StageIndex idx;
+    idx.set_vs(vs_id, vs_stage);
+    idx.set_ps(ps_id, ps_stage);
+    test::require(idx.save(plist::StageIndex::path(tmp.path()), "s"), "index saved");
+    unsetenv("NWIIU_RASTER_STATE");
+    unsetenv("NWIIU_RT_FORMATS");
+    unsetenv("NWIIU_PREWARM_TAIL_HOLD");
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    const std::vector<uint64_t> tier1{plist::record_identity(list[5]), plist::record_identity(list[2])};
+    const auto is_tier1 = [](const PipelineRecord& r) { return r.pipeline_hash == 52 || r.pipeline_hash == 55; };
+
+    test::require(!cache.prewarm_tail_pending() && !cache.hold_for_prewarm_tail(), "no prewarm: never waits");
+
+    // a transition during the tail waits until the tail is done
+    cache.set_prewarm_priority(tier1);
+    std::atomic<bool> release{false};
+    auto job = cache.prewarm_async(
+        [&](const PipelineRecord& r, const LatteTranslation&) {
+            while (!is_tier1(r) && !release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return true;
+        },
+        2);
+    for (int i = 0; i < 2500 && !cache.prewarm_priority_done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    test::require(cache.prewarm_priority_done() && cache.prewarm_tail_pending(), "tier 1 done, tail pending");
+    std::atomic<int> pumped{0};
+    std::atomic<bool> waited{false}, returned{false};
+    std::thread transition([&] {
+        waited = cache.hold_for_prewarm_tail(60000);
+        returned = true;
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(80));
+    test::require(!returned.load() && progress::counters().tail_hold.load(),
+                  "the transition is held while the tail runs (card flag set)");
+    progress::Snapshot snap = progress::read();
+    test::require(snap.tail_hold, "snapshot carries the hold");
+    release.store(true);
+    job->wait();
+    transition.join();
+    test::require(waited.load() && returned.load() && !cache.prewarm_tail_pending() &&
+                      !progress::counters().tail_hold.load() && cache.tail_holds() == 1,
+                  "released when the tail ends; flags cleared; one hold counted");
+
+    // after the tail: no wait
+    test::require(!cache.hold_for_prewarm_tail(), "tail done: no wait");
+
+    // a prewarm thread never waits on itself
+    cache.set_prewarm_priority(tier1);
+    std::atomic<bool> hold_tail{true};
+    std::atomic<bool> replay_thread_waited{true};
+    auto job2 = cache.prewarm_async(
+        [&](const PipelineRecord& r, const LatteTranslation&) {
+            while (!is_tier1(r) && hold_tail.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return true;
+        },
+        2);
+    for (int i = 0; i < 2500 && !cache.prewarm_priority_done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    progress::t_replay_thread = true;
+    replay_thread_waited = cache.hold_for_prewarm_tail(50);
+    progress::t_replay_thread = false;
+    test::require(!replay_thread_waited.load(), "replay threads are excluded");
+
+    // the pump runs on the registering thread; returning false stops the hold; the cap bounds it
+    cache.set_tail_hold_pump([&] {
+        pumped++;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return pumped.load() < 5;
+    });
+    test::require(cache.hold_for_prewarm_tail(60000) && pumped.load() == 5 && cache.prewarm_tail_pending(),
+                  "pump called on this thread, false ends the hold with the tail still running");
+    cache.set_tail_hold_pump({});
+    const auto t0 = std::chrono::steady_clock::now();
+    test::require(cache.hold_for_prewarm_tail(60) && cache.prewarm_tail_pending() &&
+                      std::chrono::steady_clock::now() - t0 < std::chrono::seconds(5),
+                  "a wedged tail cannot hold longer than the cap");
+    hold_tail.store(false);
+    job2->wait();
+    test::require(!cache.prewarm_tail_pending(), "tail over");
+
+    // warm cache: the tail is over almost at once, a later transition does not wait
+    cache.set_prewarm_priority(tier1);
+    cache.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 2);
+    test::require(!cache.prewarm_tail_pending() && !cache.hold_for_prewarm_tail(), "finished tail: no wait");
+
+    // opt-out: NWIIU_PREWARM_TAIL_HOLD=0 keeps the old behaviour (no hold, tail never pending)
+    setenv("NWIIU_PREWARM_TAIL_HOLD", "0", 1);
+    cache.set_prewarm_priority(tier1);
+    std::atomic<bool> release3{false};
+    auto job3 = cache.prewarm_async(
+        [&](const PipelineRecord& r, const LatteTranslation&) {
+            while (!is_tier1(r) && !release3.load()) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            return true;
+        },
+        2);
+    for (int i = 0; i < 2500 && !cache.prewarm_priority_done(); ++i)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    test::require(cache.prewarm_priority_done() && !cache.prewarm_tail_pending() && !cache.hold_for_prewarm_tail(),
+                  "opt-out: tier 1 done, tail running, no hold");
+    release3.store(true);
+    job3->wait();
+    unsetenv("NWIIU_PREWARM_TAIL_HOLD");
+    unsetenv("NWIIU_PREWARM_LIST");
+
+    // priority off: a plain prewarm never creates a tail
+    cache.set_prewarm_priority({});
+    cache.prewarm(nullptr, 2);
+    test::require(!cache.prewarm_tail_pending() && !cache.hold_for_prewarm_tail(), "no tier, no tail");
+
+    // overlay: a held transition shows the full card even while the badge state is set
+    progress::Snapshot s;
+    s.replay_total = 10;
+    s.replay_done = 4;
+    s.replay_bg = true;
+    progress::Overlay ov;
+    test::require(ov.step(s, 1000).mode == progress::Mode::Badge, "tail without a hold = badge");
+    s.tail_hold = true;
+    const auto v = ov.step(s, 1010);
+    test::require(v.mode == progress::Mode::Card && v.fraction > 0.39f && v.fraction < 0.41f,
+                  "tail hold = card with the whole-list progress");
+}
+
 // review-shader: list / index / signature / variant / priority writes replace the file atomically, from several
 // threads at once, and leave no temp file behind when they fail
 void test_atomic_writes() {
@@ -1081,6 +1219,7 @@ int main() {
     test_priority_file_and_identity();
     test_thread_count_and_partition();
     test_tiered_prewarm();
+    test_tail_hold();
     test_prewarm_cancel_and_deadline();
     test_priority_selection();
     test_priority_auto_resume_room();

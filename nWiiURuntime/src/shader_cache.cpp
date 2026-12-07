@@ -1392,6 +1392,43 @@ ShaderCache* ShaderCache::instance() {
     return cache;
 }
 
+void ShaderCache::set_tail_hold_pump(std::function<bool()> pump) {
+    std::lock_guard lock(tail_mutex_);
+    tail_pump_ = std::move(pump);
+    tail_pump_thread_ = tail_pump_ ? std::this_thread::get_id() : std::thread::id{};
+}
+
+bool ShaderCache::hold_for_prewarm_tail(uint64_t max_wait_ms) {
+    if (progress::t_replay_thread || !tail_pending_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    const uint64_t t0 = progress::now_ms();
+    tail_holds_.fetch_add(1, std::memory_order_relaxed);
+    auto& c = progress::counters();
+    c.tail_hold.store(true, std::memory_order_relaxed);
+    std::function<bool()> pump;
+    {
+        std::lock_guard lock(tail_mutex_);
+        if (tail_pump_ && tail_pump_thread_ == std::this_thread::get_id()) pump = tail_pump_;
+    }
+    std::fprintf(stderr, "SHADER-PREWARM-TAIL-HOLD begin hold=%llu pump=%d\n",
+                 static_cast<unsigned long long>(tail_holds_.load(std::memory_order_relaxed)), pump ? 1 : 0);
+    while (tail_pending_.load(std::memory_order_acquire) && progress::now_ms() - t0 < max_wait_ms) {
+        if (pump) {
+            if (!pump()) break;
+        } else {
+            std::unique_lock lock(tail_mutex_);
+            tail_cv_.wait_for(lock, std::chrono::milliseconds(5),
+                              [&] { return !tail_pending_.load(std::memory_order_acquire); });
+        }
+    }
+    c.tail_hold.store(false, std::memory_order_relaxed);
+    std::fprintf(stderr, "SHADER-PREWARM-TAIL-HOLD end waited_ms=%llu pending=%d\n",
+                 static_cast<unsigned long long>(progress::now_ms() - t0),
+                 tail_pending_.load(std::memory_order_acquire) ? 1 : 0);
+    return true;
+}
+
 LatteTranslation ShaderCache::build(const LatteShaderInput& input,
                                     const ShaderKey& key, int* stage_hits) {
     if (!use_stages_) {
@@ -1405,8 +1442,14 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
     const ShaderKey vkey = vs_stage_key(input.vs_program, input.vs_regs, sig, stamp_);
     const ShaderKey pkey = ps_stage_key(input.ps_program, stamp_, input.ps_regs, input.ps_cube_mask);
     LatteStage vs, ps;
-    const bool vhit = disk_.load_stage(vkey, vs) == ShaderDiskCache::Load::hit;
-    const bool phit = disk_.load_stage(pkey, ps) == ShaderDiskCache::Load::hit;
+    bool vhit = disk_.load_stage(vkey, vs) == ShaderDiskCache::Load::hit;
+    bool phit = disk_.load_stage(pkey, ps) == ShaderDiskCache::Load::hit;
+    if (!vhit || !phit) {
+        if (hold_for_prewarm_tail()) {  // the tail may have built these stages meanwhile
+            vhit = disk_.load_stage(vkey, vs) == ShaderDiskCache::Load::hit;
+            phit = disk_.load_stage(pkey, ps) == ShaderDiskCache::Load::hit;
+        }
+    }
     if (stage_hits != nullptr) {
         *stage_hits = (vhit ? 1 : 0) + (phit ? 1 : 0);
     }
@@ -1578,6 +1621,11 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     std::vector<PipelineRecord> updates;  // S5 (under index_mutex)
     const plist::PsCatalog* catalog = ps_catalog_.get();
     const uint64_t start = progress::now_ms();
+    // NWIIU_PREWARM_TAIL_HOLD=0 opts out of the tail guard (default on).
+    const bool tail_hold_enabled = [] {
+        const char* v = std::getenv("NWIIU_PREWARM_TAIL_HOLD");
+        return v == nullptr || v[0] != '0';
+    }();
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> built{0}, skipped{0}, failed{0}, deadline_skipped{0}, cancelled{0};
     std::atomic<uint64_t> us_load{0}, us_build{0}, us_staged{0};
@@ -1770,6 +1818,10 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
             if (i < n_prio && prio_done.fetch_add(1) + 1 == n_prio) {
                 c.replay_bg.store(true, std::memory_order_relaxed);
                 c.replay_total.fetch_add(records.size() - n_prio, std::memory_order_relaxed);
+                if (tail_hold_enabled) {
+                    tail_pending_.store(true, std::memory_order_release);
+                    c.tail_hold_possible.store(true, std::memory_order_relaxed);
+                }
                 prio_finished_.store(true, std::memory_order_release);
                 std::fprintf(stderr, "SHADER-PREWARM-PRIORITY tier1=%zu of %zu done at %llu ms\n",
                              n_prio, records.size(),
@@ -1786,6 +1838,12 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
     for (auto& t : pool) {
         t.join();
     }
+    {   // the tail is over (done, skipped or cancelled): release every on-demand hold
+        std::lock_guard lock(tail_mutex_);
+        tail_pending_.store(false, std::memory_order_release);
+        c.tail_hold_possible.store(false, std::memory_order_relaxed);
+    }
+    tail_cv_.notify_all();
     if (trace) {
         const uint64_t wall = std::max<uint64_t>(progress::now_ms() - start, 1);
         std::vector<uint32_t> ld, bd, ends;

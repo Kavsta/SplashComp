@@ -47,6 +47,9 @@ struct Counters {
     std::atomic<uint64_t> replay_total{0}, replay_done{0};
     // Tiered prewarm (default off): tier 1 is built, the rest of the replay runs behind the game.
     std::atomic<bool> replay_bg{false};
+    // Tail guard (ShaderCache::hold_for_prewarm_tail): a draw is held until the tail finishes.
+    std::atomic<bool> tail_hold{false};
+    std::atomic<bool> tail_hold_possible{false};
     // Live compiles (render thread, not replay work).
     std::atomic<int32_t> live{0};
     std::atomic<uint64_t> live_started{0}, live_finished{0};
@@ -145,6 +148,7 @@ private:
 struct Snapshot {
     uint64_t replay_done = 0, replay_total = 0;
     bool replay_bg = false;
+    bool tail_hold = false;  // a draw waits for the background tail (ShaderCache::hold_for_prewarm_tail)
     int32_t live = 0;
     uint64_t stalls = 0, stall_ms = 0, last_stall_end_ms = 0;
     uint64_t live_translate = 0, live_pipeline = 0, live_async = 0;
@@ -159,6 +163,7 @@ inline Snapshot read(const Counters& c = counters()) {
     s.replay_done =
         std::min(c.replay_done.load(std::memory_order_relaxed), s.replay_total);
     s.replay_bg = c.replay_bg.load(std::memory_order_relaxed);
+    s.tail_hold = c.tail_hold.load(std::memory_order_relaxed);
     s.live = c.live.load(std::memory_order_relaxed);
     s.stalls = c.stalls.load(std::memory_order_relaxed);
     s.stall_ms = c.stall_ms.load(std::memory_order_relaxed);
@@ -249,6 +254,13 @@ public:
             return v;
         }
         const bool replaying = s.replay_total != 0 && s.replay_done < s.replay_total;
+        if (replaying && s.replay_bg && s.tail_hold) {
+            // A draw (room load) is held until the tail is built: the full card, bar = whole list.
+            v.mode = Mode::Card;
+            v.fraction = static_cast<float>(s.replay_done) / static_cast<float>(s.replay_total);
+            card_until_ = now + kCardHoldMs;
+            return v;
+        }
         if (replaying && s.replay_bg) {
             // Tier 1 is built and the game runs: the remaining records show as the small badge.
             v.mode = Mode::Badge;
