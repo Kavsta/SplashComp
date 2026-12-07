@@ -18,6 +18,8 @@
 #include <map>
 #include <sys/wait.h>
 
+#include <zlib.h>
+
 namespace {
 using namespace nwii::runtime;
 using namespace nwii::runtime::scan;
@@ -807,6 +809,74 @@ void C1_gfd_container() {
     o4.profile.roots = {"content/shaders", "content/Effect"};
     const auto r4 = run_scan(o4);
     check(r4.archives == 2 && r4.gfd_files == 2 && r4.unique_ps == 4, "C1 bfsha and gfd together");
+}
+
+// gzip-wrapped resource pack (`*.pack.gz`: a TMPK-style table, then GX2 shader files): found only when the
+// profile names the "gzip" compression; the decompressed bytes dedupe against a raw copy; damage is reported.
+std::vector<uint8_t> gzip_bytes(const std::vector<uint8_t>& raw) {
+    z_stream zs{};
+    deflateInit2(&zs, 6, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY);
+    std::vector<uint8_t> out(deflateBound(&zs, static_cast<uLong>(raw.size())) + 64);
+    zs.next_in = const_cast<Bytef*>(raw.data());
+    zs.avail_in = static_cast<uInt>(raw.size());
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    deflate(&zs, Z_FINISH);
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return out;
+}
+
+void C4_gzip_pack() {
+    test::TempDir tmp;
+    const auto vp = fx::vertex_program(0), pp = fx::pixel_program();
+    const std::vector<uint32_t> vregs{0x108, 0, 4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x7F, 1, 0x100};
+    const std::vector<uint32_t> pregs{2, 2, 0x14000002, 0, 1, 0x100};
+    const auto c = gfd_fx::container({vp}, {vregs}, {pp}, {pregs});
+    std::vector<uint8_t> pack{'T', 'M', 'P', 'K', 0, 0, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0};
+    pack.resize(0x100, 0);
+    pack.insert(pack.end(), c.begin(), c.end());
+    write_bytes(tmp.path() / "content/Shaders.pack.gz", gzip_bytes(pack));
+    auto o = options(tmp.path(), tmp.path() / "c");
+    o.profile.containers = {"gfd"};
+    o.profile.roots = {"content"};
+    o.profile.extensions = {"pack"};
+    check(run_scan(o).gfd_files == 0, "C4 gzip packs are not read unless the profile names gzip");
+    o.profile.compression = {"gzip", "none"};
+    check(validate_profile(o.profile).empty(), "C4 gzip compression accepted");
+    const auto r = run_scan(o);
+    check(!r.refused && r.failures.empty() && r.gfd_files == 1 && r.unique_vs == 1 && r.unique_ps == 1 &&
+              r.ps_translated == 1,
+          "C4 shaders found inside the gzip pack and translated");
+    write_bytes(tmp.path() / "content/raw/Shaders.pack", pack);  // same bytes uncompressed
+    auto gz = gzip_bytes(pack);
+    gz.resize(gz.size() / 2);
+    write_bytes(tmp.path() / "content/broken.pack.gz", gz);
+    auto o2 = options(tmp.path(), tmp.path() / "c2");
+    o2.profile = o.profile;
+    const auto r2 = run_scan(o2);
+    check(r2.gfd_files == 1 && r2.archives_duplicate == 1 && r2.archives_failed == 1 &&
+              r2.archive_errors.size() == 1 && r2.archive_errors[0].find("broken.pack.gz") == 0,
+          "C4 raw copy deduped by content, truncated gzip reported");
+    auto o3 = options(tmp.path(), tmp.path() / "c3");
+    o3.profile = o.profile;
+    o3.profile.compression = {"gzip"};
+    const auto r3 = run_scan(o3);
+    check(r3.gfd_files == 1 && r3.archives_duplicate == 0 && r3.archives_failed == 1,
+          "C4 compression gzip alone skips raw files");
+    // NWIIU_SCAN_MSL_DIR: every translated stage (PS, VS conformance) converted to MSL and written
+    const auto msl_dir = tmp.path() / "msl";
+    std::filesystem::create_directories(msl_dir);
+    setenv("NWIIU_SCAN_MSL_DIR", msl_dir.c_str(), 1);
+    auto o4 = options(tmp.path(), tmp.path() / "c4");
+    o4.profile = o3.profile;
+    const auto r4 = run_scan(o4);
+    unsetenv("NWIIU_SCAN_MSL_DIR");
+    const auto ps_msl = slurp(msl_dir / "ps_Shaders.pack_1.metal");
+    const auto vs_msl = slurp(msl_dir / "vs_Shaders.pack_0.metal");
+    check(r4.failures.empty() && r4.vs_conformance == 1 && ps_msl.find("fragment") != std::string::npos &&
+              ps_msl.find("main0") != std::string::npos && vs_msl.find("vertex") != std::string::npos,
+          "C4 MSL aid writes the converted PS and VS stages");
 }
 
 // ------------------------------------------------- rpx_gfd + record-size sibling
@@ -1601,6 +1671,7 @@ int main(int argc, char** argv) {
     P2_list_from_another_box_prewarms_from_scan_stages();
     C1_gfd_container();
     C2_rpx_gfd_container();
+    C4_gzip_pack();
     C3_record_size_sibling();
     V1_register_variants();
     V2_variant_misses_and_harvest_check();
