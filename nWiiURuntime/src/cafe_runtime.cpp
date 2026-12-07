@@ -19,12 +19,33 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#include <memory>
 #include <utility>
 #include <zlib.h>
 #include "runtime/pad_script.h"
 
 namespace nwii::runtime {
 void register_lzma920(CafeRuntime& runtime);
+
+namespace {
+bool stub_missing_hle() {
+    const char* value = std::getenv("NWIIU_STUB_MISSING_HLE");
+    return value != nullptr && value[0] != '\0' && value[0] != '0';
+}
+
+HleHandler missing_hle_stub(const ImportTarget& target) {
+    return [name = target.module + "::" + target.symbol,
+            calls = std::make_shared<uint64_t>(0)](CPUContext& cpu,
+                                                   GuestMemory&) {
+        if ((*calls)++ == 0) {
+            std::fprintf(stderr, "STUB-HLE %s first call lr=%08X r3=%08X r4=%08X\n",
+                         name.c_str(), cpu.lr, cpu.gpr[3], cpu.gpr[4]);
+        }
+        cpu.gpr[3] = 0;
+        return HleAction::return_to_lr;
+    };
+}
+}  // namespace
 
 // Opt-in local PCM evidence. A capture.start marker begins one bounded capture;
 // ordinary playback does no file I/O. Samples precede host mute/device gain.
@@ -2060,6 +2081,12 @@ void CafeRuntime::register_imports(Executor& executor) const {
         std::cout << "MISSING HLE: " << target.module << "::"
                   << target.symbol << " at 0x" << std::hex << address
                   << std::dec << '\n';
+        // Bring-up aid (default off): NWIIU_STUB_MISSING_HLE=1 installs a stub
+        // that returns 0 in r3 and logs its first call, so one run lists every
+        // missing import a title reaches instead of stopping at the first.
+        if (stub_missing_hle()) {
+            executor.register_hle(address, missing_hle_stub(target));
+        }
     }
 
     std::cout << "Total missing HLE imports: " << missing_count << '\n';

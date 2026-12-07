@@ -166,6 +166,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 
 | Gate | What it does |
 | --- | --- |
+| `NWIIU_STUB_MISSING_HLE=1` | Bring-up aid: every import without a handler returns 0 in r3 (logs `STUB-HLE <module>::<symbol>` on its first call) instead of stopping with `missing_hle`, so one run lists every missing import a new title reaches. Results past a stubbed constructor-like import are not trustworthy. |
 | `NWIIU_PAD_SCRIPT=<file>` | Scripted input, lines `<swap> <buttons> <frames>` (`A`, `PLUS`, ...; left stick `LSU/LSD/LSL/LSR`, right stick `RS*`, or `LS:<x>:<y>`). Samples: `tools/wwhd-pad-*.txt`. |
 | `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: use only the pad script, with neutral input outside its intervals. Unset for live keyboard, mouse and controller input. |
 | `NWIIU_DRC_PRESENT=1` | Start with the GamePad in the lower-right corner. Use the macOS GamePad menu to change its layout during play. Click, hold or drag inside the visible GamePad to send touch input. |
