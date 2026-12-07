@@ -57,6 +57,29 @@ constexpr int32_t kErrorTooBig = -0x3002A;
 constexpr int32_t kErrorOutOfRange = -0x3002B;
 constexpr int32_t kErrorOutOfResources = -0x3002C;
 
+// The SDK uses this system resource to turn cafe.language into a two-letter
+// code, including when it selects the localized mesh on the Save Block.
+constexpr std::string_view kLanguageDirectory =
+    "/vol/storage_mlc01/sys/title/0005001b/1005c000/content";
+constexpr std::string_view kLanguageFile =
+    "/vol/storage_mlc01/sys/title/0005001b/1005c000/content/language.txt";
+constexpr std::string_view kLanguageCodes =
+    "\"ja\",\n\"en\",\n\"fr\",\n\"de\",\n\"it\",\n\"es\",\n"
+    "\"zh\",\n\"ko\",\n\"nl\",\n\"pt\",\n\"ru\",\n\"zh\",\n";
+
+size_t copy_buffered_read(GuestMemory& memory, uint32_t destination,
+                          const std::vector<uint8_t>& contents, uint64_t position,
+                          uint64_t requested, uint32_t pc, bool bulk) {
+    if (position >= contents.size()) {
+        return 0;
+    }
+    const auto start = static_cast<size_t>(position);
+    const auto count = static_cast<size_t>(
+        std::min<uint64_t>(requested, contents.size() - start));
+    fsbulk::copy_to_guest(memory, destination, contents.data() + start, count, pc, bulk);
+    return count;
+}
+
 static bool g_stat_raw_lz = false;  // raw .lz stat unless alias
 std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
     if (path.extension() != ".lz" ||
@@ -777,6 +800,24 @@ int32_t CafeFilesystem::open_file(
     if (!save && parsed->write) {
         return finish(client, kErrorPermission, error_mask);
     }
+    const auto register_file = [&](File file) {
+        const auto handle = allocate_handle();
+        if (handle == 0) {
+            return finish(client, kErrorOutOfResources, error_mask);
+        }
+        abi::write_u32(memory_, output_handle, 0, handle, pc);
+        files_.emplace(handle, std::move(file));
+        return success(client);
+    };
+    if (!save && guest_path == kLanguageFile) {
+        File file;
+        file.client = client;
+        file.path = kLanguageFile;
+        file.read = true;
+        file.system_language = true;
+        file.decoded_contents.assign(kLanguageCodes.begin(), kLanguageCodes.end());
+        return register_file(std::move(file));
+    }
     int32_t detail{};
     const auto resolved = save
                               ? resolve_save(slot, guest_path, parsed->create,
@@ -855,13 +896,7 @@ int32_t CafeFilesystem::open_file(
         const auto end = file.stream.tellp();
         file.position = end < 0 ? 0 : static_cast<uint64_t>(end);
     }
-    const auto handle = allocate_handle();
-    if (handle == 0) {
-        return finish(client, kErrorOutOfResources, error_mask);
-    }
-    abi::write_u32(memory_, output_handle, 0, handle, pc);
-    files_.emplace(handle, std::move(file));
-    return success(client);
+    return register_file(std::move(file));
 }
 
 int32_t CafeFilesystem::open_directory(
@@ -874,16 +909,22 @@ int32_t CafeFilesystem::open_directory(
     if (output_handle == 0) {
         return finish(client, kErrorInvalidBuffer, error_mask);
     }
-    int32_t detail{};
-    const auto resolved = save ? resolve_save(slot, guest_path, false, detail)
-                               : resolve_content(guest_path, false, detail, client);
-    if (!resolved) {
-        return finish(client, detail, error_mask);
-    }
-    auto entries = snapshot_directory(resolved->path, resolved->writable,
-                                      detail);
-    if (!entries) {
-        return finish(client, detail, error_mask);
+    std::optional<std::vector<DirectoryEntry>> entries;
+    if (!save && guest_path == kLanguageDirectory) {
+        entries.emplace();
+        entries->push_back({"language.txt", kStatFile, 0444u,
+                            static_cast<uint32_t>(kLanguageCodes.size())});
+    } else {
+        int32_t detail{};
+        const auto resolved = save ? resolve_save(slot, guest_path, false, detail)
+                                   : resolve_content(guest_path, false, detail, client);
+        if (!resolved) {
+            return finish(client, detail, error_mask);
+        }
+        entries = snapshot_directory(resolved->path, resolved->writable, detail);
+        if (!entries) {
+            return finish(client, detail, error_mask);
+        }
     }
     const auto handle = allocate_handle();
     if (handle == 0) {
@@ -1087,6 +1128,15 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
                                        : kErrorInvalidPath,
                           mask);
         }
+        if (*path == kLanguageDirectory || *path == kLanguageFile) {
+            const bool directory = *path == kLanguageDirectory;
+            write_stat(cpu.gpr[6],
+                       DirectoryEntry{{}, directory ? kStatDirectory : kStatFile,
+                                      directory ? 0555u : 0444u,
+                                      directory ? 0u : static_cast<uint32_t>(kLanguageCodes.size())},
+                       cpu.pc);
+            return success(client);
+        }
         int32_t detail{};
         const auto resolved = resolve_content(*path, false, detail, client);
         if (!resolved) {
@@ -1159,6 +1209,13 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (cpu.gpr[6] == 0) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
+        if (file->second.system_language) {
+            write_stat(cpu.gpr[6],
+                       DirectoryEntry{{}, kStatFile, 0444u,
+                                      static_cast<uint32_t>(kLanguageCodes.size())},
+                       cpu.pc);
+            return success(client);
+        }
         g_stat_raw_lz = file->second.decoded_contents.empty();
         write_stat(cpu.gpr[6], file->second.path,
                    file->second.namespace_writable, cpu.pc);
@@ -1196,16 +1253,8 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         // hitches NWIIU_FS_READ_BULK: one validated memcpy per chunk
         const bool bulk = fsbulk::on();
         if (!file.decoded_contents.empty()) {
-            const uint64_t available =
-                file.position < file.decoded_contents.size()
-                    ? file.decoded_contents.size() - file.position
-                    : 0;
-            transferred = std::min(total, available);
-            fsbulk::copy_to_guest(
-                memory_, cpu.gpr[5],
-                reinterpret_cast<const uint8_t*>(file.decoded_contents.data()) +
-                    static_cast<size_t>(file.position),
-                static_cast<size_t>(transferred), cpu.pc, bulk);
+            transferred = copy_buffered_read(memory_, cpu.gpr[5], file.decoded_contents,
+                                             file.position, total, cpu.pc, bulk);
         } else {
             file.stream.clear();
             file.stream.seekg(static_cast<std::streamoff>(file.position),
@@ -1283,6 +1332,16 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, kErrorInvalidBuffer, mask);
         }
         const uint64_t position = cpu.gpr[8];
+        const bool bulk = fsbulk::on();  // hitches NWIIU_FS_READ_BULK
+        if (file.system_language) {
+            const auto count = copy_buffered_read(memory_, cpu.gpr[5], file.decoded_contents,
+                                                  position, total, cpu.pc, bulk);
+            file.position = position + count;
+            if (count == 0) {
+                return finish(client, kErrorEndFile, mask);
+            }
+            return success(client, static_cast<int32_t>(count / cpu.gpr[6]));
+        }
         uint64_t transferred{};
         file.stream.clear();
         file.stream.seekg(static_cast<std::streamoff>(position),
@@ -1290,7 +1349,6 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
         if (file.stream.fail()) {
             return finish(client, kErrorOutOfRange, mask);
         }
-        const bool bulk = fsbulk::on();  // hitches NWIIU_FS_READ_BULK
         transferred = fsbulk::read_stream(
             file.stream, total, bulk ? fsbulk::kBulkChunk : fsbulk::kLegacyChunk,
             [&](const uint8_t* data, size_t n, uint64_t offset) {

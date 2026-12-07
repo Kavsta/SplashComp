@@ -50,6 +50,7 @@ private:
         bool write{};
         bool append{};
         bool namespace_writable{};
+        bool system_language{};
     };
 
     struct DirectoryEntry {
