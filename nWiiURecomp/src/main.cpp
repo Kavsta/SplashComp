@@ -6,7 +6,6 @@
 #include "runtime/machine.h"
 #include "runtime/native_hooks.h"
 
-#include <cstdlib>
 #include <exception>
 #include <iostream>
 #include <string_view>
@@ -35,10 +34,6 @@ int main(int argc, char** argv) {
             options.config ? nwiiu::analyzer::load_game_config(*options.config)
                            : nwiiu::recomp::builtin_profile();
 
-        if (options.save_root) {
-            // The renderer reads the resume room from the save the game boots (tiered prewarm, `auto`).
-            setenv("NWIIU_SAVE_ROOT", options.save_root->string().c_str(), 1);
-        }
         auto rpx = nwiiu::analyzer::load_rpx(options.input, config.target);
         auto image = nwii::runtime::make_execution_image(rpx);
         nwii::runtime::Machine machine(image, options.title_root,

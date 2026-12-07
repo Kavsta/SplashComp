@@ -31,6 +31,9 @@ public:
     std::optional<std::filesystem::path>
     resolve_content_path(std::string_view guest_path) const noexcept;
 
+    // The save root the launch was given (--save-root), canonical; nullopt without one.
+    const std::optional<std::filesystem::path>& save_root() const { return save_root_; }
+
 private:
     struct OpenMode {
         bool read{};
