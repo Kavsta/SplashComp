@@ -38,6 +38,8 @@ struct Counts {
 // keys come from the same msl:: functions the build calls.
 void fragment_msl(const std::filesystem::path& dir, const std::vector<uint32_t>& spirv,
                   uint32_t samplers, const Options& o, Counts& c) {
+    const bool optimize = o.optimize_fragments &&
+        msl::color_splash_card_fragment(spirv) == msl::ColorSplashCardFragment::none;
     struct Base {
         std::vector<uint32_t> spv;
         bool needs_depth;
@@ -51,10 +53,10 @@ void fragment_msl(const std::filesystem::path& dir, const std::vector<uint32_t>&
     }
     std::set<std::string> seen;
     const auto one = [&](const std::vector<uint32_t>& spv, bool has_depth) {
-        const bool opt_cached = o.optimize_fragments && o.opt_cache;
+        const bool opt_cached = optimize && o.opt_cache;
         std::vector<uint32_t> optimized;
         const std::vector<uint32_t>* final_spv = &spv;
-        if (o.optimize_fragments && !opt_cached) {
+        if (optimize && !opt_cached) {
             optimized = spirvopt::optimize_fragment(spv);
             final_spv = &optimized;
         }

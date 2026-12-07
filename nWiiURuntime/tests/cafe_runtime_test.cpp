@@ -412,6 +412,51 @@ void test_vpad_read_reports_live_sticks_and_release() {
                   "releasing keyboard directions centers both live sticks");
 }
 
+void test_vpad_touch_preserves_edges_and_latest_drag_point() {
+    auto image = make_image();
+    CafeRuntime cafe(image);
+    Executor executor(image);
+    cafe.register_imports(executor);
+    const auto expect_sample = [&](uint16_t x, uint16_t y, bool down) {
+        CPUContext cpu;
+        cpu.pc = kVpadRead;
+        cpu.lr = kReturn;
+        cpu.gpr[3] = 0;
+        cpu.gpr[4] = kData;
+        cpu.gpr[5] = 1;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget &&
+                          cpu.gpr[3] == 1,
+                      "VPADRead returns a touch sample");
+        for (const auto offset : {0x52u, 0x5Au, 0x62u}) {
+            const uint32_t data = kData + offset;
+            test::require(image.memory.read16(data, 0) == x &&
+                              image.memory.read16(data + 2, 0) == y &&
+                              image.memory.read16(data + 4, 0) == (down ? 1 : 0) &&
+                              image.memory.read16(data + 6, 0) == (down ? 0 : 3),
+                          "VPADRead carries position, contact and validity to each touch slot");
+        }
+    };
+    cafe.queue_vpad_touch(100, 400, true, false);
+    cafe.queue_vpad_touch(100, 400, false, false);
+    expect_sample(100, 400, true);
+    expect_sample(100, 400, false);
+
+    cafe.queue_vpad_touch(200, 600, true, false);
+    cafe.queue_vpad_touch(210, 650, true, true);
+    cafe.queue_vpad_touch(220, 700, true, true);
+    cafe.queue_vpad_touch(230, 720, false, false);
+    expect_sample(200, 600, true);
+    expect_sample(220, 700, true);
+    expect_sample(230, 720, false);
+
+    cafe.queue_vpad_touch(120, 400, true, false);
+    expect_sample(120, 400, true);
+    expect_sample(120, 400, true);
+    cafe.queue_vpad_touch(130, 450, true, true);
+    cafe.cancel_vpad_touch();
+    expect_sample(120, 400, false);
+}
+
 void test_vpad_touch_calibration_matches_drc_resolution() {
     auto image = make_image();
     image.memory.write16(kData + 0x80, 4095, 0);
@@ -648,6 +693,7 @@ void test_vpad_script_only(bool active) {
     cafe.register_imports(executor);
     cafe.set_vpad_buttons(0x4000);
     cafe.set_vpad_sticks(1.f, 1.f, -1.f, 1.f);
+    cafe.queue_vpad_touch(100, 400, true, false);
     CPUContext cpu;
     cpu.lr = kReturn;
     cpu.pc = kVpadRead;
@@ -663,6 +709,9 @@ void test_vpad_script_only(bool active) {
                       image.memory.read32(kData + 0x14, 0) == 0 &&
                       image.memory.read32(kData + 0x18, 0) == 0,
                   "script-only input excludes live sticks, including outside script intervals");
+    test::require(image.memory.read16(kData + 0x56, 0) == 0 &&
+                      image.memory.read16(kData + 0x58, 0) == 3,
+                  "script-only input excludes live touch");
 }
 
 int main(int argc, char** argv) {
@@ -694,6 +743,7 @@ int main(int argc, char** argv) {
     test_vpad_read_reports_host_button_transitions();
     test_vpad_read_reports_live_sticks_and_release();
     test_vpad_scripted_left_stick();
+    test_vpad_touch_preserves_edges_and_latest_drag_point();
     test_vpad_touch_calibration_matches_drc_resolution();
     test_final_mix_capture_interleaves_guest_stereo();
     test_ax_voice_mixes_pcm16_into_final_output();

@@ -173,6 +173,11 @@ std::string metal_vertex_text_passes_env(std::string text, bool specialize_enabl
                                          bool hash_validated, std::optional<std::string>* specialized,
                                          VertexRegsPath* path = nullptr);
 
+// Match the Color Splash card materials before pipeline specialization.
+enum class ColorSplashCardFragment { none, gamepad, tv };
+ColorSplashCardFragment color_splash_card_fragment(const std::vector<uint32_t>& spirv);
+std::string with_incoming_fragment_depth(std::string source);
+
 // Cache key for converted MSL: hash of SPIR-V words, stage, sampler count,
 // backend tag and the converter stamp (bump kConverterVersion on any change
 // of options/remap). Hex string.

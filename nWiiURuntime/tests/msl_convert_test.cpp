@@ -97,6 +97,15 @@ int main() {
                   "fragment textures 0,1");
     test::require(has(pmsl, "[[sampler(0)]]") && has(pmsl, "[[sampler(1)]]"),
                   "fragment samplers 0,1");
+    const auto late_depth = with_incoming_fragment_depth(pmsl);
+    test::require(has(late_depth, "cardPosition [[position]]") &&
+                      has(late_depth, "cardDepth [[depth(any)]]") &&
+                      has(late_depth, "out.cardDepth = in.cardPosition.z;") &&
+                      has(late_depth, "out.outColor ="),
+                  "incoming depth preserves the fragment's color output and bindings");
+    test::require(with_incoming_fragment_depth(late_depth) == late_depth &&
+                      with_incoming_fragment_depth(vmsl) == vmsl,
+                  "explicit depth is added once to supported fragment entry points");
     bool threw = false;
     try { spirv_to_msl({1, 2, 3}, Stage::vertex, 0); } catch (const std::exception&) { threw = true; }
     test::require(threw, "garbage SPIR-V throws");

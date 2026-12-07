@@ -127,7 +127,8 @@ inline std::pair<uint32_t, uint32_t> bcn_band(uint32_t t, uint32_t bands, uint32
 
 // pmsblock: one BC1 block (8 bytes) to 16 RGBA8 texels, row-major in the
 // 4x4 block. c0 > c1: 4-colour mode; else 3 colours + transparent black.
-inline std::array<std::array<uint8_t, 4>, 16> bc1_block_rgba(const uint8_t* block) {
+inline std::array<std::array<uint8_t, 4>, 16> bc_color_block_rgba(
+    const uint8_t* block, bool force_four_colors) {
     const auto rgb565 = [](uint16_t v) {
         return std::array<uint8_t, 4>{static_cast<uint8_t>(((v >> 11) & 31u) * 255u / 31u),
                                       static_cast<uint8_t>(((v >> 5) & 63u) * 255u / 63u),
@@ -135,9 +136,10 @@ inline std::array<std::array<uint8_t, 4>, 16> bc1_block_rgba(const uint8_t* bloc
     };
     const uint16_t c0 = static_cast<uint16_t>(block[0] | (block[1] << 8));
     const uint16_t c1 = static_cast<uint16_t>(block[2] | (block[3] << 8));
+    const bool four_colors = force_four_colors || c0 > c1;
     std::array<std::array<uint8_t, 4>, 4> colors{rgb565(c0), rgb565(c1), {}, {}};
     for (uint32_t c = 0; c < 3; ++c) {
-        if (c0 > c1) {
+        if (four_colors) {
             colors[2][c] = static_cast<uint8_t>((2u * colors[0][c] + colors[1][c]) / 3u);
             colors[3][c] = static_cast<uint8_t>((colors[0][c] + 2u * colors[1][c]) / 3u);
         } else {
@@ -146,13 +148,27 @@ inline std::array<std::array<uint8_t, 4>, 16> bc1_block_rgba(const uint8_t* bloc
         }
     }
     colors[2][3] = 255;
-    colors[3][3] = c0 > c1 ? 255 : 0;
+    colors[3][3] = four_colors ? 255 : 0;
     const uint32_t indices = static_cast<uint32_t>(block[4]) | (static_cast<uint32_t>(block[5]) << 8) |
                              (static_cast<uint32_t>(block[6]) << 16) |
                              (static_cast<uint32_t>(block[7]) << 24);
     std::array<std::array<uint8_t, 4>, 16> out{};
     for (uint32_t i = 0; i < 16; ++i) out[i] = colors[(indices >> (2u * i)) & 3u];
     return out;
+}
+
+inline std::array<std::array<uint8_t, 4>, 16> bc1_block_rgba(const uint8_t* block) {
+    return bc_color_block_rgba(block, false);
+}
+
+// BC2 stores 16 explicit alpha nibbles followed by an opaque four-color block.
+inline std::array<std::array<uint8_t, 4>, 16> bc2_block_rgba(const uint8_t* block) {
+    auto texels = bc_color_block_rgba(block + 8, true);
+    for (size_t i = 0; i < texels.size(); ++i) {
+        const uint8_t alpha = (block[i / 2] >> (4u * (i % 2))) & 0xFu;
+        texels[i][3] = alpha * 17u;
+    }
+    return texels;
 }
 
 // pmsblock: write a decoded 4x4 block at block (bx, by) into a width x height

@@ -518,6 +518,42 @@ std::string metal_vertex_text_passes_env(std::string text, bool specialize_enabl
     return out ? std::move(*out) : std::move(text);
 }
 
+ColorSplashCardFragment color_splash_card_fragment(const std::vector<uint32_t>& spirv) {
+    uint64_t expected = 0;
+    ColorSplashCardFragment card;
+    switch (spirv.size()) {
+        case 32199:
+            expected = 0x0556cbdd3630ebd0ull;
+            card = ColorSplashCardFragment::gamepad;
+            break;
+        case 65554:
+            expected = 0xb0c9929de2481cfbull;
+            card = ColorSplashCardFragment::tv;
+            break;
+        default: return ColorSplashCardFragment::none;
+    }
+    if (fnv(spirv.data(), spirv.size() * sizeof(uint32_t)) != expected) {
+        return ColorSplashCardFragment::none;
+    }
+    return card;
+}
+
+std::string with_incoming_fragment_depth(std::string source) {
+    constexpr std::string_view output_init = "main0_out out = {};";
+    const auto output = source.find('{', source.find("struct main0_out"));
+    const auto input = source.find('{', source.find("struct main0_in"));
+    const auto init = source.find(output_init, source.find("fragment main0_out main0("));
+    if (output == std::string::npos || input == std::string::npos ||
+        init == std::string::npos || source.find("[[position]]") != std::string::npos ||
+        source.find("[[depth(") != std::string::npos) {
+        return source;
+    }
+    source.insert(init + output_init.size(), "\n    out.cardDepth = in.cardPosition.z;");
+    source.insert(input + 1, "\n    float4 cardPosition [[position]];");
+    source.insert(output + 1, "\n    float cardDepth [[depth(any)]];");
+    return source;
+}
+
 std::string spirv_to_msl(const std::vector<uint32_t>& spirv, Stage stage,
                          uint32_t sampler_count, bool frag_depth) {
     Ctx c;

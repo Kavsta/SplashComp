@@ -2649,6 +2649,10 @@ private:
         // stall counters); prewarm threads are excluded by t_replay_thread.
         progress::LiveScope live_compile(progress::LiveKind::pipeline);
         const bool metal = backend_ == msl::Backend::metal;
+        const auto card_fragment = metal ? msl::color_splash_card_fragment(translated.fragment_spirv)
+                                         : msl::ColorSplashCardFragment::none;
+        const bool original_card_fragment = card_fragment != msl::ColorSplashCardFragment::none;
+        const bool optimize_fragment = optimize_fragments_ && !original_card_fragment;
         // pm-silhouette narrowing (both backends): the injected
         // gl_FragDepth = FragCoord.z (NWIIU_DISCARD_FRAGDEPTH) stays only for
         // pipelines whose depth test is EQUAL/LEQUAL; elsewhere it is stripped
@@ -2727,7 +2731,7 @@ private:
         // csshaderlist S3: with NWIIU_SHADER_OPT_CACHE=1 the Metal path keys the
         // fragment MSL on the pre-optimizer SPIR-V and runs the optimizer only
         // on an MSL miss (fragment_msl filled here, the converter below skipped).
-        const bool opt_cached = metal && optimize_fragments_ && !msl_dir.empty() &&
+        const bool opt_cached = metal && optimize_fragment && !msl_dir.empty() &&
                                 msl::opt_cache_enabled();
         std::string fragment_msl;
         if (opt_cached) {
@@ -2737,7 +2741,7 @@ private:
                 has_depth_target, &spirvopt::optimize_fragment);
         }
         std::vector<uint32_t> optimized_fs;
-        if (optimize_fragments_ && !opt_cached) {
+        if (optimize_fragment && !opt_cached) {
             optimized_fs = spirvopt::optimize_fragment(*fs_spirv);
             fs_spirv = &optimized_fs;
         }
@@ -2769,7 +2773,20 @@ private:
                 specialize_vertex &&
                     (vs_hash == 0xe88edb54 || vs_hash == 0xca1e7d00 || vs_hash == 0xd43292a4),
                 true, &specialized_vs);
-            fragment_msl = msl::metal_text_passes_env(std::move(fragment_msl), "ps", false);
+            if (original_card_fragment) {
+                if (auto override_source = msl::msl_override(fragment_msl)) {
+                    fragment_msl = std::move(*override_source);
+                }
+            } else {
+                fragment_msl = msl::metal_text_passes_env(std::move(fragment_msl), "ps", false);
+            }
+            // Late depth testing preserves the alpha-tested TV card face on Metal.
+            // Write the incoming depth while keeping the existing comparison.
+            if (card_fragment == msl::ColorSplashCardFragment::tv && has_depth_target &&
+                raster_info->depth_test &&
+                (raster_info->depth_func == 2 || raster_info->depth_func == 3)) {
+                fragment_msl = msl::with_incoming_fragment_depth(std::move(fragment_msl));
+            }
         }
         if (metal) {
             if (const char* salt = msl::cold_salt()) {  // diag: Metal compiler cache miss, last

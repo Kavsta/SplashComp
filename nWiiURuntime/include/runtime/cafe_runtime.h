@@ -8,6 +8,7 @@
 
 #include <array>
 #include <atomic>
+#include <deque>
 #include <map>
 #include <memory>
 #include <string>
@@ -50,6 +51,9 @@ public:
         vpad_buttons_ = buttons;
     }
     void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
+    void queue_vpad_touch(uint16_t x, uint16_t y, bool down, bool motion,
+                          uint64_t arrival_us = 0);
+    void cancel_vpad_touch();
     Gx2Runtime& gx2() { return gx2_; }
     const Gx2Runtime& gx2() const { return gx2_; }
     CafeProcUi& proc_ui() { return proc_ui_; }
@@ -130,6 +134,13 @@ private:
     uint32_t vpad_buttons_{};
     uint32_t vpad_last_buttons_{};
     std::array<float, 4> vpad_sticks_{};
+    struct VpadTouch {
+        uint16_t x{}, y{};
+        bool down{}, motion{};
+        uint64_t arrival_us{};
+    };
+    VpadTouch vpad_touch_{};
+    std::deque<VpadTouch> vpad_touch_events_;
     CafeProcUi proc_ui_;
     CafePadscore padscore_;
     CafeAct act_;
