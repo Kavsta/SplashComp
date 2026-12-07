@@ -21,7 +21,7 @@ title_id = "000500001F600B00"
 # with every profile: the two env switches then do nothing.
 chain_blocks     = true
 batch_accounting = true
-# lean_guard      = true   # pm19: one-global chain guard (default off; docs/env.md)
+lean_guard      = true   # pm19: one-global chain guard (USER-approved 12-07; docs/env.md; --no-lean-guard generates without)
 
 [hle_hooks]
 # Inlined LZ11 decode loop of the resource loader. Installed with NWIIU_HLE_LZ11=1

@@ -224,6 +224,13 @@ inline Vars profile_vars(std::string_view name) {
         // ms, the plaza guest frame 44.8 -> 43.6 ms (3 runs per arm). Env-
         // overridable (=0).
         v.emplace_back("NWIIU_HEAP_FAST", "1");
+        // pm19 2026-12-07, USER-approved: hot HLE import calls are handled
+        // inside the lean dispatcher (runtime only, needs NWIIU_NATIVE_CHAIN).
+        // b2 prisma route, 3 runs per arm: route main thread 8.31 -> 7.82 ms,
+        // fountain -0.80 ms, frames > 40 ms 3.3 -> 1.0, speed 1.000, 0 live
+        // compiles; lean_import_test covers every slice boundary. Falls back
+        // to the full path under any per-dispatch diagnostic. Env-overridable (=0).
+        v.emplace_back("NWIIU_LEAN_IMPORT", "1");
         // hitch2 2026-12-06, USER-approved: display-list replay arena merges
         // free blocks when returned, so the arena-exhaustion GC (5-23 ms inside
         // one GX2CallDisplayList, once per ~100 swaps at the fountain) is gone.
