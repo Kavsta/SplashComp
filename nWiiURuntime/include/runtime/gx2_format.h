@@ -229,6 +229,23 @@ inline std::vector<uint8_t> texels_to_rgba8(HostFormat f, uint8_t bytes_per_texe
 }
 
 
+// tphd-gx2: sampled Latte R4_G4 (0x02) and R5_G6_B5 (0x08) texels -> RGBA8,
+// as Cemu's LatteTextureLoader (TextureDecoder_R4G4_UNORM_To_RG8,
+// TextureDecoder_R5G6B5_UNORM_To_RGBA8): R4G4 = R in the high nibble, G in the
+// low one; R5G6B5 (16-bit little-endian texel) = R bits 0-4, G 5-10, B 11-15.
+// Missing channels: B 0, A 255 (the component map is applied afterwards).
+// Bit replication: 4-bit v*17, 5-bit (v<<3)|(v>>2), 6-bit (v<<2)|(v>>4), so
+// the maximum maps to 255. Twilight Princess HD ships both (IA4 / RGB565 art).
+constexpr std::array<uint8_t, 4> r4g4_to_rgba8(uint8_t texel) {
+    return {static_cast<uint8_t>((texel >> 4) * 17u), static_cast<uint8_t>((texel & 0xFu) * 17u), 0,
+            255};
+}
+constexpr std::array<uint8_t, 4> r5g6b5_to_rgba8(uint16_t texel) {
+    const uint32_t r = texel & 0x1Fu, g = (texel >> 5) & 0x3Fu, b = (texel >> 11) & 0x1Fu;
+    return {static_cast<uint8_t>((r << 3) | (r >> 2)), static_cast<uint8_t>((g << 2) | (g >> 4)),
+            static_cast<uint8_t>((b << 3) | (b >> 2)), 255};
+}
+
 // pmfix2: bank/pipe swizzle (SWIZZLE bits 8-10) of slice `slice` of a macro
 // tiled array / cube surface: rotates by 2 per slice (fitted on the harbour
 // cube maps: slices 0..5 = 0,2,4,6,0,2 for base 0).
