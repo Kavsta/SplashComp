@@ -916,6 +916,17 @@ void test_tail_hold() {
     unsetenv("NWIIU_PREWARM_TAIL_HOLD");
     unsetenv("NWIIU_PREWARM_LIST");
 
+    // test aid: NWIIU_PREWARM_TAIL_SLOW_MS slows only the tail records
+    setenv("NWIIU_PREWARM_TAIL_SLOW_MS", "60", 1);
+    setenv("NWIIU_PREWARM_LIST", list_file.c_str(), 1);
+    cache.set_prewarm_priority(tier1);
+    const auto ts0 = std::chrono::steady_clock::now();
+    cache.prewarm([](const PipelineRecord&, const LatteTranslation&) { return true; }, 2);
+    const auto slow_ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - ts0).count();
+    test::require(slow_ms >= 110, "the slow-tail aid delays the 4 tail records (2 workers x 60 ms each)");
+    unsetenv("NWIIU_PREWARM_TAIL_SLOW_MS");
+    unsetenv("NWIIU_PREWARM_LIST");
+
     // priority off: a plain prewarm never creates a tail
     cache.set_prewarm_priority({});
     cache.prewarm(nullptr, 2);
