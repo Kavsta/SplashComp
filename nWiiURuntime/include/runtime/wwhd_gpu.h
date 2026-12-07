@@ -2645,6 +2645,15 @@ private:
                 return found->second;
             }
         }
+        // The background tail of the tiered prewarm may be about to build exactly this pipeline:
+        // wait for it (compile card) instead of compiling on demand, then look again.
+        if (auto* tail_cache = shcache::ShaderCache::instance();
+            tail_cache != nullptr && tail_cache->hold_for_prewarm_tail()) {
+            std::lock_guard lock(pipelines_mutex_);
+            if (const auto found = pipelines_.find(pkey); found != pipelines_.end()) {
+                return found->second;
+            }
+        }
         // Miss: a live compile when this is the render thread (progress card /
         // stall counters); prewarm threads are excluded by t_replay_thread.
         progress::LiveScope live_compile(progress::LiveKind::pipeline);

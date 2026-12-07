@@ -268,6 +268,8 @@ public:
             async_queue_.clear();
         }
         gx2_.attach_event_callback(nullptr, nullptr);
+        if (auto* tail_cache = shcache::ShaderCache::instance(); tail_cache != nullptr)
+            tail_cache->set_tail_hold_pump({});  // the pump captures this renderer
         if (prewarm_job_) prewarm_job_->cancel();  // a background prewarm: stop, do not finish the list
         prewarm_job_.reset();
         std::fprintf(stderr, "%s\n",
@@ -3245,6 +3247,11 @@ private:
         } else {
             prewarm_job_ = cache->prewarm_async(build_fn, 0, max_ms);
         }
+        if (prio_mode) {
+            // Tail guard: a room load whose draws would compile on demand while the background tail
+            // still runs waits for the tail behind the compile card (this thread presents it).
+            cache->set_tail_hold_pump([this] { return pump_tail_hold_card(); });
+        }
         const auto card_done = [&] {
             return prewarm_job_->done() || (prio_mode && cache->prewarm_priority_done());
         };
@@ -3331,6 +3338,26 @@ private:
                      static_cast<unsigned long long>(SDL_GetTicks() - start), hold ? 1 : 0,
                      static_cast<unsigned long long>(pretr_ms),
                      prio_mode ? (" priority=" + prio_tag + " tier1=" + std::to_string(prio_ids)).c_str() : "");
+    }
+
+    // One iteration of the tail-guard wait (ShaderCache::hold_for_prewarm_tail), on the renderer
+    // thread: keep the window alive and show the compile card with the progress. Events stay
+    // queued (nothing is drained, so no button-up is lost); a pending quit ends the wait.
+    bool pump_tail_hold_card() {
+        SDL_PumpEvents();
+        if (SDL_HasEvent(SDL_EVENT_QUIT)) return false;  // stop holding; pump_events() handles the quit
+        auto view = progress_overlay_.step(progress::read(), progress::now_ms());
+        view.mode = progress::Mode::Card;
+        SDL_SetRenderTarget(renderer_, nullptr);
+        SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255);
+        SDL_RenderClear(renderer_);
+        if (progress::card_enabled()) {
+            progress::draw_card(renderer_, view, progress::now_ms());
+        }
+        draw_audio_button();
+        SDL_RenderPresent(renderer_);
+        SDL_Delay(16);
+        return true;
     }
 
     // Progress card / badge on top of the presented frame.
