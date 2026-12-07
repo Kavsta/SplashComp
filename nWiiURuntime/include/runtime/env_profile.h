@@ -237,6 +237,13 @@ inline Vars profile_vars(std::string_view name) {
         // compiles; lean_import_test covers every slice boundary. Falls back
         // to the full path under any per-dispatch diagnostic. Env-overridable (=0).
         v.emplace_back("NWIIU_LEAN_IMPORT", "1");
+        // pm25 2026-12-07 (cbbf191): free-block headers of a run of
+        // MEMFreeToExpHeap calls written once per run (needs HEAP_FAST and
+        // HEAP_MIRROR_DELTA, both in this profile). b2 PGO exe, 3 runs per arm:
+        // frame 1321 present 51.6 -> 34.6 ms, frames > 34 ms -2.7, > 40 ms -1.0,
+        // route +0.00, fountain -0.16 ms, speed 1.000, 0 live compiles,
+        // framediff on == off. Env-overridable (=0).
+        v.emplace_back("NWIIU_HEAP_MIRROR_DEFER", "1");
         // hitch2 2026-12-06, USER-approved: display-list replay arena merges
         // free blocks when returned, so the arena-exhaustion GC (5-23 ms inside
         // one GX2CallDisplayList, once per ~100 swaps at the fountain) is gone.

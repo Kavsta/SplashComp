@@ -455,6 +455,22 @@ void test_lean_import_row() {
     test::require(std::string(e.get("NWIIU_LEAN_IMPORT")) == "0", "explicit =0 wins over the row");
 }
 
+// pm28: deferred free-block headers on in the fast profile only, env-overridable.
+void test_heap_defer_row() {
+    test::require(has(profile_vars("color-splash-fast"), "NWIIU_HEAP_MIRROR_DEFER", "1"),
+                  "color-splash-fast sets NWIIU_HEAP_MIRROR_DEFER=1");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_HEAP_MIRROR_DEFER", "other profiles leave HEAP_MIRROR_DEFER unset");
+        }
+    }
+    Env e;
+    e.set("NWIIU_HEAP_MIRROR_DEFER", "0");
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    test::require(std::string(e.get("NWIIU_HEAP_MIRROR_DEFER")) == "0", "explicit =0 wins over the row");
+}
+
 // hitch2 2026-12-06: display-list arena fast path on in the fast profile only;
 // the heap-free diagnostic path stays off.
 void test_dl_arena_fast_row() {
@@ -562,6 +578,7 @@ int main() {
     test_tex_preload_rows();
     test_heap_fast_row();
     test_lean_import_row();
+    test_heap_defer_row();
     test_dl_arena_fast_row();
     test_unknown_and_empty();
     test_color_splash();
