@@ -81,14 +81,19 @@ void test_depth_sample_path() {
 }
 
 void test_depth_entry_match_and_copy() {
-    // shadow depth 1024x1024 and scene depth copy 1280x720 share E1535000
-    test::require(depth_entry_matches(false, 0xE1535000, 1024, 1024, 0xE1535000, 1280, 720),
+    constexpr std::array<uint32_t, 2> scene{1280, 720};
+    constexpr std::array<uint32_t, 2> shadow{1024, 1024};
+    constexpr std::array<uint32_t, 2> effects{512, 512};
+    constexpr uint32_t image = 0xE1535000;
+    test::require(depth_entry_matches(false, image, shadow, shadow, image, scene),
                   "legacy: address only");
-    test::require(!depth_entry_matches(true, 0xE1535000, 1024, 1024, 0xE1535000, 1280, 720),
-                  "fix: different size is a different surface");
-    test::require(depth_entry_matches(true, 0xE1535000, 1280, 720, 0xE1535000, 1280, 720),
-                  "fix: same size matches");
-    test::require(!depth_entry_matches(true, 0xE1535000, 1280, 720, 0xE1536000, 1280, 720),
+    test::require(!depth_entry_matches(true, image, shadow, shadow, image, scene),
+                  "different descriptor size is a different surface");
+    test::require(!depth_entry_matches(true, image, scene, effects, image, scene),
+                  "the smaller effects attachment cannot back the full-size scene");
+    test::require(depth_entry_matches(true, image, scene, scene, image, scene),
+                  "the full-size attachment backs the scene");
+    test::require(!depth_entry_matches(true, image, scene, scene, image + 0x1000, scene),
                   "other address");
     test::require(depth_copy_possible(true, true, 1280, 720, 1280, 720, 0),
                   "copy possible");

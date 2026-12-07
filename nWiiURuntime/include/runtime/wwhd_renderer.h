@@ -5973,9 +5973,11 @@ private:
         const auto destination = surface(op.b);
         DepthEntry* source_entry = nullptr;
         for (auto& [key, entry] : depth_targets_) {
-            if (std::get<0>(std::get<0>(key)) == source.image &&
-                std::get<1>(std::get<0>(key)) == source.width &&
-                std::get<2>(std::get<0>(key)) == source.height) {
+            const auto& descriptor = std::get<0>(key);
+            if (depth_entry_matches(true, std::get<0>(descriptor),
+                                    {std::get<1>(descriptor), std::get<2>(descriptor)},
+                                    {entry.texture.width, entry.texture.height},
+                                    source.image, {source.width, source.height})) {
                 source_entry = &entry;
                 break;
             }
@@ -6252,9 +6254,9 @@ private:
         for (auto& [key, entry] : depth_targets_) {
             const auto& depth_key = std::get<0>(key);
             if (!depth_entry_matches(depth_fix_on_, std::get<0>(depth_key),
-                                     std::get<1>(depth_key),
-                                     std::get<2>(depth_key), value.image,
-                                     value.width, value.height)) {
+                                     {std::get<1>(depth_key), std::get<2>(depth_key)},
+                                     {entry.texture.width, entry.texture.height},
+                                     value.image, {value.width, value.height})) {
                 continue;
             }
             // pmfix F2 (NWIIU_DEPTH_SAMPLE_FIX): decided from THIS draw's depth

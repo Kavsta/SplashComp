@@ -172,15 +172,17 @@ constexpr DepthSamplePath depth_sample_path(bool fix_on, bool has_gpu_entry,
                                  : DepthSamplePath::gpu_bind;
 }
 
-// A GPU depth entry (key: image, width, height) serves a sampled depth surface
-// only when the sizes agree: the same guest address is reused for the 1024x1024
-// shadow-map depth and the 1280x720 scene-depth copy (Color Splash E1535000).
+// One guest depth descriptor can back differently sized GPU attachments.
+// A 512x512 effect pass may bind the same descriptor as the 1280x720 scene,
+// so matching the descriptor alone can copy or sample the smaller attachment.
 constexpr bool depth_entry_matches(bool fix_on, uint32_t entry_image,
-                                   uint32_t entry_w, uint32_t entry_h,
-                                   uint32_t sampled_image, uint32_t sampled_w,
-                                   uint32_t sampled_h) {
+                                   std::array<uint32_t, 2> descriptor_size,
+                                   std::array<uint32_t, 2> attachment_size,
+                                   uint32_t sampled_image,
+                                   std::array<uint32_t, 2> sampled_size) {
     return entry_image == sampled_image &&
-           (!fix_on || (entry_w == sampled_w && entry_h == sampled_h));
+           (!fix_on || (descriptor_size == sampled_size &&
+                        attachment_size == sampled_size));
 }
 
 // GX2ConvertDepthBufferToTextureSurface on GPU: needs a GPU depth source of
