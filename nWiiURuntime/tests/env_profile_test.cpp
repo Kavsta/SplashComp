@@ -471,6 +471,24 @@ void test_heap_defer_row() {
     test::require(std::string(e.get("NWIIU_HEAP_MIRROR_DEFER")) == "0", "explicit =0 wins over the row");
 }
 
+// pm31 (pm30 6156ad9): resident vertex slabs on in the fast profile only, env-overridable.
+void test_resident_slab_row() {
+    const auto f = profile_vars("color-splash-fast");
+    test::require(has(f, "NWIIU_RESIDENT_SLAB", "1"), "color-splash-fast sets NWIIU_RESIDENT_SLAB=1");
+    test::require(has(f, "NWIIU_RESIDENT_GEOMETRY", "1") && has(f, "NWIIU_GPU_BATCH", "2"),
+                  "the slab row's prerequisites are in the same profile");
+    for (const char* name : {"color-splash", "wwhd", "wwhd-fast"}) {
+        for (const auto& [key, val] : profile_vars(name)) {
+            test::require(key != "NWIIU_RESIDENT_SLAB", "other profiles leave RESIDENT_SLAB unset");
+        }
+    }
+    Env e;
+    e.set("NWIIU_RESIDENT_SLAB", "0");
+    apply("color-splash-fast", [&](const char* k) { return e.get(k); },
+          [&](const char* k, const char* v) { e.set(k, v); });
+    test::require(std::string(e.get("NWIIU_RESIDENT_SLAB")) == "0", "explicit =0 wins over the row");
+}
+
 // pm31: Cafe EABI stack arguments (NWIIU_EABI_STACK_ARGS=1) in both Color Splash
 // profiles (correctness set), not in the WWHD profiles, env-overridable.
 void test_eabi_stack_args_row() {
@@ -601,6 +619,7 @@ int main() {
     test_lean_import_row();
     test_heap_defer_row();
     test_eabi_stack_args_row();
+    test_resident_slab_row();
     test_dl_arena_fast_row();
     test_unknown_and_empty();
     test_color_splash();

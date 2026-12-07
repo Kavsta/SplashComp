@@ -259,6 +259,14 @@ inline Vars profile_vars(std::string_view name) {
         // replay payload bytes in a scratch window: no new guest-visible
         // state, framediff within phase noise. Env-overridable (=0). HEAP_FREE_FAST is not set (~1 ms).
         v.emplace_back("NWIIU_DL_ARENA_FAST", "1");
+        // pm30 2026-12-07 (6156ad9), main 12-07 (pre-release batch): resident vertex
+        // vectors sub-allocated from 4 MB slab buffers, so SDL's Metal backend no
+        // longer scans thousands of per-vector buffers per bind. b2 quiet A/B x3:
+        // render-thread busy route 7.95 -> 7.30 ms, fountain 11.89 -> 10.64 ms,
+        // frames > 34 ms 18.3 -> 15.7, > 40 ms 2.0 -> 0.7, GPU memory -30 MB, main
+        // thread unchanged, speed 1.000, 0 live compiles. Needs RESIDENT_GEOMETRY
+        // + GPU_BATCH=2 (both in this profile). Env-overridable (=0).
+        v.emplace_back("NWIIU_RESIDENT_SLAB", "1");
     }
     return v;
 }
