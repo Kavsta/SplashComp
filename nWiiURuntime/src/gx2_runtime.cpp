@@ -359,9 +359,15 @@ void bind_texture(GuestMemory& memory, uint32_t descriptor, uint32_t unit,
 void bind_attrib_buffer(GuestMemory& memory, uint32_t index, uint32_t size,
                         uint32_t stride, uint32_t address, uint32_t pc,
                         std::array<Gx2AttribBufferState, 16>& buffers) {
-    if (index >= buffers.size() || size == 0) {
+    if (index >= buffers.size()) {
         throw GuestFault("invalid GX2 attribute buffer", address, size, pc,
                          MemoryAccess::read);
+    }
+    if (size == 0) {
+        // Twilight Princess HD clears a slot with (index, 0, stride, NULL);
+        // like an empty uniform block this only writes registers (Cemu).
+        buffers[index] = {};
+        return;
     }
     memory.validate_range(address, size, pc, MemoryAccess::read);
     buffers[index] = {true, address, size, stride};

@@ -3865,6 +3865,19 @@ void test_set_attrib_buffer_tracks_vertex_data() {
             binding.address == kAttribData && binding.size == 0x20 &&
             binding.stride == 8,
         "GX2SetAttribBuffer tracks address, size, and stride by index");
+
+    // tphd: (index, 0, stride, NULL) clears the slot instead of faulting.
+    cpu.pc = kSetAttribBufferImport;
+    cpu.lr = kReturn;
+    cpu.gpr[3] = 2;
+    cpu.gpr[4] = 0;
+    cpu.gpr[5] = 8;
+    cpu.gpr[6] = 0;
+    const auto cleared = executor.run(cpu, cpu.instruction_count + 1);
+    test::require(
+        cleared.category == StopCategory::instruction_budget &&
+            !runtime.gx2().state().attribute_buffers[2].valid,
+        "GX2SetAttribBuffer with size 0 clears the slot");
 }
 
 void test_set_pixel_texture_tracks_descriptor_by_unit() {
