@@ -663,6 +663,7 @@ ProjectSummary generate_native_project(
     // must stay visible to the dispatcher's is_patched test).
     NativeBlockOptions block_options;
     block_options.batch_accounting = options.batch_accounting;
+    block_options.lean_guard = options.lean_guard;
     if (options.chain_blocks) {
         block_options.chain = true;
         for (const auto& block : blocks) {

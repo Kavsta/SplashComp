@@ -104,6 +104,15 @@ target_link_libraries(patch_guard_test PRIVATE nwiiu_runtime)
 target_include_directories(patch_guard_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME patch_guard_test COMMAND patch_guard_test)
 
+# pm19 --lean-guard: chain_ok_lean decides exactly like chain_ok.
+add_executable(chain_gate_test tests/chain_gate_test.cpp)
+target_link_libraries(chain_gate_test PRIVATE nwiiu_runtime)
+target_include_directories(chain_gate_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME chain_gate_test COMMAND chain_gate_test)
+add_test(NAME chain_gate_disable_test COMMAND chain_gate_test disable)
+set_tests_properties(chain_gate_disable_test PROPERTIES
+    ENVIRONMENT "NWIIU_DISABLE_LO=0x02000100;NWIIU_DISABLE_HI=0x02000200")
+
 add_executable(paired_single_test tests/paired_single_test.cpp)
 target_link_libraries(paired_single_test PRIVATE nwiiu_runtime)
 target_include_directories(paired_single_test PRIVATE ../nWiiUAnalyzer/tests)

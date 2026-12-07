@@ -134,6 +134,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     // Unset = take the profile's [generator] default; the flags force on/off.
     std::optional<bool> chain_blocks;
     std::optional<bool> batch_accounting;
+    std::optional<bool> lean_guard;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -149,6 +150,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             batch_accounting = true;
         } else if (arguments[index] == "--no-batch-accounting") {
             batch_accounting = false;
+        } else if (arguments[index] == "--lean-guard") {
+            lean_guard = true;
+        } else if (arguments[index] == "--no-lean-guard") {
+            lean_guard = false;
         } else {
             positional.push_back(arguments[index]);
         }
@@ -157,6 +162,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
+                 "[--[no-]lean-guard] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
@@ -174,6 +180,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             chain_blocks.value_or(config.generator_chain_blocks);
         project_options.batch_accounting =
             batch_accounting.value_or(config.generator_batch_accounting);
+        project_options.lean_guard =
+            lean_guard.value_or(config.generator_lean_guard);
         const auto image = analyzer::load_rpx(positional[0], config.target);
         const auto analysis = analyzer::analyze(image);
         const auto summary =
@@ -194,7 +202,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << "Options: chain-blocks="
              << (project_options.chain_blocks ? "on" : "off")
              << " batch-accounting="
-             << (project_options.batch_accounting ? "on" : "off") << '\n';
+             << (project_options.batch_accounting ? "on" : "off")
+             << (project_options.lean_guard ? " lean-guard=on" : "") << '\n';
         for (const uint32_t hook : summary.uncovered_hooks) {
             text << "WARNING: hook " << std::hex << std::uppercase
                  << std::setw(8) << std::setfill('0') << hook << std::dec

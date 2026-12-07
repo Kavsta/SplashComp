@@ -11,6 +11,13 @@
 // a faulting load. Every slice boundary (pc, count, registers, stop) must match
 // the interpreter exactly: pre-emption points do not move.
 //
+// pm19: chain_lean_test compiles this file with NWIIU_CHAIN_BATCH=1
+// NWIIU_CHAIN_LEAN=1 against the program generated with --chain-blocks
+// --batch-accounting --lean-guard (tails read g_chain_gate and call
+// chain_ok_lean): the same quantum / endpoint / patch / import / fault parity
+// suite, so the lean guard makes the same decision as the full guard at every
+// slice boundary, with and without a runtime patch.
+//
 // Regenerate the fixture: NWIIU_REGEN_FIXTURE=1 ./chain_test, then rebuild.
 //
 // cschain F3: chain_batch_test compiles this file with NWIIU_CHAIN_BATCH=1
@@ -65,6 +72,11 @@ extern "C" void batch_fault_batched(CPUContext&, GuestMemory&);
 #endif
 
 namespace {
+#if NWIIU_CHAIN_LEAN
+constexpr bool kLean = true;
+#else
+constexpr bool kLean = false;
+#endif
 #if NWIIU_CHAIN_BATCH
 constexpr bool kBatch = true;
 #else
@@ -187,14 +199,16 @@ std::string read_file(const std::filesystem::path& path) {
             std::istreambuf_iterator<char>()};
 }
 
-std::string generate_shards(bool chain_blocks, bool batch = false) {
+std::string generate_shards(bool chain_blocks, bool batch = false,
+                            bool lean = false) {
     const auto root = std::filesystem::temp_directory_path() /
                       ("nwiiu_chain_test_" + std::to_string(chain_blocks) +
-                       std::to_string(batch));
+                       std::to_string(batch) + std::to_string(lean));
     std::filesystem::remove_all(root);
     nwiiu::recomp::ProjectOptions options;
     options.chain_blocks = chain_blocks;
     options.batch_accounting = batch;
+    options.lean_guard = lean;
     options.blocks_per_shard = 2;
     const auto summary = nwiiu::recomp::generate_native_project(
         make_rpx(), make_analysis(), root, make_config(), options);
@@ -245,7 +259,11 @@ std::string generate_fault_fixture() {
 #endif
 
 void test_generator_output() {
-    const std::string chained = generate_shards(true, kBatch);
+    const std::string chained = generate_shards(true, kBatch, kLean);
+    const std::string guard = kLean ? "chain_ok_lean(cpu, " : "chain_ok(cpu, ";
+    const std::string gate =
+        kLean ? "if (nwii::runtime::g_chain_gate.enabled)"
+              : "if (nwii::runtime::g_block_chain)";
     if (std::getenv("NWIIU_REGEN_FIXTURE") != nullptr) {
         std::ofstream(NWIIU_CHAIN_FIXTURE_PATH, std::ios::binary) << chained;
 #if NWIIU_CHAIN_BATCH
@@ -261,21 +279,35 @@ void test_generator_output() {
     // Tails: B0 -> F (call) and B1 (fall-through after return is dynamic, but
     // bl also falls through statically), B1 -> B0 / B2, B5 -> B9, B9 -> none
     // (EXIT is an import, not a block). B3 -> B5 is a hook target: no tail.
-    test::require(chained.find("chain_ok(cpu, 0x02000030, 2)") != std::string::npos,
+    test::require(chained.find(guard + "0x02000030, 2)") != std::string::npos,
                   "call into another shard chains");
-    test::require(chained.find("chain_ok(cpu, 0x02000000, 2)") != std::string::npos,
+    test::require(chained.find(guard + "0x02000000, 2)") != std::string::npos,
                   "loop back edge chains");
-    test::require(chained.find("chain_ok(cpu, 0x02000040, 2)") != std::string::npos,
+    test::require(chained.find(guard + "0x02000040, 2)") != std::string::npos,
                   "cross-shard branch chains");
-    test::require(chained.find("chain_ok(cpu, 0x02000024") == std::string::npos,
+    test::require(chained.find(guard + "0x02000024") == std::string::npos,
                   "a hookable block is never a chain target");
-    test::require(chained.find("chain_ok(cpu, 0x02000100") == std::string::npos,
+    test::require(chained.find(guard + "0x02000100") == std::string::npos,
                   "an import is never a chain target");
-    test::require(count_of(chained, "if (nwii::runtime::g_block_chain)") ==
+    test::require(count_of(chained, gate) ==
                       count_of(chained, "#include \"runtime/block_chain.h\""),
                   "every tail is behind the runtime gate");
     test::require(chained.find("&recomp_02000024);") != std::string::npos,
                   "blocks are registered with their own function");
+    test::require(kLean == (chained.find("g_chain_gate") != std::string::npos) &&
+                      kLean == (chained.find("chain_ok_lean(") !=
+                                std::string::npos) &&
+                      (kLean ? chained.find("g_block_chain") ==
+                                       std::string::npos &&
+                                   chained.find("chain_ok(") ==
+                                       std::string::npos
+                             : true),
+                  "the lean guard is emitted only with --lean-guard, and then "
+                  "replaces the full guard");
+    // The lean flag changes only the tails: without it the output is the
+    // existing flavour (and equals the non-lean fixture of the other suites).
+    test::require(kLean || generate_shards(true, kBatch, false) == chained,
+                  "default output is unchanged when the flag is not given");
 #if NWIIU_CHAIN_BATCH
     test::require(read_file(NWIIU_BATCH_FAULT_FIXTURE_PATH) ==
                       generate_fault_fixture(),
@@ -669,6 +701,7 @@ int main() {
 #endif
     test_dispatch_accounting();
     test_tail_needs_executor_and_flag();
-    std::puts(kBatch ? "chain_batch_test ok" : "chain_test ok");
+    std::puts(kLean ? "chain_lean_test ok"
+                  : kBatch ? "chain_batch_test ok" : "chain_test ok");
     return 0;
 }

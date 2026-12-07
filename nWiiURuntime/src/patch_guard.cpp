@@ -15,10 +15,25 @@ uint32_t g_patch_hi = 0u;
 uint32_t g_patched_count = 0;
 bool g_disable_range_active = false;
 bool g_patch_any = false;
+ChainGate g_chain_gate{false, 0xFFFFFFFFu, 0u};  // constant-initialised
 extern const bool g_reloc_blocks_enabled =
     std::getenv("NWIIU_RELOC_BLOCKS") != nullptr;
 
 namespace {
+// Keep g_chain_gate's bracket in step with the patch globals (see ChainGate).
+void refresh_chain_bracket() {
+    if (g_disable_range_active) {
+        g_chain_gate.lo = 0u;
+        g_chain_gate.hi = 0xFFFFFFFFu;
+    } else if (g_patched_count == 0) {
+        g_chain_gate.lo = 0xFFFFFFFFu;
+        g_chain_gate.hi = 0u;
+    } else {
+        g_chain_gate.lo = g_patch_lo;
+        g_chain_gate.hi = g_patch_hi;
+    }
+}
+
 uint32_t env_u32(const char* name, uint32_t fallback) {
     const char* raw = std::getenv(name);
     return raw == nullptr ? fallback
@@ -35,6 +50,7 @@ struct DisableRange {
     DisableRange() {
         g_disable_range_active = hi > lo || only_hi > only_lo;
         g_patch_any = g_patch_any || g_disable_range_active;
+        refresh_chain_bracket();
     }
 };
 const DisableRange g_disable_range;
@@ -48,6 +64,7 @@ void set_patched_addresses(const uint32_t* addresses, uint32_t count) {
         g_patch_lo = 0xFFFFFFFFu;
         g_patch_hi = 0u;
         g_patch_any = g_disable_range_active;
+        refresh_chain_bracket();
         return;
     }
     g_sorted.assign(addresses, addresses + count);
@@ -61,6 +78,7 @@ void set_patched_addresses(const uint32_t* addresses, uint32_t count) {
     g_patch_lo = g_sorted.front();
     g_patch_hi = g_sorted.back();
     g_patch_any = true;
+    refresh_chain_bracket();
 }
 
 bool range_has_patch_slow(uint32_t start, uint32_t instructions) {

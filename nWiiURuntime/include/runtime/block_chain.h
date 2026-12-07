@@ -51,4 +51,20 @@ inline bool chain_ok(const CPUContext& cpu, uint32_t target,
            instructions <= end - count &&
            !(g_patch_any && range_has_patch(target, instructions));
 }
+
+// --lean-guard variant of chain_ok: the same decision, with the patch test
+// reduced to two compares against the effective bracket in g_chain_gate (see
+// patch_guard.h) and slow-path calls only for a block range that overlaps it.
+inline bool chain_ok_lean(const CPUContext& cpu, uint32_t target,
+                          uint32_t instructions) {
+    const uint64_t count = cpu.instruction_count;
+    const uint64_t end = cpu.native_instruction_endpoint;
+    return cpu.native_executor != nullptr && count < end &&
+           instructions <= end - count &&
+           (static_cast<uint64_t>(target) +
+                    static_cast<uint64_t>(instructions) * 4 <=
+                g_chain_gate.lo ||
+            target > g_chain_gate.hi ||
+            !range_has_patch_slow(target, instructions));
+}
 } // namespace nwii::runtime

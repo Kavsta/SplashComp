@@ -227,6 +227,12 @@ void test_generator_table_sets_option_defaults() {
         "batch_accounting = false\n");
     test::require(on.generator_chain_blocks, "chain_blocks parses");
     test::require(!on.generator_batch_accounting, "batch_accounting parses");
+    test::require(!plain.generator_lean_guard && !on.generator_lean_guard,
+                  "lean_guard defaults off");
+    test::require(parse_game_config("project_name = \"p\"\n[generator]\n"
+                                    "lean_guard = true\n")
+                      .generator_lean_guard,
+                  "lean_guard parses");
     test::require_throws(
         [] {
             parse_game_config(

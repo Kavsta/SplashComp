@@ -26,6 +26,7 @@ namespace nwiiu::analyzer {
 //     [generator]
 //     chain_blocks     = true      # default for --chain-blocks
 //     batch_accounting = true      # default for --batch-accounting
+//     lean_guard       = true      # default for --lean-guard (needs chain_blocks)
 //
 // Only `project_name` is required. Anything absent keeps the default below,
 // which is the loosest profile that still parses an RPX.
@@ -59,6 +60,7 @@ struct GameConfig {
     // (--chain-blocks) or off (--no-chain-blocks). Absent = off.
     bool generator_chain_blocks{false};
     bool generator_batch_accounting{false};
+    bool generator_lean_guard{false};  // pm19 --lean-guard
 
     // `target_prefix_override` if set, else `project_name` reduced to the
     // characters CMake targets and C++ prefixes tolerate: lowercase

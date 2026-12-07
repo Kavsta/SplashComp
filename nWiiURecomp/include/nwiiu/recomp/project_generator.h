@@ -32,6 +32,9 @@ struct ProjectOptions {
     // per block instead of per instruction; faults still see the exact pc and
     // count. Off = unchanged output.
     bool batch_accounting{false};
+    // --lean-guard (pm19): the chain tails use the one-global lean guard
+    // (block_chain.h chain_ok_lean); only with chain_blocks. Off = unchanged.
+    bool lean_guard{false};
     // Blocks per block_NNNN.cpp shard. Tests use small shards to get
     // cross-shard edges from a handful of blocks.
     size_t blocks_per_shard{128};

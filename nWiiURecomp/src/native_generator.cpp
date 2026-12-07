@@ -1278,12 +1278,16 @@ std::string generate_native(
         // Guarded tail call into a static successor: the same tests the shard
         // dispatcher and the executor make before entering a block, so
         // pre-emption points do not move (block_chain.h).
+        const bool lean = options->lean_guard;
         output << "#if NWII_CAN_CHAIN\n"
-                  "    if (nwii::runtime::g_block_chain) {\n";
+               << (lean ? "    if (nwii::runtime::g_chain_gate.enabled) {\n"
+                        : "    if (nwii::runtime::g_block_chain) {\n");
         for (const uint32_t successor : chain) {
             const auto& target = options->chain_targets.at(successor);
             output << "        if (cpu.pc == " << hex32(successor)
-                   << " && nwii::runtime::chain_ok(cpu, " << hex32(successor)
+                   << (lean ? " && nwii::runtime::chain_ok_lean(cpu, "
+                            : " && nwii::runtime::chain_ok(cpu, ")
+                   << hex32(successor)
                    << ", " << target.instruction_count << ")) {\n"
                    << "            NWII_MUSTTAIL return " << target.symbol
                    << "(cpu, memory);\n        }\n";

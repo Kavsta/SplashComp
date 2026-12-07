@@ -20,6 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
+    "[--[no-]lean-guard] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
     "       nwiiu-recompile shader-inspect --in <file.raw> [--id <hex>]\n";
@@ -230,6 +231,33 @@ int main() {
                       "--no-* reported: " + off_out);
         test::require(tree_bytes(forced_off) == tree_bytes(generated),
                       "--no-* overrides the profile back to the plain output");
+
+        // pm19 --lean-guard: reported only when on; the profile key and
+        // --no-lean-guard follow the same override rules.
+        const auto [lean_code, lean_out] =
+            run(fixture_profile,
+                {"--chain-blocks", "--batch-accounting", "--lean-guard"},
+                temp.path() / "lean");
+        test::require(lean_code == 0 &&
+                          lean_out.find("Options: chain-blocks=on "
+                                        "batch-accounting=on lean-guard=on\n") !=
+                              std::string::npos,
+                      "--lean-guard reported: " + lean_out);
+        nwiiu::analyzer::GameConfig lean_profile = chained_profile;
+        lean_profile.generator_lean_guard = true;
+        const auto [lp_code, lp_out] =
+            run(lean_profile, {}, temp.path() / "lean-profile");
+        test::require(lp_code == 0 &&
+                          lp_out.find("lean-guard=on\n") != std::string::npos,
+                      "profile lean_guard reported: " + lp_out);
+        const auto [ln_code, ln_out] =
+            run(lean_profile, {"--no-lean-guard"}, temp.path() / "lean-no");
+        test::require(ln_code == 0 &&
+                          ln_out.find("lean-guard") == std::string::npos,
+                      "--no-lean-guard overrides the profile: " + ln_out);
+        test::require(tree_bytes(temp.path() / "lean-no") ==
+                          tree_bytes(by_flags),
+                      "--no-lean-guard generates the unflagged bytes");
     }
 
     std::filesystem::path log;

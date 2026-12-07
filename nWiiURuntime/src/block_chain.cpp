@@ -36,5 +36,11 @@ bool g_block_chain = block_chain_wanted(std::getenv("NWIIU_BLOCK_CHAIN"),
                                         std::getenv("NWIIU_PROFILE")) &&
                      !dispatch_diagnostics_enabled();
 
-void set_block_chain(bool enabled) { g_block_chain = enabled; }
+// g_chain_gate.enabled mirrors g_block_chain (--lean-guard tails read it).
+[[maybe_unused]] static const bool g_chain_gate_init = (g_chain_gate.enabled = g_block_chain);
+
+void set_block_chain(bool enabled) {
+    g_block_chain = enabled;
+    g_chain_gate.enabled = enabled;
+}
 } // namespace nwii::runtime

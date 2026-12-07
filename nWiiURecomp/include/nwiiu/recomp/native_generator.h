@@ -26,6 +26,11 @@ struct NativeBlockOptions {
     // stores fold away), the count is added once at the block end, and a
     // fault inside the block materialises both exactly (batch_accounting.h).
     bool batch_accounting{false};
+    // Recompiler option --lean-guard (pm19): the chain tails test the gate and
+    // the patch bracket through one global (g_chain_gate) and chain_ok_lean
+    // instead of g_block_chain + chain_ok; the same decisions, about half the
+    // host instructions per block edge. Only meaningful with `chain`.
+    bool lean_guard{false};
 };
 
 std::string generate_native_block(

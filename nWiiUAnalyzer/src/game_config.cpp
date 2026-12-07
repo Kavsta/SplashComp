@@ -294,6 +294,8 @@ GameConfig parse_game_config(std::string_view text,
                 config.generator_chain_blocks = decode_bool(value, number);
             } else if (key == "batch_accounting") {
                 config.generator_batch_accounting = decode_bool(value, number);
+            } else if (key == "lean_guard") {
+                config.generator_lean_guard = decode_bool(value, number);
             } else {
                 config_error(number, "unknown [generator] key '" + key + "'");
             }
