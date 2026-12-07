@@ -246,6 +246,63 @@ memory_.patch32(address, abi::kGhsIob);
     }
 }
 
+bool CafeCoreinit::alarm_fire_enabled() {
+    static const bool enabled = [] {
+        const char* value = NWII_CACHED_GETENV("NWIIU_ALARM_FIRE");
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }();
+    return enabled;
+}
+
+void CafeCoreinit::arm_alarm(uint32_t alarm, uint64_t next, uint64_t period,
+                             uint32_t callback) {
+    if (!alarm_fire_enabled()) {
+        return;
+    }
+    if (callback == 0) {
+        armed_alarms_.erase(alarm);
+        return;
+    }
+    armed_alarms_.insert_or_assign(alarm, ArmedAlarm{next, period, callback});
+}
+
+std::vector<CafeCoreinit::DueAlarm> CafeCoreinit::take_due_alarms(
+    uint64_t now) {
+    std::vector<DueAlarm> due;
+    for (auto it = armed_alarms_.begin(); it != armed_alarms_.end();) {
+        auto& [alarm, armed] = *it;
+        if (armed.next > now) {
+            ++it;
+            continue;
+        }
+        due.push_back({armed.callback, alarm});
+        if (armed.period == 0) {
+            abi::write_u32(memory_, alarm, abi::kAlarmStateOffset, 0, 0);
+            it = armed_alarms_.erase(it);
+            continue;
+        }
+        // One callback per check; a periodic alarm that fell behind (a long
+        // host stall) skips the missed periods instead of firing a burst.
+        armed.next += armed.period;
+        if (armed.next <= now) {
+            armed.next = now + armed.period;
+        }
+        abi::write_u64(memory_, alarm, abi::kAlarmNextFireOffset, armed.next, 0);
+        ++it;
+    }
+    return due;
+}
+
+std::optional<uint64_t> CafeCoreinit::next_alarm_tick() const {
+    std::optional<uint64_t> next;
+    for (const auto& [alarm, armed] : armed_alarms_) {
+        if (!next || armed.next < *next) {
+            next = armed.next;
+        }
+    }
+    return next;
+}
+
 void CafeCoreinit::attach_machine(Machine& machine) { machine_ = &machine; }
 
 [[noreturn]] void CafeCoreinit::fault(const char* reason, uint32_t address,
@@ -4198,6 +4255,7 @@ runtime.register_handler(
                            cpu.pc);
             abi::write_u32(memory_, alarm, abi::kAlarmCallbackOffset, 0,
                            cpu.pc);
+            armed_alarms_.erase(alarm);
             cpu.gpr[3] = was_active;
             return HleAction::return_to_lr;
         });
@@ -4232,6 +4290,7 @@ runtime.register_handler(
             abi::write_u32(memory_, alarm, abi::kAlarmStateOffset, 1, cpu.pc);
             abi::write_u32(memory_, alarm, abi::kAlarmContextOffset, 0,
                            cpu.pc);
+            arm_alarm(alarm, start, interval, cpu.gpr[9]);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });
@@ -5030,7 +5089,7 @@ runtime.register_handler(
                              MemoryAccess::read);
         });
     // one-shot OSSetAlarm (Cemu coreinit_Alarm.cpp OSSetAlarm): stored
-    // like OSSetPeriodicAlarm above (no timer dispatch in this runtime).
+    // like OSSetPeriodicAlarm above; dispatched only with NWIIU_ALARM_FIRE=1.
     runtime.register_handler(
         "coreinit", "OSSetAlarm",
         [this](CPUContext& cpu, GuestMemory&) {
@@ -5058,6 +5117,7 @@ runtime.register_handler(
             abi::write_u32(memory_, alarm, abi::kAlarmStateOffset, 1, cpu.pc);
             abi::write_u32(memory_, alarm, abi::kAlarmContextOffset, 0,
                            cpu.pc);
+            arm_alarm(alarm, now + delay, 0, cpu.gpr[7]);
             cpu.gpr[3] = 1;
             return HleAction::return_to_lr;
         });

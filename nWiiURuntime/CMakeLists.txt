@@ -489,6 +489,13 @@ target_link_libraries(missing_hle_stub_test PRIVATE nwiiu_runtime)
 target_include_directories(missing_hle_stub_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME missing_hle_stub_test COMMAND missing_hle_stub_test)
 
+add_executable(alarm_fire_test tests/alarm_fire_test.cpp)
+target_link_libraries(alarm_fire_test PRIVATE nwiiu_runtime)
+target_include_directories(alarm_fire_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME alarm_fire_test COMMAND alarm_fire_test)
+set_tests_properties(alarm_fire_test PROPERTIES ENVIRONMENT "NWIIU_ALARM_FIRE=1")
+add_test(NAME alarm_fire_off_test COMMAND alarm_fire_test)
+
 add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_act_test PRIVATE ../nWiiUAnalyzer/tests)

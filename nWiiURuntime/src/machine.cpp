@@ -962,6 +962,7 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
     while (executed < global_instruction_budget) {
         if (g_dump_threads_req.exchange(false)) { std::cerr << "THREADDUMP\n"; dump_threads(std::cerr); std::cerr << std::dec; }
         wake_elapsed_sleepers();
+        fire_due_alarms();
         current_ = select_ready();
         if (current_ == nullptr) {
             if (wake_earliest_sleeper()) {
@@ -1120,8 +1121,15 @@ ExecutionStop Machine::run(uint64_t global_instruction_budget,
                             clock_tie_ != nullptr && clock_tie_->started()
                                 ? clock_tie_->target_ticks()
                                 : coreinit_.ticks();
-                        if (earliest != nullptr && earliest->wake_tick > now) {
-                            advance_idle_to(earliest->wake_tick);
+                        uint64_t target = earliest != nullptr
+                                              ? earliest->wake_tick
+                                              : 0;
+                        if (const auto alarm = coreinit_.next_alarm_tick();
+                            alarm && (target == 0 || *alarm < target)) {
+                            target = *alarm;  // NWIIU_ALARM_FIRE spin-waits
+                        }
+                        if (target > now) {
+                            advance_idle_to(target);
                         }
                     }
                 } else {
@@ -1378,6 +1386,22 @@ void Machine::sleep_current(uint64_t delta_ticks) {
     current_->wake_tick = current_time_ticks() + delta_ticks;
     coreinit_.set_thread_state(current_->address, abi::kThreadWaiting);
     trace_movie_thread(*current_, "sleep");
+}
+
+void Machine::fire_due_alarms() {
+    if (!CafeCoreinit::alarm_fire_enabled() ||
+        coreinit_.armed_alarm_count() == 0) {
+        return;
+    }
+    const uint64_t now =
+        clock_tie_ != nullptr && clock_tie_->started()
+            ? clock_tie_->target_ticks()
+            : coreinit_.ticks();
+    for (const auto& due : coreinit_.take_due_alarms(now)) {
+        // Cafe runs alarm callbacks in interrupt context; borrow a ready
+        // thread like the other external callbacks (r3 = the alarm).
+        queue_callback(due.callback, due.alarm, true);
+    }
 }
 
 void Machine::wake_elapsed_sleepers() {
