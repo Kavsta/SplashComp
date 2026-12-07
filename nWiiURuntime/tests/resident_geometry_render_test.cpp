@@ -16,7 +16,10 @@ std::vector<uint32_t> compile(const char* text, shaderc_shader_kind kind) {
     return {result.cbegin(), result.cend()};
 }
 
-std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
+std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate,
+                            bool slab = false) {
+    // pm30: NWIIU_RESIDENT_SLAB is read when the WwhdGpu is created.
+    setenv("NWIIU_RESIDENT_SLAB", slab ? "1" : "0", 1);
     WwhdGpu gpu;
     auto target = gpu.create_target(32, 32);
     std::array<WwhdGpu::VertexStream, 3> streams;
@@ -82,6 +85,36 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
     }
     auto final = gpu.download_raw(target);
     images.insert(images.end(), final.begin(), final.end());
+    // pm30: 1300 fresh 64 KB vectors pass the cache's 64 MB bound, so entries
+    // are evicted and (with slabs) their ranges are reused by later uploads
+    // into buffers that earlier command buffers still read.
+    for (uint32_t i = 0; i < 1300; ++i) {
+        gpu.stage_settings(false, false, 1000 + i, candidate);
+        if (i % 100 == 0) gpu.clear(target, {0, 0, 0, 1});
+        std::vector<uint8_t> bytes(64u << 10, static_cast<uint8_t>(i));
+        const float x0 = -1.0f + static_cast<float>(i % 7) * 0.25f;
+        const float y1 = -0.5f + static_cast<float>(i % 5) * 0.4f;
+        const std::array<float, 6> vertices{x0, -1, 1, -1, x0, y1};
+        std::memcpy(bytes.data(), vertices.data(), sizeof(vertices));
+        WwhdGpu::VertexStream s;
+        s.location = 0;
+        s.format = SDL_GPU_VERTEXELEMENTFORMAT_FLOAT2;
+        s.pitch = 8;
+        s.view = std::make_shared<const std::vector<uint8_t>>(std::move(bytes));
+        constexpr auto one = std::bit_cast<uint32_t>(1.0f);
+        const std::array<uint32_t, 4> vu{one, one, 0, 0};
+        const std::array<uint32_t, 4> fu{
+            std::bit_cast<uint32_t>(static_cast<float>(i % 11) / 10.0f),
+            std::bit_cast<uint32_t>(static_cast<float>(i % 13) / 12.0f),
+            std::bit_cast<uint32_t>(static_cast<float>(i % 3) / 2.0f), one};
+        gpu.draw({1, 2, 0}, shader, target, std::span<const WwhdGpu::VertexStream>(&s, 1),
+                 indices, vu, fu, {}, {});
+        if (i % 100 == 99) {
+            auto pixels = gpu.download_raw(target);
+            images.insert(images.end(), pixels.begin(), pixels.end());
+        }
+        if (i % 30 == 29) gpu.stage_frame_end();
+    }
     gpu.release(target);
     return images;
 }
@@ -108,8 +141,12 @@ layout(location=0) out vec4 color;
 layout(set=3,binding=0) uniform PS { vec4 color; } p;
 void main() { color = p.color; }
 )", shaderc_fragment_shader);
-    test::require(render(shader, false) == render(shader, true),
+    const auto transient = render(shader, false);
+    test::require(transient == render(shader, true),
                   "resident and transient paths render byte-identical changed scenes");
+    test::require(transient == render(shader, true, true),
+                  "slab-resident (NWIIU_RESIDENT_SLAB=1) renders byte-identical scenes, "
+                  "including evicted ranges reused in place");
     SDL_Quit();
-    std::puts("PASS: resident geometry matches transient rendering on the GPU");
+    std::puts("PASS: resident geometry (dedicated and slab buffers) matches transient rendering on the GPU");
 }
