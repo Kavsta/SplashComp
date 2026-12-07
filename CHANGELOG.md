@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Added native macOS **GamePad** and **Upscaler** title-bar menus. The shared
+  runner accepts SDL controller mappings and Cemu-compatible RWUG input while
+  preserving mouse touch. MetalFX can present Color Splash at up to 3840×2160
+  under the same 30 FPS cap.
+- Updated the macOS build guide and recorded the results and licensing status
+  in the [release notes](docs/release.md).
+
+## 2026-12-08
+
+- Merged the verified fast-profile batch, including localized lettering,
+  GamePad and battle fixes, the Ruddy Road depth fix, prewarm priority, and
+  opt-in profile-guided optimization and ThinLTO.
+- Added the LZMA 9.20 decoder used by guest resource loading. The pipeline list
+  now contains 1,540 records after the last ten shader-sweep room landings,
+  castle and flashback coverage, and Ruddy Road battle variants.
+- Completed cold and warm Port Prisma routes and a cold Ruddy Road battle
+  retry with zero live shader compiles. See [current verification](docs/release.md).
+
 ## 2026-12-06 (display-list arena fast path on by default)
 
 - `NWIIU_DL_ARENA_FAST=1` joined `NWIIU_PROFILE=color-splash-fast` (USER-approved; `NWIIU_DL_ARENA_FAST=0`

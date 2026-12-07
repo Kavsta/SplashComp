@@ -248,7 +248,7 @@ offsets map to call boundaries:
 These parent-stack offsets are **not a measurement of lookup/dispatch overhead**.
 They must not be used to justify rewriting the executor's maps or diagnostics
 without more specific evidence. A local read-only check found no LLVM/region
-backend files or local branch in `/Users/kavi/nWiiURecomp`; the AGENTS reference
+backend files or local branch in `~/nWiiURecomp`; the AGENTS reference
 to another upstream branch does not make that implementation locally available.
 No GitHub contact was made to obtain it.
 

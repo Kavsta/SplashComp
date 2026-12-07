@@ -16,7 +16,7 @@ unverified-build statements below are historical; use the later report.
 
 ## Workspace and rules
 
-Work in `/Users/kavi/Downloads/Paper-Mario-Color-Splash-Recomp-safety`, branch
+Work in `~/Downloads/Paper-Mario-Color-Splash-Recomp-safety`, branch
 `codex/color-splash-safety-2026-12-01`. Read `AGENTS.md`, this handoff, then
 `docs/investigations/2026-12-01-major-bottlenecks.md` and
 `docs/handoffs/current.md`.

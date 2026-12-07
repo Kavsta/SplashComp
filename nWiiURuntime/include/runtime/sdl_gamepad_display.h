@@ -41,6 +41,12 @@ public:
         }
     }
 
+    void select_layout(GamePadLayout layout) {
+        if (layout_ != layout) set_layout(layout);
+    }
+
+    GamePadLayout layout() const { return layout_; }
+
     bool focused() const {
         const auto focused = SDL_GetKeyboardFocus();
         return focused && (focused == tv_ || focused == popup_);

@@ -1,12 +1,11 @@
 # Project backlog
 
-Updated 2026-12-04. Read the [current handoff](docs/handoffs/current.md) for
-measurement details and limitations.
+See the [current release notes](docs/release.md) for the completed Color Splash
+shader sweep, the cold gameplay checks and the controller test status. The
+performance and validation items below retain their original measurement dates.
 
-Local publication scope: [integration-to-publication handoff](docs/handoffs/2026-12-02-publication.md).
-Publication was authorized on 2026-12-02. The fetched public main is an ancestor;
-the integration and local work are included in this handoff revision. Preserve
-other contributors' work during subsequent synchronization.
+The performance backlog below dates to 2026-12-04. See the
+[current handoff](docs/handoffs/current.md) for later results and limitations.
 
 ## Current demanding-area targets, 2026-12-04
 

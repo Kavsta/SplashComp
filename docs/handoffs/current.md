@@ -1,15 +1,17 @@
 # Current Color Splash handoff
 
-Updated 2026-12-05. This is the current engineering snapshot; archived reports
-are listed in [the documentation index](../README.md).
+Updated 2026-12-08. The `951fc63` gameplay baseline includes the merged
+fast-profile and battle corrections, the LZMA 9.20 decoder, and 1,540 shader
+pipeline records after the room and battle sweep. The controls update adds
+native macOS title-bar display controls and shared SDL and RWUG input. See the [release notes](../release.md) for verification and the
+[macOS build guide](../building/macos.md) for reproduction.
 
-For the complete integration-to-current change scope, provenance, verification
-ledger and safe publishing destination, read the
-[2026-12-02 publication handoff](2026-12-02-publication.md).
-The integration, local work and documentation are included in this handoff
-revision for Kavsta's main branch. See its Git commit for publication identity.
+The dated performance notes below describe earlier revisions. See the
+[documentation index](../README.md) for more history and the
+[2026-12-02 publication handoff](2026-12-02-publication.md) for earlier
+integration provenance.
 
-## Latest performance work
+## December 5 performance work
 
 The [collaborator prompt](2026-12-05-performance-agent.md) covers the three
 remaining performance tracks and the controlled playtest procedure. The

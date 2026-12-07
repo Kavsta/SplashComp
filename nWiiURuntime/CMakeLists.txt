@@ -16,7 +16,7 @@ set_source_files_properties(${lzma920_sources} PROPERTIES LANGUAGE CXX)
 
 add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory.cpp src/execution_image.cpp
                                   src/ppc_semantics.cpp src/executor.cpp
-                                  src/cafe_runtime.cpp src/cafe_proc_ui.cpp
+                                  src/cafe_runtime.cpp src/cafe_proc_ui.cpp src/dsu_controller.cpp
                                   src/gx2_runtime.cpp src/h264_runtime.cpp
                                   src/latte_surface.cpp src/latte_shader.cpp
                                   src/cafe_coreinit.cpp
@@ -66,6 +66,10 @@ if(NWIIU_ENABLE_SHADER_OPTIMIZER)
     endif()
 endif()
 if(APPLE)
+    target_sources(nwiiu_runtime PRIVATE src/mac_window_controls.cpp)
+    set_source_files_properties(src/mac_window_controls.cpp PROPERTIES
+        COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
+    target_link_libraries(nwiiu_runtime PUBLIC "-framework AppKit")
     target_link_libraries(nwiiu_runtime PUBLIC "-framework VideoToolbox" "-framework CoreMedia" "-framework CoreVideo" "-framework CoreFoundation"
                                                "-framework CoreText" "-framework CoreGraphics")
     # pmload: MetalFX spatial scaler (Objective-C++ in a .cpp, see metalfx_upscale.h)
@@ -511,6 +515,12 @@ set_tests_properties(pretranslate_test PROPERTIES ENVIRONMENT "NWIIU_CUBE=1;NWII
 # Offline shader cache prepare (journal replay without the game).
 find_package(SDL3 CONFIG QUIET)
 if(TARGET SDL3::SDL3)
+    add_executable(sdl_controller_test tests/sdl_controller_test.cpp)
+    target_link_libraries(sdl_controller_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(sdl_controller_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME sdl_controller_test COMMAND sdl_controller_test)
+    set_tests_properties(sdl_controller_test PROPERTIES SKIP_RETURN_CODE 77)
+
     add_executable(shader_optimizer_render_test tests/shader_optimizer_render_test.cpp)
     target_link_libraries(shader_optimizer_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(shader_optimizer_render_test PRIVATE ../nWiiUAnalyzer/tests)

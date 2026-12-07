@@ -37,6 +37,9 @@
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
 #include "runtime/sdl_gamepad_display.h"
+#include "runtime/sdl_controller.h"
+#include "runtime/dsu_controller.h"
+#include "runtime/mac_window_controls.h"
 #include "runtime/shader_async.h"
 #include "runtime/shader_cache.h"
 #include "runtime/first_launch.h"
@@ -139,9 +142,17 @@ public:
         }
         gpu_ = std::make_unique<WwhdGpu>();
         run_startup_prewarm();
-        cafe_.set_vpad_buttons(0);
+        controller_.initialize(NWII_CACHED_GETENV("NWIIU_CONTROLLER_MAPPINGS"));
+        dsu_.initialize(NWII_CACHED_GETENV("NWIIU_DSU_SERVER"));
         gamepad_display_.initialize(window_, renderer_, NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden);
+#if defined(__APPLE__)
+        window_controls_.attach(SDL_GetPointerProperty(SDL_GetWindowProperties(window_),
+                                SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr),
+                                this, request_window_control,
+                                static_cast<int>(gamepad_display_.layout()), active_upscale(),
+                                !res_cfg_.on() && metalfx::available());
+#endif
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
@@ -286,7 +297,9 @@ public:
             (void)key;
             SDL_DestroyTexture(texture);
         }
+        window_controls_.detach();
         gamepad_display_.shutdown();
+        controller_.shutdown();
         SDL_DestroyAudioStream(audio_);
         SDL_DestroyRenderer(renderer_);
         gpu_.reset();
@@ -315,13 +328,16 @@ public:
                 return false;
             }
             if (event.type == SDL_EVENT_KEY_DOWN && !event.key.repeat &&
-                event.key.scancode == SDL_SCANCODE_F1 && gamepad_display_.focused()) {
+                event.key.scancode == SDL_SCANCODE_F1 && !window_controls_.attached() &&
+                gamepad_display_.focused()) {
                 gamepad_display_.cycle_layout();
             }
+            controller_.handle(event);
             if (!gamepad_display_.handle(event)) {
                 handle_audio_button(event);
             }
         }
+        apply_window_controls();
         if (NWII_CACHED_GETENV("NWIIU_CAPTURE_EXPERIMENT_FILE") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_AUDIO_EXPERIMENT_FILE") != nullptr) {
             const int focused = gamepad_display_.focused();
@@ -369,12 +385,29 @@ public:
             (SDL_GetTicks() / 500) % 2 == 0) {
             buttons |= 1u << 3;
         }
-        cafe_.set_vpad_buttons(buttons);
-        cafe_.set_vpad_sticks(
+        VpadInput input = dsu_.read();
+        const VpadInput local = controller_.read();
+        input.buttons |= buttons | local.buttons;
+        std::array keyboard{
             float(key[SDL_SCANCODE_D]) - float(key[SDL_SCANCODE_A]),
             float(key[SDL_SCANCODE_W]) - float(key[SDL_SCANCODE_S]),
             float(key[SDL_SCANCODE_L]) - float(key[SDL_SCANCODE_J]),
-            float(key[SDL_SCANCODE_I]) - float(key[SDL_SCANCODE_K]));
+            float(key[SDL_SCANCODE_I]) - float(key[SDL_SCANCODE_K])};
+        normalize_vpad_sticks(keyboard);
+        for (size_t i = 0; i < input.sticks.size(); i += 2) {
+            const auto magnitude = [i](const auto& sticks) {
+                return sticks[i] * sticks[i] + sticks[i + 1] * sticks[i + 1];
+            };
+            if (magnitude(local.sticks) > magnitude(input.sticks)) {
+                input.sticks[i] = local.sticks[i];
+                input.sticks[i + 1] = local.sticks[i + 1];
+            }
+            if (magnitude(keyboard) > 0.0f) {
+                input.sticks[i] = keyboard[i];
+                input.sticks[i + 1] = keyboard[i + 1];
+            }
+        }
+        cafe_.set_vpad_input(input);
         return true;
     }
 
@@ -9335,6 +9368,8 @@ private:
     CafeRuntime& cafe_;
     Gx2Runtime& gx2_;
     SdlGamePadDisplay gamepad_display_;
+    SdlController controller_;
+    DsuController dsu_;
     // all renderer guest reads go through mem_ (live in sync mode,
     // the command's snapshot in async mode).
     RenderMemory mem_{image_.memory};
@@ -9624,13 +9659,62 @@ private:
     int mfx_zc_slot_{-1};
     bool mfx_zc_on_{};
     // pm-mfx step 3 NWIIU_UPSCALE_GPU_INPUT=1
-    bool mfx_gpu_in_gate_{mfx_on_ && std::getenv("NWIIU_UPSCALE_GPU_INPUT") != nullptr &&
+    bool mfx_gpu_in_gate_{std::getenv("NWIIU_UPSCALE_GPU_INPUT") != nullptr &&
                           std::string_view(std::getenv("NWIIU_UPSCALE_GPU_INPUT")) == "1"};
     bool mfx_gpu_in_tried_{};
     uint32_t mfx_gpu_in_fail_{};
     metalfx::Spatial mfx_;
     uint32_t mfx_in_w_{}, mfx_in_h_{};
     bool mfx_failed_{};
+    MacWindowControls window_controls_;
+    std::optional<GamePadLayout> requested_layout_;
+    std::optional<uint32_t> requested_upscale_;
+    GamePadLayout shown_layout_{GamePadLayout::hidden};
+    uint32_t shown_upscale_{};
+
+    static void request_window_control(void* context, WindowControl control, int value) {
+        auto& renderer = *static_cast<WwhdRenderer*>(context);
+        if (control == WindowControl::gamepad) {
+            renderer.requested_layout_ = static_cast<GamePadLayout>(value);
+        } else {
+            renderer.requested_upscale_ = static_cast<uint32_t>(value);
+        }
+    }
+
+    uint32_t active_upscale() const { return mfx_on_ && !mfx_failed_ ? mfx_scale_ : 1u; }
+
+    void apply_window_controls() {
+        if (requested_layout_) {
+            gamepad_display_.select_layout(*requested_layout_);
+            requested_layout_.reset();
+        }
+        if (requested_upscale_) {
+            const uint32_t scale = *requested_upscale_;
+            requested_upscale_.reset();
+            if (!res_cfg_.on() && scale != active_upscale()) {
+                scan_async_drain();
+                SDL_FlushRenderer(renderer_);
+                mfx_.reset();
+                release_mfx_ring();
+                mfx_zc_on_ = false;
+                mfx_gpu_in_tried_ = false;
+                mfx_gpu_in_fail_ = 0;
+                mfx_failed_ = false;
+                mfx_on_ = scale > 1;
+                mfx_scale_ = scale;
+                mfx_lod_bias_ = metalfx::parse_lod_bias(
+                    NWII_CACHED_GETENV("NWIIU_UPSCALE_LOD_BIAS"), scale);
+            }
+        }
+        const auto layout = gamepad_display_.layout();
+        const auto scale = active_upscale();
+        if (layout != shown_layout_ || scale != shown_upscale_) {
+            window_controls_.update(static_cast<int>(layout), scale);
+            shown_layout_ = layout;
+            shown_upscale_ = scale;
+        }
+    }
+
     // Extra present factor for the TV scan frame of an unscaled (1x) target.
     uint32_t present_up(uint32_t scan_target, uint32_t target_scale) const {
         return scan_target == 1 && target_scale == 1 && mfx_on_ && !mfx_failed_

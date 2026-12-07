@@ -6,6 +6,8 @@ investigation records.
 ## Start here
 
 - [macOS build guide](building/macos.md)
+- [Release notes and verification](release.md)
+- [Licensing and third-party attribution](licensing.md)
 - [Current Color Splash handoff](handoffs/current.md)
 - [Evaluating the 2026-12-05 fast-profile defaults](handoffs/2026-12-05-evaluate-fast-profile.md)
 - [Performance prompt for a collaborator's agent](handoffs/2026-12-05-performance-agent.md)

@@ -27,7 +27,7 @@ The user explicitly wants larger targets rather than more small copy savings.
 Preserve game timing, rendering correctness, saves and all existing work.
 
 **Active checkout:**
-`/Users/kavi/Downloads/Paper-Mario-Color-Splash-Recomp-safety`
+`~/Downloads/Paper-Mario-Color-Splash-Recomp-safety`
 
 - Branch: `codex/color-splash-safety-2026-12-01`.
 - HEAD/base: `eef5231f8d09b2492cd0fa22ae2b92357ae75a88`.
@@ -39,9 +39,9 @@ Preserve game timing, rendering correctness, saves and all existing work.
 - Do not fetch/update the game repository, merge, commit or push unless asked.
   Reading explicitly supplied reference projects is authorised.
 - The original `...-playtest` checkout is preserved, at `5db9363`; it is not the
-  active implementation. `/Users/kavi/nWiiURecomp` is also not this active checkout.
+  active implementation. `~/nWiiURecomp` is also not this active checkout.
 - An unchanged control worktree exists at
-  `/Users/kavi/Downloads/Paper-Mario-Color-Splash-Recomp-pinned-baseline`.
+  `~/Downloads/Paper-Mario-Color-Splash-Recomp-pinned-baseline`.
 
 Read active `AGENTS.md`, then:
 
@@ -221,15 +221,15 @@ searches or cloning/updating our game repo.
 ## Local artifacts and launches
 
 - Game RPX:
-  `/Users/kavi/Downloads/Games/Paper Mario Color Splash [Game] [000500001f600b00]/code/main.rpx`
+  `~/Downloads/Games/Paper Mario Color Splash [Game] [000500001f600b00]/code/main.rpx`
 - Active native runner: `build/color-splash/paper-mario-color-splash-native`.
 - Temporary UI-selectable app: `build/color-splash/Color Splash Safety.app`.
   Its executable was refreshed after the synchronous experiment. Launch with
   explicit RPX/save arguments; Finder double-click alone is not a complete launcher.
 - Persistent shader cache:
-  `/Users/kavi/Library/Caches/nWiiURecomp/color-splash/shaders` — preserve it.
+  `~/Library/Caches/nWiiURecomp/color-splash/shaders` — preserve it.
 - Save seed/per-run copies:
-  `/Users/kavi/Library/Application Support/nWiiURecomp/playtests/safety-2026-12-01`.
+  `~/Library/Application Support/nWiiURecomp/playtests/safety-2026-12-01`.
   Seed is `post-fountain-seed/slot-1` and comes from `SavefilePortPrisma.zip`.
   Restore copies for comparisons; never overwrite personal saves. This save is
   after the fountain cutscene, left of the fountain.

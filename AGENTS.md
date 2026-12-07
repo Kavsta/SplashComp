@@ -29,22 +29,20 @@ recompiler, the runtime, or the Cemu-derived port.
 ## Project Overview
 
 nWiiURecomp statically recompiles Nintendo Wii U executables (`.rpx`/`.rpl`)
-into native code backed by a checked Cafe OS runtime. The only *validated*
-target is *The Legend of Zelda: The Wind Waker HD* EU v0 (`WUP-P-BCZP`, title
-version 0), but it is no longer compiled in: per-game facts live in `.toml`
-profiles under `configs/`, passed with `--config`. See "Game profiles" below.
+into native code backed by a checked Cafe OS runtime. Per-game profiles live
+in `configs/` and are passed with `--config`. Paper Mario: Color Splash is
+the primary Apple silicon validation target on this working line. Wind Waker
+HD EU v0 remains a separate bring-up profile.
 
-Two consumers share one lifter:
+Two consumers share the lifter:
 
-- **`wwhd-native`** — standalone SDL3 runner with the in-tree GX2/Latte renderer.
-- **`wwhd-recompiled`** — a patched Cemu that `dlopen`s `libwwhd-module.so` and
-  dispatches guest PPC blocks to it, falling back to its own JIT/interpreter.
-  This is the one that actually plays the game.
+- The standalone SDL3 native runner uses the in-tree GX2/Latte renderer.
+- The experimental Wind Waker HD Cemu port loads the generated module and
+  falls back to Cemu for unimplemented blocks.
 
-Branch note: this document describes `feature/shader-extractor`. The LLVM-IR
-backend, region formation, and the shader AOT table live on
-`feature/wwhd-direct-llvm-backend` (the trunk, 571 commits). **There is no LLVM
-or `llc` dependency on this branch** — the generator emits C++ source text.
+This branch generates C++ shards. See the
+[macOS build guide](docs/building/macos.md) for current commands and the
+[current handoff](docs/handoffs/current.md) for the latest verification.
 
 ## Architecture & Data Flow
 

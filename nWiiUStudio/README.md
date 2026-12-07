@@ -1,4 +1,9 @@
-# nWiiStudio
+# nWiiUStudio
+
+This imported Studio prototype is disabled in the standard build. The
+[shared SDL runner](../README.md#controls) supplies the supported controller
+and display controls. See the [macOS build guide](../docs/building/macos.md)
+to build the toolchain and game runner.
 
 ## Overview
 `nWiiStudio` is a Graphical User Interface (GUI) application designed for real-time debugging and state inspection of recompiled games.

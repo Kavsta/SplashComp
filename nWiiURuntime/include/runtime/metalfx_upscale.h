@@ -206,6 +206,7 @@ public:
     bool configure(uint32_t in_w, uint32_t in_h, uint32_t out_w, uint32_t out_h,
                    const Options& options = {});
     bool ready() const;
+    void reset();
     // rgba_in: in_w*in_h*4 bytes; fills rgba_out (out_w*out_h*4). False on
     // any failure (caller falls back to presenting the unscaled frame).
     bool upscale(const uint8_t* rgba_in, std::vector<uint8_t>& rgba_out);

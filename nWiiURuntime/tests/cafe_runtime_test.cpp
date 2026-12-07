@@ -541,6 +541,21 @@ void test_vpad_touch_preserves_edges_and_latest_drag_point() {
     cafe.queue_vpad_touch(130, 450, true, true);
     cafe.cancel_vpad_touch();
     expect_sample(120, 400, false);
+
+    nwii::runtime::VpadInput hardware;
+    hardware.touch = {3300, 2700, true};
+    cafe.set_vpad_input(hardware);
+    expect_sample(3300, 2700, true);
+    cafe.queue_vpad_touch(200, 600, true, false);
+    cafe.queue_vpad_touch(220, 700, true, true);
+    cafe.queue_vpad_touch(230, 720, false, false);
+    expect_sample(200, 600, true);
+    expect_sample(220, 700, true);
+    expect_sample(230, 720, false);
+    expect_sample(3300, 2700, true);
+
+    cafe.set_vpad_input({});
+    expect_sample(3300, 2700, false);
 }
 
 void test_vpad_touch_ring_overflow_cancel_and_threads() {

@@ -158,17 +158,21 @@ void write_ax_plane(GuestMemory& memory, uint32_t address, const AxPlane& sample
 }
 }
 
+void CafeRuntime::set_vpad_input(VpadInput input) {
+    std::lock_guard lock(vpad_input_mutex_);
+    vpad_input_ = input;
+}
+
+void CafeRuntime::set_vpad_buttons(uint32_t buttons) {
+    std::lock_guard lock(vpad_input_mutex_);
+    vpad_input_.buttons = buttons;
+}
+
 void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
-    vpad_connected_ = true;
-    vpad_sticks_ = {lx, ly, rx, ry};
-    for (size_t i = 0; i < vpad_sticks_.size(); i += 2) {
-        auto& x = vpad_sticks_[i];
-        auto& y = vpad_sticks_[i + 1];
-        x = std::isfinite(x) ? std::clamp(x, -1.0f, 1.0f) : 0.0f;
-        y = std::isfinite(y) ? std::clamp(y, -1.0f, 1.0f) : 0.0f;
-        const float length = std::sqrt(x * x + y * y);
-        if (length > 1.0f) { x /= length; y /= length; }
-    }
+    std::array sticks{lx, ly, rx, ry};
+    normalize_vpad_sticks(sticks);
+    std::lock_guard lock(vpad_input_mutex_);
+    vpad_input_.sticks = sticks;
 }
 
 void CafeRuntime::queue_vpad_touch(uint16_t x, uint16_t y, bool down,
@@ -1029,6 +1033,13 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
         [this](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t kVpadStatusSize = 0xAC;
             const uint32_t channel = cpu.gpr[3];
+            const bool script_only =
+                NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
+            VpadInput host;
+            if (channel == 0 && !script_only && cpu.gpr[5] != 0) {
+                std::lock_guard lock(vpad_input_mutex_);
+                host = vpad_input_;
+            }
             uint32_t samples = 0;
             uint32_t error = 0xFFFFFFFF;
             if (cpu.gpr[5] != 0) {
@@ -1044,20 +1055,15 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                         // NWIIU_PAD_SCRIPT adds scripted presses by swap.
                         const uint32_t input_swap = gx2_.state().swap_count;
                         const uint32_t scripted = scripted_pad_buttons(input_swap);
-                        // Keep benchmark inputs independent of window focus and
-                        // keys pressed in other applications.
-                        const bool script_only =
-                            NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr;
-                        const uint32_t host_buttons =
-                            script_only ? 0u : vpad_buttons_;
+                        const uint32_t host_buttons = host.buttons;
                         const uint32_t held = host_buttons | scripted;
                         memory.write32(cpu.gpr[4], held, cpu.pc);
                         {
                             // VPADStatus lStick +0x0C/+0x10, rStick +0x14/+0x18 (floats)
-                            float lx = script_only ? 0.f : vpad_sticks_[0];
-                            float ly = script_only ? 0.f : vpad_sticks_[1];
-                            float rx = script_only ? 0.f : vpad_sticks_[2];
-                            float ry = script_only ? 0.f : vpad_sticks_[3];
+                            float lx = host.sticks[0];
+                            float ly = host.sticks[1];
+                            float rx = host.sticks[2];
+                            float ry = host.sticks[3];
                             const uint32_t mask = scripted_pad().mask(gx2_.state().swap_count);
                             float slx, sly, srx, sry;
                             PadScript::sticks(mask, slx, sly, srx, sry);
@@ -1099,7 +1105,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
                                        vpad_last_buttons_ & ~held, cpu.pc);
-                        if (!script_only && next_vpad_touch()) {
+                        const bool pointer_sample = !script_only && next_vpad_touch();
+                        if (pointer_sample) {
                             if (vpad_touch_.arrival_us != 0) {
                                 const auto read_us = std::chrono::duration_cast<
                                     std::chrono::microseconds>(
@@ -1113,9 +1120,32 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                              static_cast<long long>(read_us));
                             }
                         }
-                        const VpadTouch touch = script_only ? VpadTouch{} : vpad_touch_;
-                        // Normal plus two filtered touch slots. A pointer already
-                        // gives stable positions, so all three use the same sample.
+                        for (uint32_t i = 0; i < 3; ++i) {
+                            uint32_t acceleration, gyro;
+                            std::memcpy(&acceleration, &host.acceleration[i], sizeof(acceleration));
+                            std::memcpy(&gyro, &host.gyro[i], sizeof(gyro));
+                            memory.write32(cpu.gpr[4] + 0x1C + 4 * i, acceleration, cpu.pc);
+                            memory.write32(cpu.gpr[4] + 0x38 + 4 * i, gyro, cpu.pc);
+                        }
+                        // Preserve every captured mouse press, motion and release.
+                        // Use hardware touch when the pointer is idle.
+                        VpadTouch touch;
+                        if (!script_only) {
+                            if (pointer_sample || vpad_touch_.down) {
+                                touch = vpad_touch_;
+                                vpad_dsu_touch_ = {};
+                            } else if (host.touch.down) {
+                                vpad_dsu_touch_ = host.touch;
+                                touch = {host.touch.x, host.touch.y, true};
+                            } else if (vpad_dsu_touch_.down) {
+                                // Release at the last hardware position, including on disconnect.
+                                touch = {vpad_dsu_touch_.x, vpad_dsu_touch_.y, false};
+                                vpad_dsu_touch_ = {};
+                            } else {
+                                touch = vpad_touch_;
+                            }
+                        }
+                        // The normal and two filtered slots share one sample.
                         for (const uint32_t offset : {0x52u, 0x5Au, 0x62u}) {
                             if (touch.x != 0 || touch.y != 0 || touch.down) {
                                 memory.write16(cpu.gpr[4] + offset, touch.x, cpu.pc);
@@ -1174,8 +1204,8 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                 std::fprintf(stderr,
                              "VPAD_READ caller=%08X channel=%u buttons=%08X "
                              "connected=%u samples=%u error=%08X\n",
-                             cpu.lr, channel, vpad_buttons_,
-                             vpad_connected_, samples, error);
+                             cpu.lr, channel, host.buttons,
+                             unsigned(channel == 0), samples, error);
             }
             return HleAction::return_to_lr;
         });

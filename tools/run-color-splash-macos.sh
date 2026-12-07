@@ -14,6 +14,9 @@ export NWIIU_PROFILE=${NWIIU_PROFILE:-color-splash-fast}
 # 38 ms (dips to 14-24 fps) vs 0.7 % with the profile alone. Export either
 # variable to opt back in.
 export NWIIU_GPU_BACKEND=${NWIIU_GPU_BACKEND:-metal}
+if [[ "${NWIIU_SWAP_PACE:-1}" != 0 ]]; then
+    export NWIIU_FPS_CAP="${NWIIU_FPS_CAP:-30}"
+fi
 # Matched fountain/waterfront checks use the repaired real-time audio supply,
 # retained shader optimizer, and checked direct texture signatures.
 export NWIIU_AUDIO_WALL_CLOCK=${NWIIU_AUDIO_WALL_CLOCK:-1}
@@ -29,6 +32,15 @@ export NWIIU_SHADER_PREWARM_HOLD=${NWIIU_SHADER_PREWARM_HOLD:-1}
 # csshaderlist: the title profile file (its [shader_list] / [shader_scan]
 # sections drive the shipped list and the first-launch scan).
 export NWIIU_TITLE_CONFIG=${NWIIU_TITLE_CONFIG:-$root/configs/color-splash.toml}
+# Optional controller settings for Finder launches and the command-line runner.
+controller_dir="$HOME/Library/Application Support/nWiiURecomp"
+if [[ -z ${NWIIU_CONTROLLER_MAPPINGS+x} && -f "$controller_dir/controllers.txt" ]]; then
+    export NWIIU_CONTROLLER_MAPPINGS="$controller_dir/controllers.txt"
+fi
+if [[ -z ${NWIIU_DSU_SERVER+x} && -f "$controller_dir/dsu-server.txt" ]]; then
+    IFS= read -r NWIIU_DSU_SERVER < "$controller_dir/dsu-server.txt" || true
+    export NWIIU_DSU_SERVER
+fi
 args=()
 font=${NWIIU_SHARED_FONT:-/Applications/Cemu.app/Contents/SharedSupport/resources/sharedFonts/CafeStd.ttf}
 if [[ -f "$font" ]]; then args+=(--shared-font "$font"); fi

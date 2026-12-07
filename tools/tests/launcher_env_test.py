@@ -40,6 +40,7 @@ with tempfile.TemporaryDirectory() as tmp:
     expect("NWIIU_ASYNC_RENDER" not in env, "launcher does not force the async renderer", out)
     expect(env.get("NWIIU_PROFILE") == "color-splash-fast", "profile default kept", out)
     expect(env.get("NWIIU_GPU_BACKEND") == "metal", "Metal default kept", out)
+    expect(env.get("NWIIU_FPS_CAP") == "30", "desktop pacing cap defaults to 30", out)
     expect("ARGS" in out and "main.rpx" in out, "game RPX passed to the runner", out)
     args = out.split("ARGS", 1)[1].split()
     budget = int(args[args.index("--max-instructions") + 1])
@@ -49,5 +50,19 @@ with tempfile.TemporaryDirectory() as tmp:
     env, out = launch(tmp, {"NWIIU_HOST_THREADS": "3", "NWIIU_ASYNC_RENDER": "1"})
     expect(env.get("NWIIU_HOST_THREADS") == "3" and env.get("NWIIU_ASYNC_RENDER") == "1",
            "explicit opt-in is honoured", out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    controller_dir = os.path.join(tmp, "Library", "Application Support", "nWiiURecomp")
+    os.makedirs(controller_dir)
+    mappings = os.path.join(controller_dir, "controllers.txt")
+    open(mappings, "w").close()
+    with open(os.path.join(controller_dir, "dsu-server.txt"), "w") as f:
+        f.write("192.0.2.1:26760")
+    env, out = launch(tmp, {"NWIIU_SWAP_PACE": "0"})
+    expect("NWIIU_FPS_CAP" not in env, "explicit unpaced runs keep the benchmark override", out)
+    expect(env.get("NWIIU_CONTROLLER_MAPPINGS") == mappings, "desktop mapping file discovered", out)
+    expect(env.get("NWIIU_DSU_SERVER") == "192.0.2.1:26760", "desktop Wii U address discovered", out)
+    env, out = launch(tmp, {"NWIIU_DSU_SERVER": ""})
+    expect(env.get("NWIIU_DSU_SERVER") == "", "explicit empty address disables DSU", out)
 
 print("launcher_env_test OK")

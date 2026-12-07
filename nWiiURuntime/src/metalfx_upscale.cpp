@@ -140,6 +140,8 @@ bool available() {
 Spatial::Spatial() : impl_(std::make_unique<Impl>()) {}
 Spatial::~Spatial() = default;
 
+void Spatial::reset() { impl_ = std::make_unique<Impl>(); }
+
 bool Spatial::ready() const { return impl_ && impl_->scaler != nil; }
 const Timing& Spatial::last_timing() const { return impl_->timing; }
 
@@ -629,6 +631,8 @@ struct Spatial::Impl {};
 bool available() { return false; }
 Spatial::Spatial() : impl_(std::make_unique<Impl>()) {}
 Spatial::~Spatial() = default;
+
+void Spatial::reset() { impl_ = std::make_unique<Impl>(); }
 bool Spatial::ready() const { return false; }
 bool Spatial::configure(uint32_t, uint32_t, uint32_t, uint32_t, const Options&) { return false; }
 const Timing& Spatial::last_timing() const {

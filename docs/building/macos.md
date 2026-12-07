@@ -1,138 +1,116 @@
-# macOS build guide
+# Build on macOS
 
-This guide builds the command-line tools and, optionally, generates and builds
-the experimental Paper Mario: Color Splash native runner. The project is still
-under development: a successful compile does not mean the game currently boots
-or renders correctly.
+Use an Apple silicon Mac with Xcode Command Line Tools and Homebrew. The
+standalone game runner uses SDL3 and Metal. MetalFX is optional and requires
+macOS 13 or later with system support for the scaler. The toolchain builds
+without a game dump.
 
-1. Requirements
----------------
+## 1. Install dependencies
 
-- A Mac with Xcode Command Line Tools and Homebrew.
-- GitHub access to Kavsta/Paper-Mario-Color-Splash-Recomp if the repository is
-  private.
-- A legally obtained Wii U game dump for the optional game build. Game files,
-  keys, shader caches, and generated game output are not part of this repository
-  and must not be committed or shared through it.
-- A Metal-capable Mac for the graphical runner. The Color Splash profile uses
-  SDL3's direct Metal backend; Vulkan through MoltenVK remains an optional
-  backend selection.
+```sh
+xcode-select --install
+brew install cmake ninja pkgconf openssl@3 shaderc spirv-cross spirv-tools sdl3 python
+```
 
-Install the development tools and libraries:
+Xcode provides the zlib headers and libraries. SPIRV-Cross supplies the
+Metal shader translator. SPIRV-Tools enables the optional shader optimizer.
+Install MoltenVK separately if you plan to select the Vulkan backend.
 
-    xcode-select --install
-    brew install cmake pkgconf openssl@3 zlib shaderc sdl3
-    brew install molten-vk   # only if you plan to use the Vulkan backend
+## 2. Clone and build the toolchain
 
-If Command Line Tools are already installed, macOS may report that they are up
-to date. Homebrew's `molten-vk` provides Vulkan through Metal. If SDL cannot
-create a GPU device at runtime, check which backend the profile selects and
-install the matching macOS graphics runtime.
+```sh
+git clone --branch main https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp.git
+cd Paper-Mario-Color-Splash-Recomp
+export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+cmake -S . -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)"
+cmake --build build --parallel 4
+ctest --test-dir build --output-on-failure
+```
 
-2. Get the source
------------------
+While the GitHub repository is private, use a GitHub account with access.
+Studio is a separate prototype and its build option stays off for these
+commands. The CTest suite uses synthetic fixtures. The graphical tests
+need access to a macOS graphics session and can skip when a backend or
+optional SDL feature is unavailable.
 
-Clone the user's publication repository from its main branch. If it is
-private, the collaborator needs access to Kavsta/Paper-Mario-Color-Splash-Recomp.
-The friend repository supplied the base history for this line; it is not the
-clone or push destination. See [WORKING-LINE.md](../../WORKING-LINE.md) for
-details.
+## 3. Generate and build Color Splash
 
-    git clone https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp.git
-    cd Paper-Mario-Color-Splash-Recomp
+Keep your own decrypted Wii U dump outside the clone. Preserve the
+`code/`, `content/` and, if present, `meta/` directories. Point
+`GAME_RPX` at the game's main executable.
 
-Do not clone the upstream nWiiURecomp repository for this game-specific work;
-it does not contain this project's current Color Splash changes.
+```sh
+export GAME_RPX="/absolute/path/to/your/game/code/main.rpx"
+./build/nWiiURecomp/nwiiu-recompile \
+  --config configs/color-splash.toml "$GAME_RPX" export/color-splash
+cmake -S . -B build/color-splash -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+  -DNWIIU_GENERATED_PROGRAM="$PWD/export/color-splash" \
+  -DNWIIU_GENERATED_PREFIX=paper-mario-color-splash
+cmake --build build/color-splash --target paper-mario-color-splash-native --parallel 4
+```
 
-3. Build the project tools
---------------------------
+A successful generation reports `chain-blocks=on`,
+`batch-accounting=on` and `lean-guard=on`. Regenerate if you switch game
+revision or use a stale export. The output contains thousands of C++ shards
+and takes several GB to build. Reduce to `--parallel 2` if memory is tight.
 
-These commands build the analyzer, runtime, recompiler, and test executables.
-They do not need game files or the graphical Vulkan runtime:
+### Optional patched SDL for faster MetalFX
 
-    export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    cmake -S . -B build \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
-      -DCMAKE_PREFIX_PATH="$(brew --prefix)"
-    cmake --build build -j4
+Stock Homebrew SDL works for standard presentation. This project's SDL
+patch exposes Metal handles so eligible 2× and 3× presentation can avoid
+a GPU-to-CPU readback. Build it locally before configuring the game target.
 
-Run the current CTest suite. Test count and run time change as the project
-evolves:
+```sh
+./tools/sdl-patched/build.sh "$PWD/build/sdl3-patched-install"
+```
 
-    ctest --test-dir build --output-on-failure
+Add `-DSDL3_DIR="$PWD/build/sdl3-patched-install/lib/cmake/SDL3"` to
+the game CMake configure command and rebuild. The launch log prints
+`SDL-METAL-HANDLES patched=1` with the patched build.
 
-`memory_fast_test` contains a wall-clock microbenchmark; it only fails the
-build when `NWIIU_BENCH_GATE=1` is set (use that on an otherwise idle machine).
+### Optional SDL controller mapping tool
 
-If CMake cannot find shaderc, check that this prints a version and that
-`PKG_CONFIG_PATH` includes Homebrew's shaderc pkg-config directory:
+After the patched SDL build above, its source directory is available under
+`build/sdl3-patched-src`. Build the upstream mapping utility from that source.
 
-    pkg-config --modversion shaderc
+```sh
+cmake -S build/sdl3-patched-src/SDL3-3.4.20 -B build/sdl3-controller-mapper -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release -DSDL_TESTS=ON -DSDL_TEST_LIBRARY=ON
+cmake --build build/sdl3-controller-mapper --target testcontroller --parallel 4
+SDL_JOYSTICK_HIDAPI_WII=1 ./build/sdl3-controller-mapper/test/testcontroller
+```
 
-4. Generate and build the Color Splash runner (experimental)
-------------------------------------------------------------
+Use **Setup Mapping** and **Copy**, then paste the line into the mappings file
+described in the [controls guide](../../README.md#controls).
 
-Put the game dump somewhere outside the repository. Find the main game RPX in
-its `code` directory; do not select an RPL library. Set `GAME_RPX` to its full
-path. For example:
+## 4. Launch with a persistent save
 
-    find /path/to/your/game/code -maxdepth 1 -name '*.rpx' -print
-    export GAME_RPX="/absolute/path/to/the/main/game.rpx"
+```sh
+./tools/run-color-splash-macos.sh "$GAME_RPX" \
+  --save-root "$HOME/Library/Application Support/nWiiURecomp/saves/color-splash"
+```
 
-Generate the native project using the checked-in game profile:
+Use the same save root for future runs. Use a copy of that directory for
+test builds. The helper sets the Color Splash fast profile and cache
+paths. A loading card can appear while the runner prepares the bundled
+pipeline list from your game data. Describe any launch failure using the
+terminal output. Omit personal paths and do not upload game files or saves.
 
-    ./build/nWiiURecomp/nwiiu-recompile \
-      --config configs/color-splash.toml \
-      "$GAME_RPX" export/color-splash
-
-The profile's `[generator]` table turns on `--chain-blocks --batch-accounting`
-(the summary prints `Options: chain-blocks=on batch-accounting=on`), which the
-`color-splash-fast` runtime profile uses. Exports generated before 2026-12-05
-must be regenerated to get them; `--no-chain-blocks --no-batch-accounting`
-generates the plain output for comparisons. See
-[the evaluation guide](../handoffs/2026-12-05-evaluate-fast-profile.md).
-
-Configure and compile its native executable:
-
-    cmake -S . -B build/color-splash \
-      -DCMAKE_BUILD_TYPE=Release \
-      -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
-      -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
-      -DNWIIU_GENERATED_PROGRAM="$PWD/export/color-splash" \
-      -DNWIIU_GENERATED_PREFIX="paper-mario-color-splash"
-    cmake --build build/color-splash \
-      --target paper-mario-color-splash-native -j4
-
-The generated executable is normally at:
-
-    build/color-splash/paper-mario-color-splash-native
-
-Run it from Terminal so startup errors are visible. The runner needs the game
-RPX and an instruction budget (it exits with "--max-instructions is required"
-otherwise), plus a save directory outside the repository:
-
-    NWIIU_PROFILE=color-splash ./build/color-splash/paper-mario-color-splash-native \
-      "$GAME_RPX" --max-instructions 4000000000 --save-root "$HOME/nwiiu-saves/color-splash"
-
-For the standard Color Splash profile, cache, and movie settings, the
-repository also provides a launch helper:
-
-    ./tools/run-color-splash-macos.sh "/absolute/path/to/the/game"
-
-Pass the game directory or the full path to code/main.rpx. Runner options can
-follow the game path. Run it from Terminal to keep startup and guest-stop
-messages visible.
-
-The target needs substantial disk space and compile time because it generates
-and compiles many C++ source shards. Use fewer parallel jobs (`-j2`) if the Mac
-runs low on memory. Generated code and builds live under ignored `export/` and
-`build*/` paths; do not add them to Git.
+The helper can optionally use a Wii U shared font from an existing Cemu
+installation, or from a path set in `NWIIU_SHARED_FONT`. The native
+runner does not require Cemu. See the [controller and GamePad setup](../../README.md#controls)
+and [runtime settings](../env.md) for additional options.
 
 Wind Waker HD (EU v0, experimental)
 -----------------------------------
 
-The same clone and the same section 3 tool build also generate The Legend of
+The same tool build can also generate The Legend of
 Zelda: The Wind Waker HD (WUP-P-BCZP, EU v0 dump). Use its main RPX
 (`cking.rpx` in the dump's `code` directory), the `configs/wwhd-eu-v0.toml`
 profile and the `wwhd` target prefix (also the CMake default):
@@ -143,7 +121,7 @@ profile and the `wwhd` target prefix (also the CMake default):
       "$GAME_RPX" export/wwhd
 
     cmake -S . -B build/wwhd \
-      -DCMAKE_BUILD_TYPE=Release \
+      -G Ninja -DCMAKE_BUILD_TYPE=Release \
       -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
       -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
       -DNWIIU_GENERATED_PROGRAM="$PWD/export/wwhd" \
@@ -185,37 +163,16 @@ regenerated with the script and never committed: the script refuses a work
 directory that is not git-ignored. A profile older than the source only loses
 the optimisation for the functions that changed.
 
-5. Troubleshooting
-------------------
+## Troubleshooting
 
-- `Could NOT find PkgConfig` or `shaderc`: install `pkgconf` and export the
-  `PKG_CONFIG_PATH` shown above before configuring.
-- `Could NOT find OpenSSL`: pass `-DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)"`
-  to every CMake configure command.
-- `Could NOT find SDL3`: confirm `brew install sdl3` completed, then configure
-  with `-DCMAKE_PREFIX_PATH="$(brew --prefix)"`.
-- SDL reports no GPU device: confirm the Mac supports Metal and check the
-  selected SDL3 backend. Color Splash profiles select Metal; Vulkan requires
-  MoltenVK or the Vulkan SDK. This is a runtime device issue, not a CMake error.
-- A guest fault, missing HLE import, black screen, or corrupted image after
-  launch is a runtime limitation in the current project, not a collaborator
-  setup step. Keep the Terminal output and share the error text with the team.
-- Never commit a game dump, title keys, private shader/cache files, logs, or
-  generated game shards. Share only source changes and diagnostics that do not
-  contain game data or personal information.
-
-Current repository dependencies and supported commands are also described in
-[README.md](../../README.md) and [AGENTS.md](../../AGENTS.md). This guide is
-specific to macOS and the Color Splash profile.
-
-References
-----------
-
-Homebrew formulae: https://formulae.brew.sh/formula/cmake
-https://formulae.brew.sh/formula/pkgconf
-https://formulae.brew.sh/formula/openssl@3
-https://formulae.brew.sh/formula/zlib
-https://formulae.brew.sh/formula/shaderc
-https://formulae.brew.sh/formula/sdl3
-https://formulae.brew.sh/formula/molten-vk
-Vulkan macOS and MoltenVK setup: https://docs.vulkan.org/tutorial/latest/02_Development_environment.html
+- **CMake cannot find shaderc.** Check that `pkg-config --modversion shaderc`
+  prints a version.
+- **CMake cannot find SDL3 or SPIRV-Cross.** Re-run the corresponding Homebrew
+  install, and pass Homebrew's prefix to each CMake configure command.
+- **SDL cannot create a GPU device.** Use the Metal backend from an active
+  macOS desktop session. Install MoltenVK if selecting the Vulkan backend.
+- **Game or save files are inaccessible from a packaged app.** In macOS,
+  grant the application access to the folder containing your own dump.
+  You can also run the launcher from Terminal.
+- **New room has a hitch.** Startup prewarms observed pipelines from the
+  shipped list. A new variant or game asset load can still cause a hitch.

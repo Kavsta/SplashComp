@@ -125,7 +125,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_RES_SCALE=2` | Native 2x scene targets (colour, G-buffer, depth); viewport/scissor scaled, guest readbacks reduced to 1x. `NWIIU_RES_SCALE_TARGETS` lists the guest sizes scaled (default `1280x720`); the GamePad target, shadow maps and half-res effect targets stay 1x. Heavy: use on Pro/Max-class chips. |
 | `NWIIU_UPSCALE=metalfx`, `NWIIU_UPSCALE_SCALE=2` | MetalFX spatial upscale of the presented TV frame (about 9 ms CPU round trip). Mutually exclusive with `NWIIU_RES_SCALE` (RES_SCALE wins). |
 | `NWIIU_SWAP_PACE=0` | Uncapped (benchmarking). Default in code is also off; the game profiles turn pacing on. |
-| `NWIIU_FPS_CAP=<n>` | Extra hard cap on wall-clock flip spacing, on top of pacing. |
+| `NWIIU_FPS_CAP=<n>` | Extra hard cap on wall-clock flip spacing. The Color Splash macOS launcher defaults to 30 FPS when pacing is enabled. Changing title-bar upscaling leaves the cap intact. |
 | `NWIIU_SWAP_PACE_STATS=1` | Once per second: flips/s, vsync waits/s, swap interval, guest-time ratio, flip-interval histogram. |
 | `NWIIU_SWAP_PACE_CLOCK=0` | Debug: pace without the guest-clock tie. |
 | `NWIIU_PACE_VSYNC_SLEEP=1` | Paced + clock tie: `GX2WaitForVsync` and a `GX2SwapScanBuffers` that must wait for the previous flip block only the calling guest thread (the swap re-executes when due; residual waits < 1 ms still host-sleep) instead of sleeping the host thread, which with one host thread froze every guest core. Fixes the Color Splash boot stall (loader stops after `data_btl_map`, 2-3 draws/swap). `PACE-STATS ... swap_blocks=` counts guest-blocked swaps. In the `color-splash*` profiles. |
@@ -163,8 +163,10 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | Gate | What it does |
 | --- | --- |
 | `NWIIU_PAD_SCRIPT=<file>` | Scripted input, lines `<swap> <buttons> <frames>` (`A`, `PLUS`, ...; left stick `LSU/LSD/LSL/LSR`, right stick `RS*`, or `LS:<x>:<y>`). Samples: `tools/wwhd-pad-*.txt`. |
-| `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: use only the pad script, with neutral input outside its intervals. Unset for live keyboard and pointer input. |
-| `NWIIU_DRC_PRESENT=1` | Show the Wii U GamePad in the lower-right corner. Click, hold, or drag with the primary mouse or trackpad button inside the GamePad to send touch input. |
+| `NWIIU_PAD_SCRIPT_ONLY=1` | Opt-in VPAD automation isolation: use only the pad script, with neutral input outside its intervals. Unset for live keyboard, mouse and controller input. |
+| `NWIIU_DRC_PRESENT=1` | Start with the GamePad in the lower-right corner. The macOS title bar changes its layout during play. Click, hold or drag inside the visible GamePad to send touch input. |
+| `NWIIU_CONTROLLER_MAPPINGS=<file>` | Load per-device SDL gamepad mappings at startup. The macOS Color Splash launcher looks for `~/Library/Application Support/nWiiURecomp/controllers.txt` when this variable is unset. |
+| `NWIIU_DSU_SERVER=<IPv4[:port]>` | Connect to slot 0 of RWUG Client in DSU mode. Default UDP port is 26760. The Color Splash launcher reads `~/Library/Application Support/nWiiURecomp/dsu-server.txt` when this variable is unset. |
 | `NWIIU_DRC_TOUCH_TRACE=1` | Log pointer events accepted by the GamePad and the guest VPAD reads that consume them. |
 | `NWIIU_HLE_TIME_PROFILE=1` | Bounded per-worker import timing: acquisition wait, handler wall duration and measured HLE-gate ownership. Excludes intervals released through host sleeps. Diagnostic overhead affects FPS; do not use timing-enabled runs as performance baselines. |
 | `NWIIU_HLE_TIME_START_MS=<ms>` | Delay collection after each worker's first profiled import; default 0. At most 32 reports per worker, top 12 imports every two seconds. The thread field identifies the last reporting guest thread, not a grouping key. |

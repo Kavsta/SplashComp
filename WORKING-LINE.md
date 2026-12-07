@@ -1,35 +1,26 @@
 # Color Splash working line
 
-Updated 2026-12-02. The canonical publication repository is
-[Kavsta/Paper-Mario-Color-Splash-Recomp](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp),
-with `main` as its publication branch.
+Updated 2026-12-08. The release repository is
+[Kavsta/Paper-Mario-Color-Splash-Recomp](https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp).
+The default branch is `main`.
 
 ## Source history
 
-The current local integration is branch `codex/color-splash-safety-2026-12-01`,
-HEAD/base `eef5231f8d09b2492cd0fa22ae2b92357ae75a88`, from the friend's
-`wiiu/main`. It includes 38 commits since reviewed revision `6a4d9c1` and 42
-since earlier public snapshot `5db9363`, which is an ancestor. Later local
-safety/performance work is included with this handoff revision. See the
-[publication handoff](docs/handoffs/2026-12-02-publication.md) for its full scope.
+The December batch merged the friend's `wiiu/main` at `31f808f`.
+Kavsta's `main` received that merge, the LZMA decoder, and the final pipeline
+list at `951fc63163658590c590e4264cfc891e60156dcd`. The controller and 4K
+update builds on that revision. See the [release notes](docs/release.md)
+for the current status.
 
-In this checkout `origin` points to the friend repository; **`upstream` points
-to Kavsta's publication repository**. Do not use a bare push. On authorized
-publication, the fetched public `main` was still `5db9363`, an ancestor of this
-work. No conflict merge or history rewrite was needed. Future publications must
-check their destination again; never force-push over collaborators' changes.
+The earlier integration started from the friend's
+`wiiu/pm-handoff-2026-11-28` branch. Its history and the subsequent fixes
+were carried into Kavsta's repository. See the
+[December 2 handoff](docs/handoffs/2026-12-02-publication.md) for provenance.
 
-Earlier lineage:
-
-This working line was based on the friend repository
-`computerguy526/Paper-Mario-Color-Splash-Recomp`, branch
-`wiiu/pm-handoff-2026-11-28`, at base commit `ac475101`. The friend branch is
-the source history, not the publication destination. The changes and follow-up
-work were carried into Kavsta's repository with their history preserved.
-
-The local handoff branch may keep the source branch's name. For current
-publication state and later changes, use this repository's `main`. Do not push
-to the friend repository by mistake.
+In the integration checkout, `origin` points to computerguy526's repository
+and `upstream` points to Kavsta's repository. In an ordinary clone of
+Kavsta's repository, `origin` points to Kavsta. Confirm the destination
+before applying a publishing instruction.
 
 ## Project contents
 

@@ -5,6 +5,7 @@
 #include "runtime/cafe_padscore.h"
 #include "runtime/cafe_act.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/vpad_input.h"
 
 #include <array>
 #include <atomic>
@@ -46,10 +47,8 @@ public:
                                 uint32_t function, uint32_t user_data) const;
     void begin_audio_callback(AudioCallbackStage stage, uint32_t data);
     void end_audio_callback(AudioCallbackStage stage, uint32_t data);
-    void set_vpad_buttons(uint32_t buttons) {
-        vpad_connected_ = true;
-        vpad_buttons_ = buttons;
-    }
+    void set_vpad_input(VpadInput input);
+    void set_vpad_buttons(uint32_t buttons);
     void set_vpad_sticks(float lx, float ly, float rx = 0, float ry = 0);
     void queue_vpad_touch(uint16_t x, uint16_t y, bool down, bool motion,
                           uint64_t arrival_us = 0);
@@ -130,10 +129,9 @@ private:
     size_t audio_read_{};
     size_t audio_write_{};
     size_t audio_count_{};
-    bool vpad_connected_{};
-    uint32_t vpad_buttons_{};
+    std::mutex vpad_input_mutex_;
+    VpadInput vpad_input_{};
     uint32_t vpad_last_buttons_{};
-    std::array<float, 4> vpad_sticks_{};
     struct VpadTouch {
         uint16_t x{}, y{};
         bool down{}, motion{};
@@ -144,6 +142,7 @@ private:
     // normal case) takes no lock.
     static constexpr size_t kVpadTouchRing = 8;
     VpadTouch vpad_touch_{};  // consumer-owned
+    VpadInput::Touch vpad_dsu_touch_{};
     std::mutex vpad_touch_mutex_;
     std::array<VpadTouch, kVpadTouchRing> vpad_touch_ring_{};
     size_t vpad_touch_head_{}, vpad_touch_count_{};
