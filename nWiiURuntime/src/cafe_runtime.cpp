@@ -24,6 +24,7 @@
 #include "runtime/pad_script.h"
 
 namespace nwii::runtime {
+void register_lzma920(CafeRuntime& runtime);
 
 // Opt-in local PCM evidence. A capture.start marker begins one bounded capture;
 // ordinary playback does no file I/O. Samples precede host mute/device gain.
@@ -1281,21 +1282,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
-    // STOP list: lzma920 is a game-supplied library with no Cemu or WWHD
-    // stub; these need a real LZMA decoder (or loading the RPL).
-    for (const char* symbol :
-         {"Lzma2Dec_AllocateProbs", "Lzma2Dec_DecodeToDic", "Lzma2Dec_Init",
-          "LzmaDec_AllocateProbs", "LzmaDec_DecodeToDic", "LzmaDec_FreeProbs",
-          "LzmaDec_Init"}) {
-        register_handler(
-            "lzma920", symbol,
-            [name = std::string(symbol)](CPUContext& cpu,
-                                         GuestMemory&) -> HleAction {
-                throw GuestFault("STOP unsupported HLE lzma920::" + name +
-                                     " (needs an LZMA decoder)",
-                                 cpu.lr, 4, cpu.pc, MemoryAccess::read);
-            });
-    }
+    register_lzma920(*this);
     register_handler(
         "nn_boss", "IsInitialized__Q2_2nn4bossFv",
         [](CPUContext& cpu, GuestMemory&) {

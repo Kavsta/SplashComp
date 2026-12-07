@@ -89,6 +89,90 @@ ExecutionImage make_image() {
     return image;
 }
 
+void test_lzma_dictionary_streams() {
+    // Independent raw LZMA1 and LZMA2 streams produced with Python's lzma.
+    constexpr uint8_t lzma1[] = {
+        0x00, 0x21, 0x9b, 0xc9, 0x87, 0x21, 0xe0, 0xf3, 0xef, 0xd5,
+        0x6a, 0xe2, 0x34, 0x64, 0x99, 0xf2, 0x56, 0x2f, 0x27, 0x31,
+        0xf3, 0x97, 0x2a, 0x1e, 0x22, 0x75, 0x09, 0x9a, 0x69, 0x37,
+        0x1a, 0x28, 0x7f, 0x02, 0x26, 0x90, 0xd3, 0xc9, 0xab, 0xc7,
+        0xf8, 0x87, 0xa0, 0xe5, 0xff, 0xff, 0xfb, 0x62, 0xfc, 0x00,
+    };
+    constexpr uint8_t lzma2[] = {
+        0xe0, 0x00, 0x6e, 0x00, 0x2c, 0x5d, 0x00, 0x21, 0x9b, 0xc9,
+        0x87, 0x21, 0xe0, 0xf3, 0xef, 0xd5, 0x6a, 0xe2, 0x34, 0x64,
+        0x99, 0xf2, 0x56, 0x2f, 0x27, 0x31, 0xf3, 0x97, 0x2a, 0x1e,
+        0x22, 0x75, 0x09, 0x9a, 0x69, 0x37, 0x1a, 0x28, 0x7f, 0x02,
+        0x26, 0x90, 0xd3, 0xc9, 0xab, 0xc7, 0xf8, 0x7d, 0xc5, 0x00,
+        0x00, 0x00,
+    };
+    constexpr std::string_view phrase = "Color Splash: decode a split stream. ";
+    constexpr uint8_t props[] = {0x5d, 0x00, 0x10, 0x00, 0x00};
+    constexpr uint32_t kProps = kData + 0x90;
+    constexpr uint32_t kInput = kData + 0xa0;
+    constexpr uint32_t kInputSize = kData + 0xe0;
+    constexpr uint32_t kStatus = kData + 0xe4;
+    constexpr uint32_t kOutput = kData + 0x100;
+    constexpr uint32_t output_size = 3 * phrase.size();
+    constexpr uint32_t kAllocate = 0xc0001100;
+    constexpr uint32_t kInit = kAllocate + 4;
+    constexpr uint32_t kDecode = kAllocate + 8;
+    constexpr uint32_t kFree = kAllocate + 12;
+    for (bool second : {false, true}) {
+        auto image = make_image();
+        const std::string prefix = second ? "Lzma2Dec_" : "LzmaDec_";
+        image.imports.emplace(kAllocate, nwii::runtime::ImportTarget{"lzma920", prefix + "AllocateProbs"});
+        image.imports.emplace(kInit, nwii::runtime::ImportTarget{"lzma920", prefix + "Init"});
+        image.imports.emplace(kDecode, nwii::runtime::ImportTarget{"lzma920", prefix + "DecodeToDic"});
+        image.imports.emplace(kFree, nwii::runtime::ImportTarget{"lzma920", "LzmaDec_FreeProbs"});
+        CafeRuntime cafe(image);
+        Executor executor(image);
+        cafe.register_imports(executor);
+        auto call = [&](uint32_t pc, std::array<uint32_t, 6> args) {
+            CPUContext cpu{};
+            cpu.pc = pc;
+            cpu.lr = kReturn;
+            std::copy(args.begin(), args.end(), cpu.gpr.begin() + 3);
+            const auto stop = executor.run(cpu, 1);
+            test::require(stop.category == StopCategory::instruction_budget && cpu.pc == kReturn,
+                          "decoder returns through the guest import ABI");
+            return cpu.gpr[3];
+        };
+
+        auto& memory = image.memory;
+        const auto input = second ? std::span<const uint8_t>(lzma2) : std::span<const uint8_t>(lzma1);
+        memory.write_bytes(kProps, props, 0);
+        memory.write_bytes(kInput, input, 0);
+        test::require(call(kAllocate, {kData, second ? 255u : kProps, 0}) == 4,
+                      "bad decoder properties are rejected");
+        test::require(call(kAllocate, {kData, second ? 0u : kProps, sizeof(props)}) == 0,
+                      "decoder accepts the fixture properties");
+        memory.write32(kData + 20, kOutput, 0);
+        memory.write32(kData + 40, output_size, 0);
+        call(kInit, {kData});
+
+        constexpr uint32_t first_chunk = 3;
+        memory.write32(kInputSize, first_chunk, 0);
+        test::require(call(kDecode, {kData, output_size, kInput, kInputSize, 1, kStatus}) == 0 &&
+                      memory.read32(kInputSize, 0) == first_chunk &&
+                      memory.read32(kStatus, 0) == 3 && memory.read32(kData + 36, 0) == 0,
+                      "partial stream reports bytes consumed and needs more input");
+        memory.write32(kInputSize, input.size() - first_chunk, 0);
+        test::require(call(kDecode, {kData, output_size, kInput + first_chunk, kInputSize, 1, kStatus}) == 0 &&
+                      memory.read32(kInputSize, 0) == input.size() - first_chunk &&
+                      memory.read32(kStatus, 0) == 1 && memory.read32(kData + 36, 0) == output_size,
+                      "final chunk consumes the stream and publishes the dictionary position");
+        std::array<uint8_t, output_size> output{};
+        memory.read_bytes(kOutput, output, 0);
+        for (size_t i = 0; i != output.size(); ++i) {
+            test::require(output[i] == phrase[i % phrase.size()], "decompressed guest dictionary bytes");
+        }
+        call(kFree, {kData});
+        test::require(call(kDecode, {kData, output_size, kInput, kInputSize, 1, kStatus}) == 5,
+                      "FreeProbs removes even the embedded LZMA2 decoder");
+    }
+}
+
 void test_exact_routing_and_captured_state() {
     auto image = make_image();
     CafeRuntime cafe(image);
@@ -789,6 +873,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     test_exact_routing_and_captured_state();
+    test_lzma_dictionary_streams();
     test_exact_mismatches_and_missing_import();
     test_duplicate_registration_rejected();
     test_fault_and_exit_preserved();

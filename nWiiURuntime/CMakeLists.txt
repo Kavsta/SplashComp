@@ -10,7 +10,11 @@ foreach(lib spirv-cross-c spirv-cross-msl spirv-cross-glsl spirv-cross-hlsl spir
     list(APPEND SPIRV_CROSS_LIBS ${SPVX_${lib}})
 endforeach()
 
-add_library(nwiiu_runtime STATIC src/memory.cpp src/execution_image.cpp
+# Public-domain LZMA SDK 9.20, matching the guest lzma920 import ABI.
+set(lzma920_sources third_party/lzma920/LzmaDec.c third_party/lzma920/Lzma2Dec.c)
+set_source_files_properties(${lzma920_sources} PROPERTIES LANGUAGE CXX)
+
+add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory.cpp src/execution_image.cpp
                                   src/ppc_semantics.cpp src/executor.cpp
                                   src/cafe_runtime.cpp src/cafe_proc_ui.cpp
                                   src/gx2_runtime.cpp src/h264_runtime.cpp
@@ -41,7 +45,7 @@ set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
 set_source_files_properties(src/shader_cache.cpp PROPERTIES COMPILE_DEFINITIONS
     "NWIIU_TRANSLATOR_STAMP=\"${NWIIU_LATTE_CPP_SHA}-${NWIIU_LATTE_H_SHA}\"")
 target_include_directories(nwiiu_runtime PUBLIC include)
-target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR})
+target_include_directories(nwiiu_runtime PRIVATE ${SPIRV_CROSS_INCLUDE_DIR} third_party/lzma920)
 target_link_libraries(nwiiu_runtime PUBLIC nwiiu_analyzer PkgConfig::SHADERC
                                            ${SPIRV_CROSS_LIBS})
 # Optional: shader optimization stays opt-in and has an identity fallback on
