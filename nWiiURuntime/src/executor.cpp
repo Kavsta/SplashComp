@@ -5,6 +5,7 @@
 #include "runtime/frame_cost.h"
 #include "runtime/host_pc_sample.h"
 #include "runtime/hle_time_profile.h"
+#include "runtime/lean_import.h"
 #include "runtime/patch_bypass.h"
 
 #include "nwiiu/analyzer/ppc_instruction.h"
@@ -23,6 +24,27 @@
 namespace nwii::runtime {
 std::atomic<bool> nwii_ring_dump_req{false};
 namespace {
+// pm19 NWIIU_LEAN_IMPORT. -1 = follow the environment.
+std::atomic<int> g_lean_import_override{-1};
+// An import handled inside lean_dispatch that must end the slice leaves its
+// action here for run_slice (1 = guest exit, 2 = reschedule); cpu.pc is still
+// the import address, as after the full iteration's early returns.
+thread_local uint8_t t_lean_import_pending = 0;
+thread_local uint64_t t_lean_import_calls = 0;
+// Every per-dispatch diagnostic the full run_slice iteration honours before an
+// import call keeps the full path (the lean path does none of them).
+bool lean_import_diag_clear() {
+    static const bool env_clear = [] {
+        for (const char* name :
+             {"NWIIU_DISPATCH_RING", "NWIIU_WATCH_RANGE", "NWIIU_OPEN_TRACE",
+              "NWIIU_OPEN_PROFILE", "NWIIU_IMPORT_TRACE", "NWIIU_STOP_CONTEXT"}) {
+            if (std::getenv(name) != nullptr) return false;
+        }
+        return true;
+    }();
+    return env_clear && !framecost::hle_census_on() &&
+           !framecost::guest_census_on() && !hle_time_profile::enabled();
+}
 using nwiiu::analyzer::PpcInstruction;
 
 struct HleTimingTotals {
@@ -112,6 +134,23 @@ ExecutionStop Executor::with_faulting_word(ExecutionStop stop) const {
         }
     }
     return stop;
+}
+
+bool lean_import_enabled() {
+    const int forced = g_lean_import_override.load(std::memory_order_relaxed);
+    if (forced >= 0) return forced != 0;
+    static const bool on = [] {
+        const char* value = std::getenv("NWIIU_LEAN_IMPORT");
+        return value != nullptr && value[0] != '\0' &&
+               !(value[0] == '0' && value[1] == '\0');
+    }();
+    return on;
+}
+
+uint64_t lean_import_calls() { return t_lean_import_calls; }
+
+void set_lean_import_override(int mode) {
+    g_lean_import_override.store(mode, std::memory_order_relaxed);
 }
 
 Executor::Executor(ExecutionImage& image)
@@ -1301,6 +1340,60 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
     const PatchBypass& bypass = t_patch_bypass;
     const bool direct = native_chain_ >= 2;
     GuestMemory& memory = image_.memory;
+    // pm19 NWIIU_LEAN_IMPORT: an import call is handled in this loop with the
+    // same steps, in the same order, as the full run_slice iteration makes for
+    // it when every per-dispatch diagnostic is off (running, budget, lookup,
+    // gate, handler, action, return through lr). Anything else (no handler,
+    // unaligned pc, the interpreter) still returns to run_slice.
+    // One import call. True = handled and returned through lr (keep going);
+    // false = not handled here (nothing was touched) or the action ends the
+    // slice (t_lean_import_pending set, cpu.pc still the import).
+    const auto lean_import_call = [this](CPUContext& cpu) -> bool {
+        const ImportTarget* import_target = nullptr;
+        const HleHandler* import_handler = nullptr;
+        if (gx2lean::on(gx2lean::kImport)) {
+            lookup_import_cached(cpu.pc, import_target, import_handler);
+        } else if (const auto import = image_.imports.find(cpu.pc);
+                   import != image_.imports.end()) {
+            import_target = &import->second;
+            if (const auto handler = hle_handlers_.find(cpu.pc);
+                handler != hle_handlers_.end()) {
+                import_handler = &handler->second;
+            }
+        }
+        if (import_target == nullptr || import_handler == nullptr) {
+            return false;
+        }
+        cpu.current_instruction.reset();
+        ++t_lean_import_calls;
+        HleAction action;
+        {
+            struct Gate {
+                HleGate* gate;
+                explicit Gate(HleGate* g) : gate(g) {
+                    if (gate != nullptr) gate->enter();
+                }
+                ~Gate() {
+                    if (gate != nullptr) gate->leave();
+                }
+            } gate{hle_gate_};
+            framecost::census_hit(cpu.lr);
+            action = (*import_handler)(cpu, image_.memory);
+        }
+        if (!cpu.running || action == HleAction::exit) {
+            cpu.running = false;
+            t_lean_import_pending = 1;
+            return false;
+        }
+        if (action == HleAction::reschedule) {
+            t_lean_import_pending = 2;
+            return false;
+        }
+        cpu.pc = cpu.lr;
+        return true;
+    };
+    const bool imports = lean_import_enabled() && !trace_enabled_ &&
+                         lean_import_diag_clear();
     while (cpu.running) {
         const uint64_t count = cpu.instruction_count;
         const uint32_t pc = cpu.pc;
@@ -1309,11 +1402,15 @@ void Executor::lean_dispatch(CPUContext& cpu, uint64_t endpoint,
         }
         const NativePage* page = native_pages_[pc >> 16].get();
         if (page == nullptr) {
+            if (imports && lean_import_call(cpu)) continue;
             return;
         }
         const RegisteredNative& next = (*page)[(pc & 0xFFFF) >> 2];
-        if (next.instruction_count == 0 ||
-            next.instruction_count > endpoint - count ||
+        if (next.instruction_count == 0) {
+            if (imports && lean_import_call(cpu)) continue;
+            return;
+        }
+        if (next.instruction_count > endpoint - count ||
             bypass.cpu != nullptr) {
             return;
         }
@@ -1600,6 +1697,16 @@ ExecutionSlice Executor::run_slice(
                 if (lean) {
                     lean_dispatch(cpu, absolute_instruction_endpoint,
                                   counts.dispatches);
+                    if (t_lean_import_pending != 0) {
+                        const uint8_t pending = t_lean_import_pending;
+                        t_lean_import_pending = 0;
+                        if (pending == 1) {
+                            return terminal(make_stop(
+                                StopCategory::guest_exit,
+                                "guest requested exit", cpu));
+                        }
+                        return {SliceCategory::reschedule, std::nullopt};
+                    }
                 }
             } catch (const GuestFault& fault) {
                 if (NWII_CACHED_GETENV("NWIIU_STOP_CONTEXT") != nullptr) {

@@ -109,6 +109,13 @@ add_executable(chain_gate_test tests/chain_gate_test.cpp)
 target_link_libraries(chain_gate_test PRIVATE nwiiu_runtime)
 target_include_directories(chain_gate_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME chain_gate_test COMMAND chain_gate_test)
+add_executable(lean_import_test tests/lean_import_test.cpp)
+target_link_libraries(lean_import_test PRIVATE nwiiu_runtime)
+target_include_directories(lean_import_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME lean_import_test COMMAND lean_import_test)
+add_test(NAME lean_import_census_test COMMAND lean_import_test census)
+set_tests_properties(lean_import_census_test PROPERTIES
+    ENVIRONMENT "NWIIU_HLE_CENSUS=1")
 add_test(NAME chain_gate_disable_test COMMAND chain_gate_test disable)
 set_tests_properties(chain_gate_disable_test PROPERTIES
     ENVIRONMENT "NWIIU_DISABLE_LO=0x02000100;NWIIU_DISABLE_HI=0x02000200")
