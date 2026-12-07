@@ -82,6 +82,10 @@
 #include <utility>
 #include <vector>
 
+#ifdef NWIIU_PGO_GEN
+extern "C" int __llvm_profile_write_file(void);
+#endif
+
 namespace nwii::runtime {
 
 class WwhdRenderer {
@@ -375,6 +379,84 @@ public:
     }
 
 private:
+    static constexpr float kDrcWidthFraction = 1.0f / 3.0f;
+
+    bool handle_drc_touch(const SDL_Event& event) {
+        switch (event.type) {
+        case SDL_EVENT_WINDOW_FOCUS_LOST:
+            if (event.window.windowID == SDL_GetWindowID(window_)) {
+                drc_mouse_down_ = false;
+                cafe_.cancel_vpad_touch();
+            }
+            return false;
+        case SDL_EVENT_MOUSE_MOTION:
+            if (!drc_mouse_down_ || event.motion.windowID != SDL_GetWindowID(window_)) {
+                return false;
+            }
+            break;
+        case SDL_EVENT_MOUSE_BUTTON_DOWN:
+        case SDL_EVENT_MOUSE_BUTTON_UP:
+            if (event.button.button != SDL_BUTTON_LEFT ||
+                event.button.windowID != SDL_GetWindowID(window_)) {
+                return false;
+            }
+            break;
+        default:
+            return false;
+        }
+
+        const bool motion = event.type == SDL_EVENT_MOUSE_MOTION;
+        const bool release = event.type == SDL_EVENT_MOUSE_BUTTON_UP;
+        if ((release && !drc_mouse_down_) ||
+            NWII_CACHED_GETENV("NWIIU_PAD_SCRIPT_ONLY") != nullptr) {
+            return false;
+        }
+
+        const float inset_height = drc_visible_height_.load(std::memory_order_relaxed);
+        int width = 0, height = 0;
+        if (inset_height <= 0 || !SDL_GetWindowSize(window_, &width, &height) ||
+            width <= 0 || height <= 0) {
+            if (drc_mouse_down_) {
+                drc_mouse_down_ = false;
+                cafe_.cancel_vpad_touch();
+                return true;
+            }
+            return false;
+        }
+
+        // Mouse events use window points. The inset covers the same fraction
+        // of the window in points and drawable pixels, including on Retina.
+        const float window_x = motion ? event.motion.x : event.button.x;
+        const float window_y = motion ? event.motion.y : event.button.y;
+        const float x = (window_x / width - (1.0f - kDrcWidthFraction)) / kDrcWidthFraction;
+        const float y = (window_y / height - (1.0f - inset_height)) / inset_height;
+        if (!drc_mouse_down_ && (x < 0 || x >= 1 || y < 0 || y >= 1)) {
+            return false;
+        }
+
+        // SDL captures the mouse during a drag. Clamp outside movement to the
+        // edge so an upward flick can finish even when it leaves the inset.
+        const auto raw_x = static_cast<uint16_t>(std::lround(std::clamp(x, 0.0f, 1.0f) * 4095.0f));
+        const auto raw_y = static_cast<uint16_t>(std::lround((1.0f - std::clamp(y, 0.0f, 1.0f)) *
+                                                             4094.0f + 1.0f));
+        drc_mouse_down_ = !release;
+        uint64_t arrival_us = 0;
+        if (NWII_CACHED_GETENV("NWIIU_DRC_TOUCH_TRACE") != nullptr) {
+            arrival_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const uint64_t now_ns = SDL_GetTicksNS();
+            const uint64_t pending_us = event.common.timestamp <= now_ns ?
+                (now_ns - event.common.timestamp) / 1000 : 0;
+            std::fprintf(stderr, "DRC-TOUCH-EVENT down=%u motion=%u raw=%u,%u "
+                                 "arrival_us=%llu pending_us=%llu\n",
+                         unsigned(drc_mouse_down_), unsigned(motion), unsigned(raw_x),
+                         unsigned(raw_y), static_cast<unsigned long long>(arrival_us),
+                         static_cast<unsigned long long>(pending_us));
+        }
+        cafe_.queue_vpad_touch(raw_x, raw_y, drc_mouse_down_, motion, arrival_us);
+        return true;
+    }
+
     SDL_FRect audio_button_rect() const {
         int width = 0, height = 0;
         SDL_GetWindowSize(window_, &width, &height);
@@ -3144,7 +3226,9 @@ private:
             if (spec != nullptr && spec[0] != '\0' && spec[0] != '0' && list != nullptr &&
                 list[0] != '\0' && list[0] != '0') {
                 const char* f = NWII_CACHED_GETENV("NWIIU_PREWARM_PRIORITY_FILE");
-                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "");
+                const char* save_root = NWII_CACHED_GETENV("NWIIU_SAVE_ROOT");  // set by the runner (--save-root)
+                const auto sel = plist::select_priority(spec, list, f != nullptr ? f : "",
+                                                        save_root != nullptr ? save_root : "");
                 if (sel.on) {
                     prio_tag = sel.tag;
                     prio_ids = sel.ids.size();
@@ -7805,6 +7889,10 @@ private:
                                  static_cast<unsigned long long>(swap_count_));
                     std::fflush(stderr);
                     std::fflush(stdout);
+#ifdef NWIIU_PGO_GEN
+                    // NWIIU_PGO=gen: _Exit skips the profile writer, so write it here.
+                    __llvm_profile_write_file();
+#endif
                     std::_Exit(0);
                 }
                 if (current_live_ != nullptr) {
@@ -8969,14 +9057,16 @@ private:
                 }
             }
             if (captured) {
-                const std::array<uint32_t, 4> words{op.a, op.b, op.mode, op.sub_resource_args};
+                // pmfix: content key, no descriptor addresses (a display-list
+                // replayed GX2CopySurface passes moving replay-block copies).
                 std::array<uint8_t, 2 * Gx2DescriptorCopy::kMaxBytes> bytes{};
                 std::memcpy(bytes.data(), descriptors[0].bytes.data(), descriptors[0].size);
                 std::memcpy(bytes.data() + descriptors[0].size, descriptors[1].bytes.data(),
                             descriptors[1].size);
-                key = rthread::surface_request_key(static_cast<uint32_t>(op.kind), words.data(),
-                                                   words.size(), bytes.data(),
-                                                   descriptors[0].size + descriptors[1].size);
+                key = rthread::surface_op_key(static_cast<uint32_t>(op.kind), op.mode,
+                                              op.sub_resource_args, descriptors[0].size != 0,
+                                              descriptors[1].size != 0, bytes.data(),
+                                              descriptors[0].size + descriptors[1].size);
             }
         }
         const bool kind_async = live_surf_async_ >= 2 ||

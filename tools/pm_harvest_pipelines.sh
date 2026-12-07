@@ -33,6 +33,14 @@
 #     printed line per variant (ids + record count) and a summary line ("check: ... variants A -> B
 #     (dropped N, not rebuilt) records X -> Y ..."). Records unresolved for another reason (VS or PS) are
 #     printed with the reason and kept (the prepare gate counts them); PM_DROP_UNRESOLVED=1 drops them too.
+#   PM_TIERS="TAG=CACHE_DIR ..."  also write <list>.nwpr, the prewarm priority sidecar (tiered prewarm,
+#     NWIIU_SHADER_PREWARM_PRIORITY): per TAG (the resume room, the `map_name` of a save) the list
+#     records that CACHE_DIR's journals used. Tags are stored hashed (plist::room_tag: no room names in the
+#     repo); identities (hashes) only, no shader data; it is shipped next
+#     to the list. An existing sidecar is kept and extended (a tag given again is replaced); ids the final
+#     list no longer holds are dropped, so an existing sidecar is re-pruned on every harvest even
+#     without PM_TIERS. The cache dirs may be the same ones the list was merged from (a per-room warp
+#     run's cache gives that room's tier).
 #   Unresolvable records are skipped: a journal record with no src/ blob in any
 #     input dir keeps only the ids its run stored (that run's gates, an older
 #     translator), which can never match a player's pipelines. The merge prints
@@ -80,4 +88,12 @@ if [ -n "${PM_TITLE_ROOT:-}" ] && [ -n "${PM_SCAN_PROFILE:-}" ]; then
   rm -rf "$CHK"
   [ $RC = 0 ] || { echo "check failed (rc=$RC): list not verified"; exit 6; }
   "$M" info "$OUT"
+fi
+# prewarm priority sidecar: after the check, so it is pruned against the final list
+PRI=${OUT%.nwpl}.nwpr
+if [ -n "${PM_TIERS:-}" ] || [ -s "$PRI" ]; then
+  PKEEP=(); [ -s "$PRI" ] && PKEEP=(--keep "$PRI")
+  # shellcheck disable=SC2086
+  "$M" tiers --list "$OUT" --out "$PRI.new.$$" ${PKEEP[@]+"${PKEEP[@]}"} --hash-tags ${PM_TIERS:-}
+  mv "$PRI.new.$$" "$PRI"
 fi

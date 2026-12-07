@@ -93,6 +93,16 @@ harvest whenever play reaches new areas.
    ones). `nwiiu_pipeline_merge check` is the VS-only form against an index file. The rehearsal below
    must use the exe built from the same tree as the list's tools: an older exe
    shows `variants=B/L` with B < L, which the prepare gate fails.
+   **Prewarm priority sidecar** (`<title>.nwpr`, optional): `PM_TIERS="TAG=CACHE_DIR ..."` on the
+   harvest makes the script write it next to the list (`nwiiu_pipeline_merge tiers --hash-tags`).
+   TAG is the room the save resumes in (the `map_name` of a per-room warp save, `tools/pm_save_warp.py`),
+   CACHE_DIR the cache of a run that started there. The file holds identities only and the room names
+   hashed (`plist::room_tag`), so it is shipped like the list. A later harvest keeps it and drops ids the
+   list no longer holds. At launch `NWIIU_SHADER_PREWARM_PRIORITY=auto` (in the Color Splash fast profile)
+   reads the resume room from the save under `--save-root`, builds that room's records first and closes the
+   card when they are done; an unknown room or no sidecar gives the ordinary full card. Risk: a player who
+   leaves the resume room before the background tail is built (about 10 s cold) compiles the missing
+   pipeline live (the release gate counts it).
 3. **Coverage check.** Run `nwiiu_pipeline_merge coverage <list> <logs>` on the
    newest runs. Any uncovered `SHADER-LIVE` line means that area was not
    harvested yet. Harvest again.

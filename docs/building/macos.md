@@ -160,6 +160,31 @@ The executable is `build/wwhd/wwhd-native`. Run it like the Color Splash runner
 Generation writes about 3750 shards (~700 MB) and the build needs several GB of disk; keep Color Splash and WWHD
 in separate `export/` and `build/` subdirectories as above.
 
+Optional: PGO + ThinLTO build of the runner
+-------------------------------------------
+
+The default build is unchanged. Two opt-in CMake options build the runner (and
+the runtime it links) with profile-guided optimisation and ThinLTO. On the Color
+Splash gate routes it lowered main-thread frame cost by about 10 percent
+(a measurement on one M-series machine; it is informational, not a release gate).
+
+    -DNWIIU_PGO=gen -DNWIIU_PGO_PROFILE=<dir>        instrumented build; each run writes <dir>/nwiiu-<pid>.profraw
+    -DNWIIU_PGO=use -DNWIIU_PGO_PROFILE=<file>       optimise with a merged .profdata
+    -DNWIIU_LTO=thin                                  ThinLTO, with or without PGO
+
+`tools/pgo-regen.sh <game dir or main.rpx>` runs the whole recipe against the
+generated program (`export/color-splash`): instrumented build, training on two
+routes (a pad-script gameplay route on a warm shader cache, and a cold-cache
+resume in a second room), `llvm-profdata merge`, then the PGO + ThinLTO build.
+Set `PGO_ROUTE_PAD` and `PGO_ROUTE_SAVE_ROOT` (or your own
+`PGO_ROUTE1_CMD` / `PGO_ROUTE2_CMD`); the header of the script lists every
+variable. The result is `build/pgo-regen/use/paper-mario-color-splash-native`.
+
+Profile data is specific to the machine, toolchain and source revision. It is
+regenerated with the script and never committed: the script refuses a work
+directory that is not git-ignored. A profile older than the source only loses
+the optimisation for the functions that changed.
+
 5. Troubleshooting
 ------------------
 

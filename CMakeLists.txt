@@ -5,10 +5,16 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Opt-in PGO / ThinLTO (NWIIU_PGO, NWIIU_PGO_PROFILE, NWIIU_LTO); all off by default.
+include(cmake/NwiiuPgo.cmake)
+nwiiu_pgo_apply()
+
 find_package(OpenSSL 3.0 REQUIRED COMPONENTS Crypto)
 find_package(ZLIB REQUIRED)
 
 enable_testing()
+add_test(NAME nwiiu_pgo_flags_test
+         COMMAND "${CMAKE_COMMAND}" -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/nwiiu_pgo_test.cmake")
 add_subdirectory(nWiiUAnalyzer)
 add_subdirectory(nWiiURuntime)
 add_subdirectory(nWiiURecomp)
@@ -26,6 +32,8 @@ if(Python3_Interpreter_FOUND)
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_save_warp_test.py")
     add_test(NAME pm_harvest_pipelines_test
              COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pm_harvest_pipelines_test.py")
+    add_test(NAME pgo_regen_test
+             COMMAND "${Python3_EXECUTABLE}" -I "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/pgo_regen_test.py")
 endif()
 
 # Studio clones raylib, ImGui and four more projects at configure time, so a

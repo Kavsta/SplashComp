@@ -356,6 +356,26 @@ inline uint64_t surface_request_key(uint32_t kind, const uint32_t* words, size_t
     return hash.value == 0 ? 1 : hash.value;
 }
 
+// pmfix (2026-12-07): the key of one renderer surface request
+// (WwhdRenderer::live_surface_request) from its by-value descriptor copies:
+// kind, mode, sub-resource word, which descriptors are present, and their
+// bytes, concatenated. The descriptor addresses are not part of it: the
+// render thread answers from the copied bytes, so two requests with equal
+// bytes get the same answer. A GX2CopySurface replayed from a display list
+// (upstream e012ae8 records the copy) passes copies of its two GX2Surface
+// descriptors stored in the list's replay block, behind the list's other
+// payload (indices, uniforms), so their address moves whenever that payload
+// changes size or the block moves. With the addresses in the key such a copy
+// was rarely predicted, and each unpredicted one fenced on the whole queued
+// frame (Color Splash: +1.1 ms route / +2.3 ms fountain main thread).
+inline uint64_t surface_op_key(uint32_t kind, uint32_t mode, uint32_t sub_resource_args,
+                               bool has_first, bool has_second, const uint8_t* bytes,
+                               size_t byte_count) {
+    const std::array<uint32_t, 3> words{
+        mode, sub_resource_args, (has_first ? 1u : 0u) | (has_second ? 2u : 0u)};
+    return surface_request_key(kind, words.data(), words.size(), bytes, byte_count);
+}
+
 // csrender stage 2c NWIIU_RENDER_THREAD_SNAP=1 (default off): by-value copy
 // of the guest ranges a queued draw reads (uniform blocks, indices, vertex
 // buffers, texture / sampler descriptors), taken when the draw is queued, so

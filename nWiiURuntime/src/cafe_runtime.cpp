@@ -173,20 +173,49 @@ void CafeRuntime::set_vpad_sticks(float lx, float ly, float rx, float ry) {
 void CafeRuntime::queue_vpad_touch(uint16_t x, uint16_t y, bool down,
                                    bool motion, uint64_t arrival_us) {
     const VpadTouch touch{x, y, down, motion, arrival_us};
-    if (motion && !vpad_touch_events_.empty() && vpad_touch_events_.back().motion) {
-        vpad_touch_events_.back() = touch;
-        return;
+    std::lock_guard lock(vpad_touch_mutex_);
+    if (motion && vpad_touch_count_ != 0) {
+        VpadTouch& back =
+            vpad_touch_ring_[(vpad_touch_head_ + vpad_touch_count_ - 1) % kVpadTouchRing];
+        if (back.motion) {
+            back = touch;
+            return;
+        }
     }
     // Cap the backlog if a title stops polling. Resume with the newest event.
-    if (vpad_touch_events_.size() == 8) {
-        vpad_touch_events_.clear();
+    if (vpad_touch_count_ == kVpadTouchRing) {
+        vpad_touch_count_ = 0;
     }
-    vpad_touch_events_.push_back(touch);
+    vpad_touch_ring_[(vpad_touch_head_ + vpad_touch_count_) % kVpadTouchRing] = touch;
+    ++vpad_touch_count_;
+    vpad_touch_pending_.store(true, std::memory_order_release);
 }
 
 void CafeRuntime::cancel_vpad_touch() {
-    vpad_touch_events_.clear();
-    vpad_touch_.down = false;
+    std::lock_guard lock(vpad_touch_mutex_);
+    vpad_touch_count_ = 0;
+    vpad_touch_cancel_ = true;  // applied to the consumer-owned sample on its next read
+    vpad_touch_pending_.store(true, std::memory_order_release);
+}
+
+bool CafeRuntime::next_vpad_touch() {
+    if (!vpad_touch_pending_.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard lock(vpad_touch_mutex_);
+    if (vpad_touch_cancel_) {
+        vpad_touch_.down = false;
+        vpad_touch_cancel_ = false;
+    }
+    bool taken = false;
+    if (vpad_touch_count_ != 0) {
+        vpad_touch_ = vpad_touch_ring_[vpad_touch_head_];
+        vpad_touch_head_ = (vpad_touch_head_ + 1) % kVpadTouchRing;
+        --vpad_touch_count_;
+        taken = true;
+    }
+    vpad_touch_pending_.store(vpad_touch_count_ != 0, std::memory_order_release);
+    return taken;
 }
 
 CafeRuntime::CafeRuntime(ExecutionImage& image)
@@ -1069,9 +1098,7 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                        held & ~vpad_last_buttons_, cpu.pc);
                         memory.write32(cpu.gpr[4] + 8,
                                        vpad_last_buttons_ & ~held, cpu.pc);
-                        if (!script_only && !vpad_touch_events_.empty()) {
-                            vpad_touch_ = vpad_touch_events_.front();
-                            vpad_touch_events_.pop_front();
+                        if (!script_only && next_vpad_touch()) {
                             if (vpad_touch_.arrival_us != 0) {
                                 const auto read_us = std::chrono::duration_cast<
                                     std::chrono::microseconds>(

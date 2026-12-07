@@ -910,6 +910,72 @@ void test_priority_selection() {
     test::require(!sel.on && sel.tag.empty() && sel.why == "key not in the save", "save without the key: off");
 }
 
+// the resume room from the save root (spec `auto`): slot-1 first, then other slots; every miss falls back
+// to the ordinary full card
+void test_priority_auto_resume_room() {
+    test::TempDir tmp;
+    const auto root = tmp.path() / "saves";
+    const auto list = tmp.path() / "pm.nwpl";
+    plist::PriorityTags tags;
+    tags[plist::room_tag("Room_A")] = {7, 3};
+    tags[plist::room_tag("Room_B")] = {5};
+    test::require(plist::write_priority(tmp.path() / "pm.nwpr", tags), "sidecar written");
+    test::require(plist::room_tag("a") == "raf63dc4c8601ec8c" && plist::room_tag("") == "rcbf29ce484222325" &&
+                      plist::room_tag("Room_A") != plist::room_tag("Room_B") && plist::room_tag("x").size() == 17,
+                  "room tag = r + FNV-1a 64 of the name (known vectors)");
+    std::string why;
+    test::require(plist::resume_tag_from_save_root({}, &why).empty() && why == "no save root", "no save root: off");
+    test::require(plist::resume_tag_from_save_root(root, &why).empty() && !why.empty(), "missing save root: off");
+    std::filesystem::create_directories(root / "slot-1");
+    test::require(plist::resume_tag_from_save_root(root, &why).empty() && why == "no save with a resume room",
+                  "empty slot: off");
+    {
+        std::ofstream o(root / "slot-1" / "data00.bin", std::ios::binary);
+        o << "<Pouch\ncourse_name=C\nmap_name=Room_A\n>\n";
+    }
+    test::require(plist::resume_tag_from_save_root(root, &why) == "Room_A", "slot-1 save names the resume room");
+    auto sel = plist::select_priority("auto", list, {}, root);
+    test::require(sel.on && sel.tag == plist::room_tag("Room_A") && sel.ids == std::vector<uint64_t>({3, 7}),
+                  "auto: tier from the save root and the sidecar next to the list");
+    sel = plist::select_priority("auto", list);
+    test::require(!sel.on && sel.tag.empty() && sel.why == "no save root", "auto without a save root: full card");
+    std::filesystem::create_directories(root / "slot-3");
+    {
+        std::ofstream o(root / "slot-3" / "data00.bin", std::ios::binary);
+        o << "map_name=Room_B\n";
+        std::ofstream o2(root / "slot-1" / "data00.bin", std::ios::binary | std::ios::trunc);
+        o2 << "<Pouch\ncourse_name=C\n>\n";
+    }
+    test::require(plist::resume_tag_from_save_root(root, &why) == "Room_B", "other slot used when slot-1 has no room");
+    {
+        std::ofstream o(root / "slot-1" / "data00.bin", std::ios::binary | std::ios::trunc);
+        o << "map_name=Room_Q\n";
+    }
+    test::require(plist::resume_tag_from_save_root(root, &why) == "Room_Q", "slot-1 wins over other slots");
+    sel = plist::select_priority("auto", list, {}, root);
+    test::require(!sel.on && sel.tag == plist::room_tag("Room_Q") && sel.why == "tag not in file", "room not in the sidecar: full card");
+    {
+        std::ofstream o(root / "slot-1" / "data00.bin", std::ios::binary | std::ios::trunc);
+        o << "map_name=Bad Room\n";
+    }
+    sel = plist::select_priority("auto", list, {}, root);
+    test::require(!sel.on && sel.tag == plist::room_tag("Bad Room") && sel.why == "tag not in file",
+                  "an odd room name is hashed, not in the sidecar: full card");
+}
+
+// a sidecar made against an older list loses the ids the list no longer has
+void test_priority_prune() {
+    const std::vector<PipelineRecord> list = {rec(1), rec(2)};
+    plist::PriorityTags tags;
+    tags["A"] = {plist::record_identity(rec(1)), plist::record_identity(rec(9))};
+    tags["B"] = {plist::record_identity(rec(9))};
+    tags["C"] = {plist::record_identity(rec(2))};
+    const size_t gone = plist::prune_priority(tags, list);
+    test::require(gone == 2 && tags.size() == 2 && tags["A"].size() == 1 && tags.count("B") == 0 && tags["C"].size() == 1,
+                  "ids not in the list dropped, emptied tags removed");
+    test::require(plist::prune_priority(tags, list) == 0, "pruning twice is a no-op");
+}
+
 // review-shader: quitting during the card (or closing the game while a tiered prewarm runs behind it)
 // cancels the prewarm instead of waiting for the whole list; the result says it is incomplete
 void test_prewarm_cancel_and_deadline() {
@@ -1017,6 +1083,8 @@ int main() {
     test_tiered_prewarm();
     test_prewarm_cancel_and_deadline();
     test_priority_selection();
+    test_priority_auto_resume_room();
+    test_priority_prune();
     test_text_formats_edge_cases();
     test_atomic_writes();
     std::puts("pipeline_list_test ok");

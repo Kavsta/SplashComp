@@ -92,7 +92,19 @@ bool write_priority(const std::filesystem::path& file, const PriorityTags& tags)
 std::string save_key_value(std::string_view text, std::string_view key);
 // NWIIU_SHADER_PREWARM_PRIORITY value -> tag: a literal tag, or `save:<file>:<key>` = the value of
 // <key> in the plain-text save <file> (the resume room). "" and `why` set when it cannot be read.
-std::string priority_tag_from_spec(std::string_view spec, std::string* why);
+// `auto` = room_tag(resume room of the save under `save_root`) (resume_tag_from_save_root); with no
+// `save_root` it is off ("no save root").
+std::string priority_tag_from_spec(std::string_view spec, std::string* why,
+                                   const std::filesystem::path& save_root = {});
+// Opaque sidecar tag of a room name: "r" + 16 hex digits of the 64-bit FNV-1a of the name, so a shipped
+// sidecar holds no game strings. The `auto` spec looks the resume room up under this tag.
+std::string room_tag(std::string_view room_name);
+// The resume room (key `map_name`) of the game save under `save_root`: slot-1/data00.bin first,
+// then the other slot-N dirs in name order. "" and `why` set when no readable save names one.
+std::string resume_tag_from_save_root(const std::filesystem::path& save_root, std::string* why);
+// Drops from every tag the identities `list` does not contain (a sidecar made against an older
+// list); returns how many ids were dropped. Tags left empty are removed.
+size_t prune_priority(PriorityTags& tags, const std::vector<PipelineRecord>& list);
 // The tiered-prewarm setup of a launch: the tag from `spec` (priority_tag_from_spec) and its ids from
 // `file`, or <list>.nwpr when `file` is empty. on = the tag has ids; otherwise `why` says why it is off
 // (no usable tag: `tag` empty; the file missing or malformed; the tag not in the file / without ids).
@@ -103,7 +115,8 @@ struct PrioritySelection {
     std::string why;
 };
 PrioritySelection select_priority(std::string_view spec, const std::filesystem::path& list,
-                                  const std::filesystem::path& file = {});
+                                  const std::filesystem::path& file = {},
+                                  const std::filesystem::path& save_root = {});
 // Identities of `journal` records that are in `list` (a journal record the list lacks cannot
 // be prewarmed anyway), ascending and unique.
 std::vector<uint64_t> priority_ids(const std::vector<PipelineRecord>& journal,

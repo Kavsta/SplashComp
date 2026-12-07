@@ -9,9 +9,10 @@
 //   nwiiu_pipeline_merge sigs  --out FILE.nwsg CACHE_DIR...
 //   nwiiu_pipeline_merge info  LIST
 //   nwiiu_pipeline_merge coverage LIST LOG...
-//   nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] TAG=CACHE_DIR...
+//   nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--hash-tags] TAG=CACHE_DIR...
 //       prewarm priority tiers (NWIIU_SHADER_PREWARM_PRIORITY): per TAG the list records that CACHE_DIR's
-//       journals used (identities only); --keep carries the tags of an earlier file over.
+//       journals used (identities only; --hash-tags stores plist::room_tag(TAG), what the `auto` spec looks up,
+//       so the shipped file holds no room names); --keep carries the tags of an earlier file over (ids the list lacks dropped).
 //   nwiiu_pipeline_merge check --list LIST --index st_index.nwsi [--variants F.nwvr] [--drop-unresolved] [--dry-run]
 //       harvest check: every list record's vs_id must be in the stage index of the scan a player's first launch
 //       runs; a register variant the scan did not rebuild is dropped with the records that need it (printed).
@@ -41,7 +42,7 @@ int usage() {
     std::fprintf(stderr,
                  "usage: nwiiu_pipeline_merge merge --out LIST [--gates G] [--add LIST]... [--keep-unresolved] SRC...\n"
                  "       nwiiu_pipeline_merge sigs --out FILE CACHE_DIR...\n"
-                 "       nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] TAG=CACHE_DIR...\n"
+                 "       nwiiu_pipeline_merge tiers --list LIST --out FILE.nwpr [--keep FILE.nwpr] [--hash-tags] TAG=CACHE_DIR...\n"
                  "       nwiiu_pipeline_merge info LIST\n"
                  "       nwiiu_pipeline_merge coverage LIST LOG...\n"
                  "       nwiiu_pipeline_merge vsdiag LIST INDEX_FILE SIGS_FILE SRC_CACHE_DIR\n"
@@ -163,12 +164,14 @@ int main(int argc, char** argv) {
     }
     if (cmd == "tiers") {
         std::filesystem::path list_file, out, keep;
+        bool hash_tags = false;
         std::vector<std::pair<std::string, std::filesystem::path>> tags;
         for (int i = 2; i < argc; ++i) {
             const std::string a = argv[i];
             if (a == "--list" && i + 1 < argc) list_file = argv[++i];
             else if (a == "--out" && i + 1 < argc) out = argv[++i];
             else if (a == "--keep" && i + 1 < argc) keep = argv[++i];
+            else if (a == "--hash-tags") hash_tags = true;
             else if (const auto eq = a.find('='); eq != std::string::npos && eq > 0) {
                 tags.emplace_back(a.substr(0, eq), a.substr(eq + 1));
             } else return usage();
@@ -185,13 +188,17 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "%s: %s\n", keep.c_str(), why.c_str());
                 return 1;
             }
+            if (const size_t gone = plist::prune_priority(all, list); gone != 0) {
+                std::printf("kept tags: %zu ids not in the list dropped\n", gone);
+            }
         }
         for (const auto& [tag, dir] : tags) {
             const auto recs = plist::merge({shcache::PipelineJournal(dir / "pipelines.nwj").read(),
                                             shcache::PipelineJournal(dir / "pipelines2.nwj", true).read()});
-            all[tag] = plist::priority_ids(recs, list);
-            std::printf("tier %s: %zu journal records, %zu in the list\n", tag.c_str(), recs.size(),
-                        all[tag].size());
+            const std::string stored = hash_tags ? plist::room_tag(tag) : tag;
+            all[stored] = plist::priority_ids(recs, list);
+            std::printf("tier %s: %zu journal records, %zu in the list\n", stored.c_str(), recs.size(),
+                        all[stored].size());
         }
         if (!plist::write_priority(out, all)) { std::fprintf(stderr, "write failed\n"); return 1; }
         std::printf("tiers=%zu list=%zu -> %s\n", all.size(), list.size(), out.c_str());

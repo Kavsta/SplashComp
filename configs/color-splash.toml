@@ -176,6 +176,10 @@ max_vs_signatures_per_program = 8
 # sets it): the first launch scans the player's dump ([shader_scan] above) and
 # builds every listed pipeline behind the progress card. NWIIU_PREWARM_LIST=0
 # opts out. `allow` is the release-gate allowlist (tools/pm_shadergate.sh).
+# The sidecar next to the list (<list>.nwpr, identities only, room names hashed;
+# tools/pm_harvest_pipelines.sh PM_TIERS) feeds the tiered prewarm
+# (NWIIU_SHADER_PREWARM_PRIORITY=auto in color-splash-fast): the room the save
+# resumes in is built first. No sidecar / unknown room = the ordinary full card.
 [shader_list]
 list       = "configs/color-splash/color-splash.nwpl"
 signatures = "configs/color-splash/color-splash.nwsg"

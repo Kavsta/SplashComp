@@ -103,6 +103,23 @@ void test_quantum_global_budget_ticks_and_fifo() {
                   "Cafe ticks advance by executed instruction deltas");
 }
 
+// The save root the game boots with is exported for the tiered prewarm (`auto` resume room).
+void test_save_root_exported_for_prewarm() {
+    test::TempDir tmp;
+    unsetenv("NWIIU_SAVE_ROOT");
+    {
+        auto image = make_image();
+        Machine none(image);
+        test::require(std::getenv("NWIIU_SAVE_ROOT") == nullptr, "no save root: nothing exported");
+    }
+    auto image = make_image();
+    Machine machine(image, tmp.path(), tmp.path() / "saves", std::nullopt);
+    const char* v = std::getenv("NWIIU_SAVE_ROOT");
+    test::require(v != nullptr && std::filesystem::path(v) == std::filesystem::weakly_canonical(tmp.path() / "saves"),
+                  "save root exported as NWIIU_SAVE_ROOT");
+    unsetenv("NWIIU_SAVE_ROOT");
+}
+
 void test_host_sleep_allows_another_core_to_enter_hle() {
     setenv("NWIIU_HOST_THREADS", "3", 1);
     auto image = make_image();
@@ -1458,6 +1475,7 @@ int main(int argc, char** argv) {
     test_lz11_jobs_are_scoped_and_joined();
     test_lz11_loop_hook_bad_parameters();
     test_quantum_global_budget_ticks_and_fifo();
+    test_save_root_exported_for_prewarm();
     test_priority_selection();
     test_cross_core_affinity_scheduling();
     test_pinned_core_excludes_other_threads();
