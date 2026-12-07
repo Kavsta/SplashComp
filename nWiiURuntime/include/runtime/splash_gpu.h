@@ -13,6 +13,7 @@
 #include "runtime/gpu_pass_trace.h"
 #include "runtime/gpu_submit.h"
 #include "runtime/resident_geometry.h"
+#include "runtime/resident_slab.h"
 #include "runtime/tex_upload_batch.h"
 #include "runtime/latte_shader.h"
 #include "runtime/msl_convert.h"
@@ -96,6 +97,19 @@ public:
                     (unsigned long long)r.misses, (unsigned long long)r.bypasses,
                     (unsigned long long)r.evictions, resident_vertices_.bytes(),
                     resident_vertices_.size());
+                if (slab_cfg_.on) {
+                    // pm30: slab memory vs what the entries use; dedicated = entries
+                    // outside slabs (too large / over the slab cap), page-rounded.
+                    const auto& a = slab_pool_ ? slab_pool_->alloc.stats : rslab::Stats{};
+                    std::fprintf(stderr, "GPU-RESIDENT-SLAB swap=%u slabs=%zu slab_mb=%.2f used_mb=%.2f dedicated=%llu dedicated_mb=%.2f created=%llu released=%llu too_large=%llu over_cap=%llu\n",
+                        stage_swap_, slab_pool_ ? slab_pool_->alloc.live_slabs() : size_t{0},
+                        (slab_pool_ ? slab_pool_->alloc.live_bytes() : 0) / 1048576.0,
+                        (slab_pool_ ? slab_pool_->alloc.used_bytes() : 0) / 1048576.0,
+                        (unsigned long long)(slab_pool_ ? slab_pool_->dedicated : 0),
+                        (slab_pool_ ? slab_pool_->dedicated_bytes : 0) / 1048576.0,
+                        (unsigned long long)a.slabs_created, (unsigned long long)a.slabs_released,
+                        (unsigned long long)a.too_large, (unsigned long long)a.over_cap);
+                }
                 std::fprintf(stderr, "GPU-FLUSH-COST swap=%u frames=30 plan_ms=%.3f upload_ms=%.3f encode_ms=%.3f submit_ms=%.3f\n",
                     stage_swap_, flush_cost_.plan, flush_cost_.upload,
                     flush_cost_.encode, flush_cost_.submit);
@@ -380,6 +394,9 @@ public:
         vb_pool_.clear();
         resident_uploads_.clear();
         resident_vertices_.clear();
+        // pm30: slab buffers go before the device; regions still held elsewhere
+        // only return to the allocator afterwards.
+        if (slab_pool_) slab_pool_->release_all();
         if (batch_transfer_ != nullptr) {
             SDL_ReleaseGPUTransferBuffer(device_, batch_transfer_);
         }
@@ -1318,7 +1335,9 @@ public:
             SDL_UploadToGPUBuffer(copy_pass, &source, &destination, true);
             for (const auto& upload : resident_uploads_) {
                 const SDL_GPUTransferBufferLocation from{batch_transfer_, upload.offset};
-                const SDL_GPUBufferRegion to{upload.buffer.get(), 0, upload.bytes};
+                // pm30: a slab region is written in place (cycle=false): SDL's single
+                // queue orders it after earlier commands that read a reused range.
+                const SDL_GPUBufferRegion to{upload.buffer, upload.destination, upload.bytes};
                 SDL_UploadToGPUBuffer(copy_pass, &from, &to, false);
             }
             SDL_EndGPUCopyPass(copy_pass);
@@ -2139,29 +2158,52 @@ private:
                           tex_pool_.begin() + bf);
     }
 
+    // pm30: a resident vector's GPU home: its own buffer (offset 0) or a
+    // range of a slab buffer (NWIIU_RESIDENT_SLAB); `keep` owns either.
+    struct ResidentVertexBuffer {
+        std::shared_ptr<void> keep;  // dedicated buffer or slab region
+        SDL_GPUBuffer* buffer{};
+        uint32_t offset{};
+        explicit operator bool() const { return buffer != nullptr; }
+    };
     struct VertexBinding {
         SDL_GPUBuffer* buffer{}; // null selects the transient batch buffer
         uint32_t offset{};
-        ResidentGeometryCache<std::shared_ptr<SDL_GPUBuffer>>::EntryPtr owner;
+        ResidentGeometryCache<ResidentVertexBuffer>::EntryPtr owner;
     };
     VertexBinding stage_vertex(const VertexStream& stream) {
         if (resident_reuse_ && gpu_batch_mode() == 2 && stream.view &&
             !stream.view->empty() && stream.view->size() % 4 == 0) {
             auto entry = resident_vertices_.get(stream.view, [&] {
-                SDL_GPUBufferCreateInfo info{};
-                info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
-                info.size = static_cast<uint32_t>(stream.view->size());
-                auto* raw = SDL_CreateGPUBuffer(device_, &info);
-                if (!raw) return std::shared_ptr<SDL_GPUBuffer>{};
-                auto resource = std::shared_ptr<SDL_GPUBuffer>(raw,
-                    [device = device_](SDL_GPUBuffer* buffer) {
-                        SDL_ReleaseGPUBuffer(device, buffer);
-                    });
+                const auto size = static_cast<uint32_t>(stream.view->size());
+                ResidentVertexBuffer resource = slab_cfg_.on ? slab_resident(size)
+                                                             : ResidentVertexBuffer{};
+                if (!resource) {
+                    SDL_GPUBufferCreateInfo info{};
+                    info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+                    info.size = size;
+                    auto* raw = SDL_CreateGPUBuffer(device_, &info);
+                    if (!raw) return ResidentVertexBuffer{};
+                    resource.keep = std::shared_ptr<SDL_GPUBuffer>(raw,
+                        [device = device_](SDL_GPUBuffer* buffer) {
+                            SDL_ReleaseGPUBuffer(device, buffer);
+                        });
+                    resource.buffer = raw;
+                    resource.offset = 0;
+                    if (slab_pool_) {
+                        ++slab_pool_->dedicated;
+                        slab_pool_->dedicated_bytes += rslab::page_rounded(size);
+                        resource.keep = std::make_shared<DedicatedHold>(
+                            std::static_pointer_cast<SDL_GPUBuffer>(resource.keep),
+                            slab_pool_, rslab::page_rounded(size));
+                    }
+                }
                 const auto offset = stage(stream.bytes());
-                resident_uploads_.push_back({resource, offset, info.size});
+                resident_uploads_.push_back(
+                    {resource.keep, resource.buffer, offset, resource.offset, size});
                 return resource;
             });
-            if (entry) return {entry->resource.get(), 0, std::move(entry)};
+            if (entry) return {entry->resource.buffer, entry->resource.offset, std::move(entry)};
         }
         const auto copy = [&] { return stage(stream.bytes()); };
         if (!(stage_reuse_ || stage_trace_) || !stream.view) return {nullptr, copy(), {}};
@@ -2348,13 +2390,86 @@ private:
     std::vector<uint8_t> stage_;
     StageArena arena_;
     VertexStageCache vertex_stage_cache_;
-    struct ResidentUpload {
-        std::shared_ptr<SDL_GPUBuffer> buffer;
-        uint32_t offset{}, bytes{};
+    // pm30 NWIIU_RESIDENT_SLAB (resident_slab.h): slab buffers for resident
+    // vertex data. Render thread only. Shared so region holders that outlive
+    // the WwhdGpu members only touch the allocator (buffers are released in
+    // ~WwhdGpu before the device).
+    struct SlabPool {
+        SDL_GPUDevice* device{};
+        rslab::Allocator alloc;
+        std::vector<SDL_GPUBuffer*> buffers;
+        uint64_t dedicated{}, dedicated_bytes{};  // live entries outside slabs
+        SlabPool(SDL_GPUDevice* d, const rslab::Config& c) : device(d), alloc(c) {}
+        void free(const rslab::Region& r) {
+            if (!alloc.free(r)) return;
+            if (r.slab < buffers.size() && buffers[r.slab] != nullptr) {
+                if (device != nullptr) SDL_ReleaseGPUBuffer(device, buffers[r.slab]);
+                buffers[r.slab] = nullptr;
+            }
+        }
+        void release_all() {
+            for (auto*& b : buffers) {
+                if (b != nullptr && device != nullptr) SDL_ReleaseGPUBuffer(device, b);
+                b = nullptr;
+            }
+            device = nullptr;
+        }
     };
+    struct SlabHold {  // one region; returned when the last owner drops
+        std::shared_ptr<SlabPool> pool;
+        rslab::Region region;
+        SlabHold(std::shared_ptr<SlabPool> p, rslab::Region r) : pool(std::move(p)), region(r) {}
+        SlabHold(const SlabHold&) = delete;
+        SlabHold& operator=(const SlabHold&) = delete;
+        ~SlabHold() { pool->free(region); }
+    };
+    struct DedicatedHold {  // dedicated buffer while slabs are on (counted)
+        std::shared_ptr<SDL_GPUBuffer> buffer;
+        std::shared_ptr<SlabPool> pool;
+        uint64_t bytes{};
+        DedicatedHold(std::shared_ptr<SDL_GPUBuffer> b, std::shared_ptr<SlabPool> p, uint64_t n)
+            : buffer(std::move(b)), pool(std::move(p)), bytes(n) {}
+        DedicatedHold(const DedicatedHold&) = delete;
+        DedicatedHold& operator=(const DedicatedHold&) = delete;
+        ~DedicatedHold() {
+            --pool->dedicated;
+            pool->dedicated_bytes -= bytes;
+        }
+    };
+    ResidentVertexBuffer slab_resident(uint32_t size) {
+        if (!slab_pool_) slab_pool_ = std::make_shared<SlabPool>(device_, slab_cfg_);
+        auto& pool = *slab_pool_;
+        if (pool.device == nullptr) return {};
+        bool created = false;
+        const auto region = pool.alloc.alloc(size, &created);
+        if (!region) return {};
+        if (pool.buffers.size() <= region->slab) pool.buffers.resize(region->slab + 1, nullptr);
+        if (created || pool.buffers[region->slab] == nullptr) {
+            SDL_GPUBufferCreateInfo info{};
+            info.usage = SDL_GPU_BUFFERUSAGE_VERTEX;
+            info.size = pool.alloc.config().slab_bytes;
+            pool.buffers[region->slab] = SDL_CreateGPUBuffer(device_, &info);
+            if (pool.buffers[region->slab] == nullptr) {
+                pool.free(*region);
+                return {};
+            }
+        }
+        ResidentVertexBuffer r;
+        r.keep = std::make_shared<SlabHold>(slab_pool_, *region);
+        r.buffer = pool.buffers[region->slab];
+        r.offset = region->offset;
+        return r;
+    }
+    struct ResidentUpload {
+        std::shared_ptr<void> keep;  // holds the buffer / region until encoded
+        SDL_GPUBuffer* buffer{};
+        uint32_t offset{}, destination{}, bytes{};
+    };
+    rslab::Config slab_cfg_{rslab::parse(std::getenv("NWIIU_RESIDENT_SLAB"))};
+    std::shared_ptr<SlabPool> slab_pool_;
     // A fountain frame uses ~3,800 stream bindings; 2,048 entries thrashed
     // below 10 MiB. Keep two frames' identities while retaining the byte bound.
-    ResidentGeometryCache<std::shared_ptr<SDL_GPUBuffer>> resident_vertices_{64u << 20, 8192};
+    ResidentGeometryCache<ResidentVertexBuffer> resident_vertices_{64u << 20, 8192};
     std::vector<ResidentUpload> resident_uploads_;
     bool resident_reuse_{};
     struct FlushCost { double plan{}, upload{}, encode{}, submit{}; } flush_cost_;

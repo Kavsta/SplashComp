@@ -397,6 +397,11 @@ add_executable(gpu_stream_test tests/gpu_stream_test.cpp)
 target_link_libraries(gpu_stream_test PRIVATE nwiiu_runtime)
 target_include_directories(gpu_stream_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME gpu_stream_test COMMAND gpu_stream_test)
+# pm30 NWIIU_RESIDENT_SLAB: slab allocator for resident vertex data (pure logic).
+add_executable(resident_slab_test tests/resident_slab_test.cpp)
+target_link_libraries(resident_slab_test PRIVATE nwiiu_runtime)
+target_include_directories(resident_slab_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME resident_slab_test COMMAND resident_slab_test)
 
 add_executable(gpu_pass_trace_test tests/gpu_pass_trace_test.cpp)
 target_link_libraries(gpu_pass_trace_test PRIVATE nwiiu_runtime)
