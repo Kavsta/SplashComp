@@ -146,6 +146,16 @@ IndexRange read_indices_impl(const Mem& mem, const DrawDesc& d,
     return r;
 }
 
+// tphd 2026-12-07: GX2 primitive modes the triangle-list pipelines can draw:
+// 4 triangles, 5 triangle fan, 6 triangle strip, 0x11 rects, 0x13 quads,
+// 0x14 quad strip. Points / lines / adjacency / tessellation modes have no
+// triangle form; the renderer skips those draws (counted, logged once per
+// mode as PRIM-SKIP) instead of aborting the run.
+inline bool triangle_expandable(uint32_t mode) {
+    return mode == 4 || mode == 5 || mode == 6 || mode == 0x11 ||
+           mode == 0x13 || mode == 0x14;
+}
+
 // Triangle list for primitive `mode` straight into uint32, every index
 // reduced by `rebase`. Same primitive handling (and the same exception for
 // an unsupported mode) as the legacy triangle_indices().
@@ -178,6 +188,15 @@ inline void expand_triangles(uint32_t mode, std::span<const uint32_t> src,
         for (size_t i = 0; i + 3 < src.size(); i += 4) {
             tri(src[i], src[i + 1], src[i + 2]);
             tri(src[i], src[i + 2], src[i + 3]);
+        }
+    } else if (mode == 5) {  // triangle fan around the first vertex
+        for (size_t i = 2; i < src.size(); ++i) {
+            tri(src[0], src[i - 1], src[i]);
+        }
+    } else if (mode == 0x14) {  // quad strip: quad (2k, 2k+1, 2k+3, 2k+2)
+        for (size_t i = 0; i + 3 < src.size(); i += 2) {
+            tri(src[i], src[i + 1], src[i + 3]);
+            tri(src[i], src[i + 3], src[i + 2]);
         }
     } else {
         throw std::runtime_error("unsupported GX2 primitive mode " +

@@ -1459,6 +1459,13 @@ private:
                 append_triangle(triangles, source[i], source[i + 2],
                                 source[i + 3]);
             }
+        } else if (mode == 5 || mode == 0x14) {
+            // triangle fan / quad strip: same expansion as drawprep
+            std::vector<uint32_t> expanded;
+            drawprep::expand_triangles(mode, source, 0, expanded);
+            for (const uint32_t index : expanded) {
+                triangles.push_back(static_cast<int>(index));
+            }
         } else {
             throw std::runtime_error("unsupported GX2 primitive mode " +
                                      std::to_string(mode));
@@ -4489,6 +4496,16 @@ private:
         }
     }
 
+    static void note_primitive_skip(uint32_t mode) {
+        static std::array<uint64_t, 256> skipped{};
+        if (skipped[mode & 0xFF]++ == 0) {
+            std::fprintf(stderr,
+                         "PRIM-SKIP mode=%u: no triangle-list form, draws of "
+                         "this primitive mode are skipped\n",
+                         mode);
+        }
+    }
+
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
         CostScope cost(render_timing_ ? &render_cost_.draw_ns : nullptr);
         const bool color_writes = gx2_color_writes_enabled(state.cb_color_control);
@@ -4504,6 +4521,13 @@ private:
         static const bool skip_masked =
             NWII_CACHED_GETENV("NWIIU_SKIP_MASKED") != nullptr;
         if (skip_masked && !raster_on_ && state.cb_target_mask == 0) {
+            return true;
+        }
+        if (!drawprep::triangle_expandable(state.last_draw.mode)) {
+            // tphd: points / lines (Twilight Princess HD draws a line strip
+            // at boot) have no triangle-list form; skip the draw (also on the
+            // software path) instead of aborting the run.
+            note_primitive_skip(state.last_draw.mode);
             return true;
         }
         const auto fallback = [&](std::string_view reason,

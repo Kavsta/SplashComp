@@ -294,9 +294,22 @@ void test_triangles_all_modes_and_rebase() {
         }
     }
     bool thrown = false;
-    try { std::vector<uint32_t> o; expand_triangles(5, {}, 0, o); }
+    try { std::vector<uint32_t> o; expand_triangles(3, {}, 0, o); }
     catch (const std::runtime_error&) { thrown = true; }
-    test::require(thrown, "unsupported primitive mode throws");
+    test::require(thrown, "unsupported primitive mode (line strip) throws");
+    // tphd: triangle fan and quad strip expand; points / lines are not
+    // triangle-expandable (the renderer skips those draws).
+    std::vector<uint32_t> o;
+    expand_triangles(5, std::vector<uint32_t>{10, 11, 12, 13}, 0, o);
+    test::require(o == std::vector<uint32_t>{10, 11, 12, 10, 12, 13},
+                  "triangle fan around the first vertex");
+    expand_triangles(0x14, std::vector<uint32_t>{0, 1, 2, 3, 4, 5}, 0, o);
+    test::require(o == std::vector<uint32_t>{0, 1, 3, 0, 3, 2, 2, 3, 5, 2, 5, 4},
+                  "quad strip: two triangles per quad");
+    for (uint32_t mode : {1u, 2u, 3u, 0x12u})
+        test::require(!triangle_expandable(mode), "points/lines are skipped");
+    for (uint32_t mode : {4u, 5u, 6u, 0x11u, 0x13u, 0x14u})
+        test::require(triangle_expandable(mode), "triangle modes expand");
 }
 
 // Range + rebase renders the same vertices as the full decode for every mode.
