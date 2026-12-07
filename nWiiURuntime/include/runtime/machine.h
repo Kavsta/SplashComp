@@ -161,6 +161,7 @@ private:
     void begin_synchronous_callback(CPUContext& cpu,
                                     const SynchronousCallbacks& batch);
     void wake_elapsed_sleepers();
+    void fire_due_alarms();  // NWIIU_ALARM_FIRE
     bool wake_earliest_sleeper();
     ExecutionStop scheduler_stop(StopCategory category, const char* reason,
                                  uint64_t instruction_count) const;

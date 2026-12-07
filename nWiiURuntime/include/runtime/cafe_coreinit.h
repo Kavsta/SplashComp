@@ -107,6 +107,19 @@ void init_fast_mutex(uint32_t address, uint32_t name, uint32_t pc);
                            uint32_t stack_start, uint32_t stack_end);
     void set_thread_state(uint32_t address, uint8_t state);
 
+    // tphd NWIIU_ALARM_FIRE=1 (default off): OSSetAlarm / OSSetPeriodicAlarm
+    // arm a host-side timer; the scheduler queues the callback (r3 = alarm)
+    // once guest time reaches it. Off, alarms are stored but never fire (the
+    // state Color Splash and WWHD were brought up with).
+    static bool alarm_fire_enabled();
+    struct DueAlarm {
+        uint32_t callback;
+        uint32_t alarm;
+    };
+    std::vector<DueAlarm> take_due_alarms(uint64_t now);
+    std::optional<uint64_t> next_alarm_tick() const;
+    size_t armed_alarm_count() const { return armed_alarms_.size(); }
+
     uint32_t main_thread_address() const { return abi::kMainThread; }
     uint64_t ticks() const { return ticks_; }
     void advance_ticks(uint64_t delta) { ticks_ += delta; }
@@ -331,6 +344,14 @@ std::map<uint32_t, BlockHeap> block_heaps_;
     std::map<uint32_t, MutexState> mutexes_;
 std::map<uint32_t, FastMutexState> fast_mutexes_;
     std::map<uint32_t, MessageQueueState> message_queues_;
+    struct ArmedAlarm {
+        uint64_t next{};
+        uint64_t period{};
+        uint32_t callback{};
+    };
+    std::map<uint32_t, ArmedAlarm> armed_alarms_;
+    void arm_alarm(uint32_t alarm, uint64_t next, uint64_t period,
+                   uint32_t callback);
     std::vector<uint8_t> shared_font_;
     uint32_t dynload_alloc_{};
     uint32_t dynload_free_{};
