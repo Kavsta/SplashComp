@@ -218,6 +218,16 @@ target_link_libraries(tex_preload_test PRIVATE nwiiu_runtime)
 target_include_directories(tex_preload_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME tex_preload_test COMMAND tex_preload_test)
 
+# pm31: NWIIU_EABI_STACK_ARGS (GX2 import arguments 9+ at r1+8, Cafe EABI); the
+# gx2lean display-list fixture (stack-argument commands) again with the switch on.
+add_executable(gx2_stack_args_test tests/gx2_stack_args_test.cpp)
+target_link_libraries(gx2_stack_args_test PRIVATE nwiiu_runtime)
+target_include_directories(gx2_stack_args_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME gx2_stack_args_test COMMAND gx2_stack_args_test)
+add_test(NAME gx2_lean_eabi_stack_args_test COMMAND gx2_lean_test)
+set_tests_properties(gx2_lean_eabi_stack_args_test PROPERTIES
+    ENVIRONMENT "NWIIU_EABI_STACK_ARGS=1")
+
 add_executable(exec_profile_test tests/exec_profile_test.cpp)
 target_link_libraries(exec_profile_test PRIVATE nwiiu_runtime)
 target_include_directories(exec_profile_test PRIVATE ../nWiiUAnalyzer/tests)
