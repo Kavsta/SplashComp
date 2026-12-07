@@ -1992,7 +1992,13 @@ void CafeRuntime::register_handler(std::string module, std::string symbol,
         symbol == "GX2SetDRCBuffer" || symbol == "GX2SetTVEnable" ||
         symbol == "GX2SetDRCEnable" || symbol == "GX2SetTVScale" ||
         symbol == "GX2SetDRCScale" || symbol == "GX2SetSwapInterval" ||
-        symbol == "GX2SetDRCGamma" || symbol == "GX2Shutdown";
+        symbol == "GX2SetDRCGamma" || symbol == "GX2Shutdown" ||
+        // tphd-gx2: setup / debug calls and the tiling aperture (returns values)
+        symbol == "GX2SetTVGamma" || symbol == "GX2SetMiscParam" ||
+        symbol == "GX2PrintGPUStatus" || symbol == "GX2RSetAllocator" ||
+        symbol == "GX2RGetDebugOptions" ||
+        symbol == "GX2AllocateTilingApertureEx" ||
+        symbol == "GX2FreeTilingAperture";
     const bool records_display_command =
         module == "gx2" && symbol != "GX2BeginDisplayListEx" &&
         symbol != "GX2GetCurrentDisplayList" &&

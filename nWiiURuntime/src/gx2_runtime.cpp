@@ -28,7 +28,9 @@
 #include "runtime/machine.h"
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
+#include <cstring>
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
@@ -1168,6 +1170,66 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
                         {cpu.gpr[4], cpu.gpr[5], cpu.gpr[7], cpu.gpr[8], cpu.gpr[9]},
                         cpu.pc);
 }
+
+// tphd-gx2: tiled guest bytes of one level of a GX2Surface (slice 0, no AA),
+// for GX2AllocateTilingApertureEx. nullopt = a layout the runtime does not
+// tile (tile modes other than linear aligned / 1D / 2D thin1, slices, AA).
+struct ApertureGeometry {
+    uint32_t image{}, image_size{}, pitch{}, width{}, height{}, mode{}, swizzle{},
+        bytes_per_element{};
+};
+std::optional<ApertureGeometry> aperture_geometry(GuestMemory& memory, uint32_t surface,
+                                                  uint32_t level, uint32_t slice, uint32_t pc) {
+    memory.validate_range(surface, kCopySurfaceDescriptorSize, pc, MemoryAccess::read);
+    const uint32_t width = read_be32(memory, surface + 0x04, pc);
+    const uint32_t height = read_be32(memory, surface + 0x08, pc);
+    const uint32_t levels = std::max<uint32_t>(read_be32(memory, surface + 0x10, pc), 1);
+    const uint32_t format = read_be32(memory, surface + 0x14, pc);
+    const uint32_t aa = read_be32(memory, surface + 0x18, pc);
+    const uint32_t image_size = read_be32(memory, surface + 0x20, pc);
+    const uint32_t image = read_be32(memory, surface + 0x24, pc);
+    const uint32_t mip_ptr = read_be32(memory, surface + 0x2C, pc);
+    const uint32_t tile_mode = read_be32(memory, surface + 0x30, pc);
+    const uint32_t swizzle = read_be32(memory, surface + 0x34, pc);
+    const auto bits = gx2_surface_format_bits(format);
+    if (aa != 0 || slice != 0 || level >= levels || level > 13 || !bits || *bits < 8 ||
+        (*bits % 8) != 0 || width == 0 || height == 0) {
+        return std::nullopt;
+    }
+    const auto layout = latte_mip_level_layout(tile_mode, format, width, height, level);
+    if (!layout) return std::nullopt;
+    ApertureGeometry g;
+    g.image = level == 0 ? image
+              : level == 1 ? mip_ptr
+                           : mip_ptr + read_be32(memory, surface + 0x40 + (level - 1) * 4, pc);
+    g.image_size = level == 0 ? std::min(image_size, layout->size) : layout->size;
+    g.pitch = layout->pitch;
+    g.width = layout->width;
+    g.height = layout->height;
+    g.mode = layout->tile_mode;
+    g.swizzle = swizzle;
+    g.bytes_per_element = *bits / 8;
+    if (g.image == 0 || g.pitch < g.width) return std::nullopt;
+    return g;
+}
+
+// Linear (row stride pitch * bpe) <-> tiled; elements outside `tiled` are skipped.
+void aperture_copy(const ApertureGeometry& g, std::vector<uint8_t>& tiled,
+                   std::vector<uint8_t>& linear, bool to_linear) {
+    const uint32_t bpe = g.bytes_per_element;
+    for (uint32_t y = 0; y < g.height; ++y) {
+        for (uint32_t x = 0; x < g.width; ++x) {
+            const uint64_t t = surface_pixel_offset(x, y, g.pitch, g.mode, g.swizzle, bpe);
+            const uint64_t l = (uint64_t{y} * g.pitch + x) * bpe;
+            if (t + bpe > tiled.size() || l + bpe > linear.size()) continue;
+            if (to_linear) std::memcpy(linear.data() + l, tiled.data() + t, bpe);
+            else std::memcpy(tiled.data() + t, linear.data() + l, bpe);
+        }
+    }
+}
+
+constexpr uint32_t kTilingApertureBase = 0xE8000000;  // DC-invalid window (OSIsAddressRangeDCValid)
+constexpr uint32_t kTilingApertureSize = 0x02000000;  // 32 MB, as Cemu
 
 // Cemu's GX2ConvertDepthBufferToTextureSurface copies the depth surface into a
 // texture surface with GX2CopySurface semantics. The title's reached call uses
@@ -5698,6 +5760,245 @@ runtime.register_handler(
                 std::fprintf(stderr, "ALPHA-SET GX2SetAlphaTestReg ptr=%08X word=%08X regs_on=%d draws=%llu\n",
                              cpu.gpr[3], cpu.gpr[3] ? memory_.read32(cpu.gpr[3], cpu.pc) : 0u,
                              state_regs_on() ? 1 : 0, static_cast<unsigned long long>(state_.draw_count));
+            return HleAction::return_to_lr;
+        });
+    // ---- tphd-gx2: the Twilight Princess HD gx2 imports no other title used ----
+    // GX2SetClearDepth / GX2SetClearStencil: like GX2SetClearDepthStencil, one
+    // field each (Cemu GX2_Blit.cpp; DB_DEPTH_CLEAR / DB_STENCIL_CLEAR only).
+    runtime.register_handler(
+        "gx2", "GX2SetClearDepth",
+        [this](CPUContext& cpu, GuestMemory&) {
+            memory_.validate_range(cpu.gpr[3], kDepthBufferSize, cpu.pc, MemoryAccess::write);
+            write_be32(memory_, cpu.gpr[3] + 0x88, float_arguments<1>(cpu)[0], cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetClearStencil",
+        [this](CPUContext& cpu, GuestMemory&) {
+            memory_.validate_range(cpu.gpr[3], kDepthBufferSize, cpu.pc, MemoryAccess::write);
+            write_be32(memory_, cpu.gpr[3] + 0x8C, cpu.gpr[4] & 0xFFu, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    // Cemu GX2_Misc.cpp: the swap interval set last; the GPU timeout is 1000.
+    runtime.register_handler(
+        "gx2", "GX2GetSwapInterval",
+        [this](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = state_.swap_interval;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetGPUTimeout",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0x3E8;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2SetTVGamma",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.tv_gamma = {true, {float_arguments<1>(cpu)[0], 0}};
+            return HleAction::return_to_lr;
+        });
+    // MSAA is not modelled by the renderer (surfaces with aa != 0 are refused):
+    // the mode is kept for diagnostics only.
+    runtime.register_handler(
+        "gx2", "GX2SetAAMode",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.aa_mode = cpu.gpr[3];
+            return HleAction::return_to_lr;
+        });
+    // Decaf gx2_misc.cpp: params 0 hang state (read only), 1 hang response,
+    // 2 hang-reset swap timeout, 3 hang-reset swaps out of sync; Set returns
+    // TRUE for 1..3 (response <= 2), Get returns the value or -1.
+    runtime.register_handler(
+        "gx2", "GX2SetMiscParam",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t param = cpu.gpr[3], value = cpu.gpr[4];
+            const bool ok = param >= 1 && param <= 3 && (param != 1 || value <= 2);
+            if (ok) state_.misc_params[param] = value;
+            cpu.gpr[3] = ok ? 1 : 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2GetMiscParam",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t param = cpu.gpr[3];
+            cpu.gpr[3] = param <= 3 ? state_.misc_params[param] : 0xFFFFFFFFu;
+            return HleAction::return_to_lr;
+        });
+    // Debug / resource-tracking entry points: nothing tracked, nothing printed.
+    for (const char* symbol : {"GX2PrintGPUStatus", "GX2TempDumpResources", "GX2SetHiStencilInfo"}) {
+        runtime.register_handler(
+            "gx2", symbol, [](CPUContext&, GuestMemory&) { return HleAction::return_to_lr; });
+    }
+    runtime.register_handler(
+        "gx2", "GX2TempGetResourceCount",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2RGetDebugOptions",
+        [](CPUContext& cpu, GuestMemory&) {
+            cpu.gpr[3] = 0;
+            return HleAction::return_to_lr;
+        });
+    // Cemu GX2_Resource.cpp: the allocator pair is stored; no GX2R buffer API
+    // is bound, so nothing calls it yet.
+    runtime.register_handler(
+        "gx2", "GX2RSetAllocator",
+        [this](CPUContext& cpu, GuestMemory&) {
+            state_.gx2r_allocator = {true, {cpu.gpr[3], cpu.gpr[4]}};
+            return HleAction::return_to_lr;
+        });
+    // GX2CopySurfaceEx(src, srcMip, srcSlice, dst, dstMip, dstSlice, numRects,
+    // srcRects, dstPoints): Cemu GX2_Surface_Copy.cpp copies only a rect that
+    // covers the whole source (as GX2CopySurface: same r3..r8 layout, so the
+    // same GPU / guest-memory paths run); other rects are skipped and logged.
+    runtime.register_handler(
+        "gx2", "GX2CopySurfaceEx",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t count = cpu.gpr[9], rects = cpu.gpr[10];
+            bool full = false;
+            if (count != 0 && count <= 64 && rects != 0) {
+                memory_.validate_range(cpu.gpr[3], kCopySurfaceDescriptorSize, cpu.pc,
+                                       MemoryAccess::read);
+                memory_.validate_range(rects, count * 16, cpu.pc, MemoryAccess::read);
+                const int64_t width = read_be32(memory_, cpu.gpr[3] + 0x04, cpu.pc);
+                const int64_t height = read_be32(memory_, cpu.gpr[3] + 0x08, cpu.pc);
+                for (uint32_t i = 0; i < count && !full; ++i) {
+                    const auto v = [&](uint32_t k) {
+                        return static_cast<int64_t>(static_cast<int32_t>(
+                            read_be32(memory_, rects + i * 16 + k * 4, cpu.pc)));
+                    };
+                    full = v(0) == 0 && v(1) == 0 && v(2) == width && v(3) == height;
+                }
+            }
+            if (!full) {
+                static std::atomic<uint32_t> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    std::fprintf(stderr,
+                                 "GX2-COPYSURFACEEX skipped: %u rect(s) not covering the source "
+                                 "src=%08X dst=%08X pc=%08X\n",
+                                 count, cpu.gpr[3], cpu.gpr[6], cpu.pc);
+                }
+                return HleAction::return_to_lr;
+            }
+            if (surface_op({Gx2SurfaceOp::Kind::copy, cpu.gpr[3], cpu.gpr[6], 0,
+                            cpu.gpr[4] | cpu.gpr[5] | cpu.gpr[7] | cpu.gpr[8], {}, cpu.pc})) {
+                return HleAction::return_to_lr;
+            }
+            flush_lazy_scan_all();
+            copy_surface(memory_, cpu);
+            return HleAction::return_to_lr;
+        });
+    // GX2AllocateTilingApertureEx(surface, level, slice, endian, *handle,
+    // *address) / GX2FreeTilingAperture(handle), Cemu GX2_TilingAperture.cpp:
+    // the level is detiled into a linear window (row stride = level pitch) at
+    // 0xE8000000 (32 MB, the DC-invalid range); free writes it back tiled when
+    // the CPU changed it (a read-only peek, e.g. a depth readout, leaves the
+    // surface untouched, like Cemu's write-skip). Up to 32 apertures. A layout
+    // the runtime cannot tile still gets a zeroed window (never written back),
+    // so the caller never dereferences a missing address. The window holds the
+    // guest-memory bytes: a GPU-resident target is as fresh as its last
+    // readback (NWIIU_RT_READBACK).
+    runtime.register_handler(
+        "gx2", "GX2AllocateTilingApertureEx",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t surface = cpu.gpr[3], level = cpu.gpr[4], slice = cpu.gpr[5];
+            const uint32_t handle_out = cpu.gpr[7], address_out = cpu.gpr[8];
+            const auto geometry = aperture_geometry(memory_, surface, level, slice, cpu.pc);
+            uint32_t size = 0;
+            if (geometry) {
+                size = geometry->pitch * geometry->height * geometry->bytes_per_element;
+            } else {
+                size = std::max<uint32_t>(read_be32(memory_, surface + 0x20, cpu.pc), 0x1000);
+                static std::atomic<uint32_t> logged{0};
+                if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                    std::fprintf(stderr,
+                                 "GX2-APERTURE unsupported layout surface=%08X level=%u slice=%u "
+                                 "mode=%u format=%X: zeroed window\n",
+                                 surface, level, slice, read_be32(memory_, surface + 0x30, cpu.pc),
+                                 read_be32(memory_, surface + 0x14, cpu.pc));
+                }
+            }
+            size = (size + 0xFFFu) & ~0xFFFu;
+            // first fit, 4 KB aligned, among the live windows
+            uint32_t slot = 32, offset = 0;
+            for (uint32_t i = 0; i < apertures_.size() && slot == 32; ++i) {
+                if (!apertures_[i].used) slot = i;
+            }
+            bool placed = false;
+            while (slot != 32 && !placed && uint64_t{offset} + size <= kTilingApertureSize) {
+                placed = true;
+                for (const auto& a : apertures_) {
+                    if (!a.used) continue;
+                    const uint32_t start = a.address - kTilingApertureBase;
+                    if (offset < start + a.size && start < offset + size) {
+                        offset = (start + a.size + 0xFFFu) & ~0xFFFu;
+                        placed = false;
+                    }
+                }
+            }
+            if (slot == 32 || !placed || size == 0) {
+                std::fprintf(stderr, "GX2-APERTURE exhausted (32 windows / 32 MB) size=%u\n", size);
+                if (handle_out != 0) write_be32(memory_, handle_out, 0xFFFFFFFFu, cpu.pc);
+                if (address_out != 0) write_be32(memory_, address_out, 0, cpu.pc);
+                return HleAction::return_to_lr;
+            }
+            try {
+                memory_.validate_range(kTilingApertureBase, kTilingApertureSize, cpu.pc,
+                                       MemoryAccess::write);
+            } catch (const GuestFault&) {
+                memory_.map(kTilingApertureBase, kTilingApertureSize, {true, true, false});
+            }
+            auto& a = apertures_[slot];
+            a = {};
+            a.used = true;
+            a.address = kTilingApertureBase + offset;
+            a.size = size;
+            std::vector<uint8_t> linear(size, 0);
+            if (geometry) {
+                flush_lazy_scan_all();
+                a.image = geometry->image;
+                a.image_size = geometry->image_size;
+                a.pitch = geometry->pitch;
+                a.width = geometry->width;
+                a.height = geometry->height;
+                a.mode = geometry->mode;
+                a.swizzle = geometry->swizzle;
+                a.bytes_per_element = geometry->bytes_per_element;
+                std::vector<uint8_t> tiled(geometry->image_size);
+                memory_.read_bytes(geometry->image, tiled, cpu.pc);
+                aperture_copy(*geometry, tiled, linear, true);
+            }
+            memory_.write_bytes(a.address, linear, cpu.pc);
+            a.handed_out = std::move(linear);
+            if (handle_out != 0) write_be32(memory_, handle_out, slot, cpu.pc);
+            if (address_out != 0) write_be32(memory_, address_out, a.address, cpu.pc);
+            return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "gx2", "GX2FreeTilingAperture",
+        [this](CPUContext& cpu, GuestMemory&) {
+            const uint32_t handle = cpu.gpr[3];
+            if (handle >= apertures_.size() || !apertures_[handle].used) {
+                return HleAction::return_to_lr;  // Cemu: "invalid handle", ignored
+            }
+            auto& a = apertures_[handle];
+            if (a.image != 0) {
+                std::vector<uint8_t> linear(a.size);
+                memory_.read_bytes(a.address, linear, cpu.pc);
+                if (linear != a.handed_out) {
+                    const ApertureGeometry g{a.image, a.image_size, a.pitch, a.width, a.height,
+                                             a.mode, a.swizzle, a.bytes_per_element};
+                    std::vector<uint8_t> tiled(a.image_size);
+                    memory_.read_bytes(a.image, tiled, cpu.pc);
+                    aperture_copy(g, tiled, linear, false);
+                    flush_lazy_scan_all();
+                    memory_.write_bytes(a.image, tiled, cpu.pc);
+                }
+            }
+            a = {};
             return HleAction::return_to_lr;
         });
     for (const char* symbol :

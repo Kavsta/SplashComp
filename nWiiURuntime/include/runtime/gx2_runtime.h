@@ -200,6 +200,13 @@ struct Gx2State {
     uint32_t fetch_shader_address{};
     uint32_t compute_shader_address{};
     Gx2ScalarState<2> drc_gamma;
+    // tphd-gx2: GX2SetTVGamma (float bits), GX2SetAAMode, GX2Set/GetMiscParam
+    // (hang state / response / reset-swap timeout / swaps out of sync),
+    // GX2RSetAllocator (alloc, free function pointers).
+    Gx2ScalarState<2> tv_gamma;
+    uint32_t aa_mode{};
+    std::array<uint32_t, 4> misc_params{};
+    Gx2ScalarState<2> gx2r_allocator;
     std::array<uint32_t, 32> vertex_texture_addresses{};
     std::array<uint32_t, 32> pixel_texture_addresses{};
     std::array<Gx2AttribBufferState, 16> attribute_buffers{};
@@ -572,6 +579,19 @@ private:
     // offset from r1 of the 9th integer argument (8 Cafe EABI, the default;
     // 40 legacy with NWIIU_EABI_STACK_ARGS=0).
     uint32_t stack_arg_offset_{8};
+    // tphd-gx2 GX2AllocateTilingApertureEx / GX2FreeTilingAperture (Cemu
+    // GX2_TilingAperture.cpp): a linear copy of one surface level in a private
+    // guest window, written back on free when the CPU changed it.
+    struct TilingAperture {
+        bool used{};
+        uint32_t address{};   // linear copy (guest)
+        uint32_t size{};
+        uint32_t image{};     // tiled level (guest)
+        uint32_t image_size{};
+        uint32_t pitch{}, width{}, height{}, mode{}, swizzle{}, bytes_per_element{};
+        std::vector<uint8_t> handed_out;  // linear bytes as allocated
+    };
+    std::array<TilingAperture, 32> apertures_{};
     std::string prepared_replay_control_;
     uint64_t prepared_replay_swap_{~uint64_t{0}};
     uint64_t prepared_replay_commands_{}, generic_replay_commands_{};
