@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <vector>
 
+#include <zlib.h>
+
 namespace {
 using namespace nwii::runtime::lz;
 
@@ -317,6 +319,64 @@ void B6_in_place_hazard() {
     check(plain.ok && !plain.hazard && out[9] == 'D', "B6 no offset: no in-place check");
 }
 
+// gzip members made here with zlib's deflate (synthetic bytes only).
+std::vector<uint8_t> gzip_member(const std::vector<uint8_t>& raw) {
+    z_stream zs{};
+    if (deflateInit2(&zs, 6, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) return {};
+    std::vector<uint8_t> out(deflateBound(&zs, static_cast<uLong>(raw.size())) + 64);
+    zs.next_in = const_cast<Bytef*>(raw.data());
+    zs.avail_in = static_cast<uInt>(raw.size());
+    zs.next_out = out.data();
+    zs.avail_out = static_cast<uInt>(out.size());
+    const int rc = deflate(&zs, Z_FINISH);
+    out.resize(zs.total_out);
+    deflateEnd(&zs);
+    return rc == Z_STREAM_END ? out : std::vector<uint8_t>{};
+}
+
+void G1_gzip_round_trip() {
+    std::vector<uint8_t> raw(300000);
+    for (size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<uint8_t>((i * 7) ^ (i >> 9));
+    const auto gz = gzip_member(raw);
+    check(!gz.empty() && is_gzip(gz), "G1 synthetic gzip member");
+    const auto d = gzip_decompress(gz);
+    check(d && *d == raw, "G1 gzip round trip (several inflate chunks)");
+    const std::vector<uint8_t> empty;
+    const auto e = gzip_decompress(gzip_member(empty));
+    check(e && e->empty(), "G1 empty member");
+}
+
+void G2_gzip_concatenated_members() {
+    const std::vector<uint8_t> a{'T', 'M', 'P', 'K', 1, 2, 3}, b{9, 8, 7, 6};
+    auto both = gzip_member(a);
+    const auto second = gzip_member(b);
+    both.insert(both.end(), second.begin(), second.end());
+    std::vector<uint8_t> want = a;
+    want.insert(want.end(), b.begin(), b.end());
+    const auto d = gzip_decompress(both);
+    check(d && *d == want, "G2 concatenated members are joined");
+}
+
+void G3_gzip_damage_and_cap() {
+    std::vector<uint8_t> raw(5000, 0x41);
+    raw[100] = 7;
+    const auto gz = gzip_member(raw);
+    check(!gzip_decompress(std::vector<uint8_t>{0x1F, 0x8B}).has_value(), "G3 too short");
+    auto bad_magic = gz;
+    bad_magic[1] = 0x8C;
+    check(!is_gzip(bad_magic) && !gzip_decompress(bad_magic), "G3 bad magic refused");
+    for (size_t cut = 18; cut < gz.size(); cut += 3) {
+        const std::vector<uint8_t> part(gz.begin(), gz.begin() + static_cast<std::ptrdiff_t>(cut));
+        check(!gzip_decompress(part).has_value(), "G3 truncated member refused");
+    }
+    auto corrupt = gz;
+    corrupt[gz.size() - 6] ^= 0xFF;  // CRC32 trailer
+    check(!gzip_decompress(corrupt).has_value(), "G3 CRC mismatch refused");
+    check(!gzip_decompress(gz, 4999).has_value() && gzip_decompress(gz, 5000).has_value(),
+          "G3 output cap honoured");
+    check(!gzip_decompress(raw).has_value(), "G3 non-gzip bytes refused");
+}
+
 }  // namespace
 
 int main() {
@@ -338,6 +398,9 @@ int main() {
     B4_history_before_output();
     B5_truncated_source_everywhere();
     B6_in_place_hazard();
+    G1_gzip_round_trip();
+    G2_gzip_concatenated_members();
+    G3_gzip_damage_and_cap();
     std::printf("lz_test: %d checks passed\n", g_checks);
     return 0;
 }

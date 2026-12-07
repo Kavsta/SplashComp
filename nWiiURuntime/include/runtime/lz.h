@@ -47,4 +47,11 @@ Lz11BodyResult lz11_decode_body(std::span<const uint8_t> src, uint8_t* out,
 std::optional<std::vector<uint8_t>> decompress_wrapped(
     std::span<const uint8_t> data, size_t max_output = kMaxOutput);
 
+// gzip (RFC 1952) member(s), as titles ship `*.pack.gz` / `*.gtx.gz` resource
+// packs (zlib inflate). Concatenated members are joined. nullopt on a bad magic,
+// damaged or truncated stream, or output above `max_output`.
+bool is_gzip(std::span<const uint8_t> data);
+std::optional<std::vector<uint8_t>> gzip_decompress(
+    std::span<const uint8_t> data, size_t max_output = kMaxOutput);
+
 }  // namespace nwii::runtime::lz

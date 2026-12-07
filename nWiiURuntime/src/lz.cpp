@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cstring>
 
+#include <zlib.h>
+
 namespace nwii::runtime::lz {
 
 namespace {
@@ -221,6 +223,47 @@ std::optional<std::vector<uint8_t>> decompress_wrapped(std::span<const uint8_t> 
         }
     }
     return std::nullopt;
+}
+
+bool is_gzip(std::span<const uint8_t> data) {
+    return data.size() >= 18 && data[0] == 0x1F && data[1] == 0x8B && data[2] == 8;
+}
+
+std::optional<std::vector<uint8_t>> gzip_decompress(std::span<const uint8_t> data,
+                                                    size_t max_output) {
+    if (!is_gzip(data)) return std::nullopt;
+    z_stream zs{};
+    if (inflateInit2(&zs, 16 + MAX_WBITS) != Z_OK) return std::nullopt;
+    std::vector<uint8_t> out;
+    std::vector<uint8_t> chunk(size_t{1} << 16);
+    size_t pos = 0;
+    bool ok = false;
+    while (true) {
+        zs.next_in = const_cast<Bytef*>(data.data() + pos);
+        const size_t avail = std::min<size_t>(data.size() - pos, 1u << 30);
+        zs.avail_in = static_cast<uInt>(avail);
+        zs.next_out = chunk.data();
+        zs.avail_out = static_cast<uInt>(chunk.size());
+        const int rc = inflate(&zs, Z_NO_FLUSH);
+        pos += avail - zs.avail_in;
+        const size_t produced = chunk.size() - zs.avail_out;
+        if (out.size() + produced > max_output) break;
+        out.insert(out.end(), chunk.begin(), chunk.begin() + static_cast<std::ptrdiff_t>(produced));
+        if (rc == Z_STREAM_END) {
+            // another member follows (concatenated gzip): continue with it
+            if (pos < data.size() && is_gzip(data.subspan(pos))) {
+                if (inflateReset(&zs) != Z_OK) break;
+                continue;
+            }
+            ok = true;
+            break;
+        }
+        if (rc != Z_OK && rc != Z_BUF_ERROR) break;
+        if (rc == Z_BUF_ERROR && produced == 0) break;  // truncated: no progress possible
+    }
+    inflateEnd(&zs);
+    if (!ok) return std::nullopt;
+    return out;
 }
 
 }  // namespace nwii::runtime::lz

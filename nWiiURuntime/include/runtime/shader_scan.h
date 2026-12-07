@@ -38,7 +38,7 @@ struct Profile {
     // GX2SetVertexShader path), whatever key_path says for display-list archives.
     std::vector<std::string> extensions;
     std::vector<std::string> roots;        // relative to the title root
-    std::vector<std::string> compression;  // "lz11_wrapped", "none"
+    std::vector<std::string> compression;  // "lz11_wrapped", "none", "gzip" (*.gz gfd files, only when named)
     std::string key_path = "pm4_dl";       // "pm4_dl" | "gx2_struct"
     bool skip_streamout = true;
     uint32_t max_vs_signatures_per_program = 8;

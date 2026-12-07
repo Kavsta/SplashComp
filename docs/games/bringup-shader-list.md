@@ -89,6 +89,15 @@ harvest whenever play reaches new areas.
    "configs/<title>/<title>.nwpl"`, `signatures = "configs/<title>/<title>.nwsg"`,
    `gates = "<the profile's raster/format gates>"` and `allow =
    "configs/<title>/live-allow.tsv"` (stage S1).
+   Titles that ship shaders in gzip resource packs (`*.pack.gz`, a table of GFD
+   files; Twilight Princess HD `content/Shaders.pack.gz`) add `"gzip"` to
+   `compression` and the inner extension (`"pack"`) to `extensions`; gzip
+   files are read only when the profile names it. Offline translation check
+   of a new title: `NWIIU_SCAN_MSL_DIR=<dir> nwiiu_shader_scan --report ...`
+   also converts every translated stage to MSL (`<dir>/<kind>_<file>_<n>.metal`,
+   failures in the report as `msl: ...`), then compile them with
+   `xcrun -sdk macosx metal -std=macos-metal2.1 -c`. Keep that dir local
+   (game-derived).
 2. **Harvest.** Every run with `NWIIU_SHADER_CACHE=1` records its journal. Merge
    the selected sessions, then commit the result:
    `tools/pm_harvest_pipelines.sh configs/<title>/<title>.nwpl <cache dir>...`.

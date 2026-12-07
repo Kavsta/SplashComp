@@ -5,6 +5,7 @@
 #include "runtime/lz.h"
 #include "runtime/nw4f_bfsha.h"
 #include "runtime/latte_shader.h"
+#include "runtime/msl_convert.h"
 #include "runtime/pm4_shader.h"
 
 #include <algorithm>
@@ -235,7 +236,7 @@ std::string validate_profile(const Profile& p) {
         }
     }
     for (const auto& c : p.compression) {
-        if (c != "lz11_wrapped" && c != "none") {
+        if (c != "lz11_wrapped" && c != "gzip" && c != "none") {
             return "unknown compression '" + c + "'";
         }
     }
@@ -286,6 +287,29 @@ void dump_failed_program(const std::string& name, const std::vector<uint8_t>& pr
     if (dir == nullptr || *dir == 0) return;
     std::ofstream f(std::string(dir) + "/" + name + ".bin", std::ios::binary);
     f.write(reinterpret_cast<const char*>(program.data()), static_cast<std::streamsize>(program.size()));
+}
+
+// Debug aid (tphd-gx2): NWIIU_SCAN_MSL_DIR=dir converts every stage this scan translates (PS stages,
+// VS conformance translations) to MSL with the Metal backend's converter (msl::spirv_to_msl) and writes
+// <dir>/<name>.metal for an offline `xcrun metal` check. A conversion failure is reported as a stage
+// failure ("msl: ..."). Off (unset) = no conversion, no files, report unchanged.
+static const char* scan_msl_dir() {
+    const char* dir = std::getenv("NWIIU_SCAN_MSL_DIR");
+    return dir != nullptr && *dir != 0 ? dir : nullptr;
+}
+// Returns the conversion error ("" = converted and written, or the aid is off).
+static std::string scan_msl_write(const LatteStage& st, bool vertex, const std::string& name) {
+    const char* dir = scan_msl_dir();
+    if (dir == nullptr) return {};
+    try {
+        const auto text = msl::spirv_to_msl(st.spirv, vertex ? msl::Stage::vertex : msl::Stage::fragment,
+                                            static_cast<uint32_t>(st.sampler_slots.size()));
+        std::ofstream f(std::string(dir) + "/" + name + ".metal", std::ios::binary);
+        f << text;
+    } catch (const std::exception& e) {
+        return std::string("msl: ") + e.what();
+    }
+    return {};
 }
 
 std::string Report::text() const {
@@ -388,6 +412,9 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                           contains(opt.profile.compression, "lz11_wrapped");
     const bool allow_raw = opt.profile.compression.empty() ||
                            contains(opt.profile.compression, "none");
+    // gzip-wrapped gfd files (`*.pack.gz` resource packs): only when named, so profiles
+    // written before this kind keep their file set.
+    const bool allow_gz = contains(opt.profile.compression, "gzip");
 
     // ---- container walk (sorted)
     std::vector<std::filesystem::path> files, gfd_files;
@@ -409,14 +436,17 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             if (want_bfsha && ((lz && allow_lz) || (raw && allow_raw))) files.push_back(it->path());
             if (want_gfd) {
                 std::string base = name;
-                bool wrapped = false;
+                bool wrapped = false, gz = false;
                 if (base.size() > 3 && base.compare(base.size() - 3, 3, ".lz") == 0) {
                     base.resize(base.size() - 3);
                     wrapped = true;
+                } else if (base.size() > 3 && base.compare(base.size() - 3, 3, ".gz") == 0) {
+                    base.resize(base.size() - 3);
+                    gz = true;
                 }
                 const auto dot = base.rfind('.');
                 if (dot == std::string::npos) continue;
-                if (wrapped ? !allow_lz : !allow_raw) continue;
+                if (gz ? !allow_gz : wrapped ? !allow_lz : !allow_raw) continue;
                 if (contains(gfd_exts, base.substr(dot + 1))) gfd_files.push_back(it->path());
             }
         }
@@ -605,6 +635,10 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
                 auto d = lz::decompress_wrapped(bytes);
                 if (!d) { g.failed = true; return; }
                 bytes = std::move(*d);
+            } else if (f.extension() == ".gz") {
+                auto d = lz::gzip_decompress(bytes);
+                if (!d) { g.failed = true; return; }
+                bytes = std::move(*d);
             }
             g.key = bytes_key(bytes);
             g.shaders = gfd::find_shaders(bytes);
@@ -621,7 +655,7 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             if (g.shaders.empty()) continue;
             ++rep.gfd_files;
             std::string stem = g.name;
-            for (const char* suffix : {".lz"}) {
+            for (const char* suffix : {".lz", ".gz"}) {
                 const std::string sfx = suffix;
                 if (stem.size() > sfx.size() && stem.compare(stem.size() - sfx.size(), sfx.size(), sfx) == 0)
                     stem.resize(stem.size() - sfx.size());
@@ -1072,6 +1106,11 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
             disk.store_stage(key, st);
             note_write();
             ps_res[i].status = "ok";
+            if (const auto why = scan_msl_write(st, false, "ps_" + ps_list[i].archive + "_" +
+                                                               std::to_string(ps_list[i].index));
+                !why.empty()) {
+                fail(ps_list[i].archive + ":PS#" + std::to_string(ps_list[i].index), why);
+            }
         } catch (const std::exception& e) {
             ps_res[i].status = "failed";
             fail(ps_list[i].archive + ":PS#" + std::to_string(ps_list[i].index), e.what());
@@ -1110,9 +1149,13 @@ Report run_scan(const Options& opt, std::vector<ManifestEntry>* manifest_out) {
         vs_res[j].key = job.conformance ? "-" : key.hex();
         try {
             if (job.conformance) {
-                (void)opt.stages.vertex(u.program, regs, job.inputs);
+                const auto st = opt.stages.vertex(u.program, regs, job.inputs);
                 vs_res[j].status = "conformance";
                 ++vs_conf;
+                if (const auto why = scan_msl_write(st, true, "vs_" + u.archive + "_" + std::to_string(u.index));
+                    !why.empty()) {
+                    fail(u.archive + ":VS#" + std::to_string(u.index), why);
+                }
                 return;
             }
             LatteStage st;
