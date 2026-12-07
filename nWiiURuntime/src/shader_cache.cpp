@@ -1626,6 +1626,12 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
         const char* v = std::getenv("NWIIU_PREWARM_TAIL_HOLD");
         return v == nullptr || v[0] != '0';
     }();
+    // NWIIU_PREWARM_TAIL_SLOW_MS=N (test aid, default 0): every tail record (after tier 1) takes N ms
+    // longer, to rehearse a slow machine whose background tail outlasts the first room change.
+    const uint64_t tail_slow_ms = [] {
+        const char* v = std::getenv("NWIIU_PREWARM_TAIL_SLOW_MS");
+        return v != nullptr ? std::strtoull(v, nullptr, 10) : 0ull;
+    }();
     std::atomic<size_t> next{0};
     std::atomic<uint64_t> built{0}, skipped{0}, failed{0}, deadline_skipped{0}, cancelled{0};
     std::atomic<uint64_t> us_load{0}, us_build{0}, us_staged{0};
@@ -1643,6 +1649,9 @@ PrewarmResult ShaderCache::prewarm(const BuildFn& build, unsigned threads,
                 return;
             }
             const auto& r = records[i];
+            if (tail_slow_ms != 0 && n_prio != 0 && i >= n_prio) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(tail_slow_ms));
+            }
             const auto rec_start = std::chrono::steady_clock::now();
             uint64_t rec_load_us = 0, rec_build_us = 0;
             if (cancel != nullptr && cancel->load(std::memory_order_acquire)) {
