@@ -1013,11 +1013,110 @@ bool copy_surface_from_table(const std::array<uint32_t, 13>& key,
     return true;
 }
 
+// tphd-gx2: tiled guest bytes of one level of a GX2Surface (slice 0, no AA),
+// for GX2AllocateTilingApertureEx and the generic GX2CopySurface path.
+// nullopt = a layout the runtime does not
+// tile (tile modes other than linear aligned / 1D / 2D thin1, slices, AA).
+struct ApertureGeometry {
+    uint32_t image{}, image_size{}, pitch{}, width{}, height{}, mode{}, swizzle{},
+        bytes_per_element{};
+};
+template <class Memory>
+std::optional<ApertureGeometry> aperture_geometry(Memory& memory, uint32_t surface,
+                                                  uint32_t level, uint32_t slice, uint32_t pc) {
+    memory.validate_range(surface, kCopySurfaceDescriptorSize, pc, MemoryAccess::read);
+    const uint32_t width = read_be32(memory, surface + 0x04, pc);
+    const uint32_t height = read_be32(memory, surface + 0x08, pc);
+    const uint32_t levels = std::max<uint32_t>(read_be32(memory, surface + 0x10, pc), 1);
+    const uint32_t format = read_be32(memory, surface + 0x14, pc);
+    const uint32_t aa = read_be32(memory, surface + 0x18, pc);
+    const uint32_t image_size = read_be32(memory, surface + 0x20, pc);
+    const uint32_t image = read_be32(memory, surface + 0x24, pc);
+    const uint32_t mip_ptr = read_be32(memory, surface + 0x2C, pc);
+    const uint32_t tile_mode = read_be32(memory, surface + 0x30, pc);
+    const uint32_t swizzle = read_be32(memory, surface + 0x34, pc);
+    const auto bits = gx2_surface_format_bits(format);
+    if (aa != 0 || slice != 0 || level >= levels || level > 13 || !bits || *bits < 8 ||
+        (*bits % 8) != 0 || width == 0 || height == 0) {
+        return std::nullopt;
+    }
+    const auto layout = latte_mip_level_layout(tile_mode, format, width, height, level);
+    if (!layout) return std::nullopt;
+    ApertureGeometry g;
+    g.image = level == 0 ? image
+              : level == 1 ? mip_ptr
+                           : mip_ptr + read_be32(memory, surface + 0x40 + (level - 1) * 4, pc);
+    g.image_size = level == 0 ? std::min(image_size, layout->size) : layout->size;
+    // level 0: the descriptor's pitch (what GX2CalcSurfaceSizeAndAlignment wrote,
+    // and what the legacy copy and the renderer use); deeper levels: AddrLib.
+    const uint32_t descriptor_pitch = read_be32(memory, surface + 0x3C, pc);
+    g.pitch = level == 0 && descriptor_pitch >= layout->width ? descriptor_pitch : layout->pitch;
+    if (level == 0 && image_size != 0) g.image_size = image_size;
+    g.width = layout->width;
+    g.height = layout->height;
+    g.mode = layout->tile_mode;
+    g.swizzle = swizzle;
+    g.bytes_per_element = *bits / 8;
+    if (g.image == 0 || g.pitch < g.width) return std::nullopt;
+    return g;
+}
+
+// tphd-gx2: GX2CopySurface for what the legacy path below refuses: any format
+// whose element is a whole number of bytes (BC formats copy 4x4 blocks, same
+// block size only), any mip level on either side (r4 / r7), slice 0, no AA,
+// tile modes linear aligned / 1D / 2D thin1. Nearest-texel scaling like the
+// legacy loop; source and destination elements must have the same size.
+// false = not handled (the caller still refuses the layout).
+template <class Memory>
+bool copy_surface_generic(Memory& memory, uint32_t source, uint32_t destination,
+                          const std::array<uint32_t, 5>& args, uint32_t pc) {
+    if (args[1] != 0 || args[3] != 0) return false;  // slices
+    const auto src = aperture_geometry(memory, source, args[0], 0, pc);
+    const auto dst = aperture_geometry(memory, destination, args[2], 0, pc);
+    if (!src || !dst || src->bytes_per_element != dst->bytes_per_element) return false;
+    const auto block = [&](uint32_t descriptor) {
+        const uint32_t f = read_be32(memory, descriptor + 0x14, pc) & 0x3Fu;
+        return f >= 0x31 && f <= 0x35;
+    };
+    const bool bc = block(source);
+    if (bc != block(destination) ||
+        (bc && (src->width != dst->width || src->height != dst->height))) {
+        return false;
+    }
+    memory.validate_range(src->image, src->image_size, pc, MemoryAccess::read);
+    memory.validate_range(dst->image, dst->image_size, pc, MemoryAccess::write);
+    std::vector<uint8_t> src_bytes(src->image_size), dst_bytes(dst->image_size);
+    memory.read_bytes(src->image, src_bytes, pc);
+    memory.read_bytes(dst->image, dst_bytes, pc);
+    const uint32_t bpe = src->bytes_per_element;
+    for (uint32_t y = 0; y < dst->height; ++y) {
+        const uint32_t sy = static_cast<uint32_t>(uint64_t{src->height} * y / dst->height);
+        for (uint32_t x = 0; x < dst->width; ++x) {
+            const uint32_t sx = static_cast<uint32_t>(uint64_t{src->width} * x / dst->width);
+            const uint64_t so = surface_pixel_offset(sx, sy, src->pitch, src->mode, src->swizzle, bpe);
+            const uint64_t d = surface_pixel_offset(x, y, dst->pitch, dst->mode, dst->swizzle, bpe);
+            if (so + bpe > src_bytes.size() || d + bpe > dst_bytes.size()) continue;
+            std::memcpy(dst_bytes.data() + d, src_bytes.data() + so, bpe);
+        }
+    }
+    memory.write_bytes(dst->image, dst_bytes, pc);
+    if (NWII_CACHED_GETENV("NWIIU_RENDER_TRACE") != nullptr) {
+        std::fprintf(stderr, "GX2_COPY_GENERIC src=%08X mip %u %ux%u dst=%08X mip %u %ux%u bpe=%u\n",
+                     source, args[0], src->width, src->height, destination, args[2], dst->width,
+                     dst->height, bpe);
+    }
+    return true;
+}
+
 // args = r4, r5, r7, r8, r9 of the GX2CopySurface call (mip / slice args;
-// all must be 0, r9 is only traced).
+// the legacy path needs all 0, other layouts go to copy_surface_generic; r9 is
+// only traced).
+// allow_generic=false: `args` is not the exact per-argument form (the csrender
+// fallback only has the OR of the mip/slice args), so only the legacy layouts copy.
 template <class Memory>
 void copy_surface_values(Memory& memory, uint32_t source, uint32_t destination,
-                         const std::array<uint32_t, 5>& args, uint32_t pc) {
+                         const std::array<uint32_t, 5>& args, uint32_t pc,
+                         bool allow_generic = true) {
     constexpr uint32_t surface_size = 0x74;
     constexpr uint32_t tiled_1d_thin1 = 2;
     constexpr uint32_t tiled_2d_thin1 = 4;
@@ -1088,6 +1187,7 @@ void copy_surface_values(Memory& memory, uint32_t source, uint32_t destination,
         destination_aa != 0 || source_width == 0 || source_height == 0 ||
         destination_width == 0 || destination_height == 0 ||
         !supported_mode(source_mode) || !supported_mode(destination_mode)) {
+        if (allow_generic && copy_surface_generic(memory, source, destination, args, pc)) return;
         throw GuestFault("unsupported GX2CopySurface layout", source,
                          surface_size, pc, MemoryAccess::read);
     }
@@ -1169,48 +1269,6 @@ void copy_surface(GuestMemory& memory, CPUContext& cpu) {
     copy_surface_values(memory, cpu.gpr[3], cpu.gpr[6],
                         {cpu.gpr[4], cpu.gpr[5], cpu.gpr[7], cpu.gpr[8], cpu.gpr[9]},
                         cpu.pc);
-}
-
-// tphd-gx2: tiled guest bytes of one level of a GX2Surface (slice 0, no AA),
-// for GX2AllocateTilingApertureEx. nullopt = a layout the runtime does not
-// tile (tile modes other than linear aligned / 1D / 2D thin1, slices, AA).
-struct ApertureGeometry {
-    uint32_t image{}, image_size{}, pitch{}, width{}, height{}, mode{}, swizzle{},
-        bytes_per_element{};
-};
-std::optional<ApertureGeometry> aperture_geometry(GuestMemory& memory, uint32_t surface,
-                                                  uint32_t level, uint32_t slice, uint32_t pc) {
-    memory.validate_range(surface, kCopySurfaceDescriptorSize, pc, MemoryAccess::read);
-    const uint32_t width = read_be32(memory, surface + 0x04, pc);
-    const uint32_t height = read_be32(memory, surface + 0x08, pc);
-    const uint32_t levels = std::max<uint32_t>(read_be32(memory, surface + 0x10, pc), 1);
-    const uint32_t format = read_be32(memory, surface + 0x14, pc);
-    const uint32_t aa = read_be32(memory, surface + 0x18, pc);
-    const uint32_t image_size = read_be32(memory, surface + 0x20, pc);
-    const uint32_t image = read_be32(memory, surface + 0x24, pc);
-    const uint32_t mip_ptr = read_be32(memory, surface + 0x2C, pc);
-    const uint32_t tile_mode = read_be32(memory, surface + 0x30, pc);
-    const uint32_t swizzle = read_be32(memory, surface + 0x34, pc);
-    const auto bits = gx2_surface_format_bits(format);
-    if (aa != 0 || slice != 0 || level >= levels || level > 13 || !bits || *bits < 8 ||
-        (*bits % 8) != 0 || width == 0 || height == 0) {
-        return std::nullopt;
-    }
-    const auto layout = latte_mip_level_layout(tile_mode, format, width, height, level);
-    if (!layout) return std::nullopt;
-    ApertureGeometry g;
-    g.image = level == 0 ? image
-              : level == 1 ? mip_ptr
-                           : mip_ptr + read_be32(memory, surface + 0x40 + (level - 1) * 4, pc);
-    g.image_size = level == 0 ? std::min(image_size, layout->size) : layout->size;
-    g.pitch = layout->pitch;
-    g.width = layout->width;
-    g.height = layout->height;
-    g.mode = layout->tile_mode;
-    g.swizzle = swizzle;
-    g.bytes_per_element = *bits / 8;
-    if (g.image == 0 || g.pitch < g.width) return std::nullopt;
-    return g;
 }
 
 // Linear (row stride pitch * bpe) <-> tiled; elements outside `tiled` are skipped.
@@ -2217,7 +2275,7 @@ bool Gx2Runtime::apply_surface_fallback(
     switch (op.kind) {
     case Gx2SurfaceOp::Kind::copy:
         copy_surface_values(memory, op.a, op.b, {op.sub_resource_args, 0, 0, 0, 0},
-                            op.pc);
+                            op.pc, op.sub_resource_args == 0);
         return true;
     case Gx2SurfaceOp::Kind::copy_depth:
         convert_depth_values(memory, op.a, op.b, op.sub_resource_args, 0, op.pc);

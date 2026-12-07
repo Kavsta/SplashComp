@@ -7,6 +7,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/latte_surface.h"
 #include "runtime/latte_tiling.h"
 #include "test_support.h"
 
@@ -229,6 +230,62 @@ void test_copy_surface_ex_full_rect_copies() {
                   "GX2CopySurfaceEx with a full rect copies like GX2CopySurface");
 }
 
+// GX2CopySurface beyond the legacy RGBA8/RG8 level-0 path: an R8 surface and a
+// mip-level source (the legacy path threw "unsupported GX2CopySurface layout").
+void test_copy_surface_generic_formats_and_mips() {
+    Rig rig({"GX2CopySurface"});
+    {
+        constexpr uint32_t src = kData + 0x100, dst = kData + 0x200;
+        constexpr uint32_t src_img = kData + 0x10000, dst_img = kData + 0x20000;
+        put_surface(rig, src, src_img, 64, 4, 1, 0x01);
+        put_surface(rig, dst, dst_img, 64, 4, 1, 0x01);
+        for (uint32_t d : {src, dst}) {
+            rig.w32(d + 0x20, 64 * 4);
+            rig.w32(d + 0x3C, 64);
+        }
+        for (uint32_t i = 0; i < 64; ++i) rig.w32(src_img + i * 4, 0x01020304u + i);
+        auto c = rig.cpu_for("GX2CopySurface", {src, 0, 0, dst, 0, 0});
+        test::require(rig.run(c) == StopCategory::instruction_budget &&
+                          rig.r32(dst_img) == 0x01020304u && rig.r32(dst_img + 63 * 4) == 0x01020304u + 63,
+                      "GX2CopySurface copies an R8 surface");
+    }
+    {
+        // source: 64x32 RGBA8 2D thin1, two levels; copy level 1 (32x16) into a 32x16 level-0 surface
+        constexpr uint32_t src = kData + 0x300, dst = kData + 0x400;
+        constexpr uint32_t src_img = kData + 0x30000, src_mip = kData + 0x40000, dst_img = kData + 0x50000;
+        put_surface(rig, src, src_img, 64, 32, 4);
+        rig.w32(src + 0x10, 2);
+        rig.w32(src + 0x20, 64 * 32 * 4);
+        rig.w32(src + 0x2C, src_mip);
+        rig.w32(src + 0x3C, 64);
+        put_surface(rig, dst, dst_img, 32, 16, 4);
+        rig.w32(dst + 0x20, 32 * 16 * 4);
+        rig.w32(dst + 0x3C, 32);
+        const auto l1 = nwii::runtime::latte_mip_level_layout(4, 0x1A, 64, 32, 1);
+        const auto d0 = nwii::runtime::latte_mip_level_layout(4, 0x1A, 32, 16, 0);
+        test::require(l1 && d0 && l1->width == 32 && l1->height == 16, "mip layout available");
+        for (uint32_t i = 0; i < l1->size / 4; ++i) rig.w32(src_mip + i * 4, 0x50000000u | i);
+        auto c = rig.cpu_for("GX2CopySurface", {src, 1, 0, dst, 0, 0});
+        test::require(rig.run(c) == StopCategory::instruction_budget, "mip copy returns");
+        bool ok = true;
+        for (uint32_t y = 0; y < 16; ++y) {
+            for (uint32_t x = 0; x < 32; ++x) {
+                const uint32_t so = nwii::runtime::latte::tiled_offset(x, y, l1->pitch, l1->tile_mode, 0, 4);
+                const uint32_t dofs = nwii::runtime::latte::tiled_offset(x, y, d0->pitch, d0->tile_mode, 0, 4);
+                ok = ok && rig.r32(dst_img + dofs) == (0x50000000u | (so / 4));
+            }
+        }
+        test::require(ok, "GX2CopySurface copies a source mip level element by element");
+        // BC1 with mismatched block sizes is still refused
+        put_surface(rig, src, src_img, 64, 32, 1, 0x31);
+        put_surface(rig, dst, dst_img, 32, 16, 1, 0x31);
+        rig.w32(src + 0x20, 16 * 8 * 8);
+        rig.w32(dst + 0x20, 8 * 4 * 8);
+        c = rig.cpu_for("GX2CopySurface", {src, 0, 0, dst, 0, 0});
+        test::require(rig.run(c) == StopCategory::guest_fault, "BC copy with a scale is refused");
+    }
+}
+
 void test_tiling_aperture_round_trip() {
     Rig rig({"GX2AllocateTilingApertureEx", "GX2FreeTilingAperture"});
     // 2D thin1 RGBA8 64x32 surface (pitch 64): tiled image filled with its own offsets
@@ -319,6 +376,7 @@ int main() {
     test_every_tphd_gx2_import_is_bound();
     test_clear_values_and_queries();
     test_copy_surface_ex_full_rect_copies();
+    test_copy_surface_generic_formats_and_mips();
     test_tiling_aperture_round_trip();
     test_eabi_stack_args_gate();
     std::printf("gx2_tphd_test: ok\n");
