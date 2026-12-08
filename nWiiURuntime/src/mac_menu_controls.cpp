@@ -8,10 +8,12 @@ using nwii::runtime::MenuControl;
 @interface NwiiuMenuControls : NSObject
 @property(nonatomic, strong) NSMenuItem* gamepad;
 @property(nonatomic, strong) NSMenuItem* upscale;
+@property(nonatomic, strong) NSMenuItem* audio;
 @property(nonatomic, assign) void* context;
 @property(nonatomic, assign) MacMenuControls::Action action;
 - (void)chooseGamePad:(NSMenuItem*)item;
 - (void)chooseUpscale:(NSMenuItem*)item;
+- (void)toggleMute:(NSMenuItem*)item;
 @end
 
 @implementation NwiiuMenuControls
@@ -21,6 +23,10 @@ using nwii::runtime::MenuControl;
 
 - (void)chooseUpscale:(NSMenuItem*)item {
     if (self.action) self.action(self.context, MenuControl::upscale, int(item.tag));
+}
+
+- (void)toggleMute:(NSMenuItem*)item {
+    if (self.action) self.action(self.context, MenuControl::toggle_mute, int(item.tag));
 }
 @end
 
@@ -66,12 +72,14 @@ void MacMenuControls::attach(void* context, Action action, int layout, int scale
         controls.upscale = make_menu(@"Upscaler", @[@"Native (1×)", @"MetalFX (2×)",
                                                     @"MetalFX (3× / 4K for 720p)"],
                                      1, controls, @selector(chooseUpscale:), can_upscale);
+        controls.audio = make_menu(@"Audio", @[@"Mute"], 0, controls, @selector(toggleMute:), true);
 
         NSMenu* window_menu = NSApp.windowsMenu;
         const NSInteger window_index = window_menu ? [menu indexOfItemWithSubmenu:window_menu] : -1;
         const NSInteger index = window_index < 0 ? menu.numberOfItems : window_index + 1;
         [menu insertItem:controls.gamepad atIndex:index];
         [menu insertItem:controls.upscale atIndex:index + 1];
+        [menu insertItem:controls.audio atIndex:index + 2];
         controls_ = (__bridge_retained void*)controls;
         update(layout, scale);
     }
@@ -84,6 +92,13 @@ void MacMenuControls::update(int layout, int scale) {
     mark(controls.upscale, scale);
 }
 
+void MacMenuControls::set_muted(bool muted) {
+    if (!controls_) return;
+    auto* controls = (__bridge NwiiuMenuControls*)controls_;
+    NSMenuItem* item = [controls.audio.submenu itemAtIndex:0];
+    item.state = muted ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
 void MacMenuControls::detach() {
     if (!controls_) return;
     auto* controls = (__bridge_transfer NwiiuMenuControls*)controls_;
@@ -91,6 +106,7 @@ void MacMenuControls::detach() {
     controls.action = nullptr;
     [controls.gamepad.menu removeItem:controls.gamepad];
     [controls.upscale.menu removeItem:controls.upscale];
+    [controls.audio.menu removeItem:controls.audio];
 }
 
 } // namespace nwii::runtime

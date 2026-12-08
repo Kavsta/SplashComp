@@ -21,6 +21,7 @@ is independent of Nintendo. Build the runner from your own Wii U game dump.
   or MetalFX 3×. With the game's 1280×720 TV image, 3× produces 3840×2160.
   The launcher's 30 FPS cap stays active at each scale. Demanding scenes
   can fall below 30 FPS.
+- The menu bar’s **Audio** menu toggles mute for the game.
 
 See [release notes and verification](docs/release.md) and the
 [shader prewarm guide](docs/games/bringup-shader-list.md).

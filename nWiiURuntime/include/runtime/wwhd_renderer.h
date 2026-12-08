@@ -141,16 +141,16 @@ public:
             fail("SDL audio");
         }
         gpu_ = std::make_unique<WwhdGpu>();
+        const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
+            ? GamePadLayout::corner : GamePadLayout::hidden;
+#if defined(__APPLE__)
+        menu_controls_.attach(this, request_menu_control, static_cast<int>(initial_layout),
+                              active_upscale(), !res_cfg_.on() && metalfx::available());
+#endif
         run_startup_prewarm();
         controller_.initialize(NWII_CACHED_GETENV("NWIIU_CONTROLLER_MAPPINGS"));
         dsu_.initialize(NWII_CACHED_GETENV("NWIIU_DSU_SERVER"));
-        gamepad_display_.initialize(window_, renderer_, NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
-            ? GamePadLayout::corner : GamePadLayout::hidden);
-#if defined(__APPLE__)
-        menu_controls_.attach(this, request_menu_control,
-                              static_cast<int>(gamepad_display_.layout()), active_upscale(),
-                              !res_cfg_.on() && metalfx::available());
-#endif
+        gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
         install_surface_hook();
         // NWIIU_ASYNC_RENDER=1 (default off) records GX2 events into
@@ -416,7 +416,20 @@ private:
         return {std::max(8.0f, static_cast<float>(width) - 104.0f), 8.0f, 96.0f, 30.0f};
     }
 
+    bool toggle_audio_mute() {
+        const bool muted = !audio_muted_;
+        if (!SDL_SetAudioStreamGain(audio_, muted ? 0.0f : 1.0f)) return false;
+        audio_muted_ = muted;
+        menu_controls_.set_muted(muted);
+        if (NWII_CACHED_GETENV("NWIIU_AUDIO_TRACE") != nullptr) {
+            std::fprintf(stderr, "AUDIO-MUTE muted=%u gain=%.1f\n",
+                         unsigned(muted), SDL_GetAudioStreamGain(audio_));
+        }
+        return true;
+    }
+
     void handle_audio_button(const SDL_Event& event) {
+        if (menu_controls_.attached()) return;
         if (event.type != SDL_EVENT_MOUSE_BUTTON_UP || event.button.button != SDL_BUTTON_LEFT ||
             event.button.windowID != SDL_GetWindowID(window_)) return;
         const SDL_FRect rect = audio_button_rect();
@@ -425,14 +438,11 @@ private:
             std::fprintf(stderr, "AUDIO-BUTTON x=%.1f y=%.1f hit=%u\n", point.x, point.y,
                          SDL_PointInRectFloat(&point, &rect));
         }
-        if (SDL_PointInRectFloat(&point, &rect)) {
-            const bool next = !audio_muted_;
-            if (!SDL_SetAudioStreamGain(audio_, next ? 0.0f : 1.0f)) fail("SDL audio mute");
-            audio_muted_ = next;
-        }
+        if (SDL_PointInRectFloat(&point, &rect) && !toggle_audio_mute()) fail("SDL audio mute");
     }
 
     bool draw_audio_button() {
+        if (menu_controls_.attached()) return true;
         int width = 0, height = 0, output_width = 0, output_height = 0;
         if (!SDL_GetWindowSize(window_, &width, &height) || width <= 0 || height <= 0 ||
             !SDL_GetCurrentRenderOutputSize(renderer_, &output_width, &output_height)) return false;
@@ -9672,10 +9682,18 @@ private:
 
     static void request_menu_control(void* context, MenuControl control, int value) {
         auto& renderer = *static_cast<WwhdRenderer*>(context);
-        if (control == MenuControl::gamepad) {
-            renderer.requested_layout_ = static_cast<GamePadLayout>(value);
-        } else {
-            renderer.requested_upscale_ = static_cast<uint32_t>(value);
+        switch (control) {
+            case MenuControl::gamepad:
+                renderer.requested_layout_ = static_cast<GamePadLayout>(value);
+                break;
+            case MenuControl::upscale:
+                renderer.requested_upscale_ = static_cast<uint32_t>(value);
+                break;
+            case MenuControl::toggle_mute:
+                if (!renderer.toggle_audio_mute()) {
+                    std::fprintf(stderr, "SDL audio mute: %s\n", SDL_GetError());
+                }
+                break;
         }
     }
 
