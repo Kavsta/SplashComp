@@ -50,6 +50,7 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_ALPHA_TEST` | `1` | `color-splash`, `color-splash-fast` | Pixel shaders get an alpha-test uniform and discard on a failed test of colour 0. |
 | `NWIIU_VTX_INT` | `1` | `color-splash`, `color-splash-fast` | Integer reinterpretation of vertex attributes (Toad bone indices). |
 | `NWIIU_SPI_MAP` | `1` | `color-splash`, `color-splash-fast` | VS output location = SPI_VS_OUT_ID semantic; PS input i reads its SPI_PS_INPUT_CNTL semantic (plus front-face / position inputs). |
+| `NWIIU_SI_MODEL` | `1` | `tphd` | Legacy GameCube serial interface behind `__OSReadRegister32Ex` / `__OSWriteRegister32Ex` interface 6 (Cemu HW_SI): every port the SDK PAD library polls reports no controller. Off, every register reads 0 and all four GameCube ports look connected (Twilight Princess HD: port 3 = debug pad, JUTProcBar meter drawn). `runtime/legacy_si.h`, test legacy_si_test. |
 | `NWIIU_SHADER_MASK` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast` | Colour export k goes to the k-th enabled CB_SHADER_MASK slot. |
 | `NWIIU_CUBE` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast` | Cube maps as 6-layer arrays (water / environment lighting). |
 | `NWIIU_FETCH4` | `1` | `color-splash`, `color-splash-fast`, `wwhd`, `wwhd-fast` | TEX opcode 0x0F as textureGather (shadow lookups). |

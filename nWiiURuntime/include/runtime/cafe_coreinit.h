@@ -4,6 +4,7 @@
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
 #include "runtime/heap_chunks.h"
+#include "runtime/legacy_si.h"
 
 #include <array>
 #include <cstdint>
@@ -353,6 +354,8 @@ std::map<uint32_t, FastMutexState> fast_mutexes_;
         uint32_t callback{};
     };
     std::map<uint32_t, ArmedAlarm> armed_alarms_;
+    // tphd-render NWIIU_SI_MODEL: legacy GameCube SI registers (interface 6)
+    legacy_si::SiModel si_;
     void arm_alarm(uint32_t alarm, uint64_t next, uint64_t period,
                    uint32_t callback);
     std::vector<uint8_t> shared_font_;
