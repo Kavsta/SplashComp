@@ -5,6 +5,7 @@
 #include "runtime/compile_progress.h"
 #include "runtime/env_parse.h"
 #include "runtime/gx2_mrt.h"
+#include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
 #include "runtime/res_scale.h"
 #include "runtime/gx2_sampler.h"
@@ -3151,6 +3152,16 @@ private:
                     info.rasterizer_state.enable_depth_bias = true;
                     info.rasterizer_state.depth_bias_constant_factor = fragdepth_bias;
                 }
+            }
+        }
+        // wwhd4 NWIIU_POLY_OFFSET: depth bias from the key's blend words 4..6
+        if (poly_offset_enabled() && depth_format != SDL_GPU_TEXTUREFORMAT_INVALID &&
+            !info.rasterizer_state.enable_depth_bias) {
+            if (const auto bias = unpack_depth_bias(mrt_blend, color_count)) {
+                info.rasterizer_state.enable_depth_bias = true;
+                info.rasterizer_state.depth_bias_constant_factor = bias->constant;
+                info.rasterizer_state.depth_bias_slope_factor = bias->slope;
+                info.rasterizer_state.depth_bias_clamp = bias->clamp;
             }
         }
         info.target_info = {color.data(), color_count, depth_format,

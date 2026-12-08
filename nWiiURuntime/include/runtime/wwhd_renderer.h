@@ -12,6 +12,7 @@
 #include "runtime/gx2_prep_draw.h"
 #include "runtime/gx2_prep_index_hash.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/gx2_poly_offset.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/frame_cost.h"
@@ -6123,6 +6124,27 @@ private:
                 }
                 if ((mrt_plan.active & 1u) == 0) {
                     raster_storage.key &= ~(uint64_t{0xF} << 34);  // colour 0 not written
+                }
+            }
+            // wwhd4 NWIIU_POLY_OFFSET: GX2 polygon offset (front, Cemu) as the
+            // pipeline's depth bias, carried in the key's blend words 4..6.
+            if (poly_offset_enabled() && state.polygon_offset.valid &&
+                raster_storage.depth.handle != nullptr) {
+                const auto& a = state.polygon_offset.args;
+                const auto bias = host_depth_bias(
+                    true, state.polygon_control.args[6] != 0,
+                    poly_offset_from_args(std::bit_cast<float>(a[0]), std::bit_cast<float>(a[1]),
+                                          std::bit_cast<float>(a[2]), std::bit_cast<float>(a[3]),
+                                          std::bit_cast<float>(a[4])));
+                if (bias && !pack_depth_bias(raster_storage.mrt_blend,
+                                             static_cast<unsigned>(1 + mrt_targets.size()),
+                                             *bias)) {
+                    static bool logged = false;
+                    if (!logged) {
+                        logged = true;
+                        std::fprintf(stderr, "POLY-OFFSET skipped: %zu colour targets\n",
+                                     1 + mrt_targets.size());
+                    }
                 }
             }
             raster = &raster_storage;
