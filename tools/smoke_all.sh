@@ -168,7 +168,8 @@ for t in $ALL; do
     echo "VERDICT FAIL no goldens under $G (record g1 and g2 with --golden)" > "$out/check-frames.txt"; frc=1
   else
     $CHECK frames --cand "$out/$tag" ${gdirs[@]+"${gdirs[@]}"} --swaps "$SMOKE_SPEC_SWAPS" \
-      --k "${SMOKE_SPEC_NOISE_K:-1.5}" --pct "${SMOKE_SPEC_DIFF_PCT:-2.0}" --mad "${SMOKE_SPEC_DIFF_MAD:-3.0}" > "$out/check-frames.txt" 2>&1; frc=$?
+      --k "${SMOKE_SPEC_NOISE_K:-1.5}" --pct "${SMOKE_SPEC_DIFF_PCT:-2.0}" --mad "${SMOKE_SPEC_DIFF_MAD:-3.0}" \
+      --blk "${SMOKE_SPEC_DIFF_BLK:-8.0}" > "$out/check-frames.txt" 2>&1; frc=$?
   fi
   verdict=PASS; [ $lrc -eq 0 ] && [ $grc -eq 0 ] && [ $frc -eq 0 ] || { verdict=FAIL; FAILS=$((FAILS+1)); }
   say "TITLE $t $verdict log=$(tail -1 "$out/check-log.txt" | cut -d' ' -f2) gate=$([ -n "${SMOKE_SPEC_GATE:-}" ] && [ "$SMOKE_SPEC_GATE" != - ] && { [ $grc -eq 0 ] && echo PASS || echo FAIL; } || echo -) frames=$(tail -1 "$out/check-frames.txt" | cut -d' ' -f2)"
