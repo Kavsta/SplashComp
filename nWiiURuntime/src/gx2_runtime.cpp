@@ -6027,7 +6027,35 @@ runtime.register_handler(
                 a.bytes_per_element = geometry->bytes_per_element;
                 std::vector<uint8_t> tiled(geometry->image_size);
                 memory_.read_bytes(geometry->image, tiled, cpu.pc);
-                aperture_copy(*geometry, tiled, linear, true);
+                static const bool fast =
+                    aperture::fast_enabled(NWII_CACHED_GETENV("NWIIU_APERTURE_FAST"));
+                if (fast) {
+                    const ApertureGeometry& g = *geometry;
+                    aperture_detiler_.run(
+                        {g.image, g.image_size, g.pitch, g.width, g.height, g.mode,
+                         g.swizzle, g.bytes_per_element},
+                        tiled, linear, [&g](uint32_t x, uint32_t y) {
+                            return uint64_t{surface_pixel_offset(
+                                x, y, g.pitch, g.mode, g.swizzle, g.bytes_per_element)};
+                        });
+                    const auto& st = aperture_detiler_.stats();
+                    if (st.calls == 1 || st.calls - aperture_stats_logged_ >= 600) {
+                        aperture_stats_logged_ = st.calls;
+                        std::fprintf(stderr,
+                                     "GX2-APERTURE-FAST calls=%llu reused=%llu planned=%llu "
+                                     "plans=%llu last=%08X %ux%u pitch=%u mode=%u swz=%X "
+                                     "bpe=%u (NWIIU_APERTURE_FAST=1)\n",
+                                     static_cast<unsigned long long>(st.calls),
+                                     static_cast<unsigned long long>(st.reused),
+                                     static_cast<unsigned long long>(st.planned),
+                                     static_cast<unsigned long long>(st.plans_built),
+                                     st.last.image, st.last.width, st.last.height,
+                                     st.last.pitch, st.last.mode, st.last.swizzle,
+                                     st.last.bytes_per_element);
+                    }
+                } else {
+                    aperture_copy(*geometry, tiled, linear, true);
+                }
             }
             memory_.write_bytes(a.address, linear, cpu.pc);
             a.handed_out = std::move(linear);
