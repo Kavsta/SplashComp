@@ -54,6 +54,7 @@ step = int(env.get("NWIIU_FRAME_DUMP_INTERVAL", "64"))
 lo, hi = int(env.get("NWIIU_FRAME_DUMP_FROM", "0")), int(env.get("NWIIU_FRAME_DUMP_TO", "999999"))
 rnd = random.Random(os.getpid())
 dark = env.get("FAKE_DARK") == "1"
+spot = env.get("FAKE_SPOT") == "1"
 if env.get("FAKE_NOPROFILE") != "1" and env.get("NWIIU_PROFILE"):
     print("ENV-PROFILE name=%s source=config:%s set=3" % (env["NWIIU_PROFILE"], env.get("NWIIU_TITLE_CONFIG")), file=sys.stderr)
 fps = 20.0 if env.get("FAKE_SLOW") == "1" else 30.0
@@ -66,6 +67,8 @@ for swap in range(1, last + 1):
         os.makedirs(dump, exist_ok=True)
         j = rnd.randint(0, 1)  # run-to-run noise: one level
         def px(x, y, s=swap):
+            if spot and 20 <= x < 28 and 8 <= y < 12:
+                return (255, 255, 255)
             v = ((x * 3 + y * 5 + s) & 0x7F) + 60 + j
             return (v // 4, v // 4, v // 4) if dark else (v, v + 20, v // 2)
         bmp(os.path.join(dump, "frame_%d.bmp" % swap), 64, 36, px, swap % 2 == 0)
@@ -145,6 +148,7 @@ def test_end_to_end():
         expect(rc == 2 and "exists" in o, "a label is never reused", o)
         cases = [
             ("dark", "FAKE_DARK=1", "frames=FAIL"),
+            ("spot", "FAKE_SPOT=1", "frames=FAIL"),
             ("crash", "FAKE_CRASH=1", "CHECK crash FAIL"),
             ("slow", "FAKE_SLOW=1", "CHECK fps FAIL"),
             ("speed", "FAKE_SLOWGAME=1", "CHECK speed FAIL"),
@@ -192,8 +196,19 @@ def test_units():
         expect(size == (5, 3) and th[0] == (0.0, 0.0, 7.0), "thumbnail of a small frame keeps its pixels")
         q = os.path.join(tmp, "b.bmp")
         write_bmp24(q, 5, 3, lambda x, y: (x * 10 + 100, y * 20, 7))
-        pct, mad = smoke_check.compare(smoke_check.thumbnail(p, 5, 3)[1], smoke_check.thumbnail(q, 5, 3)[1])
-        expect(pct == 100.0 and abs(mad - 100 / 3) < 1e-9, "compare: pct of pixels > 24 apart, mean abs diff")
+        pct, mad, blk = smoke_check.compare(smoke_check.thumbnail(p, 5, 3)[1], smoke_check.thumbnail(q, 5, 3)[1], 5)
+        expect(pct == 100.0 and abs(mad - 100 / 3) < 1e-9 and abs(blk - 100 / 3) < 1e-9,
+               "compare: pct of pixels > 24 apart, mean abs diff, worst cell")
+        # A local change (a 20x20 patch of a 320x180 frame: a title card, a glyph run) hardly moves pct / mad
+        # but moves the worst 20x20 cell of the 16x9 grid.
+        a = [(50.0, 50.0, 50.0)] * (320 * 180)
+        b = list(a)
+        for y in range(40, 60):
+            for x in range(100, 120):
+                b[y * 320 + x] = (200.0, 200.0, 200.0)
+        pct, mad, blk = smoke_check.compare(a, b, 320)
+        expect(pct < 2.0 and mad < 3.0 and blk > 30.0, "compare: a local patch stays under the pct / mad floors but shows in blk",
+               "%.2f %.2f %.2f" % (pct, mad, blk))
         s = os.path.join(tmp, "s.tsv")
         for text, why in (("rpx\tx\n", "missing keys"),
                           ("rpx\tx\nprofile\tp\ncap\t500\nexit_swap\t1\ndumps\t1:2:1\n", "cap over 180 s"),

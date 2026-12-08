@@ -8,14 +8,17 @@
       crash / exit / profile / fps / game-speed checks of one run log
   smoke_check.py frames --cand DIR --golden DIR [--golden DIR2] --swaps a,b,c
                      [--k K] [--pct P] [--mad M] [--grid WxH]
-      frame diff of frame_<swap>.bmp against the golden run(s) within golden-vs-golden noise
+      frame diff of frame_<swap>.bmp against the golden run(s) within golden-vs-golden noise (also --blk B)
 
 Every check prints `CHECK <name> PASS|FAIL <detail>` lines and a final `VERDICT PASS|FAIL`; exit 0 = PASS, 1 = FAIL,
 2 = usage. Frames are compared on a box-averaged thumbnail (the frame scaled to `--grid`, default 320x180):
   pct = % of thumbnail pixels whose largest channel difference is > 24 (of 255),
-  mad = mean absolute channel difference of the thumbnail (0..255).
-A candidate frame passes when, against the closer golden, pct <= max(P, K * noise_pct + 0.5) and
-mad <= max(M, K * noise_mad + 0.5), where noise_* is golden-vs-golden at that swap (0 with one golden).
+  mad = mean absolute channel difference of the thumbnail (0..255),
+  blk = the largest mean absolute difference of one cell of a 16x9 grid over the thumbnail (a local change such as a
+        missing title card or a wrong glyph run moves blk long before it moves pct or mad).
+A candidate frame passes when, against the closer golden, pct <= max(P, K * noise_pct + 0.5),
+mad <= max(M, K * noise_mad + 0.5) and blk <= max(B, K * noise_blk + 2), where noise_* is golden-vs-golden at that
+swap (0 with one golden).
 """
 import argparse
 import os
@@ -42,6 +45,7 @@ SPEC_KEYS = {
     "args": "extra runner arguments",
     "diff_pct": "frame diff floor for pct",
     "diff_mad": "frame diff floor for mad",
+    "diff_blk": "frame diff floor for blk (worst grid cell)",
     "noise_k": "multiplier of the golden-vs-golden noise",
     "note": "free text",
 }
@@ -237,7 +241,7 @@ def read_bmp(path):
 
 
 def thumbnail(path, gw, gh):
-    """Box-average the frame to gw x gh; -> flat list of (r, g, b) floats."""
+    """Box-average the frame to gw x gh; -> ((w, h), flat list of (r, g, b) floats); thumbnail width = min(gw, w)."""
     w, h, rows = read_bmp(path)
     if w < gw or h < gh:
         gw, gh = w, h
@@ -258,17 +262,29 @@ def thumbnail(path, gw, gh):
     return (w, h), thumb
 
 
-def compare(ta, tb):
-    if len(ta) != len(tb):
-        return 100.0, 255.0
+def compare(ta, tb, width=None):
+    """-> (pct, mad, blk) of two thumbnails of equal size (row-major, `width` pixels per row)."""
+    if len(ta) != len(tb) or not ta:
+        return 100.0, 255.0, 255.0
+    n = len(ta)
+    if width is None:
+        width = n
+    height = n // width
+    gx, gy = min(16, width), min(9, height)
+    cells = [0.0] * (gx * gy)
+    counts = [0] * (gx * gy)
     big, tot = 0, 0.0
-    for (r1, g1, b1), (r2, g2, b2) in zip(ta, tb):
+    for i, ((r1, g1, b1), (r2, g2, b2)) in enumerate(zip(ta, tb)):
         dr, dg, db = abs(r1 - r2), abs(g1 - g2), abs(b1 - b2)
         if max(dr, dg, db) > 24:
             big += 1
-        tot += dr + dg + db
-    n = len(ta)
-    return 100.0 * big / n, tot / (3 * n)
+        d = dr + dg + db
+        tot += d
+        c = ((i // width) * gy // height) * gx + (i % width) * gx // width
+        cells[c] += d
+        counts[c] += 1
+    blk = max(cells[c] / (3 * counts[c]) for c in range(len(cells)) if counts[c])
+    return 100.0 * big / n, tot / (3 * n), blk
 
 
 def cmd_frames(args):
@@ -276,7 +292,7 @@ def cmd_frames(args):
     swaps = [int(s) for s in args.swaps.split(",") if s]
     goldens = args.golden
     ok = True
-    worst = (0.0, 0.0)
+    worst = (0.0, 0.0, 0.0)
     for s in swaps:
         name = "frame_%d.bmp" % s
         cand = os.path.join(args.cand, name)
@@ -294,16 +310,19 @@ def cmd_frames(args):
         if any(size != csize for size, _ in gt):
             ok &= out("frame %d" % s, False, "size %s vs golden %s" % (csize, [size for size, _ in gt]))
             continue
-        npct, nmad = compare(gt[0][1], gt[1][1]) if len(gt) > 1 else (0.0, 0.0)
-        res = [compare(ct, t) for _, t in gt]
-        pct, mad = min(res, key=lambda r: (r[1], r[0]))
+        tw = min(gw, csize[0]) if csize[0] >= gw and csize[1] >= gh else csize[0]
+        npct, nmad, nblk = compare(gt[0][1], gt[1][1], tw) if len(gt) > 1 else (0.0, 0.0, 0.0)
+        res = [compare(ct, t, tw) for _, t in gt]
+        pct, mad, blk = min(res, key=lambda r: (r[1], r[2], r[0]))
         lim_pct = max(args.pct, args.k * npct + 0.5)
         lim_mad = max(args.mad, args.k * nmad + 0.5)
-        good = pct <= lim_pct and mad <= lim_mad
-        worst = (max(worst[0], pct / lim_pct), max(worst[1], mad / lim_mad))
-        ok &= out("frame %d" % s, good, "pct %.2f (limit %.2f, noise %.2f) mad %.2f (limit %.2f, noise %.2f)" % (
-            pct, lim_pct, npct, mad, lim_mad, nmad))
-    print("WORST pct/limit %.2f mad/limit %.2f" % worst)
+        lim_blk = max(args.blk, args.k * nblk + 2.0)
+        good = pct <= lim_pct and mad <= lim_mad and blk <= lim_blk
+        worst = (max(worst[0], pct / lim_pct), max(worst[1], mad / lim_mad), max(worst[2], blk / lim_blk))
+        ok &= out("frame %d" % s, good,
+                  "pct %.2f (limit %.2f, noise %.2f) mad %.2f (limit %.2f, noise %.2f) blk %.1f (limit %.1f, noise %.1f)" % (
+                      pct, lim_pct, npct, mad, lim_mad, nmad, blk, lim_blk, nblk))
+    print("WORST pct/limit %.2f mad/limit %.2f blk/limit %.2f" % worst)
     print("VERDICT %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -330,6 +349,7 @@ def main(argv):
     p.add_argument("--k", type=float, default=1.5)
     p.add_argument("--pct", type=float, default=2.0)
     p.add_argument("--mad", type=float, default=3.0)
+    p.add_argument("--blk", type=float, default=8.0)
     p.add_argument("--grid", default="320x180")
     args = ap.parse_args(argv)
     if args.cmd == "frames" and len(args.golden) > 2:
