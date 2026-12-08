@@ -281,6 +281,16 @@ public:
         : stage_(stage), program_(program) {}
 
     void set_cube_mask(uint32_t mask) { cube_mask_ = mask; }
+    // wwhd2: the layer mask word = cube slots (bits 0-15 with NWIIU_TEX_ARRAY,
+    // else all bits) + 2D array slots (bits 16-31, NWIIU_TEX_ARRAY only).
+    bool slot_cube(uint32_t resource) const {
+        return resource < 32 &&
+               ((latte_layer_cube_bits(cube_mask_, latte_tex_array_enabled()) >> resource) & 1u) != 0;
+    }
+    bool slot_array(uint32_t resource) const {
+        return resource < 16 &&
+               ((latte_layer_array_bits(cube_mask_, latte_tex_array_enabled()) >> resource) & 1u) != 0;
+    }
 
     void set_color_slots(const uint8_t* slots) {
         for (uint32_t i = 0; i < 8; ++i) {
@@ -991,7 +1001,9 @@ private:
                        << "); int mip = clamp(floatBitsToInt(" << lod
                        << "), 0, levels - 1);\n"
                           "    ivec4 info = ivec4(textureSize(tex"
-                       << resource << ", mip), 0, levels);\n";
+                       << resource
+                       << (slot_array(resource) ? ", mip), levels);\n"  // (w, h, slices, mips)
+                                                : ", mip), 0, levels);\n");
                 emit_tex_result("info", "int");
                 output << "  }\n";
                 continue;
@@ -1000,7 +1012,7 @@ private:
                 // Cemu LatteDecompilerEmitGLSL: texelFetch(tex, ivec2(x, y), w) on the raw
                 // integer register bits; no sampler state. The mip and the coordinates are
                 // clamped into the texture (GLSL leaves an out-of-range fetch undefined).
-                if (((cube_mask_ >> resource) & 1u) != 0) {
+                if (slot_cube(resource)) {
                     throw std::runtime_error("Latte TEX LD on a cube texture unsupported");
                 }
                 if ((w2 & 0x7FFFu) != 0) {
@@ -1008,13 +1020,21 @@ private:
                 }
                 record_sampler();
                 const std::string rs = "R[" + std::to_string(source_gpr) + "]";
+                const bool ld_array = slot_array(resource);  // wwhd2: slice = src z
                 output << "  { int ldLevels = textureQueryLevels(tex" << resource
                        << "); int ldMip = clamp(floatBitsToInt(" << selected(rs, (w2 >> 29) & 7u)
                        << "), 0, max(ldLevels - 1, 0));\n"
                        << "    ivec2 ldCoord = clamp(ivec2(floatBitsToInt(" << selected(rs, (w2 >> 20) & 7u)
                        << "), floatBitsToInt(" << selected(rs, (w2 >> 23) & 7u)
-                       << ")), ivec2(0), max(textureSize(tex" << resource << ", ldMip) - 1, ivec2(0)));\n"
-                       << "    vec4 texel = texelFetch(tex" << resource << ", ldCoord, ldMip);\n";
+                       << ")), ivec2(0), max(textureSize(tex" << resource << ", ldMip)"
+                       << (ld_array ? ".xy" : "") << " - 1, ivec2(0)));\n";
+                if (ld_array) {
+                    output << "    vec4 texel = texelFetch(tex" << resource
+                           << ", ivec3(ldCoord, floatBitsToInt(" << selected(rs, (w2 >> 26) & 7u)
+                           << ")), ldMip);\n";
+                } else {
+                    output << "    vec4 texel = texelFetch(tex" << resource << ", ldCoord, ldMip);\n";
+                }
                 emit_tex_result("texel", "float");
                 output << "  }\n";
                 continue;
@@ -1067,9 +1087,12 @@ private:
                 }
                 record_sampler();
                 const std::string rs = "R[" + std::to_string(source_gpr) + "]";
+                const bool c_array = slot_array(resource);
                 output << "  { float cmpd = texture(tex" << resource
-                       << ", vec2(" << selected(rs, (w2 >> 20) & 7u) << ", "
-                       << selected(rs, (w2 >> 23) & 7u) << ")).r;\n"
+                       << (c_array ? ", vec3(" : ", vec2(") << selected(rs, (w2 >> 20) & 7u) << ", "
+                       << selected(rs, (w2 >> 23) & 7u)
+                       << (c_array ? ", " + selected(rs, (w2 >> 26) & 7u) : std::string{})
+                       << ")).r;\n"
                        << "    vec4 texel = vec4(" << rs
                        << ".w <= cmpd ? 1.0 : 0.0);\n";
             } else if (opcode == 0x0F && latte_fetch4_enabled()) {
@@ -1080,14 +1103,18 @@ private:
                     throw std::runtime_error("separate Latte resource/sampler slots unsupported");
                 }
                 record_sampler();
+                const bool g_array = slot_array(resource);
                 output << "  { vec4 texel = textureGather(tex" << resource
-                       << ", vec2(0.0001) + vec2("
+                       << (g_array ? ", vec3(vec2(0.0001) + vec2(" : ", vec2(0.0001) + vec2(")
                        << selected("R[" + std::to_string(source_gpr) + "]",
                                    (w2 >> 20) & 7u)
                        << ", "
                        << selected("R[" + std::to_string(source_gpr) + "]",
                                    (w2 >> 23) & 7u)
-                       << "));\n";
+                       << (g_array ? "), " + selected("R[" + std::to_string(source_gpr) + "]",
+                                                     (w2 >> 26) & 7u) + ")"
+                                   : std::string(")"))
+                       << ");\n";
             }
             if ((opcode == 0x18 && latte_sample_c_enabled()) ||
                 (opcode == 0x0F && latte_fetch4_enabled())) {
@@ -1105,19 +1132,24 @@ private:
                 throw std::runtime_error("separate Latte resource/sampler slots unsupported");
             }
             record_sampler();
-            const bool is_cube = ((cube_mask_ >> resource) & 1u) != 0;
+            const bool is_cube = slot_cube(resource);
+            // wwhd2 NWIIU_TEX_ARRAY: 2D array slot sampled at (s, t, slice);
+            // the sampler2DArray lookup rounds and clamps the slice itself.
+            const bool is_array = !is_cube && slot_array(resource);
             output << "  { vec4 texel = "
                    << (opcode == 0x11 || opcode == 0x13 ? "textureLod(tex"
                                                        : "texture(tex")
-                   << resource << (is_cube ? ", vec3(" : ", vec2(")
+                   << resource << (is_cube || is_array ? ", vec3(" : ", vec2(")
                    << selected("R[" + std::to_string(source_gpr) + "]",
                                (w2 >> 20) & 7u)
                    << (is_cube ? " - 1.0, " : ", ")
                    << selected("R[" + std::to_string(source_gpr) + "]",
                                (w2 >> 23) & 7u)
-                   << (is_cube ? " - 1.0, floor(" : "")
+                   << (is_cube ? " - 1.0, floor(" : is_array ? ", " : "")
                    << (is_cube ? selected("R[" + std::to_string(source_gpr) + "]",
                                           (w2 >> 26) & 7u) + " + 0.5)"
+                       : is_array ? selected("R[" + std::to_string(source_gpr) + "]",
+                                             (w2 >> 26) & 7u)
                                : std::string{})
                    << ")";
             if (opcode == 0x12) {  // SAMPLE_LB: bias = src.w + lod_bias (1.3.3 fixed)
@@ -1704,6 +1736,20 @@ bool latte_cube_enabled() {
     return on;
 }
 
+std::atomic<int> g_tex_array_override{-1};
+
+void latte_set_tex_array_for_test(int value) { g_tex_array_override = value; }
+
+bool latte_tex_array_enabled() {
+    const int o = g_tex_array_override.load();
+    if (o >= 0) return o != 0;
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_TEX_ARRAY");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+
 bool latte_fetch4_enabled() {
     static const bool on = [] {
         const char* v = NWII_CACHED_GETENV("NWIIU_FETCH4");
@@ -1808,7 +1854,7 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
                                  uint32_t cube_mask) {
     LatteStage result;
     Emitter pixel_emitter("pixel", ps_program);
-    if (latte_cube_enabled()) {
+    if (latte_cube_enabled() || latte_tex_array_enabled()) {
         pixel_emitter.set_cube_mask(cube_mask);
     }
     if (latte_shader_mask_enabled() && ps_regs.size() > 37) {
@@ -1865,8 +1911,12 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
                  << ") const bool kLatteAlphaTest = true;\n";
     }
     for (size_t i = 0; i < result.sampler_slots.size(); ++i) {
-        const bool cube = latte_cube_enabled() &&
-                          ((cube_mask >> result.sampler_slots[i]) & 1u) != 0;
+        const uint32_t slot = result.sampler_slots[i];
+        const bool array_on = latte_tex_array_enabled();
+        const bool cube =
+            (latte_cube_enabled() && slot < 32 &&
+             ((latte_layer_cube_bits(cube_mask, array_on) >> slot) & 1u) != 0) ||
+            (slot < 16 && ((latte_layer_array_bits(cube_mask, array_on) >> slot) & 1u) != 0);
         fragment << "layout(set=2, binding=" << i
                  << (cube ? ") uniform sampler2DArray tex"
                           : ") uniform sampler2D tex")

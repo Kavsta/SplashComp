@@ -254,6 +254,30 @@ inline uint32_t gx2_array_slice_swizzle(uint32_t swizzle, uint32_t slice) {
     return (swizzle & ~(7u << 8)) | (bank_pipe << 8);
 }
 
+// wwhd2 NWIIU_TEX_ARRAY: the slices of a GX2 2D array surface (dim 5) at
+// level 0: equal slices back to back (image_size / depth each), each with the
+// per-slice bank/pipe swizzle. depth 0 counts as 1; a size that does not split
+// evenly gives no slices (the caller keeps the old single-slice path).
+struct Gx2ArraySlice {
+    uint32_t image;
+    uint32_t size;
+    uint32_t swizzle;
+};
+inline std::vector<Gx2ArraySlice> gx2_array_slices(uint32_t image, uint32_t image_size,
+                                                   uint32_t depth, uint32_t swizzle) {
+    std::vector<Gx2ArraySlice> slices;
+    const uint32_t count = depth == 0 ? 1u : depth;
+    if (count > 2048u || image_size == 0 || image_size % count != 0) {
+        return slices;
+    }
+    const uint32_t size = image_size / count;
+    slices.reserve(count);
+    for (uint32_t slice = 0; slice < count; ++slice) {
+        slices.push_back({image + slice * size, size, gx2_array_slice_swizzle(swizzle, slice)});
+    }
+    return slices;
+}
+
 // pmfix3 NWIIU_COMP_REPLICATE (gate default off): Latte single-channel formats
 // replicate their one channel on the other selectors. R8 (0x01) and BC4 (0x34):
 // component selectors 1..3 (G, B, A) read R; BC5 (0x35): selector 3 (A) reads G.

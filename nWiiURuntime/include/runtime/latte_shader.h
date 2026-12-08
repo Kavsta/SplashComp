@@ -108,6 +108,38 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
 // the post-CUBE coordinates the game already computes: (s - 1, t - 1, face).
 // The CUBE ALU op then returns the face id as a float like the hardware.
 bool latte_cube_enabled();
+// wwhd2 NWIIU_TEX_ARRAY=1 (default off, salted): GX2 2D array textures (dim 5,
+// e.g. NintendoWare font sheets) are uploaded with every slice and sampled as
+// sampler2DArray at (s, t, slice). The pixel stage's sampler layer mask word
+// (the `cube_mask` argument) then carries cube slots in bits 0-15 and 2D array
+// slots in bits 16-31 (slot s -> bit 16+s). Gate off: the word and every key
+// are exactly as before (slice 0 only, multi-sheet fonts show sheet-0 glyphs).
+bool latte_tex_array_enabled();
+void latte_set_tex_array_for_test(int value);  // -1 = follow the env gate
+// Pure helpers for the layer mask word (array gate passed in for tests).
+inline uint32_t latte_layer_cube_bits(uint32_t mask, bool array_on) {
+    return array_on ? (mask & 0xFFFFu) : mask;
+}
+inline uint32_t latte_layer_array_bits(uint32_t mask, bool array_on) {
+    return array_on ? (mask >> 16) : 0u;
+}
+// Mask from the GX2 surface dim word of each bound pixel texture slot (0 =
+// unbound): cube (3) only with the cube gate, 2D array (5) only with the array
+// gate and only for slots 0-15; with the array gate cube bits stop at slot 15.
+template <class DimOf>
+uint32_t latte_layer_mask(size_t slots, DimOf dim_of, bool cube_on, bool array_on) {
+    uint32_t mask = 0;
+    const size_t cube_limit = array_on ? 16 : 32;
+    for (size_t slot = 0; slot < slots && slot < 32; ++slot) {
+        const uint32_t dim = dim_of(slot);
+        if (cube_on && dim == 3u && slot < cube_limit) {
+            mask |= 1u << slot;
+        } else if (array_on && dim == 5u && slot < 16) {
+            mask |= 1u << (16 + slot);
+        }
+    }
+    return mask;
+}
 // pmfix3 NWIIU_MUL_NONIEEE=1 (default off, salted): Latte MUL (0x01), the
 // non-IEEE MULADD forms (0x10-0x13) and DOT4 (0x50) return 0 when either
 // operand is 0 (even for inf/NaN); MUL_IEEE / IEEE forms are unchanged. The

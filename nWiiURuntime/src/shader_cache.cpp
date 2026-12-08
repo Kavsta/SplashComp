@@ -324,6 +324,14 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
         field("cube", 5);
         field(&in.ps_cube_mask, sizeof in.ps_cube_mask);
     }
+    // wwhd2 NWIIU_TEX_ARRAY: salted only when on (existing caches stay valid
+    // with the gate off); the layer mask word then also carries array slots.
+    if (latte_tex_array_enabled()) {
+        field("tex-array", 10);
+        if (!latte_cube_enabled()) {
+            field(&in.ps_cube_mask, sizeof in.ps_cube_mask);
+        }
+    }
     if (latte_pos_invariant_enabled()) {
         field("pos-invariant", 14);
     }
@@ -429,6 +437,9 @@ public:
         if (latte_cube_enabled()) {
             field("cube", 5);
         }
+        if (latte_tex_array_enabled()) {
+            field("tex-array", 10);
+        }
         if (latte_fetch4_enabled()) {
             field("fetch4", 7);
         }
@@ -485,6 +496,9 @@ void feed_ps_body(KeyHasher& h, std::span<const uint8_t> ps_program,
     h.field(ps_program.data(), ps_program.size_bytes());
     if (latte_cube_enabled()) {
         h.u32(0x43554245u);
+        h.u32(cube_mask);
+    } else if (latte_tex_array_enabled()) {
+        h.u32(0x54415252u);  // "TARR": the layer mask without the cube gate
         h.u32(cube_mask);
     }
     if (latte_shader_mask_enabled() && ps_regs.size() > 37) {
