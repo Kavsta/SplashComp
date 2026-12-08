@@ -764,7 +764,7 @@ void test_pm_keeps_title_gates_off() {
               "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_TEX_ARRAY",
               "NWIIU_EXEC_STACK_FIT", "NWIIU_STARVE_GUARD_MS", "NWIIU_TV_SCAN_MODE",
               "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_PS_DEBUG_IN", "NWIIU_SURFACE_COPY_TABLE",
-              "NWIIU_EXEC_PROFILE"}) {
+              "NWIIU_EXEC_PROFILE", "NWIIU_RT_COMP_MAP", "NWIIU_POLY_OFFSET"}) {
             for (const auto& [a, b] : v) {
                 test::require(a != k, std::string(name) + " leaves " + k + " unset");
             }
