@@ -6,8 +6,12 @@
 #include "runtime/native_hooks.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
+#include <cstring>
+#include <ctime>
 #include <filesystem>
+#include <iostream>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -578,6 +582,76 @@ void write_file(const std::filesystem::path& path, std::string_view contents) {
     }
 }
 
+// ustar field: octal number, NUL-terminated, right-aligned in `width` bytes.
+void ustar_octal(char* field, size_t width, uint64_t value) {
+    std::string digits;
+    do {
+        digits.insert(digits.begin(), static_cast<char>('0' + (value & 7u)));
+        value >>= 3;
+    } while (value != 0);
+    if (digits.size() > width - 1) {
+        throw std::invalid_argument("ustar field overflow");
+    }
+    std::string text(width - 1 - digits.size(), '0');
+    text += digits;
+    std::memcpy(field, text.data(), width - 1);
+    field[width - 1] = '\0';
+}
+
+void ustar_member(std::ostream& output, const std::string& name, char type,
+                  uint32_t mode, uint64_t size, uint64_t mtime) {
+    std::array<char, 512> header{};
+    std::string base = name, prefix;
+    if (base.size() > 100) {
+        const size_t cut = base.rfind('/', 155);
+        if (cut == std::string::npos || cut == 0 || base.size() - cut - 1 > 100) {
+            throw std::invalid_argument("ustar member name too long: " + name);
+        }
+        prefix = base.substr(0, cut);
+        base = base.substr(cut + 1);
+    }
+    std::memcpy(header.data(), base.data(), base.size());
+    ustar_octal(header.data() + 100, 8, mode);
+    ustar_octal(header.data() + 108, 8, 0);   // uid
+    ustar_octal(header.data() + 116, 8, 0);   // gid
+    ustar_octal(header.data() + 124, 12, size);
+    ustar_octal(header.data() + 136, 12, mtime);
+    std::memset(header.data() + 148, ' ', 8);  // checksum counted as spaces
+    header[156] = type;
+    std::memcpy(header.data() + 257, "ustar", 6);  // magic incl. NUL
+    std::memcpy(header.data() + 263, "00", 2);     // version
+    std::memcpy(header.data() + 345, prefix.data(), prefix.size());
+    uint32_t sum = 0;
+    for (const char c : header) sum += static_cast<unsigned char>(c);
+    ustar_octal(header.data() + 148, 7, sum);  // 6 digits + NUL, then the space
+    header[155] = ' ';
+    output.write(header.data(), header.size());
+}
+} // namespace
+
+void write_ustar(std::ostream& output, std::string_view directory,
+                 const std::vector<GeneratedFile>& files, uint64_t mtime) {
+    if (directory.empty() || directory.find('/') != std::string_view::npos) {
+        throw std::invalid_argument("ustar directory must be one path component");
+    }
+    const std::string root(directory);
+    ustar_member(output, root + "/", '5', 0755, 0, mtime);
+    static const std::array<char, 512> zeros{};
+    for (const auto& [path, contents] : files) {
+        ustar_member(output, root + "/" + path.generic_string(), '0', 0644,
+                     contents.size(), mtime);
+        output.write(contents.data(), static_cast<std::streamsize>(contents.size()));
+        const size_t pad = (512 - contents.size() % 512) % 512;
+        output.write(zeros.data(), static_cast<std::streamsize>(pad));
+    }
+    output.write(zeros.data(), zeros.size());
+    output.write(zeros.data(), zeros.size());
+    if (!output) {
+        throw std::runtime_error("cannot write the generated project archive");
+    }
+}
+
+namespace {
 std::filesystem::path available_sibling(const std::filesystem::path& output,
                                         std::string_view suffix) {
     const auto parent = output.parent_path();
@@ -739,7 +813,7 @@ ProjectSummary generate_native_project(
 
     const size_t shard_count =
         (translated.size() + blocks_per_shard - 1) / blocks_per_shard;
-    std::vector<std::pair<std::filesystem::path, std::string>> files;
+    std::vector<GeneratedFile> files;
     files.reserve(shard_count + 4);
     for (size_t shard = 0; shard < shard_count; ++shard) {
         std::string source;
@@ -841,6 +915,21 @@ ProjectSummary generate_native_project(
     files.emplace_back("program.cmake",
                        program_cmake_source(shard_count, prefix));
 
+    if (!options.tar_path.empty()) {
+        // --tar: the same files as one ustar stream; nothing on disk here.
+        const auto mtime = static_cast<uint64_t>(std::time(nullptr));
+        const std::string directory = output_directory.filename().string();
+        if (options.tar_path == "-") {
+            write_ustar(std::cout, directory, files, mtime);
+            std::cout.flush();
+        } else {
+            std::ofstream archive(options.tar_path, std::ios::binary | std::ios::trunc);
+            if (!archive) {
+                throw std::runtime_error("cannot create " + options.tar_path);
+            }
+            write_ustar(archive, directory, files, mtime);
+        }
+    } else {
     std::filesystem::create_directories(output_directory.parent_path().empty()
                                             ? std::filesystem::path{"."}
                                             : output_directory.parent_path());
@@ -855,6 +944,7 @@ ProjectSummary generate_native_project(
     } catch (...) {
         std::filesystem::remove_all(temporary);
         throw;
+    }
     }
 
     ProjectSummary summary;

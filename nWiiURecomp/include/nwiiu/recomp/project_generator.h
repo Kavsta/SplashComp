@@ -4,6 +4,10 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <ostream>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 namespace nwiiu::analyzer {
@@ -38,7 +42,22 @@ struct ProjectOptions {
     // Blocks per block_NNNN.cpp shard. Tests use small shards to get
     // cross-shard edges from a handful of blocks.
     size_t blocks_per_shard{128};
+    // --tar <file|-> (tphd-perf 2026-12-08): write the generated project as
+    // one POSIX ustar stream (members "<output-directory name>/<file>", the
+    // same bytes) to this file, or to stdout for "-", instead of creating the
+    // output directory. Lets a box without disk room for a ~1 GB export
+    // stream it straight to the build machine (`... --tar - | zstd | ssh`).
+    std::string tar_path;
 };
+
+// One generated file: path relative to the project directory, contents.
+using GeneratedFile = std::pair<std::filesystem::path, std::string>;
+// POSIX ustar archive of `files` under `directory/` (a directory member
+// first, then regular files, mode 0644 / 0755 for the directory, the given
+// mtime), ended by two zero blocks. Throws std::invalid_argument when a
+// member name does not fit the ustar name / prefix fields.
+void write_ustar(std::ostream& output, std::string_view directory,
+                 const std::vector<GeneratedFile>& files, uint64_t mtime);
 
 // The profile decides what the emitted project is called (`<prefix>-native`,
 // `<prefix>-module`), which title id the module reports to the host, and which

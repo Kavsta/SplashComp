@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] "
+    "[--[no-]lean-guard] [--tar <file|->] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
     "       nwiiu-recompile shader-inspect --in <file.raw> [--id <hex>]\n";
@@ -177,6 +177,41 @@ int main() {
         test::require(std::filesystem::is_regular_file(generated /
                                                        "program.cmake"),
                       "valid fixture emits project");
+    }
+
+    // tphd-perf --tar <file>: same summary on stdout, no output directory,
+    // the archive holds the directory output's files under "<name>/".
+    {
+        const auto archive = temp.path() / "generated.tar";
+        const auto never = temp.path() / "tar-only";
+        const std::string archive_argument = archive.string();
+        const std::string never_argument = never.string();
+        std::ostringstream out;
+        std::ostringstream error;
+        const std::array<std::string_view, 4> arguments{
+            "--tar", archive_argument, fixture_argument, never_argument};
+        test::require(nwiiu::recomp::run_recompile_cli(
+                          arguments, fixture_profile, out, error) == 0,
+                      "--tar recompiles");
+        test::require(out.str().find("Shards: 1\n") != std::string::npos,
+                      "--tar <file> keeps the summary on stdout");
+        test::require(!std::filesystem::exists(never), "--tar makes no output directory");
+        const std::string tar = read_text(archive);
+        for (const auto& [name, bytes] : tree_bytes(generated)) {
+            const std::string member = "tar-only/" + name;
+            const size_t at = tar.find(member);
+            test::require(at != std::string::npos && at % 512 == 0,
+                          "--tar member header for " + name);
+            test::require(tar.compare(at + 512, bytes.size(), bytes) == 0,
+                          "--tar member bytes for " + name);
+        }
+        std::ostringstream missing_out;
+        std::ostringstream missing_error;
+        const std::array<std::string_view, 1> missing{"--tar"};
+        test::require(nwiiu::recomp::run_recompile_cli(missing, fixture_profile,
+                                                       missing_out, missing_error) == 2 &&
+                          missing_error.str() == kUsage,
+                      "--tar without a value is a usage error");
     }
 
     // The profile's [generator] table sets the defaults of --chain-blocks /

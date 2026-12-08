@@ -12,6 +12,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <sstream>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -450,11 +452,97 @@ void test_strict_diagnostics_preserve_existing_output() {
 }
 } // namespace
 
+// tphd-perf --tar: the archive holds the same files as the directory output,
+// under "<directory name>/", with valid ustar headers; no directory is made.
+struct TarMember {
+    std::string name;
+    char type{};
+    std::string contents;
+};
+std::vector<TarMember> parse_ustar(const std::string& archive) {
+    std::vector<TarMember> members;
+    size_t at = 0;
+    int zero_blocks = 0;
+    while (at + 512 <= archive.size()) {
+        const char* h = archive.data() + at;
+        if (std::all_of(h, h + 512, [](char c) { return c == 0; })) {
+            ++zero_blocks;
+            at += 512;
+            continue;
+        }
+        test::require(zero_blocks == 0, "ustar: zero blocks only at the end");
+        test::require(std::string_view(h + 257, 5) == "ustar" && h[262] == '\0' &&
+                          std::string_view(h + 263, 2) == "00",
+                      "ustar magic and version");
+        uint32_t sum = 0;
+        for (int i = 0; i < 512; ++i)
+            sum += (i >= 148 && i < 156) ? ' ' : static_cast<unsigned char>(h[i]);
+        test::require(std::stoul(std::string(h + 148, 6), nullptr, 8) == sum,
+                      "ustar header checksum");
+        const size_t size = std::stoull(std::string(h + 124, 11), nullptr, 8);
+        std::string name(h, strnlen(h, 100));
+        const std::string prefix(h + 345, strnlen(h + 345, 155));
+        if (!prefix.empty()) name = prefix + "/" + name;
+        members.push_back({name, h[156], archive.substr(at + 512, size)});
+        at += 512 + (size + 511) / 512 * 512;
+    }
+    test::require(zero_blocks == 2 && at == archive.size(), "ustar ends with two zero blocks");
+    return members;
+}
+
+void test_tar_output_matches_directory_output() {
+    auto image = make_image({0x60000000, 0x4E800020, 0x48000000});
+    Analysis analysis;
+    add_block(analysis, kTextAddress);
+    add_block(analysis, kTextAddress + 4);
+    const auto root = std::filesystem::temp_directory_path() / "nwiiu_project_tar_test";
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+    const auto dir = root / "game";
+    const auto summary = generate_native_project(image, analysis, dir, profile());
+    nwiiu::recomp::ProjectOptions options;
+    options.tar_path = (root / "game.tar").string();
+    const auto never = root / "tar-only" / "game";
+    const auto tar_summary = generate_native_project(image, analysis, never, profile(), options);
+    test::require(!std::filesystem::exists(never) && !std::filesystem::exists(root / "tar-only"),
+                  "--tar creates no output directory");
+    test::require(tar_summary.emitted_files == summary.emitted_files, "same file list");
+    const auto members = parse_ustar(read_file(root / "game.tar"));
+    test::require(members.size() == summary.emitted_files.size() + 1, "directory + one member per file");
+    test::require(members[0].name == "game/" && members[0].type == '5', "directory member first");
+    for (size_t i = 0; i < summary.emitted_files.size(); ++i) {
+        const auto& m = members[i + 1];
+        test::require(m.type == '0', "regular file member");
+        test::require(m.name == "game/" + summary.emitted_files[i].generic_string(),
+                      "member named <directory>/<file>");
+        test::require(m.contents == read_file(dir / summary.emitted_files[i]),
+                      "member bytes equal the directory output");
+    }
+    // a member name that only fits through the ustar prefix field, and one that cannot fit
+    std::ostringstream out;
+    const std::string long_name = std::string(120, 'a') + "/" + std::string(90, 'b') + ".cpp";
+    nwiiu::recomp::write_ustar(out, "d", {{long_name, "x"}}, 0);
+    const auto parsed = parse_ustar(out.str());
+    test::require(parsed.size() == 2 && parsed[1].name == "d/" + long_name &&
+                      parsed[1].contents == "x",
+                  "long names use the ustar prefix field");
+    bool threw = false;
+    try {
+        std::ostringstream sink;
+        nwiiu::recomp::write_ustar(sink, "d", {{std::string(300, 'c'), ""}}, 0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    test::require(threw, "a name that cannot fit ustar is refused");
+    std::filesystem::remove_all(root);
+}
+
 int main() {
     test_deterministic_project();
     test_profile_names_and_gates_reach_the_generated_project();
     test_patch_test_only_in_hooked_blocks();
     test_branch_override_is_sliced_into_own_block();
     test_strict_diagnostics_preserve_existing_output();
+    test_tar_output_matches_directory_output();
     return 0;
 }
