@@ -4677,6 +4677,21 @@ private:
         if (shader_translations_.size() >= kAsyncMemoCap) {
             return &cached_shader(state);
         }
+        // wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: a disk-cache hit is adopted in-line
+        // (bounded per swap); a miss falls through to the queue unchanged.
+        if (async_disk_hit_budget_ != 0 &&
+            async_disk_hit_swap_.take(swap_count_, async_disk_hit_budget_)) {
+            if (auto* cache = shcache::ShaderCache::instance(); cache != nullptr) {
+                const auto owned = read_shader_input(state);
+                LatteTranslation loaded;
+                if (cache->load_hit(owned.view(), loaded)) {
+                    shader_async::queue().note_disk_hit();
+                    return shader_translations_
+                        .emplace(key, std::make_shared<const LatteTranslation>(std::move(loaded)))
+                        .first->second.get();
+                }
+            }
+        }
         const shader_async::Key akey{
             shader_async::kKindTranslate,
             static_cast<uint64_t>(state.vertex_shader_address) |
@@ -10009,6 +10024,10 @@ private:
     uint64_t prep_verts_decoded_{}, prep_verts_legacy_{}, prep_draws_{},
         prep_fallback_draws_{};
     SharedTranslation uncached_shader_;
+    // wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: in-line disk-hit loads per swap (0 = off).
+    const uint32_t async_disk_hit_budget_{
+        shader_async::disk_hit_budget(NWII_CACHED_GETENV("NWIIU_SHADER_ASYNC_DISK_HIT"))};
+    shader_async::SwapBudget async_disk_hit_swap_;
     std::unordered_map<uint64_t, SharedTranslation> shader_content_memo_;  // pmspike
     std::mutex ready_translations_mutex_;  // pmasync worker -> render thread
     std::map<std::tuple<uint32_t, uint32_t, uint32_t, uint64_t>,
