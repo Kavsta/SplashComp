@@ -501,6 +501,13 @@ add_test(NAME alarm_fire_test COMMAND alarm_fire_test)
 set_tests_properties(alarm_fire_test PROPERTIES ENVIRONMENT "NWIIU_ALARM_FIRE=1")
 add_test(NAME alarm_fire_off_test COMMAND alarm_fire_test)
 
+add_executable(legacy_si_test tests/legacy_si_test.cpp)
+target_link_libraries(legacy_si_test PRIVATE nwiiu_runtime)
+target_include_directories(legacy_si_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME legacy_si_test COMMAND legacy_si_test)
+set_tests_properties(legacy_si_test PROPERTIES ENVIRONMENT "NWIIU_SI_MODEL=1")
+add_test(NAME legacy_si_off_test COMMAND legacy_si_test)
+
 add_executable(cafe_act_test tests/cafe_act_test.cpp)
 target_link_libraries(cafe_act_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_act_test PRIVATE ../nWiiUAnalyzer/tests)

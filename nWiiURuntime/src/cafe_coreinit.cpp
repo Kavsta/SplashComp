@@ -4458,16 +4458,30 @@ runtime.register_handler(
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
         });
+    // __OSReadRegister32Ex(interface, register) / __OSWriteRegister32Ex(
+    // interface, register, value). The standalone runtime does not model
+    // Cafe's MMIO register map: reads are 0, writes are dropped, except the
+    // legacy serial interface (interface 6) with NWIIU_SI_MODEL=1, which
+    // reports "no controller" on every polled GameCube port like Cemu
+    // (runtime/legacy_si.h).
     runtime.register_handler(
         "coreinit", "__OSReadRegister32Ex",
-        [](CPUContext& cpu, GuestMemory&) {
-            // The standalone runtime does not model Cafe's MMIO register map.
-            cpu.gpr[3] = 0;
+        [this](CPUContext& cpu, GuestMemory&) {
+            static const bool si_model =
+                legacy_si::si_model_enabled(NWII_CACHED_GETENV("NWIIU_SI_MODEL"));
+            cpu.gpr[3] = si_model && cpu.gpr[3] == legacy_si::kInterfaceSi
+                             ? si_.read(cpu.gpr[4])
+                             : 0;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "coreinit", "__OSWriteRegister32Ex",
-        [](CPUContext&, GuestMemory&) {
+        [this](CPUContext& cpu, GuestMemory&) {
+            static const bool si_model =
+                legacy_si::si_model_enabled(NWII_CACHED_GETENV("NWIIU_SI_MODEL"));
+            if (si_model && cpu.gpr[3] == legacy_si::kInterfaceSi) {
+                si_.write(cpu.gpr[4], cpu.gpr[5]);
+            }
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
