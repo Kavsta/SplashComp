@@ -139,12 +139,27 @@ bool scalar_regs_apply(bool enabled, const ScalarRegsFilter& filter, uint64_t ha
 std::optional<std::string> scalarize_registers_filtered(std::string_view source,
                                                         const char* stage_name);
 // The Metal text passes of a pipeline build, in this order: NWIIU_MSL_OVERRIDE_DIR, the register
-// rewrite (scalar_regs_apply on `scalar_enabled` / `filter`), then the NWIIU_METAL_COLD_SALT comment
-// (`salt`, nullptr = none). The salt goes last: the override files, the required list and the
-// ONLY/SKIP/SLICE filters all match the hash of the unsalted text, so a salted (Metal-cold) run
-// compiles exactly the code an unsalted run does. `log` prints the [SCALAR-REGS] line.
+// rewrite (scalar_regs_apply on `scalar_enabled` / `filter`), the Color Splash terrain shadow bias
+// (pixel stage, not on an override), then the NWIIU_METAL_COLD_SALT comment (`salt`, nullptr =
+// none). The salt goes last: the override files, the required list and the ONLY/SKIP/SLICE filters
+// all match the hash of the unsalted text, so a salted (Metal-cold) run compiles exactly the code an
+// unsalted run does. The terrain bias is matched on the hash of the text BEFORE the register rewrite
+// (the hashes upstream listed) but applied after it, so the rewrite's hash-keyed decisions see the
+// unbiased text too (the bias and the rewrite touch disjoint tokens: the result equals bias-first).
+// `log` prints the [SCALAR-REGS] line.
 std::string metal_text_passes(std::string text, bool scalar_enabled, const ScalarRegsFilter& filter,
                               const char* salt, const char* stage_name, bool log = false);
+// metal_text_passes with an injectable terrain-fragment match (tests); the plain form uses
+// color_splash_terrain_shadow_fragment.
+std::string metal_text_passes_with(std::string text, bool scalar_enabled, const ScalarRegsFilter& filter,
+                                   const char* salt, const char* stage_name, bool log,
+                                   const std::function<bool(uint64_t)>& terrain_fragment);
+// Color Splash terrain self-shadow fix (upstream cdbad00): the verified terrain fragment variants,
+// by msl_source_hash of the converted (unscalarized) pixel shader text.
+bool color_splash_terrain_shadow_fragment(uint64_t hash);
+// Adds a small tolerance to every tex10/tex11 gather statement (the two R32F shadow maps) of a
+// terrain fragment; a text without a tex11 gather is returned unchanged.
+std::string bias_terrain_shadow_gathers(std::string source);
 // metal_text_passes with the process settings (env: NWIIU_MSL_SCALAR_REGS[_ONLY/_SKIP/_SLICE/_LOG],
 // NWIIU_METAL_COLD_SALT when `salt`; a caller with a later fingerprinting step salts itself, last).
 std::string metal_text_passes_env(std::string text, const char* stage_name, bool salt = true);

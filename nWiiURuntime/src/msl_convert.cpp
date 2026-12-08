@@ -445,37 +445,6 @@ bool env_scalar_regs_log() {
     return log;
 }
 
-void bias_color_splash_terrain_shadows(std::string& source) {
-    // On Metal the terrain self-shadows in broad stippled bands. Bias only
-    // the two R32F shadow maps of the verified terrain fragment variants.
-    // The tolerance keeps the fence, raised paper, and character shadows
-    // seen in the matching Ruddy Road reference. Match both optimized and
-    // unoptimized MSL.
-    constexpr std::array<uint64_t, 16> terrain_fragments = {
-        0x049e5a7fd58aea8eull, 0x1c817fcb029212a8ull, 0x3fee200a68d2f678ull,
-        0x52b2e57f69381bd1ull, 0x9323af2691767a52ull, 0x9ee743c1566bafd4ull,
-        0xa14a07cdee40e277ull, 0xaaed2c0961c14c96ull, 0xb8e4828fa56e89a5ull,
-        0xb9b100de5c76013eull, 0xd639066474ba6afbull, 0xdafe59f4c7ffcda7ull,
-        0xe99bcad420b2650cull, 0xeed8e99961225662ull, 0xfbaa3decbfddc1eeull,
-        0xffe798699a7eceecull,
-    };
-    if (source.find("tex11.gather(") == std::string::npos ||
-        std::ranges::find(terrain_fragments, msl_source_hash(source)) ==
-            terrain_fragments.end()) {
-        return;
-    }
-    constexpr std::string_view tolerance = " + float4(0.00025)";
-    for (const char* gather : {"tex10.gather(", "tex11.gather("}) {
-        size_t pos = 0;
-        while ((pos = source.find(gather, pos)) != std::string::npos) {
-            const auto end = source.find(';', pos);
-            if (end == std::string::npos) return;
-            source.insert(end, tolerance);
-            pos = end + tolerance.size() + 1;
-        }
-    }
-}
-
 std::optional<std::string> scalarize_with(std::string_view source, bool enabled, const ScalarRegsFilter& filter,
                                           const char* stage_name, bool log) {
     const uint64_t hash = msl_source_hash(source);
@@ -496,16 +465,62 @@ std::optional<std::string> scalarize_registers_filtered(std::string_view source,
                           env_scalar_regs_log());
 }
 
-std::string metal_text_passes(std::string text, bool scalar_enabled, const ScalarRegsFilter& filter,
-                              const char* salt, const char* stage_name, bool log) {
+bool color_splash_terrain_shadow_fragment(uint64_t hash) {
+    // On Metal the terrain self-shadows in broad stippled bands. Bias only
+    // the two R32F shadow maps of the verified terrain fragment variants.
+    // The tolerance keeps the fence, raised paper, and character shadows
+    // seen in the matching Ruddy Road reference. Match both optimized and
+    // unoptimized MSL.
+    constexpr std::array<uint64_t, 16> terrain_fragments = {
+        0x049e5a7fd58aea8eull, 0x1c817fcb029212a8ull, 0x3fee200a68d2f678ull,
+        0x52b2e57f69381bd1ull, 0x9323af2691767a52ull, 0x9ee743c1566bafd4ull,
+        0xa14a07cdee40e277ull, 0xaaed2c0961c14c96ull, 0xb8e4828fa56e89a5ull,
+        0xb9b100de5c76013eull, 0xd639066474ba6afbull, 0xdafe59f4c7ffcda7ull,
+        0xe99bcad420b2650cull, 0xeed8e99961225662ull, 0xfbaa3decbfddc1eeull,
+        0xffe798699a7eceecull,
+    };
+    return std::ranges::find(terrain_fragments, hash) != terrain_fragments.end();
+}
+
+std::string bias_terrain_shadow_gathers(std::string source) {
+    if (source.find("tex11.gather(") == std::string::npos) return source;
+    constexpr std::string_view tolerance = " + float4(0.00025)";
+    for (const char* gather : {"tex10.gather(", "tex11.gather("}) {
+        size_t pos = 0;
+        while ((pos = source.find(gather, pos)) != std::string::npos) {
+            const auto end = source.find(';', pos);
+            if (end == std::string::npos) return source;
+            source.insert(end, tolerance);
+            pos = end + tolerance.size() + 1;
+        }
+    }
+    return source;
+}
+
+std::string metal_text_passes_with(std::string text, bool scalar_enabled, const ScalarRegsFilter& filter,
+                                   const char* salt, const char* stage_name, bool log,
+                                   const std::function<bool(uint64_t)>& terrain_fragment) {
+    bool terrain = false;
     if (auto o = msl_override(text)) {
         text = std::move(*o);
-    } else if (stage_name != nullptr && std::strcmp(stage_name, "ps") == 0) {
-        bias_color_splash_terrain_shadows(text);
+    } else if (stage_name != nullptr && std::strcmp(stage_name, "ps") == 0 &&
+               text.find("tex11.gather(") != std::string::npos) {
+        // matched on the converted text, as upstream listed it (before the register rewrite)
+        terrain = terrain_fragment && terrain_fragment(msl_source_hash(text));
     }
     if (auto r = scalarize_with(text, scalar_enabled, filter, stage_name, log)) text = std::move(*r);
+    // pm33: after the register rewrite, whose required list / ONLY / SKIP / SLICE match the
+    // hash of the unbiased text (upstream biased first, which hid shader 3fee200a68d2f678 from
+    // the required list in profiles without NWIIU_MSL_SCALAR_REGS=1)
+    if (terrain) text = bias_terrain_shadow_gathers(std::move(text));
     apply_cold_salt(text, salt);  // last: never part of a hash a filter or the required list matches
     return text;
+}
+
+std::string metal_text_passes(std::string text, bool scalar_enabled, const ScalarRegsFilter& filter,
+                              const char* salt, const char* stage_name, bool log) {
+    return metal_text_passes_with(std::move(text), scalar_enabled, filter, salt, stage_name, log,
+                                  color_splash_terrain_shadow_fragment);
 }
 
 std::string metal_text_passes_env(std::string text, const char* stage_name, bool salt) {

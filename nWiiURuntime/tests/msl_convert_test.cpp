@@ -493,6 +493,80 @@ void main() {
         test::require(metal_text_passes(src, true, none, "", "ps") == metal_text_passes(src, true, none, nullptr, "ps"),
                       "empty salt = no salt");
     }
+    {   // pm33: upstream cdbad00 terrain shadow bias (synthetic MSL, no game shader)
+        const std::string init =
+            "    spvUnsafeArray<float4, 128> R;\n"
+            "    for (int i = 0; i < 128; i++)\n"
+            "    {\n"
+            "        R[i] = float4(0.0);\n"
+            "    }\n";
+        const std::string g = "fragment main0_out main0(main0_in in [[stage_in]])\n{\n" + init +
+                              "    R[1] = tex10.gather(tex10Smplr, in.v0.xy, int2(0), component::x);\n"
+                              "    R[2] = tex11.gather(tex11Smplr, in.v0.zw, int2(0), component::x);\n"
+                              "    float4 s = tex11.gather(tex11Smplr, R[1].xy, int2(0), component::x);\n"
+                              "    out.c = R[1] + R[2] + s;\n}\n";
+        const std::string tol = " + float4(0.00025)";
+        const auto count = [](const std::string& s, const std::string& n) {
+            size_t c = 0;
+            for (size_t p = s.find(n); p != std::string::npos; p = s.find(n, p + n.size())) ++c;
+            return c;
+        };
+        const auto strip = [&](std::string s) {
+            for (size_t p = s.find(tol); p != std::string::npos; p = s.find(tol)) s.erase(p, tol.size());
+            return s;
+        };
+        const auto biased = bias_terrain_shadow_gathers(g);
+        test::require(count(biased, tol + ";") == 3 && count(biased, tol) == 3,
+                      "terrain bias: every tex10/tex11 gather statement gets the tolerance once");
+        test::require(has(biased, "component::x) + float4(0.00025);\n    R[2]") && strip(biased) == g,
+                      "terrain bias: inserted before the statement's ';', nothing else changes");
+        const std::string only10 = "    R[1] = tex10.gather(tex10Smplr, in.v0.xy);\n";
+        test::require(bias_terrain_shadow_gathers(only10) == only10,
+                      "terrain bias: no tex11 gather (not a terrain shadow fragment) -> unchanged");
+        test::require(bias_terrain_shadow_gathers("x = tex11.gather(a, b)") == "x = tex11.gather(a, b)",
+                      "terrain bias: an unterminated gather is left alone");
+        test::require(color_splash_terrain_shadow_fragment(0x3fee200a68d2f678ull) &&
+                          color_splash_terrain_shadow_fragment(0xffe798699a7eceecull) &&
+                          color_splash_terrain_shadow_fragment(0x049e5a7fd58aea8eull) &&
+                          !color_splash_terrain_shadow_fragment(0) &&
+                          !color_splash_terrain_shadow_fragment(msl_source_hash(g)),
+                      "terrain list: the 16 upstream hashes only");
+        // the required register-rewrite shader is also a terrain fragment: the ordering below matters
+        test::require(scalar_regs_required(0x3fee200a68d2f678ull) &&
+                          color_splash_terrain_shadow_fragment(0x3fee200a68d2f678ull),
+                      "3fee200a68d2f678 is in both the required list and the terrain list");
+        const auto scal = scalarize_registers(g);
+        test::require(scal.has_value() && bias_terrain_shadow_gathers(*scal) ==
+                                              *scalarize_registers(bias_terrain_shadow_gathers(g)),
+                      "bias and register rewrite commute: bias-after == upstream's bias-first text");
+
+        char hex[17];
+        std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(msl_source_hash(g)));
+        const auto none = parse_scalar_regs_filter(nullptr, nullptr, nullptr);
+        const auto only = parse_scalar_regs_filter(hex, nullptr, nullptr);
+        const auto skip = parse_scalar_regs_filter(nullptr, hex, nullptr);
+        const uint64_t gh = msl_source_hash(g);
+        const auto is_g = [gh](uint64_t h) { return h == gh; };
+        const auto never = [](uint64_t) { return false; };
+        const auto both = metal_text_passes_with(g, true, only, nullptr, "ps", false, is_g);
+        test::require(has(both, "guest_r2") && !has(both, " R[") && count(both, tol) == 3 &&
+                          both == bias_terrain_shadow_gathers(*scal),
+                      "terrain fragment: ONLY by the hash of the unbiased text still selects the "
+                      "register rewrite, and the bias is applied too");
+        test::require(metal_text_passes_with(g, true, skip, nullptr, "ps", false, is_g) == biased,
+                      "terrain fragment: SKIP by the unbiased hash keeps the array form, bias kept");
+        test::require(metal_text_passes_with(g, false, none, nullptr, "ps", false, is_g) == biased,
+                      "terrain fragment, rewrite off and not required: bias only");
+        test::require(metal_text_passes_with(g, true, only, nullptr, "ps", false, never) == *scal,
+                      "not a terrain fragment: register rewrite only");
+        test::require(metal_text_passes_with(g, true, only, nullptr, "vs", false, is_g) == *scal,
+                      "vertex stage: never biased");
+        const auto salted = metal_text_passes_with(g, true, only, "run-9", "ps", false, is_g);
+        test::require(salted == both + "\n// nwiiu-metal-cold run-9\n",
+                      "salted terrain fragment = unsalted result + the comment (salt still last)");
+        test::require(metal_text_passes(g, true, only, nullptr, "ps") == *scal,
+                      "real list: a synthetic shader is never a terrain fragment");
+    }
     {   // vertex register path order: exact-fingerprint specialization first, generic rewrite second
         int spec_calls = 0, scal_calls = 0;
         const RegsRewriter spec_ok = [&](std::string_view s) -> std::optional<std::string> {
