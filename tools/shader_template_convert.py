@@ -145,8 +145,8 @@ def their_stage_key(state, regs, program_hash_bytes):
 
 # ================================================================ our GX2InitFetchShaderEx (gx2_runtime.cpp init_fetch_shader)
 GX2_ATTRIB_BITS = (8, 8, 16, 16, 16, 32, 32, 32, 32, 32, 32, 32, 64, 64, 64, 64, 96, 96, 128, 128)
-GX2_ATTRIB_DATA = (1, 2, 5, 6, 7, 13, 14, 15, 16, 22, 26, 27, 29, 30, 31, 32, 47, 48, 34, 35)  # ours: 0x0B -> 27
-# the template's index -> data format table (their GX2 path): 0x0B -> 25
+GX2_ATTRIB_DATA = (1, 2, 5, 6, 7, 13, 14, 15, 16, 22, 26, 25, 29, 30, 31, 32, 47, 48, 34, 35)  # 0x0B -> 25 (FMT_2_10_10_10)
+# the template's index -> data format table (their GX2 path; the same since our 0x0B fix)
 TEMPLATE_ATTRIB_DATA = (1, 2, 5, 6, 7, 13, 14, 15, 16, 22, 26, 25, 29, 30, 31, 32, 47, 48, 34, 35)
 DATA_BITS = {1: 8, 2: 8, 5: 16, 6: 16, 7: 16, 13: 32, 14: 32, 15: 32, 16: 32, 22: 32, 25: 32, 26: 32, 27: 32,
              29: 64, 30: 64, 31: 64, 32: 64, 47: 96, 48: 96, 34: 128, 35: 128}

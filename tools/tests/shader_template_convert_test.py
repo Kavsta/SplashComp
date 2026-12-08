@@ -35,11 +35,15 @@ expected = [0x00000002, 0x01800800, 0x00000000, 0x8A000000, 0x2C00A001, 0x2C0D10
             0x1C00A001, 0x27961001, 0x000A000C, 0x00000000, 0x0C00A101, 0x0680A602, 0x00080014, 0x00000000]
 prog = stc.fetch_program(attribs)
 expect(list(struct.unpack("<16I", prog)) == expected, "fetch program == runtime test vector")
-# a game-built fetch shader keeps its own data format (0x0B: ours 27, the game's 25)
+# GX2 0x0B (10_10_10_2) -> FMT_2_10_10_10 (25), as the runtime's encoder; a game-built fetch shader keeps its own
 a = dict(attribs[2], format=0x20B)
-expect((struct.unpack("<I", stc.fetch_program([a])[20:24])[0] >> 22) & 63 == 27, "GX2 0x0B -> 27 (our encoder)")
-expect((struct.unpack("<I", stc.fetch_program([dict(a, data_format=25)])[20:24])[0] >> 22) & 63 == 25,
-       "data_format override keeps 25")
+expect((struct.unpack("<I", stc.fetch_program([a])[20:24])[0] >> 22) & 63 == 25, "GX2 0x0B -> 25 (our encoder)")
+expect((struct.unpack("<I", stc.fetch_program([dict(a, data_format=27)])[20:24])[0] >> 22) & 63 == 27,
+       "data_format override kept")
+# the runtime's gx2_runtime_test vector for SNORM 10_10_10_2 at offset 8, location 1 (test_init_fetch_shader_10_10_10_2)
+one = {"location": 1, "buffer": 0, "offset": 8, "format": 0x20B, "type": 0, "divisor": 0, "mask": 0x00010203, "endian": 3}
+expect(list(struct.unpack("<8I", stc.fetch_program([one]))) == [0x2, 0x01800000, 0, 0x8A000000, 0x0C00A001, 0x464D1001,
+                                                                0x000A0008, 0], "10_10_10_2 runtime test vector")
 # our parse_fetch mirror reads the encoder back (semantic filter by the VS semantic table)
 vs_words = [0] * 52
 vs_words[16] = 2
