@@ -129,6 +129,20 @@ harvest whenever play reaches new areas.
 3. **Coverage check.** Run `nwiiu_pipeline_merge coverage <list> <logs>` on the
    newest runs. Any uncovered `SHADER-LIVE` line means that area was not
    harvested yet. Harvest again.
+   **Completeness check against a published template** (Wind Waker HD): the upstream Wind Waker HD port
+   publishes a code-free shader template with its releases (program hashes, GPU register values, typed
+   pipeline state; no shader code). `tools/shader_template_convert.py coverage --template <template.bin>
+   --digest <digest.tsv> --cache <cache dir>...` lists which of its states and pipelines our harvested list
+   covers and groups the missing ones by area (stage / actor archive names from the dump), so harvest runs
+   can target them. The digest comes from the player's own dump: `nwiiu-recompile shader-extract --content
+   <dump>/content --out corpus.raw`, then `shader_template_convert.py digest --corpus corpus.raw --out
+   digest.tsv` (numbers only; keep both local). `measure` checks the converted records against our journals
+   (recall / precision); `convert --corpus corpus.raw --out-cache <new dir>` writes the converted records as
+   a cache dir (src/ blobs + journal) that `nwiiu_pipeline_merge merge` (under `NWIIU_PROFILE`) turns into
+   a list with ids. Converted records are seeds: a list we ship holds only records a run of our own build
+   computed (confirmed = present in a journal of a run without the converted list). Never harvest a cache
+   dir that was prewarmed with converted records: the prewarm journals every pipeline it builds. Credit the
+   upstream Wind Waker HD port (MPL-2.0) in the list provenance when its template seeded a harvest.
 4. **Cold rehearsal (player path).** Use an empty cache dir and the shipped
    launcher only. The first launch scans the dump, prewarms the list behind the
    card, then plays the route. Gate: `tools/pm_shadergate.sh game <log>` passes
