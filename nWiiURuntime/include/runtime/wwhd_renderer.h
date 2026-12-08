@@ -2253,6 +2253,55 @@ private:
         return pixels;
     }
 
+    // tphd-perf NWIIU_RT_SNAPSHOT_GPU=1: the legacy CPU snapshot (download
+    // with a wait for GPU idle, then upload) of `source` into the snapshot
+    // texture of `key`, done as a GPU copy recorded at the same point of the
+    // command stream when that is byte-identical (rt_snapshot_gpu_exact).
+    // nullopt = take the CPU path (also under NWIIU_GPU_SOURCE_TRACE, which
+    // prints downloaded pixels).
+    std::optional<WwhdGpu::Texture> rt_snapshot_gpu(const TargetKey& key,
+                                                    const WwhdGpu::Texture& source) {
+        if (!rt_snapshot_gpu_on_ ||
+            NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
+            return std::nullopt;
+        }
+        const RtSnapshotShape target{source.format == HostFormat::rgba8,
+                                     source.width, source.height, source.scale,
+                                     source.levels};
+        auto snapshot = gpu_sample_copies_.find(key);
+        std::optional<RtSnapshotShape> existing;
+        if (snapshot != gpu_sample_copies_.end()) {
+            const auto& t = snapshot->second;
+            existing = RtSnapshotShape{t.format == HostFormat::rgba8, t.width,
+                                       t.height, t.scale, t.levels};
+        }
+        if (!rt_snapshot_gpu_exact(true, target,
+                                   existing ? &*existing : nullptr)) {
+            if (++rt_snapshot_cpu_copies_ <= 4) {
+                std::fprintf(stderr,
+                             "RT-SNAPSHOT-GPU CPU snapshot kept: target %ux%u format=%u "
+                             "scale=%u snapshot=%s (NWIIU_RT_SNAPSHOT_GPU=1)\n",
+                             source.width, source.height,
+                             static_cast<unsigned>(source.format), source.scale,
+                             existing ? "other shape" : "none");
+            }
+            return std::nullopt;
+        }
+        if (snapshot == gpu_sample_copies_.end()) {
+            snapshot = gpu_sample_copies_
+                           .emplace(key, gpu_->create_texture(source.width,
+                                                              source.height, {}))
+                           .first;
+        }
+        gpu_->copy(source, snapshot->second, stream::CopyWhy::rt_snapshot);
+        last_sample_src_ = TexSource::rt_gpucopy;
+        if (++rt_snapshot_gpu_copies_ == 1) {
+            std::fprintf(stderr, "RT-SNAPSHOT-GPU first GPU copy %ux%u (NWIIU_RT_SNAPSHOT_GPU=1)\n",
+                         source.width, source.height);
+        }
+        return snapshot->second;
+    }
+
     // Samples a live GPU render target without leaving the GPU
     // (NWIIU_RT_DIRECT_SAMPLE=1): the target itself is bound, or a GPU copy
     // of it when it is also the colour output of this draw. Returns a null
@@ -2362,6 +2411,9 @@ private:
             }
             // ponytail: CPU snapshot avoids render-target sampling hazards;
             // replace with a GPU copy when this path is performance-critical.
+            if (const auto gpu = rt_snapshot_gpu(target_key_value, target->second)) {
+                return *gpu;
+            }
             last_sample_src_ = TexSource::rt_cpucopy;
             const auto pixels = gpu_->download(target->second);
             if (NWII_CACHED_GETENV("NWIIU_GPU_SOURCE_TRACE") != nullptr) {
@@ -2400,6 +2452,9 @@ private:
                         value);
                     direct.handle != nullptr) {
                     return direct;
+                }
+                if (const auto gpu = rt_snapshot_gpu(target_key_value, candidate)) {
+                    return *gpu;
                 }
                 last_sample_src_ = TexSource::rt_cpucopy;
                 const auto pixels = gpu_->download(candidate);
@@ -9703,6 +9758,11 @@ private:
     // (gx2_rt_sample.h). Default off until validated on more scenes/titles.
     bool rt_direct_sample_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_RT_DIRECT_SAMPLE"))};
+    // tphd-perf NWIIU_RT_SNAPSHOT_GPU=1 (default off): the cpu_snapshot of an
+    // RGBA8 scale-1 target is a GPU copy (gx2_rt_sample.h rt_snapshot_gpu_exact).
+    bool rt_snapshot_gpu_on_{rt_snapshot_gpu_enabled(
+        NWII_CACHED_GETENV("NWIIU_RT_SNAPSHOT_GPU"))};
+    uint64_t rt_snapshot_gpu_copies_{}, rt_snapshot_cpu_copies_{};
     // NWIIU_TEX_REVALIDATE=0 opts out (perf A/B).
     bool texture_revalidate_{[] {
         const char* value = NWII_CACHED_GETENV("NWIIU_TEX_REVALIDATE");

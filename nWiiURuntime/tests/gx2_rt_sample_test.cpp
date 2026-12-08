@@ -13,6 +13,9 @@ using nwii::runtime::rt_same_backing;
 using nwii::runtime::for_each_same_backing;
 using nwii::runtime::rt_sample_path;
 using nwii::runtime::RtSamplePath;
+using nwii::runtime::RtSnapshotShape;
+using nwii::runtime::rt_snapshot_gpu_enabled;
+using nwii::runtime::rt_snapshot_gpu_exact;
 
 // synthetic surfaces: image, width, height, format, size, mode, swizzle, pitch
 constexpr Gx2RtKey kScene{0xF4000800, 1280, 720, 0x816, 0x3A0000, 4, 0, 1280};
@@ -135,6 +138,52 @@ void test_env_gate_defaults_to_off() {
     test::require(!rt_direct_sample_enabled("0"), "0 is off");
     test::require(rt_direct_sample_enabled("1"), "1 is on");
 }
+
+// tphd-perf NWIIU_RT_SNAPSHOT_GPU: the CPU snapshot becomes a GPU copy only
+// where download + upload is a plain byte copy (RGBA8 target, scale 1, and a
+// snapshot that is absent or RGBA8 / 1 level / scale 1 / same size).
+void test_snapshot_gpu_copy_only_when_byte_identical() {
+    constexpr RtSnapshotShape kTarget{true, 1920, 1080, 1, 1};
+    test::require(!rt_snapshot_gpu_exact(false, kTarget, nullptr),
+                  "gate off keeps the CPU snapshot");
+    test::require(rt_snapshot_gpu_exact(true, kTarget, nullptr),
+                  "RGBA8 scale-1 target without a snapshot takes the GPU copy");
+    const RtSnapshotShape same{true, 1920, 1080, 1, 1};
+    test::require(rt_snapshot_gpu_exact(true, kTarget, &same),
+                  "existing RGBA8 snapshot of the target size takes the GPU copy");
+    // the CPU download converts (sRGB / float / SNORM) or box-filters (scale)
+    const RtSnapshotShape srgb{false, 1920, 1080, 1, 1};
+    test::require(!rt_snapshot_gpu_exact(true, srgb, nullptr),
+                  "non-RGBA8 target keeps the converting CPU path");
+    const RtSnapshotShape scaled{true, 1920, 1080, 2, 1};
+    test::require(!rt_snapshot_gpu_exact(true, scaled, nullptr),
+                  "scaled target keeps the box-filtering CPU path");
+    const RtSnapshotShape empty{true, 0, 1080, 1, 1};
+    test::require(!rt_snapshot_gpu_exact(true, empty, nullptr),
+                  "zero-sized target keeps the CPU path");
+    const RtSnapshotShape smaller{true, 960, 540, 1, 1};
+    test::require(!rt_snapshot_gpu_exact(true, kTarget, &smaller),
+                  "snapshot of another size keeps the CPU path");
+    const RtSnapshotShape mipped{true, 1920, 1080, 1, 4};
+    test::require(!rt_snapshot_gpu_exact(true, kTarget, &mipped),
+                  "mip-mapped snapshot keeps the CPU path");
+    const RtSnapshotShape float_snapshot{false, 1920, 1080, 1, 1};
+    test::require(!rt_snapshot_gpu_exact(true, kTarget, &float_snapshot),
+                  "snapshot of another format keeps the CPU path");
+    const RtSnapshotShape scaled_snapshot{true, 1920, 1080, 2, 1};
+    test::require(!rt_snapshot_gpu_exact(true, kTarget, &scaled_snapshot),
+                  "scaled snapshot keeps the CPU path");
+}
+
+void test_snapshot_gpu_gate_parsing() {
+    test::require(!rt_snapshot_gpu_enabled(nullptr), "unset is off");
+    test::require(!rt_snapshot_gpu_enabled(""), "empty is off");
+    test::require(!rt_snapshot_gpu_enabled("0"), "0 is off");
+    test::require(!rt_snapshot_gpu_enabled("2"), "2 is off");
+    test::require(!rt_snapshot_gpu_enabled("10"), "10 is off");
+    test::require(rt_snapshot_gpu_enabled("1"), "1 is on");
+}
+
 }  // namespace
 
 int main() {
@@ -145,5 +194,7 @@ int main() {
     test_feedback_on_any_active_mrt_target();
     test_view_with_reduced_dimensions_shares_the_backing_image();
     test_env_gate_defaults_to_off();
+    test_snapshot_gpu_copy_only_when_byte_identical();
+    test_snapshot_gpu_gate_parsing();
     return 0;
 }
