@@ -21,6 +21,7 @@ constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
     "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
+    "[--only-functions <pcs.txt>] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
     "       nwiiu-recompile shader-inspect --in <file.raw> [--id <hex>]\n";
@@ -309,6 +310,22 @@ int main() {
                           std::filesystem::is_regular_file(interp / "main.cpp") &&
                           std::filesystem::is_regular_file(interp / "program.cmake"),
                       "--interpreter-only emits the project without shards");
+
+        // wwhd2 --only-functions: an exec-profile style list keeps a subset.
+        const auto list = temp.path() / "pcs.txt";
+        std::ofstream(list) << "# exec profile\n02000000 17\n\n";
+        const std::string list_argument = list.string();
+        const auto [of_code, of_out] =
+            run(fixture_profile, {"--only-functions", list_argument}, temp.path() / "only");
+        test::require(of_code == 0 && of_out.find(" only-functions=") != std::string::npos &&
+                          of_out.find("\nBlocks: 6\n") == std::string::npos,
+                      "--only-functions reported and keeps fewer blocks: " + of_out);
+        const auto bad = temp.path() / "bad.txt";
+        std::ofstream(bad) << "nothex\n";
+        const std::string bad_argument = bad.string();
+        const auto [bad_code, bad_out] =
+            run(fixture_profile, {"--only-functions", bad_argument}, temp.path() / "bad-out");
+        test::require(bad_code == 2, "--only-functions with a bad line fails");
     }
 
     std::filesystem::path log;

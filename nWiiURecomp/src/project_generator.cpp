@@ -124,13 +124,28 @@ std::string dispatch_name(size_t index) {
     return output.str();
 }
 
+// `only` (--only-functions): keep the functions containing at least one of
+// these addresses; nullopt = every function.
 std::vector<analyzer::BasicBlock>
-ordered_blocks(const analyzer::Analysis& analysis) {
+ordered_blocks(const analyzer::Analysis& analysis,
+               const std::optional<std::set<uint32_t>>& only = std::nullopt,
+               uint64_t* kept = nullptr) {
     std::vector<analyzer::BasicBlock> blocks;
+    uint64_t functions = 0;
     for (const auto& [address, function] : analysis.functions) {
         (void)address;
+        if (only) {
+            const auto hit = only->lower_bound(function.start);
+            if (hit == only->end() || *hit >= function.end) {
+                continue;
+            }
+        }
+        ++functions;
         blocks.insert(blocks.end(), function.basic_blocks.begin(),
                       function.basic_blocks.end());
+    }
+    if (kept != nullptr) {
+        *kept = functions;
     }
     std::sort(blocks.begin(), blocks.end(),
               [](const auto& left, const auto& right) {
@@ -706,7 +721,9 @@ ProjectSummary generate_native_project(
     const std::string prefix = config.target_prefix();
 
     const auto execution_image = nwii::runtime::make_execution_image(image);
-    const auto blocks = ordered_blocks(analysis);
+    uint64_t functions_kept = 0;
+    const auto blocks =
+        ordered_blocks(analysis, options.only_functions, &functions_kept);
     // Every address a profile hook may patch, whatever its runtime gate. Only
     // blocks starting at one of these test Executor::is_patched; testing on
     // every block transition cost ~18 % of guest time once any patch existed
@@ -957,6 +974,8 @@ ProjectSummary generate_native_project(
     summary.instruction_count = instruction_count;
     summary.shard_count = shard_count;
     summary.uncovered_hooks = std::move(uncovered_hooks);
+    summary.functions_kept = functions_kept;
+    summary.functions_total = analysis.functions.size();
     for (const auto& [path, contents] : files) {
         (void)contents;
         summary.emitted_files.push_back(path);
