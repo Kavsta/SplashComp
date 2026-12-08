@@ -128,6 +128,11 @@ inline uint64_t pack_raster_key(const RasterState& s) {
 // NWIIU_ALPHA_FOLD: bit 56 of the raster key = "this draw's alpha test is
 // off (or ALWAYS)"; the pipeline then folds the alpha-test discard away.
 inline constexpr uint64_t kRasterKeyAlphaOff = uint64_t{1} << 56;
+// tphd-ingame NWIIU_PRIM_LINES: bit 57 of the raster key = "line list
+// pipeline" (0 = triangle list, every existing key). Carried through the
+// pipeline key, the journal and the prewarm like the other raster bits.
+inline constexpr uint64_t kRasterKeyLines = uint64_t{1} << 57;
+constexpr bool raster_key_lines(uint64_t key) { return (key & kRasterKeyLines) != 0; }
 constexpr bool alpha_test_folds(bool valid, uint32_t enable, uint32_t func) {
     return !(valid && enable != 0 && func <= 7) || func == 7;
 }

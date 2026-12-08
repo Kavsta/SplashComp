@@ -156,6 +156,43 @@ inline bool triangle_expandable(uint32_t mode) {
            mode == 0x13 || mode == 0x14;
 }
 
+// tphd-ingame NWIIU_PRIM_LINES: GX2 line modes 2 lines, 3 line strip and 0x12
+// line loop draw as a line list (Metal / Vulkan 1-pixel lines).
+inline bool line_expandable(uint32_t mode) {
+    return mode == 2 || mode == 3 || mode == 0x12;
+}
+
+// Line list for line `mode` (every index reduced by `rebase`): pairs for a
+// list (a trailing odd index is dropped like the hardware), consecutive pairs
+// for a strip, plus the closing pair for a loop of 3+ vertices.
+inline void expand_lines(uint32_t mode, std::span<const uint32_t> src,
+                         uint32_t rebase, std::vector<uint32_t>& out) {
+    out.clear();
+    if (mode == 2) {
+        const size_t n = src.size() & ~size_t{1};
+        out.reserve(n);
+        for (size_t i = 0; i < n; ++i) {
+            out.push_back(src[i] - rebase);
+        }
+        return;
+    }
+    if (mode != 3 && mode != 0x12) {
+        throw std::runtime_error("unsupported GX2 line mode " + std::to_string(mode));
+    }
+    if (src.size() < 2) {
+        return;
+    }
+    out.reserve((src.size() - 1) * 2 + 2);
+    for (size_t i = 1; i < src.size(); ++i) {
+        out.push_back(src[i - 1] - rebase);
+        out.push_back(src[i] - rebase);
+    }
+    if (mode == 0x12 && src.size() > 2) {
+        out.push_back(src.back() - rebase);
+        out.push_back(src.front() - rebase);
+    }
+}
+
 // Triangle list for primitive `mode` straight into uint32, every index
 // reduced by `rebase`. Same primitive handling (and the same exception for
 // an unsupported mode) as the legacy triangle_indices().
@@ -201,6 +238,17 @@ inline void expand_triangles(uint32_t mode, std::span<const uint32_t> src,
     } else {
         throw std::runtime_error("unsupported GX2 primitive mode " +
                                  std::to_string(mode));
+    }
+}
+
+// Index list for any drawable mode: a line list for the line modes, a
+// triangle list otherwise (same exception as expand_triangles).
+inline void expand_primitives(uint32_t mode, std::span<const uint32_t> src,
+                              uint32_t rebase, std::vector<uint32_t>& out) {
+    if (line_expandable(mode)) {
+        expand_lines(mode, src, rebase, out);
+    } else {
+        expand_triangles(mode, src, rebase, out);
     }
 }
 
