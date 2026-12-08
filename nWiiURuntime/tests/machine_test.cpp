@@ -254,6 +254,63 @@ void test_priority_selection() {
     }
 }
 
+// zelda-int NWIIU_STARVE_GUARD_MS: a priority-16 thread that never blocks keeps
+// its core; a priority-17 thread on the same core never runs (strict priority,
+// like Cafe OS) unless the guard is on, which hands it one quantum per <ms> of
+// guest time it has been ready. (Test ticks = instructions: 1 ms = 62,156.)
+void test_starve_guard() {
+    constexpr uint32_t kHog = 0x02000500;  // b .
+    constexpr uint32_t kLow = 0x02000600;  // addi r3,r3,1 ; b .-4
+    struct Result {
+        uint32_t low_count;
+        uint64_t grants;
+        uint32_t hog_core1;
+    };
+    const auto run_case = [&](const char* guard, int32_t low_priority) {
+        if (guard != nullptr) {
+            setenv("NWIIU_STARVE_GUARD_MS", guard, 1);
+        } else {
+            unsetenv("NWIIU_STARVE_GUARD_MS");
+        }
+        auto image = make_image();
+        map_words(image, kHog, {0x48000000, 0x60000000, 0x60000000, 0x60000000,
+                                0x60000000, 0x60000000, 0x60000000, 0x60000000});
+        map_words(image, kLow, {0x38630001, 0x4BFFFFFC, 0x60000000, 0x60000000,
+                                0x60000000, 0x60000000, 0x60000000, 0x60000000});
+        Machine machine(image);
+        machine.main_context().pc = kHog;
+        machine.set_thread_priority(machine.main_thread_address(), 16);
+        machine.set_thread_affinity(machine.main_thread_address(), 2);
+        CPUContext low;
+        low.pc = kLow;
+        const uint32_t low_thread = machine.add_thread(low, low_priority);
+        machine.set_thread_affinity(low_thread, 2);
+        machine.run(400000, 1000);
+        unsetenv("NWIIU_STARVE_GUARD_MS");
+        return Result{machine.context(low_thread).gpr[3], machine.starve_guard_grants(),
+                      machine.main_context().pc};
+    };
+    const Result off = run_case(nullptr, 17);
+    test::require(off.low_count == 0 && off.grants == 0,
+                  "guard off: the priority-17 thread starves behind the priority-16 loop");
+    const Result zero = run_case("0", 17);
+    test::require(zero.low_count == 0 && zero.grants == 0, "NWIIU_STARVE_GUARD_MS=0 is off");
+    const Result on = run_case("1", 17);
+    // 400,000 instructions = ~6.4 ms of test time: one 1000-instruction quantum
+    // after every ~62,156 starved instructions (6 grants), 2 instructions per
+    // increment.
+    test::require(on.grants >= 5 && on.grants <= 7,
+                  "guard on: one grant per elapsed guard period");
+    test::require(on.low_count >= 5 * 400 && on.low_count <= 7 * 500,
+                  "guard on: the starved thread runs one quantum per grant");
+    test::require(on.hog_core1 == kHog, "the higher-priority loop keeps running");
+    // Roles swapped: the priority-15 thread keeps the core, the guard now
+    // lends the priority-16 loop its quanta; the busy thread loses ~1.5 %.
+    const Result higher = run_case("1", 15);
+    test::require(higher.grants >= 5 && higher.low_count > 190000,
+                  "the highest-priority thread keeps nearly all of its core");
+}
+
 void test_cross_core_affinity_scheduling() {
     {
         auto image = make_image();
@@ -1484,6 +1541,7 @@ int main(int argc, char** argv) {
     test_quantum_global_budget_ticks_and_fifo();
     test_save_root_exported_for_prewarm();
     test_priority_selection();
+    test_starve_guard();
     test_cross_core_affinity_scheduling();
     test_pinned_core_excludes_other_threads();
     test_deadlock_does_not_spin();
