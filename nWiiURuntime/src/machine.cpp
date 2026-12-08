@@ -65,6 +65,12 @@ Machine::Machine(ExecutionImage& image, std::filesystem::path title_root,
         host_thread_count_ =
             value == 0 ? 0 : (value == 1 || value > 3 ? 3 : static_cast<uint32_t>(value));
     }
+    // NWIIU_STARVE_GUARD_MS=<ms> (default off): see select_ready. Read per
+    // Machine (not cached) so tests can construct machines with and without.
+    if (const char* guard = std::getenv("NWIIU_STARVE_GUARD_MS"); guard != nullptr) {
+        const unsigned long ms = std::strtoul(guard, nullptr, 10);
+        starve_guard_ticks_ = static_cast<uint64_t>(ms) * (abi::kBusClockSpeed / 4) / 1000;
+    }
     coreinit_.attach_machine(*this);
     cafe_runtime_.attach_machine(*this);
     coreinit_.register_handlers(cafe_runtime_);
@@ -338,17 +344,18 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
     constexpr std::array<uint32_t, 3> core_order{1, 0, 2};
     for (uint32_t tried = 0; tried < 6; ++tried) {
         const uint32_t core = core_order[scheduler_slot_ % core_order.size()];
+        const auto eligible = [&](const Thread& candidate) {
+            return candidate.state == ThreadState::ready &&
+                   (candidate.affinity & (1u << core)) != 0 &&
+                   !(candidate.pinned_core < 3 && candidate.pinned_core != core) &&
+                   core_available(candidate, core) &&
+                   candidate.address != excluded_thread &&
+                   std::find(scheduled_threads_.begin(), scheduled_threads_.end(),
+                             candidate.address) == scheduled_threads_.end();
+        };
         Thread* selected = nullptr;
         for (auto& candidate : threads_) {
-            if (candidate.state != ThreadState::ready ||
-                (candidate.affinity & (1u << core)) == 0 ||
-                (candidate.pinned_core < 3 &&
-                 candidate.pinned_core != core) ||
-                !core_available(candidate, core) ||
-                candidate.address == excluded_thread ||
-                std::find(scheduled_threads_.begin(),
-                          scheduled_threads_.end(),
-                          candidate.address) != scheduled_threads_.end()) {
+            if (!eligible(candidate)) {
                 continue;
             }
             if (selected == nullptr ||
@@ -356,6 +363,43 @@ Machine::Thread* Machine::select_ready(uint32_t excluded_thread) {
                 (candidate.priority == selected->priority &&
                  candidate.enqueue_sequence < selected->enqueue_sequence)) {
                 selected = &candidate;
+            }
+        }
+        // zelda-int NWIIU_STARVE_GUARD_MS=<ms> (default off): a lower-priority
+        // thread that has been ready on this core for <ms> of guest time while
+        // higher-priority work kept the core gets one quantum (the oldest such
+        // thread first), then queues again. Cafe OS is strictly priority-
+        // preemptive per core like this scheduler; a title's priority-16 render
+        // loop gives its core away only while it waits for the next retrace,
+        // which never happens when the host renders a frame slower than the
+        // 30/60 Hz grid (interpreter preview, slow host): Twilight Princess HD
+        // then starved its priority-17 save thread on core 1 forever and stalled
+        // after the Controller Selection. Hardware-speed runs are unaffected
+        // as long as the render loop blocks within <ms>.
+        if (selected != nullptr && starve_guard_ticks_ != 0) {
+            const uint64_t now = current_time_ticks();
+            Thread* starved = nullptr;
+            for (auto& candidate : threads_) {
+                if (!eligible(candidate) || candidate.priority <= selected->priority ||
+                    now < candidate.ready_tick ||
+                    now - candidate.ready_tick < starve_guard_ticks_) {
+                    continue;
+                }
+                if (starved == nullptr || candidate.ready_tick < starved->ready_tick) {
+                    starved = &candidate;
+                }
+            }
+            if (starved != nullptr) {
+                if (starve_guard_grants_++ < 8) {
+                    std::fprintf(stderr,
+                                 "STARVE-GUARD thread=%08X priority=%d core=%u "
+                                 "ready_ms=%.1f over=%08X priority=%d\n",
+                                 starved->address, starved->priority, core,
+                                 static_cast<double>(now - starved->ready_tick) * 1000.0 /
+                                     (abi::kBusClockSpeed / 4),
+                                 selected->address, selected->priority);
+                }
+                selected = starved;
             }
         }
         if (selected != nullptr) {
@@ -378,6 +422,9 @@ void Machine::enqueue(Thread& candidate) {
     candidate.wait_object = 0;
     candidate.sleeping = false;
     candidate.enqueue_sequence = enqueue_sequence_++;
+    if (starve_guard_ticks_ != 0) {
+        candidate.ready_tick = current_time_ticks();
+    }
     coreinit_.set_thread_state(candidate.address, abi::kThreadReady);
     if (host_ != nullptr) {
         notify_host_threads();

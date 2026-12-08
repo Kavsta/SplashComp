@@ -125,6 +125,8 @@ public:
     void sleep_host_until(int64_t deadline_ns);
     // Host-thread mode: would OSYieldThread hand this core to another thread?
     bool yield_would_switch() const;
+    // NWIIU_STARVE_GUARD_MS: quanta handed to a starved lower-priority thread.
+    uint64_t starve_guard_grants() const { return starve_guard_grants_; }
 
 private:
     enum class ThreadState { suspended, ready, running, waiting, moribund };
@@ -140,6 +142,9 @@ private:
         uint64_t wake_tick{};
         bool sleeping{};
         uint8_t pinned_core{0xFF};
+        // NWIIU_STARVE_GUARD_MS: guest time at which the thread last became
+        // ready (set by enqueue).
+        uint64_t ready_tick{};
     };
     struct PendingCallback {
         uint32_t function;
@@ -235,6 +240,9 @@ private:
     std::set<uint32_t> watched_movie_threads_;
     uint32_t movie_thread_trace_count_{};
     uint32_t host_thread_count_{};
+    // NWIIU_STARVE_GUARD_MS (0 = off): see select_ready.
+    uint64_t starve_guard_ticks_{};
+    uint64_t starve_guard_grants_{};
     std::unique_ptr<HostThreads, HostThreadsDeleter> host_;
     std::unique_ptr<CoopAsync, CoopAsyncDeleter> coop_async_;
 };
