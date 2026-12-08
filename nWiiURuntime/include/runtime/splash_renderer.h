@@ -4183,6 +4183,23 @@ private:
                               "%s{\"i\":%zu,\"addr\":\"%08X\",\"size\":%u,\"stride\":%u,\"hash\":\"",
                               first ? "" : ",", i, b.address, b.size, b.stride);
                 line += part + hash_guest_range(b.address, b.size, 65536) + "\"";
+                // tphd-ingame NWIIU_DRAW_INPUT_DUMP_VTX=<n>: the first n vertices
+                // (n * stride bytes, at most 8 KiB) of every bound buffer, so a
+                // vertex shader can be replayed offline with real inputs.
+                static const uint32_t head_vertices = [] {
+                    const char* v = NWII_CACHED_GETENV("NWIIU_DRAW_INPUT_DUMP_VTX");
+                    return v != nullptr ? static_cast<uint32_t>(std::strtoul(v, nullptr, 10)) : 0u;
+                }();
+                if (head_vertices != 0 && b.size > 512 && b.stride != 0) {
+                    const uint32_t n = std::min<uint32_t>(
+                        {b.size, head_vertices * b.stride, 8192u});
+                    try {
+                        std::vector<uint8_t> bytes(n);
+                        mem_.read_bytes(b.address, bytes, 0);
+                        line += ",\"head\":\"" + hex_bytes(bytes.data(), bytes.size()) + "\"";
+                    } catch (const std::exception&) {
+                    }
+                }
                 if (b.size <= 512 && b.size != 0) {  // small (dynamic) buffers: raw bytes
                     try {
                         std::vector<uint8_t> bytes(b.size);
