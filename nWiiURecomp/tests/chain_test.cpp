@@ -48,6 +48,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 using nwii::runtime::CPUContext;
 using nwii::runtime::ExecutionImage;
 using nwii::runtime::ExecutionSlice;
@@ -203,7 +205,8 @@ std::string generate_shards(bool chain_blocks, bool batch = false,
                             bool lean = false) {
     const auto root = std::filesystem::temp_directory_path() /
                       ("nwiiu_chain_test_" + std::to_string(chain_blocks) +
-                       std::to_string(batch) + std::to_string(lean));
+                       std::to_string(batch) + std::to_string(lean) + "_" +
+                       std::to_string(::getpid()));
     std::filesystem::remove_all(root);
     nwiiu::recomp::ProjectOptions options;
     options.chain_blocks = chain_blocks;
