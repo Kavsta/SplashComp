@@ -5769,6 +5769,13 @@ private:
                         std::fprintf(stderr, " depth=%08X/%X/%ux%u attached=%d",
                                      ds.image, ds.format, ds.width, ds.height,
                                      cur_depth_image_ != 0 ? 1 : 0);
+                        // wwhd3: GX2DepthBuffer view (viewMip, viewFirstSlice,
+                        // viewNumSlices) + surface dim / depth
+                        const uint32_t db = state.depth_buffer_address;
+                        std::fprintf(stderr, " dview=%u,%u,%u ddim=%u,%u",
+                                     mem_.read32(db + 0x74, 0), mem_.read32(db + 0x78, 0),
+                                     mem_.read32(db + 0x7C, 0), mem_.read32(db, 0),
+                                     mem_.read32(db + 0x0C, 0));
                     } else {
                         std::fprintf(stderr, " depth=none attached=0");
                     }
@@ -5906,10 +5913,12 @@ private:
                     std::fprintf(
                         stderr,
                         " | s%u %08X %ux%u fmt=%X mips=%u vmips=%u mode=%u "
-                        "comp=%08X smp=%08X,%08X,%08X",
+                        "comp=%08X smp=%08X,%08X,%08X dim=%u,%u vsl=%u,%u",
                         slot, t.image, t.width, t.height, t.format,
                         mem_.read32(d + 0x10, 0), mem_.read32(d + 0x78, 0),
-                        t.mode, t.component_map, sw[0], sw[1], sw[2]);
+                        t.mode, t.component_map, sw[0], sw[1], sw[2],
+                        mem_.read32(d, 0), mem_.read32(d + 0x0C, 0),
+                        mem_.read32(d + 0x7C, 0), mem_.read32(d + 0x80, 0));
                     for (const auto& tag : sample_tags) {
                         if (tag.slot != slot) {
                             continue;
