@@ -148,6 +148,30 @@ void T5_stage_keys_follow_debug_env() {
     check(k0 == ps_stage_key(c.ps, "s"), "T5 key stable after unsetting");
 }
 
+// tphd-ingame: gates that change the emitted stage text are part of the
+// stage keys (MUL_NONIEEE / FETCH4 used to be content-key only, so an A/B over
+// a warm st/ cache ran the stale stages).
+void T5b_stage_keys_follow_translation_gates() {
+    const Case c;
+    const auto k0 = ps_stage_key(c.ps, "s");
+    const auto v0 = vs_stage_key(c.vs, c.vs_regs, {}, "s");
+    latte_set_mul_nonieee_for_test(1);
+    const auto k1 = ps_stage_key(c.ps, "s");
+    const auto v1 = vs_stage_key(c.vs, c.vs_regs, {}, "s");
+    check(!(k0 == k1) && !(v0 == v1), "T5b MUL_NONIEEE changes both stage keys");
+    check(k1 == ps_stage_key(c.ps, "s"), "T5b salted key deterministic");
+    latte_set_mul_nonieee_for_test(-1);
+    check(k0 == ps_stage_key(c.ps, "s") && v0 == vs_stage_key(c.vs, c.vs_regs, {}, "s"),
+          "T5b gate off restores the old keys");
+    latte_set_ps_debug_in_for_test(0);
+    const auto kd = ps_stage_key(c.ps, "s");
+    latte_set_ps_debug_in_for_test(1);
+    check(!(kd == k0) && !(kd == ps_stage_key(c.ps, "s")),
+          "T5b PS_DEBUG_IN (and its register) change the PS stage key");
+    latte_set_ps_debug_in_for_test(-2);
+    check(k0 == ps_stage_key(c.ps, "s"), "T5b debug off restores the key");
+}
+
 void T6_unmapped_semantic_throws() {
     const Case c;
     std::vector<LatteVertexInput> inputs(1);
@@ -689,6 +713,7 @@ int main() {
     C10_assembled_equals_direct();
     C11_prewarm_rebuilds_from_stages();
     C12_non_stage_mode_unchanged();
+    T5b_stage_keys_follow_translation_gates();
     T5_stage_keys_follow_debug_env();  // last: env writes
     std::printf("shader_stage_test: %d checks passed\n", g_checks);
     return 0;

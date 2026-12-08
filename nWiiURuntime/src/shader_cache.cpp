@@ -431,6 +431,22 @@ public:
         if (latte_trig_turns_enabled()) {
             field("trig-turns", 11);
         }
+        // tphd-ingame: every gate that changes the emitted stage text must be
+        // in the stage key. MUL_NONIEEE and FETCH4 were only in content_key, so
+        // toggling them over a warm st/ cache silently reused the old stages
+        // (a "MUL_NONIEEE=1" A/B ran the IEEE shaders). Salted only when on.
+        if (latte_mul_nonieee_enabled()) {
+            field("mul-nonieee", 12);
+            const unsigned m = latte_mul_nonieee_ops();
+            field(&m, sizeof m);
+        }
+        if (latte_fetch4_enabled()) {
+            field("fetch4", 7);
+        }
+        if (const int gpr = latte_ps_debug_in(); gpr >= 0) {
+            field("ps-debug-in", 12);
+            field(&gpr, sizeof gpr);
+        }
         field(stage, std::strlen(stage));
     }
     // Stamp-free, env-free header for the shader ids (pmprep).
