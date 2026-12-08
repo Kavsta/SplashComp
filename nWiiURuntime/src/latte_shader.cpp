@@ -1690,6 +1690,32 @@ bool latte_mul_nonieee_op(unsigned bit) {
     return latte_mul_nonieee_enabled() && (latte_mul_nonieee_ops() & bit) != 0;
 }
 
+namespace {
+std::atomic<int> g_ps_debug_in_override{-2};
+}
+
+void latte_set_ps_debug_in_for_test(int value) { g_ps_debug_in_override = value; }
+
+int latte_ps_debug_in() {
+    static const int env_value = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_PS_DEBUG_IN");
+        if (v == nullptr || v[0] < '0' || v[0] > '9') {
+            return -1;
+        }
+        const long gpr = std::strtol(v, nullptr, 10);
+        return gpr >= 0 && gpr < 128 ? static_cast<int>(gpr) : -1;
+    }();
+    const int o = g_ps_debug_in_override.load();
+    return o >= -1 ? o : env_value;
+}
+
+std::string latte_ps_debug_in_glsl(int gpr) {
+    return "  outColor0 = any(isnan(nwiiuDebugIn)) ? vec4(1.0, 0.0, 1.0, 1.0)"
+           " : any(isinf(nwiiuDebugIn)) ? vec4(1.0, 1.0, 0.0, 1.0)"
+           " : vec4(nwiiuDebugIn.xyz, 1.0);  // NWIIU_PS_DEBUG_IN=" +
+           std::to_string(gpr) + "\n";
+}
+
 const char* latte_mul0_helper_text() {
     return "float latte_mul0(float a, float b) { return (a == 0.0 || b == 0.0)"
            " ? 0.0 : a * b; }\n";
@@ -1984,6 +2010,10 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
                          << " = gl_FrontFacing ? 1.0 : 0.0;\n";
             }
         }
+        const int debug_in = latte_ps_debug_in();
+        if (debug_in >= 0) {
+            fragment << "  vec4 nwiiuDebugIn = R[" << debug_in << "];\n";
+        }
         // NWIIU_DISCARD_FRAGDEPTH: explicit depth for shaders that can discard
         fragment << latte_discard_fragdepth_glsl(
             pixel_body.str(),
@@ -1997,6 +2027,9 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
         if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SOLID") != nullptr ||
             NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_FRAGMENT") != nullptr) {
             fragment << "  outColor0 = vec4(1.0,0.0,0.0,1.0);\n";
+        }
+        if (debug_in >= 0) {
+            fragment << latte_ps_debug_in_glsl(debug_in);
         }
     }
     fragment << "}\n";

@@ -342,6 +342,11 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_trig_turns_enabled()) {
         field("trig-turns", 11);
     }
+    // tphd-ingame NWIIU_PS_DEBUG_IN: diagnostic only, salted only when on.
+    if (const int gpr = latte_ps_debug_in(); gpr >= 0) {
+        field("ps-debug-in", 12);
+        field(&gpr, sizeof gpr);
+    }
     field(in.vs_regs.data(), in.vs_regs.size_bytes());
     field(in.vs_program.data(), in.vs_program.size_bytes());
     field(in.ps_regs.data(), in.ps_regs.size_bytes());
