@@ -156,6 +156,10 @@ def test_end_to_end():
             rc, o = smoke(root, local, "--label", label, "--env", env)
             expect(rc == 1 and "TITLE fake-a FAIL" in o and want in o and "SMOKE FAIL" in o,
                    "regression %s is caught (%s)" % (env, want), o)
+        rc, o = smoke(root, local, "--label", "nowarm", "--no-warmup")
+        expect(rc == 0 and "TITLE fake-a PASS" in o and "warmup:" not in o and
+               not os.path.exists(os.path.join(tmp, "out", "nowarm", "fake-a", "warmup.log")),
+               "--no-warmup runs only the scored run", o)
         rc, o = smoke(root, local, "--label", "dry", "--dry-run")
         expect(rc == 0 and "(dry)" in o and not os.path.exists(os.path.join(tmp, "out", "dry")),
                "dry run plans without running", o)

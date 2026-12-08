@@ -3,14 +3,16 @@
 # The shared base must not regress any title; run this on the base and on each game branch before it moves on.
 #
 #   bash tools/smoke_all.sh --local <machine.env> [--build <cmake build dir>] [--titles a,b] [--label L]
-#                           [--golden g1|g2] [--env K=V]... [--skip-ctest] [--dry-run]
+#                           [--golden g1|g2] [--env K=V]... [--no-warmup] [--skip-ctest] [--dry-run]
 #
 # Steps: (1) with --build: ctest of that build (100 % or FAIL). (2) per title with configs/<title>/smoke.tsv in this
 # checkout AND a runner + game dump on this machine (else SKIP): optional warm-up run (shader cache of this build),
 # then the scored run: crash / EXIT-SWAP / ENV-PROFILE checks, the pm_shadergate live-compile gate (titles whose spec
 # names one), mean fps and game speed (PACE-STATS guest_time_ratio), and the frame diff of the fixed dump swaps vs the
 # goldens within golden-vs-golden noise (tools/smoke_check.py). --golden <label> records a golden run instead (make
-# two, g1 and g2: their difference is the noise). Exit 0 = every title PASS (or SKIP), 1 = a FAIL, 2 = setup error.
+# two, g1 and g2: their difference is the noise). --no-warmup skips the warm-up when SMOKE_CACHE_SEED_K is already
+# this build's warm cache (e.g. the cache-run dir of an earlier smoke of the same binary). Exit 0 = every title PASS
+# (or SKIP), 1 = a FAIL, 2 = setup error.
 #
 # Game-derived data (dumps, saves, goldens, shader caches) stay on the machine; the repo holds only this script,
 # tools/smoke_check.py and the per-title specs (the Color Splash spec on the base, the others on their game branches).
@@ -28,7 +30,7 @@
 set -uo pipefail
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 CHECK="python3 -I $HERE/tools/smoke_check.py"
-LOCAL= BUILD= TITLES= LABEL=$(date +%m%d-%H%M%S) GOLDEN= SKIPCT=0 DRY=0
+LOCAL= BUILD= TITLES= LABEL=$(date +%m%d-%H%M%S) GOLDEN= SKIPCT=0 DRY=0 NOWARM=0
 XENV=()
 while [ $# -gt 0 ]; do
   case $1 in
@@ -39,6 +41,7 @@ while [ $# -gt 0 ]; do
     --golden) GOLDEN=$2; shift 2;;
     --env) XENV+=("$2"); shift 2;;
     --skip-ctest) SKIPCT=1; shift;;
+    --no-warmup) NOWARM=1; shift;;
     --dry-run) DRY=1; shift;;
     -h|--help) sed -n '2,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0;;
     *) echo "smoke_all: unknown argument $1" >&2; exit 2;;
@@ -60,7 +63,7 @@ val() { eval "printf '%s' \"\${$1:-}\""; }
 freegb() { df -k "$1" | awk 'NR==2{printf "%d", $4/1048576}'; }
 clone() { cp -cR "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; }
 
-say "SMOKE label=$LABEL tree=$HERE commit=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || cat "$HERE/SRC-COMMIT" 2>/dev/null || echo -) mode=${GOLDEN:-check} env=${XENV[*]:-} host=$(hostname -s)"
+say "SMOKE label=$LABEL tree=$HERE commit=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || cat "$HERE/SRC-COMMIT" 2>/dev/null || echo -) mode=${GOLDEN:-check} warmup=$([ $NOWARM = 1 ] && echo off || echo spec) env=${XENV[*]:-} host=$(hostname -s)"
 FAILS=0
 if [ -n "$BUILD" ] && [ $SKIPCT = 0 ]; then
   if [ $DRY = 1 ]; then say "CTEST (dry) ctest --test-dir $BUILD"
@@ -128,7 +131,7 @@ for t in $ALL; do
   seed=$(val "SMOKE_CACHE_SEED_$K")
   cache=$out/cache-run
   if [ -n "$seed" ] && [ -d "$seed" ]; then clone "$seed" "$cache"; else mkdir -p "$cache"; fi
-  if [ "${SMOKE_SPEC_WARMUP:-0}" = 1 ]; then
+  if [ "${SMOKE_SPEC_WARMUP:-0}" = 1 ] && [ $NOWARM = 0 ]; then
     run_title "$t" warmup "$cache" 0
     $CHECK log "$out/warmup.log" --rc "$(cat "$out/warmup.rc")" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" > "$out/warmup.check" 2>&1
     say "  warmup: $(grep -E '^CHECK (crash|exit)' "$out/warmup.check" | tr '\n' ' ' | cut -c1-200)"
