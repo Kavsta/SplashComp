@@ -12,7 +12,8 @@
 # goldens within golden-vs-golden noise (tools/smoke_check.py). --golden <label> records a golden run instead (make
 # two, g1 and g2: their difference is the noise). --no-warmup skips the warm-up when SMOKE_CACHE_SEED_K is already
 # this build's warm cache (e.g. the cache-run dir of an earlier smoke of the same binary). Exit 0 = every title PASS
-# (or SKIP), 1 = a FAIL, 2 = setup error.
+# (or SKIP), 1 = a FAIL, 2 = setup error, 3 = a run did not happen (disk below the floor, save missing): that is
+# no verdict on the build, never a regression result (a control smoke that exits 3 proves nothing; free the space and rerun).
 #
 # Game-derived data (dumps, saves, goldens, shader caches) stay on the machine; the repo holds only this script,
 # tools/smoke_check.py and the per-title specs (the Color Splash spec on the base, the others on their game branches).
@@ -65,6 +66,7 @@ clone() { cp -cR "$1" "$2" 2>/dev/null || cp -R "$1" "$2"; }
 
 say "SMOKE label=$LABEL tree=$HERE commit=$(git -C "$HERE" rev-parse --short HEAD 2>/dev/null || cat "$HERE/SRC-COMMIT" 2>/dev/null || echo -) mode=${GOLDEN:-check} warmup=$([ $NOWARM = 1 ] && echo off || echo spec) env=${XENV[*]:-} host=$(hostname -s)"
 FAILS=0
+NORUN=0
 if [ -n "$BUILD" ] && [ $SKIPCT = 0 ]; then
   if [ $DRY = 1 ]; then say "CTEST (dry) ctest --test-dir $BUILD"
   else
@@ -133,12 +135,20 @@ for t in $ALL; do
   if [ -n "$seed" ] && [ -d "$seed" ]; then clone "$seed" "$cache"; else mkdir -p "$cache"; fi
   if [ "${SMOKE_SPEC_WARMUP:-0}" = 1 ] && [ $NOWARM = 0 ]; then
     run_title "$t" warmup "$cache" 0
+    if [ "$(cat "$out/warmup.rc")" = 5 ] || [ "$(cat "$out/warmup.rc")" = 6 ]; then
+      say "TITLE $t NOT-RUN (warm-up did not run, rc=$(cat "$out/warmup.rc"): disk floor / missing save; no verdict on the build)"
+      NORUN=$((NORUN+1)); continue
+    fi
     $CHECK log "$out/warmup.log" --rc "$(cat "$out/warmup.rc")" --exit-swap "$SMOKE_SPEC_EXIT_SWAP" > "$out/warmup.check" 2>&1
     say "  warmup: $(grep -E '^CHECK (crash|exit)' "$out/warmup.check" | tr '\n' ' ' | cut -c1-200)"
   fi
   tag=run; [ -n "$GOLDEN" ] && tag=$GOLDEN
   run_title "$t" "$tag" "$cache" 1
   rc=$(cat "$out/$tag.rc")
+  if [ "$rc" = 5 ] || [ "$rc" = 6 ]; then
+    say "TITLE $t NOT-RUN (the run did not happen, rc=$rc: disk floor / missing save; no verdict on the build)"
+    NORUN=$((NORUN+1)); continue
+  fi
   G=$SMOKE_GOLDEN/$t
   speed=(); [ -n "${SMOKE_SPEC_SPEED_TOL:-}" ] && [ "$SMOKE_SPEC_SPEED_TOL" != - ] && speed=(--speed-tol "$SMOKE_SPEC_SPEED_TOL")
   grc=0
@@ -177,5 +187,6 @@ for t in $ALL; do
   [ -s "$out/check-gate.txt" ] && grep -aE 'live compiles|PASS|FAIL' "$out/check-gate.txt" | head -2 | cut -c1-200 | sed 's/^/    gate: /' | while read -r l; do say "$l"; done
   grep -E '^CHECK frame .* (FAIL|WARN)|^WORST|^WARNINGS' "$out/check-frames.txt" | head -10 | sed 's/^/    /' | while read -r l; do say "$l"; done
 done
-[ $FAILS -eq 0 ] && say "SMOKE PASS" || say "SMOKE FAIL ($FAILS)"
-[ $FAILS -eq 0 ]
+if [ $FAILS -ne 0 ]; then say "SMOKE FAIL ($FAILS)"; exit 1; fi
+if [ $NORUN -ne 0 ]; then say "SMOKE NOT-RUN ($NORUN title(s) did not run: no verdict)"; exit 3; fi
+say "SMOKE PASS"
