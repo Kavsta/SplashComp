@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <map>
+#include <set>
 #include <thread>
 #include <unistd.h>
 
@@ -565,6 +566,48 @@ void S2_card_progress_monotonic() {
 
 }  // namespace
 
+// pm33: the shipped Color Splash prewarm data is self-consistent. Lists from two lines (wiiu/main's
+// harvests, upstream's) are combined with nwiiu_pipeline_merge; a binary conflict resolved by taking
+// one side's file, or a sidecar left from an older list, shows up here instead of in a player's run.
+void S5_shipped_prewarm_data_consistent() {
+#ifdef NWIIU_REPO_DIR
+    const std::filesystem::path dir = std::filesystem::path(NWIIU_REPO_DIR) / "configs/color-splash";
+    std::vector<shcache::PipelineRecord> list;
+    plist::ListInfo info;
+    check(plist::read_list(dir / "color-splash.nwpl", list, &info).empty() && !list.empty() &&
+              info.count == list.size(),
+          "S5 shipped list reads with this build's key/list version");
+    bool ids = true;
+    std::set<uint64_t> identities;
+    for (const auto& r : list) {
+        ids &= (r.vs_id.lo | r.vs_id.hi) != 0 && (r.ps_id.lo | r.ps_id.hi) != 0 &&
+               (r.ps_full.lo | r.ps_full.hi) != 0 && r.raster_key != 0;
+        identities.insert(plist::record_identity(r));
+    }
+    check(ids, "S5 every shipped record carries vs/ps ids, ps_full and a raster word (no unresolved record)");
+    check(identities.size() == list.size(), "S5 no two shipped records share a merge identity");
+    check(plist::merge_canonical({}, {list}) == list,
+          "S5 the shipped list is in the merge tool's canonical form (a union with any subset reproduces it)");
+    std::vector<shcache::PipelineRecord> half(list.begin(), list.begin() + list.size() / 2);
+    check(plist::merge_canonical({}, {half, list}) == list && plist::merge_canonical({}, {list, half}) == list,
+          "S5 union with a subset, either order: unchanged");
+    plist::PriorityTags tags;
+    check(plist::read_priority(dir / "color-splash.nwpr", tags).empty() && !tags.empty(),
+          "S5 prewarm sidecar parses");
+    auto pruned = tags;
+    check(plist::prune_priority(pruned, list) == 0,
+          "S5 every sidecar id is a record of the shipped list (sidecar not stale)");
+    std::vector<plist::SigRecord> sigs;
+    check(plist::read_signatures(dir / "color-splash.nwsg", sigs).empty() && !sigs.empty(),
+          "S5 signature file parses");
+    check(plist::serialize_signatures(plist::canonical_signatures(sigs)) == plist::serialize_signatures(sigs),
+          "S5 signature file is canonical (deduplicated by program + signature, sorted)");
+    std::vector<plist::VariantRecord> variants;
+    check(plist::read_variants(dir / "color-splash.nwvr", variants).empty() && !variants.empty(),
+          "S5 register-variant file parses");
+#endif
+}
+
 int main() {
     S1_profile_section_and_precedence();
     X1_record_tail_sidecar_index();
@@ -573,6 +616,7 @@ int main() {
     S4_interrupted_first_launch_rescans();
     S2_card_progress_monotonic();
     S3_staged_pair_key();
+    S5_shipped_prewarm_data_consistent();
     std::printf("shader_list_test: %d checks passed\n", g_checks);
     return 0;
 }
