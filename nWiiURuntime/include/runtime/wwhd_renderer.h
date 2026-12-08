@@ -4439,6 +4439,11 @@ private:
 
     bool gpu_draw(const Gx2State& state, SDL_Texture* software_target) {
         CostScope cost(render_timing_ ? &render_cost_.draw_ns : nullptr);
+        const bool color_writes = gx2_color_writes_enabled(state.cb_color_control);
+        const uint32_t target_mask = color_writes ? state.cb_target_mask : 0;
+        if (!color_writes && (!raster_on_ || !gpu_->depth_supported())) {
+            return true;
+        }
         // pmvisual NWIIU_SKIP_MASKED=1: a draw whose CB_TARGET_MASK is 0 writes
         // no colour (the game's depth-only pre-pass). Without RASTER_STATE there
         // is no depth attachment and no colour write mask, so such a draw would
@@ -4981,7 +4986,7 @@ private:
                 depth_surface.height != 0) {
                 const auto decoded = decode_raster_state(
                     state.depth_stencil.args, state.stencil_mask.args,
-                    state.polygon_control.args, state.cb_target_mask, true);
+                    state.polygon_control.args, target_mask, true);
                 if (decoded.has_depth) {
                     cur_depth_image_ = depth_surface.image;
                 }
@@ -5000,14 +5005,15 @@ private:
                 }
             }
             mrt_plan = plan_mrt(bound, static_cast<uint8_t>(ps_exports),
-                                state.cb_target_mask);
+                                target_mask);
             sample_outputs_.clear();
-            for (unsigned i = 0; i < mrt_plan.count; ++i) {
-                if (((mrt_plan.active >> i) & 1u) != 0) {
+            // An attached texture still needs a snapshot for sampling when
+            // its write mask is zero. Slot 0 is always attached by the host.
+            sample_outputs_.push_back(output_key);
+            for (unsigned i = 1; i < mrt_plan.count; ++i) {
+                if ((bound >> i) & 1u) {
                     sample_outputs_.push_back(
-                        i == 0 ? output_key
-                               : target_key(surface(
-                                     state.color_buffers[i].args[0])));
+                        target_key(surface(state.color_buffers[i].args[0])));
                 }
             }
             // depth-only draw without a depth attachment draws nothing
@@ -5266,7 +5272,7 @@ private:
         }
         auto& output =
             gpu_target(state.color_buffers[0].args[0], software_target);
-        if (!mrt_active_on_ || (mrt_plan.active & 1u) != 0) {
+        if (color_writes && (!mrt_active_on_ || (mrt_plan.active & 1u) != 0)) {
             surface_cache_.on_gpu_write(
                 target_key(color_surface(state.color_buffers[0].args[0])), swap_count_,
                 kRoleColor);
@@ -5298,7 +5304,7 @@ private:
                                                            output.height));
                 }
             }
-        } else if (rt_formats_on_) {
+        } else if (rt_formats_on_ && color_writes) {
             for (size_t i = 1; i < state.color_buffers.size(); ++i) {
                 const auto& buffer = state.color_buffers[i];
                 if (!buffer.valid || buffer.args[0] == 0) {
@@ -5711,7 +5717,7 @@ private:
                 vertex_uniforms.end(),
                 {std::bit_cast<uint32_t>(vertex_zmode_value(state.clip_half_z)),
                  0u, 0u, 0u});
-            if (!build_raster(state, output, raster_storage)) {
+            if (!build_raster(state, output, target_mask, raster_storage)) {
                 return true;  // culled both faces / empty scissor: nothing to draw
             }
             if (mrt_active_on_) {
@@ -6156,7 +6162,7 @@ private:
 
     // Fills `out`; false = the draw rasterises nothing.
     bool build_raster(const Gx2State& state, const WwhdGpu::Texture& output,
-                      WwhdGpu::Raster& out) {
+                      uint32_t target_mask, WwhdGpu::Raster& out) {
         bool depth_bound = false;
         TargetKey depth_key{};
         if (state.depth_buffer_address != 0) {
@@ -6167,7 +6173,7 @@ private:
         }
         const auto decoded = decode_raster_state(
             state.depth_stencil.args, state.stencil_mask.args,
-            state.polygon_control.args, state.cb_target_mask, depth_bound);
+            state.polygon_control.args, target_mask, depth_bound);
         if (decoded.cull_all) {
             return false;
         }
@@ -6362,7 +6368,8 @@ private:
                 state.color_buffers[0].args[0]);
         trace_shader(state);
         auto& output = target(state.color_buffers[0].args[0]);
-        if (gpu_draw(state, output.texture)) {
+        if (gpu_draw(state, output.texture) ||
+            !gx2_color_writes_enabled(state.cb_color_control)) {
             return;
         }
         ++load_fallback_draws_;  // pmload: the 2D software fallback ran (garbage source)

@@ -559,11 +559,11 @@ ColorSplashCardFragment color_splash_card_fragment(const std::vector<uint32_t>& 
     ColorSplashCardFragment card;
     switch (spirv.size()) {
         case 32199:
-            expected = 0x0556cbdd3630ebd0ull;
+            expected = 0x08691388cda9cc57ull;
             card = ColorSplashCardFragment::gamepad;
             break;
         case 65554:
-            expected = 0xb0c9929de2481cfbull;
+            expected = 0x07aaf68e971b5780ull;
             card = ColorSplashCardFragment::tv;
             break;
         default: return ColorSplashCardFragment::none;

@@ -338,6 +338,24 @@ void test_tex_inside_pushed_region_is_exec_guarded() {
                   "TEX result write is wrapped in if (execActive)");
 }
 
+void test_exec_mask_stack_tracks_nested_pushes() {
+    std::vector<uint8_t> bytes(112);
+    for (size_t i = 0; i < 6; ++i) {
+        put_word(bytes, i * 8 + 4, cf_normal(0, 0x0B, 1));
+    }
+    put_word(bytes, 48, 13);
+    put_word(bytes, 52, (9u << 26) | 0x80000000u);
+    put_word(bytes, 60, cf_normal(0, 0x0E, 1) | 7u);
+    put_word(bytes, 64, cf_export(0, 0, 0));
+    put_word(bytes, 68, cf_export_word(true));
+    put_word(bytes, 104, alu_mov_word0(249, 0, true));
+    put_word(bytes, 108, alu_mov_word1(0, 0));
+
+    const auto stage = nwii::runtime::translate_pixel_stage(bytes);
+    test::require(stage.glsl.find("execStack[7]") != std::string::npos,
+                  "both CF PUSH and ALU_PUSH_BEFORE contribute to stack capacity");
+}
+
 void test_tex_identity_swizzle_writes_all_channels() {
     const auto glsl = sample_fragment(tex_dst_word1(0, 0, 1, 2, 3));
     test::require(glsl.find("R[0].x = texel.x") != std::string::npos &&
@@ -1530,6 +1548,7 @@ int main() {
     test_tex_destination_swizzle_selects_written_channels();
     test_tex_destination_constants_emit_zero_and_one();
     test_tex_inside_pushed_region_is_exec_guarded();
+    test_exec_mask_stack_tracks_nested_pushes();
     test_tex_identity_swizzle_writes_all_channels();
     test_reached_mov_sample_pipeline_translates_to_spirv();
     test_reached_literal_and_dot4_forms_translate();

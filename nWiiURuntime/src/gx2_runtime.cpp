@@ -89,6 +89,8 @@ namespace {
 constexpr uint32_t kDefaultCommandBufferSize = 0x400000;
 constexpr uint32_t kMinimumCommandBufferSize = 0x2000;
 constexpr uint32_t kDisplayListCommandTokenSize = 4;
+// Cafe PPC spills begin after the stack linkage words.
+constexpr uint32_t kCafeStackArgumentsOffset = 8;
 constexpr uint32_t kDisplayListReplayScratch = 0x50000000;
 constexpr uint32_t kDisplayListReplayScratchSize = 0x10000000;
 constexpr uint32_t kDefaultAppIoStackSize = 0x1000;
@@ -399,7 +401,7 @@ std::array<uint32_t, Count> integer_arguments(const CPUContext& cpu,
     if constexpr (Count > 8) {
         constexpr uint32_t stack_bytes = (Count - 8) * sizeof(uint32_t);
         const auto stack_address =
-            static_cast<uint64_t>(cpu.gpr[1]) + 8 + 8 * sizeof(uint32_t);
+            static_cast<uint64_t>(cpu.gpr[1]) + kCafeStackArgumentsOffset;
         if (stack_address + stack_bytes > 0x100000000ull) {
             throw GuestFault("invalid Cafe stack argument area", cpu.gpr[1],
                              stack_bytes, cpu.pc, MemoryAccess::read);
@@ -2028,7 +2030,7 @@ bool Gx2Runtime::record_display_list_command(uint32_t command,
         recorded.gpr[index] = cpu.gpr[3 + index];
         recorded.fpr[index] = cpu.fpr[1 + index][0];
     }
-    const uint32_t stack = cpu.gpr[1] + 40;
+    const uint32_t stack = cpu.gpr[1] + kCafeStackArgumentsOffset;
     for (uint32_t index = 0; index < stack_words; ++index) {
         recorded.stack[index] =
             memory_.read32(stack + index * 4, cpu.pc);
@@ -2959,7 +2961,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     replay.fpr[1 + index] = {recorded.fpr[index], 0};
                 }
                 if (stack_words != 0)
-                    replay.gpr[1] = kDisplayListReplayScratch - 40;
+                    replay.gpr[1] = kDisplayListReplayScratch - kCafeStackArgumentsOffset;
                 if (!recorded.data.empty()) {
                     switch (display_list_payload_arg_[command - 1]) {
                     case PayloadArg::indices_r6: replay.gpr[6] = data_address; break;
@@ -2985,7 +2987,7 @@ void Gx2Runtime::replay_display_list(uint32_t address, uint32_t size,
                     replay.fpr[1 + index][0] = recorded.fpr[index];
                 }
                 if (stack_words != 0)
-                    replay.gpr[1] = kDisplayListReplayScratch - 40;
+                    replay.gpr[1] = kDisplayListReplayScratch - kCafeStackArgumentsOffset;
                 if (!recorded.data.empty()) {
                     const auto& name = display_list_handler_names_[command - 1];
                     if (name == "GX2CopySurface") {

@@ -42,6 +42,12 @@ constexpr uint8_t active_color_mask(uint8_t bound_mask, uint8_t shader_output_ma
     return result;
 }
 
+// CB_COLOR_CONTROL.SPECIAL_OP 1 disables all colour writes while
+// depth and stencil operations remain active.
+constexpr bool gx2_color_writes_enabled(uint32_t cb_color_control) {
+    return ((cb_color_control >> 4) & 7u) != 1u;
+}
+
 // RGBA write-enable bits of target i (CB_TARGET_MASK nibble i).
 constexpr uint8_t target_write_mask(uint32_t cb_target_mask, unsigned i) {
     return i < kMrtMaxTargets

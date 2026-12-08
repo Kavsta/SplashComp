@@ -330,7 +330,7 @@ void test_depth_stencil_control_reads_full_cafe_abi() {
     constexpr std::array<uint32_t, 13> expected{
         1, 1, 3, 1, 1, 2, 3, 4, 5, 6, 7, 0, 1};
     for (uint32_t index = 8; index < expected.size(); ++index) {
-        image.memory.write32(kStack + 8 + index * 4, expected[index], 0);
+        image.memory.write32(kStack + 8 + (index - 8) * 4, expected[index], 0);
     }
 
     CafeRuntime runtime(image);
@@ -354,7 +354,7 @@ void test_depth_stencil_control_reads_full_cafe_abi() {
 
 void test_depth_stencil_stack_fault_is_atomic() {
     auto image = make_image();
-    image.memory.map(kStack, 0x2C, {true, true, false});
+    image.memory.map(kStack, 0x10, {true, true, false});
     image.imports.emplace(
         kDepthStencilImport,
         nwii::runtime::ImportTarget{"gx2", "GX2SetDepthStencilControl"});
@@ -371,7 +371,7 @@ void test_depth_stencil_stack_fault_is_atomic() {
 
     test::require(stop.category == StopCategory::guest_fault &&
                       stop.fault_access == MemoryAccess::read &&
-                      stop.fault_address == kStack + 40 &&
+                      stop.fault_address == kStack + 8 &&
                       stop.fault_width == 20,
                   "GX2SetDepthStencilControl preflights stack arguments");
     test::require(runtime.gx2().state() == before,
@@ -404,7 +404,7 @@ void test_depth_stencil_stack_range_preflight() {
         CPUContext cpu;
         cpu.pc = kDepthStencilImport;
         cpu.lr = kReturn;
-        cpu.gpr[1] = kStack - 40;
+        cpu.gpr[1] = kStack - 8;
         for (uint32_t index = 0; index < 8; ++index) {
             cpu.gpr[3 + index] = expected[index];
         }
@@ -435,7 +435,7 @@ void test_depth_stencil_stack_range_preflight() {
         CPUContext cpu;
         cpu.pc = kDepthStencilImport;
         cpu.lr = kReturn;
-        cpu.gpr[1] = kStack - 40;
+        cpu.gpr[1] = kStack - 8;
         const auto stop = executor.run(cpu, 1);
 
         test::require(stop.category == StopCategory::guest_fault &&
@@ -479,7 +479,7 @@ void test_polygon_control_reads_overflow_argument() {
         nwii::runtime::ImportTarget{"gx2", "GX2SetPolygonControl"});
     constexpr std::array<uint32_t, 9> expected{
         1, 1, 0, 1, 2, 0, 1, 0, 1};
-    image.memory.write32(kStack + 40, expected[8], 0);
+    image.memory.write32(kStack + 8, expected[8], 0);
 
     CafeRuntime runtime(image);
     Executor executor(image);

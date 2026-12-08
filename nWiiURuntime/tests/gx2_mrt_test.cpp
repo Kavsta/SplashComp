@@ -20,6 +20,15 @@ void test_active_mask_is_the_three_way_intersection() {
     test::require(active_color_mask(0x81, 0x81, 0xF000000Fu) == 0x81, "target 7");
 }
 
+void test_color_control_can_disable_all_color_writes() {
+    test::require(!gx2_color_writes_enabled(0x00CC0010u),
+                  "DISABLE suppresses color even when the target mask permits writes");
+    test::require(gx2_color_writes_enabled(0x00CCFF00u),
+                  "ordinary color control permits writes");
+    test::require(gx2_color_writes_enabled(0x00CC0030u),
+                  "other special operations do not decode as DISABLE");
+}
+
 void test_write_mask_per_target() {
     // trace values seen on the title: tm=FFFFF111, tm=FFFFFFF3
     test::require(target_write_mask(0xFFFFF111u, 0) == 1, "t0 nibble");
@@ -185,6 +194,7 @@ void test_per_target_blend() {
 int main() {
     test_r16();
     test_active_mask_is_the_three_way_intersection();
+    test_color_control_can_disable_all_color_writes();
     test_write_mask_per_target();
     test_plan_drops_trailing_and_masks_holes();
     test_pack_roundtrip();
