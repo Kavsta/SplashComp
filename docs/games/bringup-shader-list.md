@@ -5,6 +5,13 @@ S0-S5 are implemented, unit tested and env/profile-gated (default off), and
 Color Splash has a harvested list in `configs/color-splash/`. The rehearsal
 results (R) and the profile switch are recorded at the end of this file.
 
+For the current Color Splash source release, build the list from documented
+New Game and early-story captures. The 1,337-entry catalog combines normal
+story footage and shader journals from room landings on early saves. A
+room landing covers the draws seen during the visit. First-time encounters
+and cutscenes have their own verification. See the
+[Color Splash release notes](../release.md).
+
 Goal: a player's first launch builds every shader pipeline the title is known to
 use behind the progress card. After that, play shows **zero live compiles**.
 This is the same model the PS5 runtime uses for its titles: a shipped list that is
@@ -25,6 +32,9 @@ MSL. That means:
   pack, the raster word and the MRT masks/blend words.
 - `<title>.nwsg`: vertex signatures, meaning the vertex program hash plus the
   fetch input layout (semantic, components, dst_sel). There are no programs in it.
+- `<title>.nwvr`: register variants, keyed by program hashes. The scanner
+  applies the recorded register changes to shaders found in the player's
+  dump and verifies the resulting stage IDs.
 
 Translations (`tr/`, `st/`, `src/`, `msl/`) are game-derived. They are built on
 the player's machine from the player's own dump and are never committed.
@@ -47,7 +57,7 @@ Metal: pipelines go through SDL_GPU with MSL source. Metal compiles the MSL in
 each process; only Apple's system shader cache makes this fast. There is no
 `MTLBinaryArchive` because SDL_GPU does not expose one.
 
-## Gaps (why a fresh install still compiles live)
+## Gaps identified before the shipped-list implementation
 
 1. No list ships. `NWIIU_PREWARM_LIST` is off and no profile names a list. The
    only lists are machine-local and stale (a test-box list from 2026-11-24,
@@ -77,11 +87,12 @@ harvest whenever play reaches new areas.
    `gates = "<the profile's raster/format gates>"` and `allow =
    "configs/<title>/live-allow.tsv"` (stage S1).
 2. **Harvest.** Every run with `NWIIU_SHADER_CACHE=1` records its journal. Merge
-   all machines and sessions, then commit the result:
+   the selected sessions, then commit the result:
    `tools/pm_harvest_pipelines.sh configs/<title>/<title>.nwpl <cache dir>...`.
-   Box caches are merged where they live; only the `.nwpl`/`.nwsg` files move
-   between machines. The list grows as a union and is never trimmed to one
-   session. With `PM_TITLE_ROOT` + `PM_SCAN_PROFILE` the script ends with the
+   The machine-local caches remain private. Share the resulting metadata
+   files. Start with a new output list when replacing an existing catalog
+   with a set of captures from a different save lineage. With
+   `PM_TITLE_ROOT` + `PM_SCAN_PROFILE` the script ends with the
    **harvest check** (`nwiiu_shader_scan --check-list`): it runs the
    first-launch scan with the new `.nwsg`/`.nwvr` (PS catalog, temporary cache)
    and resolves every record like the runtime: VS through the stage index, PS

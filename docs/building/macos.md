@@ -40,7 +40,8 @@ optional SDL feature is unavailable.
 
 Keep your own decrypted Wii U dump outside the clone. Preserve the
 `code/`, `content/` and, if present, `meta/` directories. Point
-`GAME_RPX` at the game's main executable.
+`GAME_RPX` at the game's main executable. The tested dump is the
+European Color Splash release, title ID `000500001F600B00`, version 0.
 
 ```sh
 export GAME_RPX="/absolute/path/to/your/game/code/main.rpx"
@@ -97,10 +98,12 @@ described in the [controls guide](../../README.md#controls).
 ```
 
 Use the same save root for future runs. Use a copy of that directory for
-test builds. The helper sets the Color Splash fast profile and cache
-paths. A loading card can appear while the runner prepares the bundled
-pipeline list from your game data. Describe any launch failure using the
-terminal output. Omit personal paths and do not upload game files or saves.
+test builds, or point the launcher at a new empty directory to start a fresh
+playthrough. The helper sets the Color Splash fast profile and cache paths.
+A loading card can appear while the runner prepares the 1,337 bundled
+pipeline entries from your game data. Repainting progress follows the save
+directory. Describe any launch failure using the terminal output. Omit
+personal paths and keep game files and saves local.
 
 The helper can optionally use a Wii U shared font from an existing Cemu
 installation, or from a path set in `NWIIU_SHARED_FONT`. The native

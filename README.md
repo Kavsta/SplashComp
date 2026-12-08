@@ -10,10 +10,11 @@ is independent of Nintendo. Build the runner from your own Wii U game dump.
   Port Prisma, the adjoining route, shader-sweep rooms and a Ruddy Road card
   battle have been exercised. Wind Waker HD EU v0 is a separate experimental
   profile.
-- Color Splash ships a 1,540-entry shader pipeline list. On first launch the
-  runner scans your own game files, prepares the listed pipelines and keeps a
-  per-user cache. The verified routes had zero live compiles. A new cutscene,
-  effect, or other unrecorded draw can still compile during play.
+- Color Splash ships a 1,337-entry pipeline list captured from New Game and
+  early-story saves. On first launch, the runner scans your game dump, prepares
+  the listed pipelines and keeps a per-user cache. Your save tracks which
+  objects you have repainted. A new cutscene, effect or other unrecorded draw
+  can still compile during play.
 - The macOS menu bar’s **GamePad** menu moves the Wii U screen between the
   corner inset, a separate window, and hidden. Click and drag in either
   visible GamePad display to touch it.

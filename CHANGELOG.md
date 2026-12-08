@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Fixed missing unpainted spots by honoring GX2 color-write disables and
+  reading the correct Cafe stack arguments for depth and stencil state.
+- Fixed incorrect battle card colors by sizing the shader execution-mask
+  stack for the translated program.
+- Updated the bundled prewarm metadata to 1,337 pipelines captured from New
+  Game and early-story saves. The first launch prepares the full list.
+- Preserved 16:9 fullscreen presentation and moved mute to the macOS
+  **Audio** menu.
 - Added **GamePad** and **Upscaler** to the macOS menu bar. The shared
   runner accepts SDL controller mappings and Cemu-compatible RWUG input while
   preserving mouse touch. MetalFX can present Color Splash at up to 3840×2160

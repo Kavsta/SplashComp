@@ -1,6 +1,6 @@
 # Color Splash release notes
 
-## macOS preview
+## macOS release candidate
 
 The macOS menu bar shows **GamePad** and **Upscaler** next to **Window**.
 Color Splash can display its Wii U GamePad as a corner inset or a separate
@@ -11,36 +11,47 @@ powered Wii U. See the [controls guide](../README.md#controls).
 
 The source build generates the runner locally from the player's game dump.
 The Color Splash profile includes the LZMA decoder for resource loading,
-card and GamePad battle fixes, and a 1,540-entry shader pipeline list. The
-launcher keeps saves separate from the build and reuses a per-user cache.
-See the [macOS build guide](building/macos.md).
+fixes for unpainted spots and battle card colors, and a 1,337-entry shader
+pipeline list. The catalog comes from New Game and early-story checkpoints.
+The runner scans the player's dump and prepares the known pipelines on
+first launch. Repainting progress follows the save. See the
+[macOS build guide](building/macos.md).
+
+## Shader coverage
+
+The room sweep logged 549 coordinate samples across 41 zones. With its
+follow-up checks, early-save runs showed rendered geometry in 265 of 267
+direct-warp rooms. The remaining two only had completed-save render
+evidence, which was excluded from this catalog. Normal play contributed
+additional captures from the opening, Port Prisma fountain and Blue
+District. The Theater room is also covered by its authored doorway route.
+
+The list stores pipeline metadata and signatures. First-time cutscenes,
+alternate battles and effects can still trigger live compilation.
 
 ## Verification
 
 | Check | Result |
 | --- | --- |
-| Toolchain build with stock Homebrew SDL | Builds on Apple silicon. CTest passed 141 checks and skipped two optional SDL render checks. |
-| Game project generation | 3,081 shards and all three profile generator options enabled. Regenerated guest source matches the sources behind the reused guest objects. |
-| Published gameplay baseline | Cold and warm Port Prisma route and the cold Ruddy Road battle retry completed with zero live shader compiles. The final room sweep extended that same list to 1,540 records. |
-| Combined macOS controls build | The live controls run completed 4,500 swaps. The installed build completed a separate 1,200-swap cold-cache smoke run. Both used private saves, prepared all 1,540 pipelines, and logged zero live shader compiles and zero missing HLE imports. |
-| Display and controls | Changed all three GamePad layouts and switched MetalFX between native, 2× and 3× during play. Guest logs recorded the mouse press, drag and release. |
-| Controller tests | Tested SDL hotplug, buttons, sticks, triggers and neutral input on disconnect with a virtual controller. Tested DSU subscriptions, buttons and analog sticks against a loopback source. Physical Wii U and Wii Remote hardware remain unverified on this Mac. |
-| 4K pacing | The cap stayed active. Sustained 4K in the smoke route was about 22–25 FPS. Lower upscale levels reduce presentation cost. |
+| Clean toolchain at `53da7ab` | Built on an Apple M4 with stock Homebrew SDL. CTest recorded 142 passes and two optional graphics skips. |
+| Clean game project generation | Generated 3,081 shards with chain blocks, batch accounting and the lean guard enabled. |
+| Catalog scan from the clean toolchain | Resolved all 1,337 entries, 337 signatures and 10 register variants from the European version 0 dump. |
+| Local 1,337-pipeline preview | An empty-cache New Game run prepared all 1,337 entries and logged zero live shader compiles through swap 1880. The prepare stage took 14.4 seconds on the test Mac. |
+| Earlier 428-pipeline preview | Cold Blue District and Theater fixtures prepared all catalog entries and passed their zero-live-compile checks. |
+| Display, audio and controllers | Earlier controls checks covered all GamePad layouts, mouse touch, MetalFX presentation, virtual SDL hotplug and loopback DSU. Physical Wii U GamePad and Wii Remote hardware are unverified. |
+| 4K pacing | The launch target is 30 FPS. The earlier 4K smoke route sustained about 22–25 FPS on the test Mac. |
 
-The covered routes do not represent every first-time cutscene, alternate
-battle or effect. A first visit can still have shader or asset-loading
-hitches. Windows, Intel Macs and full-game completion are unverified.
+Windows, Intel Macs and full-game completion remain unverified.
 
 ## Publication status
 
-The controls update builds on the `951fc63` gameplay baseline. GitHub's
-default branch is `main`. At the December 8 release review, the repository
-was private and had no published GitHub release, tags, or Actions workflows.
+The first public release is planned as a tagged source release. Players
+build the toolchain and generate the native runner with their own game
+files. The release package should contain the documented build entry
+points, reviewed shader metadata and applicable notices.
 
-Before public distribution, confirm the [MPL 2.0 transition and asset rights](licensing.md)
-and finish a publication review of the history, release files and binaries.
-The release review found no game archives, title keys or common credential
-patterns in its file-name and text-pattern checks. Three tracked notes
-contained user-specific paths. Those paths have been generalized in this
-candidate and remain in earlier commits. Record the source commit and
-include the applicable notices with any future binary.
+Confirm the [MPL 2.0 transition and asset rights](licensing.md) before
+publication. A local scan of the candidate history found personal paths
+in five historical file paths. The current tree uses generalized paths.
+Review the history planned for publication and confirm the rights to the
+tracked artwork and imported material before changing repository visibility.
