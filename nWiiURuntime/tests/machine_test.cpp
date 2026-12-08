@@ -1360,7 +1360,10 @@ void test_lz11_loop_hook_async_chunked() {
     Machine machine(image, {}, std::nullopt, std::nullopt, hooks);
     auto cpu = lz_cpu();
     int yields = 0;
-    for (int i = 0; i < 5000 && cpu.pc == kLzHook; ++i) {
+    // Bounded by time, not by a loop count: on a loaded machine (ctest -j beside
+    // builds) the worker can need longer than 5000 x 200 us.
+    const auto chunk_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (cpu.pc == kLzHook && std::chrono::steady_clock::now() < chunk_deadline) {
         // run() takes an absolute instruction endpoint; a yield spends it all.
         machine.executor().run(cpu, cpu.instruction_count + 20);
         if (cpu.pc == kLzHook) {
@@ -1403,9 +1406,12 @@ void test_lz11_jobs_are_scoped_and_joined() {
         ea.run(ca, 20); eb.run(cb, 20);
         test::require(a.pending_jobs() == 1 && b.pending_jobs() == 1,
                       "identical guest hook keys belong to independent address spaces");
-        for (int i = 0; i < 5000 && cb.pc == kLzHook; ++i) {
+        // Bounded by time (was 5000 yields: under ctest -j on a loaded box the
+        // worker sometimes had not finished, a spurious FAIL).
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (cb.pc == kLzHook && std::chrono::steady_clock::now() < deadline) {
             eb.run(cb, cb.instruction_count + 20);
-            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         test::require(second.memory.read8(kLzOutput + 0x100, 0) == 'Z' &&
                           b.pending_jobs() == 0 && a.pending_jobs() == 1,
@@ -1419,9 +1425,10 @@ void test_lz11_jobs_are_scoped_and_joined() {
         Executor executor(first);
         install(fresh, executor);
         auto cpu = lz_cpu();
-        for (int i = 0; i < 5000 && cpu.pc == kLzHook; ++i) {
+        const auto fresh_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (cpu.pc == kLzHook && std::chrono::steady_clock::now() < fresh_deadline) {
             executor.run(cpu, cpu.instruction_count + 20);
-            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
         test::require(first.memory.read8(kLzOutput + 0x100, 0) == 'Q' &&
                           fresh.pending_jobs() == 0,
