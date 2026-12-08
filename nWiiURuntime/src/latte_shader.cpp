@@ -313,14 +313,14 @@ public:
                 if (opcode == 0 || opcode == 0x0A || opcode == 0x13 ||
                     opcode == 0x14 || opcode == 0x19) {
                 } else if (opcode == 0x0B || opcode == 0x0C) {
-                    push_exec_mask(output);
+                    note_push();
+                    output << "  execStack[execStackIndex++] = execActive;\n";
                 } else if (opcode == 0x0D) {
                     output << "  if (execStack[execStackIndex - 1]) "
                               "execActive = !execActive;\n";
                 } else if (opcode == 0x0E) {
-                    const auto pop_count = w1 & 7u;
-                    exec_stack_depth_ -= static_cast<int>(pop_count);
-                    output << "  execStackIndex -= " << pop_count
+                    note_pop(w1 & 7u);
+                    output << "  execStackIndex -= " << (w1 & 7u)
                            << "; execActive = execStack[execStackIndex];\n";
                 } else if (opcode == 0x06 || opcode == 0x07) {
                     // LOOP_START_DX10 / NO_AL, as Cemu's legacy
@@ -348,18 +348,21 @@ public:
     }
 
     const std::vector<uint32_t>& samplers() const { return samplers_; }
+    // wwhd3: deepest execStack use of the emitted (structured, linear) code.
+    uint32_t max_exec_depth() const { return max_exec_depth_; }
     const std::vector<uint32_t>& fetch_blocks() const { return fetch_blocks_; }
-    int exec_stack_capacity() const { return exec_stack_capacity_; }
     const std::vector<LatteUniformBlockRef>& uniform_blocks() const {
         return uniform_blocks_;
     }
 
 private:
-    void push_exec_mask(std::ostringstream& output) {
-        ++exec_stack_depth_;
-        exec_stack_capacity_ = std::max(exec_stack_capacity_, exec_stack_depth_);
-        output << "  execStack[execStackIndex++] = execActive;\n";
+    void note_push() {
+        ++exec_depth_;
+        if (exec_depth_ > 0) {
+            max_exec_depth_ = std::max(max_exec_depth_, static_cast<uint32_t>(exec_depth_));
+        }
     }
+    void note_pop(uint32_t count) { exec_depth_ -= static_cast<int32_t>(count); }
 
     void emit_alu(std::ostringstream& output, uint32_t cf0, uint32_t cf1) {
         const size_t start = static_cast<size_t>(cf0 & 0x3FFFFFu) * 8;
@@ -369,7 +372,8 @@ private:
             throw std::runtime_error(unsupported(stage_, start, cf0, cf1));
         }
         if (opcode == 0x09) {
-            push_exec_mask(output);
+            note_push();
+            output << "  execStack[execStackIndex++] = execActive;\n";
         }
         output << "  if (execActive) {\n";
         const uint32_t slots = ((cf1 >> 18) & 0x7Fu) + 1;
@@ -417,10 +421,10 @@ private:
         }
         output << "  }\n";
         if (opcode == 0x0A) {
-            --exec_stack_depth_;
+            note_pop(1);
             output << "  execActive = execStack[--execStackIndex];\n";
         } else if (opcode == 0x0B) {
-            exec_stack_depth_ -= 2;
+            note_pop(2);
             output << "  execStackIndex -= 2; "
                       "execActive = execStack[execStackIndex];\n";
         } else if (opcode == 0x0F) {
@@ -1225,15 +1229,14 @@ private:
     std::span<const uint8_t> program_;
     uint8_t color_slot_[8] = {0, 1, 2, 3, 4, 5, 6, 7};
     uint32_t cube_mask_{};
+    int32_t exec_depth_{};
+    uint32_t max_exec_depth_{};
     std::vector<uint32_t> samplers_;
     std::array<uint32_t, 2> kcache_{};
     std::array<uint32_t, 2> kcache_banks_{};
     std::vector<LatteUniformBlockRef> uniform_blocks_;
     std::vector<uint32_t> fetch_blocks_;
     uint32_t group_index_{};
-    int exec_stack_depth_{};
-    // Retain identical shader text for programs that fit the original stack.
-    int exec_stack_capacity_{4};
 };
 
 constexpr const char* kMulHiHelpers =
@@ -1497,7 +1500,7 @@ LatteStage translate_vertex_stage(std::span<const uint8_t> vs_program,
               "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
               "  vec4 AR=vec4(0.0);\n"
               "  bool execActive=true, predicateState=false; "
-              "bool execStack[" << vertex_emitter.exec_stack_capacity()
+              "bool execStack[" << latte_exec_stack_size(vertex_emitter.max_exec_depth())
            << "]; int execStackIndex=0;\n";
     vertex << spi_zero;
     vertex << "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n"
@@ -1740,6 +1743,25 @@ std::atomic<int> g_tex_array_override{-1};
 
 void latte_set_tex_array_for_test(int value) { g_tex_array_override = value; }
 
+// wwhd3 NWIIU_EXEC_STACK_FIT: see latte_shader.h.
+namespace {
+std::atomic<int> g_exec_stack_fit_override{-1};
+}
+bool latte_exec_stack_fit_enabled() {
+    const int o = g_exec_stack_fit_override.load();
+    if (o >= 0) return o != 0;
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_EXEC_STACK_FIT");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+void latte_set_exec_stack_fit_for_test(int value) { g_exec_stack_fit_override.store(value); }
+uint32_t latte_exec_stack_size(uint32_t max_depth) {
+    // Upstream 203ec86: always fitted (the gate only salts the cache keys).
+    return latte_exec_stack_size_for(max_depth, true);
+}
+
 bool latte_tex_array_enabled() {
     const int o = g_tex_array_override.load();
     if (o >= 0) return o != 0;
@@ -1931,7 +1953,8 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
         fragment << "  vec4 R[128]; vec4 PV=vec4(0.0); float PS=0.0;\n"
                     "  vec4 AR=vec4(0.0);\n"
                     "  bool execActive=true, predicateState=false; "
-                    "bool execStack[" << pixel_emitter.exec_stack_capacity()
+                    "bool execStack["
+                 << latte_exec_stack_size(pixel_emitter.max_exec_depth())
                  << "]; int execStackIndex=0;\n"
                     "  for (int i = 0; i < 128; ++i) R[i] = vec4(0.0);\n";
         for (uint32_t location = 0; location < ps_inputs; ++location) {

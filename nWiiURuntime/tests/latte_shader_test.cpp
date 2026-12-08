@@ -1228,6 +1228,71 @@ void test_tex_array_slot_samples_as_array() {
                   "cube / array halves of the word");
 }
 
+// wwhd3 NWIIU_EXEC_STACK_FIT: `depth` nested ALU_PUSH_BEFORE clauses (one
+// PRED_SET each, all on the same ALU word), `depth` POP 1, then one export.
+std::vector<uint8_t> nested_push_program(uint32_t depth, bool pixel) {
+    const uint32_t alu_addr = 2 * depth + 1;  // 64-bit units, after the CF words
+    std::vector<uint8_t> bytes((alu_addr + 1) * 8);
+    size_t at = 0;
+    for (uint32_t i = 0; i < depth; ++i, at += 8) {
+        put_word(bytes, at, alu_addr);
+        put_word(bytes, at + 4, (9u << 26) | 0x80000000u);  // ALU_PUSH_BEFORE, 1 slot
+    }
+    for (uint32_t i = 0; i < depth; ++i, at += 8) {
+        put_word(bytes, at, 0);
+        put_word(bytes, at + 4, cf_normal(0, 0x0E, 1) | 1u);  // POP 1
+    }
+    put_word(bytes, at, pixel ? cf_export(0, 0, 0) : cf_export(0, 1, 60));
+    put_word(bytes, at + 4, cf_export_word(true));
+    put_word(bytes, alu_addr * 8, 248u | (1u << 13) | 0x80000000u);
+    put_word(bytes, alu_addr * 8 + 4, (0x45u << 7) | (1u << 2) | (1u << 3));
+    return bytes;
+}
+
+void test_exec_stack_fit_gate() {
+    using nwii::runtime::latte_exec_stack_size_for;
+    test::require(latte_exec_stack_size_for(0, true) == 4 && latte_exec_stack_size_for(4, true) == 4 &&
+                      latte_exec_stack_size_for(5, true) == 5 && latte_exec_stack_size_for(13, true) == 13 &&
+                      latte_exec_stack_size_for(13, false) == 4,
+                  "stack size = max(4, depth) with the gate, 4 without");
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto deep_vs = nested_push_program(6, false);
+    const auto deep_ps = nested_push_program(13, true);
+    const auto flat_vs = nested_push_program(3, false);
+    const auto flat_ps = nested_push_program(4, true);
+    nwii::runtime::latte_set_exec_stack_fit_for_test(0);
+    const auto deep_off = translate_latte(LatteShaderInput{no_registers, deep_vs, no_registers, deep_ps, fs});
+    const auto flat_off = translate_latte(LatteShaderInput{no_registers, flat_vs, no_registers, flat_ps, fs});
+    nwii::runtime::latte_set_exec_stack_fit_for_test(1);
+    const auto deep_on = translate_latte(LatteShaderInput{no_registers, deep_vs, no_registers, deep_ps, fs});
+    const auto flat_on = translate_latte(LatteShaderInput{no_registers, flat_vs, no_registers, flat_ps, fs});
+    nwii::runtime::latte_set_exec_stack_fit_for_test(-1);
+    // Upstream 203ec86 sizes the stack unconditionally; the gate only salts the
+    // cache keys now (title lists harvested under it keep their keys).
+    test::require(deep_off.vertex_glsl == deep_on.vertex_glsl &&
+                      deep_off.fragment_glsl == deep_on.fragment_glsl,
+                  "gate off: the same fitted stack as gate on (the gate is a key salt only)");
+    test::require(has(deep_on.vertex_glsl, "bool execStack[6];") &&
+                      has(deep_on.fragment_glsl, "bool execStack[13];") &&
+                      !has(deep_on.vertex_glsl, "bool execStack[4];"),
+                  "the stack holds the deepest nesting (6 VS, 13 PS)");
+    test::require(!deep_on.vertex_spirv.empty() && deep_on.vertex_spirv.front() == 0x07230203u &&
+                      !deep_on.fragment_spirv.empty() && deep_on.fragment_spirv.front() == 0x07230203u,
+                  "fitted stacks compile to SPIR-V");
+    // count the pushes the emitted code makes: equal to the declared size
+    size_t pushes = 0;
+    for (size_t at = 0; (at = deep_on.fragment_glsl.find("execStack[execStackIndex++]", at)) != std::string::npos; ++at) {
+        ++pushes;
+    }
+    test::require(pushes == 13, "13 nested pushes emitted");
+    test::require(flat_on.vertex_glsl == flat_off.vertex_glsl &&
+                      flat_on.fragment_glsl == flat_off.fragment_glsl &&
+                      has(flat_on.vertex_glsl, "bool execStack[4];") &&
+                      has(flat_on.fragment_glsl, "bool execStack[4];"),
+                  "depth <= 4: the old 4-entry declaration, byte-identical either way");
+}
+
 void test_program_extent_covers_trailing_fetch_clauses() {
     // CF0: TEX clause at 64-bit address 0x70 (byte 896), 1 fetch; CF1: export + end.
     std::vector<uint8_t> prog(40);
@@ -1648,6 +1713,7 @@ int main() {
     test_program_extent_covers_trailing_fetch_clauses();
     test_pixel_output_mask_scans_exports();
     test_depth_view_translation_compiles();
+    test_exec_stack_fit_gate();
     test_discard_fragdepth_gate();
     test_alpha_fold_gate_guards_the_discard();
     test_kcache_rel_gate_indexes_the_window();
