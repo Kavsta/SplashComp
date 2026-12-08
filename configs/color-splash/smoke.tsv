@@ -1,0 +1,23 @@
+# Color Splash smoke route for tools/smoke_all.sh (key<TAB>value; tools/smoke_check.py lists the keys).
+# The quiet-box gate route: the Port Prisma pad6 script from the USER's Port Prisma save (machine save label
+# "prisma", never run in place), profile only, one warm-up run so the scored run has this build's warm shader cache,
+# then the live-compile gate (configs/color-splash/live-allow.tsv, empty), game speed 1.000 and frame diffs of the
+# title, route and battle swaps against the local goldens (record g1 and g2 from the validated wiiu/main binary).
+rpx	code/main.rpx
+profile	color-splash-fast
+pad	tools/color-splash-pad-prisma6.txt
+save	prisma
+cap	150
+exit_swap	1960
+dumps	320:1920:320
+warmup	1
+gate	color-splash
+fps_from	600
+fps_min	0
+fps_drop	2
+speed_tol	0.005
+env	NWIIU_NATIVE_MOVIE=2 NWIIU_NATIVE_MOVIE_MATRIX=bt601_full NWIIU_NATIVE_MOVIE_GAMMA=2.2 NWIIU_FRAME_TIMES=2 NWIIU_HOST_THREADS=0 NWIIU_ASYNC_RENDER=0 NWIIU_SHADER_LIVE_ALL=1
+diff_pct	2.0
+diff_mad	3.0
+noise_k	1.5
+note	b2 quiet-box route (prisma.sh / abrun.sh): pad6 from the Port Prisma save, EXIT 1960 ~70 s after the card
