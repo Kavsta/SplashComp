@@ -8,8 +8,11 @@
 
 #include <cstdlib>
 
+#include <filesystem>
+#include <fstream>
 #include <map>
 #include <string>
+#include <unistd.h>
 
 namespace {
 using namespace nwii::runtime::envprofile;
@@ -604,7 +607,180 @@ void test_block_chain_resolves_profile_row() {
                   "no row, no variable (or an empty one): off");
 }
 
+// wiiusplit 2026-12-08: title profiles are data in the title config.
+std::string write_temp(const std::string& name, const std::string& text) {
+    const auto dir = std::filesystem::temp_directory_path() /
+                     ("env_profile_test_" + std::to_string(::getpid()));
+    std::filesystem::create_directories(dir);
+    const auto path = dir / name;
+    std::ofstream(path, std::ios::binary) << text;
+    return path.string();
+}
+
+void test_title_profile_parser() {
+    const std::string toml =
+        "project_name = \"x\"   # not ours\n"
+        "[target]\ntitle_id = \"0\"\n"
+        "[env_profile.a]\n"
+        "NWIIU_ONE = \"1\"  # comment\n"
+        "NWIIU_HASH = \"a#b\"\n"
+        "\n"
+        "[env_profile.a-fast]\n"
+        "base = \"a\"\n"
+        "NWIIU_ONE = \"2\"\n"
+        "NWIIU_TWO = \"8192\"\n"
+        "[shader_list]\nlist = \"x\"\n"
+        "[env_profile.on-pm]\nbase = \"color-splash\"\nNWIIU_EXTRA = \"1\"\n";
+    auto a = parse_title_profile(toml, "a");
+    test::require(a.found && a.error.empty() && a.vars.size() == 2 && has(a.vars, "NWIIU_ONE", "1") &&
+                      has(a.vars, "NWIIU_HASH", "a#b"),
+                  "rows, comments, '#' inside a quoted value");
+    auto f = parse_title_profile(toml, "a-fast");
+    test::require(f.found && f.error.empty() && f.vars.size() == 3 && f.vars[0].first == "NWIIU_ONE" &&
+                      f.vars[0].second == "2" && f.vars[1].first == "NWIIU_HASH" &&
+                      f.vars[2].first == "NWIIU_TWO",
+                  "base rows first, a section row replaces the base row in place");
+    auto p = parse_title_profile(toml, "on-pm");
+    test::require(p.found && p.error.empty() &&
+                      p.vars.size() == builtin_profile_vars("color-splash").size() + 1 &&
+                      has(p.vars, "NWIIU_DL_PATCH_SHADERS", "1") && has(p.vars, "NWIIU_EXTRA", "1"),
+                  "base may name a built-in profile");
+    auto none = parse_title_profile(toml, "b");
+    test::require(!none.found && none.error.empty() && none.vars.empty(), "absent section: not found, no error");
+    auto bi = parse_title_profile(toml, "color-splash");
+    test::require(bi.found && bi.vars == builtin_profile_vars("color-splash"), "built-in names resolve built in");
+    struct Bad {
+        const char* text;
+        const char* why;
+    };
+    for (const Bad& b : std::initializer_list<Bad>{
+             {"[env_profile.x]\nNWIIU_A = 1\n", "unquoted value"},
+             {"[env_profile.x]\nNWIIU_A = \"1\" \"2\"\n", "two strings"},
+             {"[env_profile.x]\nNWIIU_A = \"a\\\\b\"\n", "escape"},
+             {"[env_profile.x]\nNWIIU_A\n", "no ="},
+             {"[env_profile.x]\nnwiiu_a = \"1\"\n", "not an env name"},
+             {"[env_profile.x]\nNWIIU_A = \"1\"\nNWIIU_A = \"2\"\n", "duplicate variable"},
+             {"[env_profile.x]\n[env_profile.x]\n", "duplicate section"},
+             {"[env_profile.x]\nbase = \"y\"\n", "unknown base"},
+             {"[env_profile.x]\nbase = \"x\"\n", "base cycle"},
+             {"[env_profile.x]\nbase = \"y\"\n[env_profile.y]\nbase = \"x\"\n", "two-step cycle"},
+             {"[env_profile.x]\nbase = \"a\"\nbase = \"a\"\n[env_profile.a]\n", "base twice"},
+             {"[env_profile.color-splash]\nNWIIU_A = \"1\"\n", "shadows a built-in"},
+             {"[env_profile.x y]\n", "bad name"},
+             {"[env_profile.x\n", "malformed header"},
+         }) {
+        const auto r = parse_title_profile(b.text, "x");
+        test::require(!r.error.empty() && r.vars.empty(), std::string("fails closed: ") + b.why);
+    }
+}
+
+void test_title_profile_env() {
+    const auto path = write_temp("t.toml", "[env_profile.t]\nNWIIU_T_ONE = \"1\"\nNWIIU_T_SET = \"x\"\n");
+    const char* saved = std::getenv("NWIIU_TITLE_CONFIG");
+    const std::string keep = saved ? saved : "";
+    unsetenv("NWIIU_TITLE_CONFIG");
+    test::require(profile_vars("t").empty(), "no title config: a title profile exports nothing");
+    test::require(describe("t").rfind("none (not built in", 0) == 0, "describe says the config is unset");
+    test::require(describe("color-splash") == "builtin", "describe: built in");
+    setenv("NWIIU_TITLE_CONFIG", path.c_str(), 1);
+    Env e;
+    e.set("NWIIU_T_SET", "0");
+    auto g = [&](const char* k) { return e.get(k); };
+    auto s = [&](const char* k, const char* v) { e.set(k, v); };
+    test::require(apply("t", g, s) == 1 && e.m["NWIIU_T_ONE"] == "1" && e.m["NWIIU_T_SET"] == "0",
+                  "title profile applied, an explicit variable wins");
+    test::require(describe("t") == "config:" + path, "describe names the file");
+    test::require(describe("u").rfind("none (no [env_profile.u]", 0) == 0, "describe: no section");
+    test::require(profile_vars("color-splash-fast") == builtin_profile_vars("color-splash-fast"),
+                  "a title config never changes a built-in profile");
+    const auto bad = write_temp("bad.toml", "[env_profile.t]\nNWIIU_T_ONE = 1\n");
+    setenv("NWIIU_TITLE_CONFIG", bad.c_str(), 1);
+    test::require(profile_vars("t").empty() && describe("t").rfind("error (", 0) == 0,
+                  "malformed section: nothing exported, describe says error");
+    setenv("NWIIU_TITLE_CONFIG", (path + ".missing").c_str(), 1);
+    test::require(profile_vars("t").empty() && describe("t").rfind("error (cannot read", 0) == 0,
+                  "missing file: nothing exported");
+    if (keep.empty()) unsetenv("NWIIU_TITLE_CONFIG");
+    else setenv("NWIIU_TITLE_CONFIG", keep.c_str(), 1);
+}
+
+// The Wind Waker HD rows moved from the built-in table to configs/wwhd-eu-v0.toml
+// unchanged (names, values, order).
+void test_wwhd_rows_moved_unchanged() {
+    const std::string toml = std::string(NWIIU_CONFIGS_DIR) + "/wwhd-eu-v0.toml";
+    Vars plain;
+    for (const char* k : {"NWIIU_IDLE_SKIP", "NWIIU_SWAP_PACE", "NWIIU_SWKBD", "NWIIU_POS_INVARIANT",
+                          "NWIIU_TEX_SRGB", "NWIIU_SCAN_SRGB", "NWIIU_RT_MIP", "NWIIU_SHADER_MASK",
+                          "NWIIU_CUBE", "NWIIU_FETCH4", "NWIIU_COMP_REPLICATE"}) {
+        plain.emplace_back(k, "1");
+    }
+    plain.emplace_back("NWIIU_GPU_BATCH", "2");
+    Vars fast = plain;
+    for (const char* k : {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
+                          "NWIIU_VTX_RANGE", "NWIIU_VTX_CACHE", "NWIIU_SYNTH_FAST",
+                          "NWIIU_SCAN_COPY_TABLE", "NWIIU_SCAN_RGB10_TABLE",
+                          "NWIIU_SCAN_SKIP_DRC_GUEST", "NWIIU_GMEM_FAST", "NWIIU_SCAN_GUEST_LAZY",
+                          "NWIIU_VTX_VIEW"}) {
+        fast.emplace_back(k, "1");
+    }
+    fast.emplace_back("NWIIU_TRANSLATION_CAP", "8192");
+    fast.emplace_back("NWIIU_BATCH_FLUSH", "128");
+    const auto w = title_profile_vars("wwhd", toml.c_str());
+    const auto wf = title_profile_vars("wwhd-fast", toml.c_str());
+    test::require(w.error.empty() && w.vars == plain, "wwhd rows = the former built-in rows");
+    test::require(wf.error.empty() && wf.vars == fast, "wwhd-fast rows = the former built-in rows");
+}
+
+// Every checked-in title config parses (a game branch's config is covered by the
+// same test), and no section shadows a built-in profile.
+void test_checked_in_title_profiles_parse() {
+    size_t files = 0, sections = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(NWIIU_CONFIGS_DIR)) {
+        if (entry.path().extension() != ".toml") continue;
+        ++files;
+        std::ifstream in(entry.path(), std::ios::binary);
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        std::string error;
+        const auto secs = detail::parse_sections(text, error);
+        test::require(error.empty(), "title config parses: " + entry.path().filename().string() + " " + error);
+        for (const auto& sec : secs) {
+            ++sections;
+            const auto r = parse_title_profile(text, sec.name);
+            test::require(r.found && r.error.empty() && !r.vars.empty(),
+                          "profile resolves: " + sec.name + " " + r.error);
+        }
+    }
+    test::require(files >= 2 && sections >= 2, "the configs directory holds the checked-in titles");
+}
+
+// The shared base guards Paper Mario: gates that came with the other bring-ups
+// (all default off) stay out of both built-in profiles.
+void test_pm_keeps_title_gates_off() {
+    for (const char* name : {"color-splash", "color-splash-fast"}) {
+        const auto v = profile_vars(name);
+        for (const char* k :
+             {"NWIIU_SI_MODEL", "NWIIU_FS_EARLY_INIT", "NWIIU_ALARM_FIRE", "NWIIU_STUB_MISSING_HLE",
+              "NWIIU_RT_SNAPSHOT_GPU", "NWIIU_APERTURE_FAST", "NWIIU_PRIM_LINES", "NWIIU_ROP_BLEND",
+              "NWIIU_DEPTH_ARRAY", "NWIIU_DEPTH_ONLY_PASS", "NWIIU_DL_DEPTH_VIEW", "NWIIU_TEX_ARRAY",
+              "NWIIU_EXEC_STACK_FIT", "NWIIU_STARVE_GUARD_MS", "NWIIU_TV_SCAN_MODE",
+              "NWIIU_SHADER_ASYNC_DISK_HIT", "NWIIU_PS_DEBUG_IN", "NWIIU_SURFACE_COPY_TABLE",
+              "NWIIU_EXEC_PROFILE"}) {
+            for (const auto& [a, b] : v) {
+                test::require(a != k, std::string(name) + " leaves " + k + " unset");
+            }
+        }
+    }
+}
+
 int main() {
+    // wiiusplit: the WWHD profiles are rows of configs/wwhd-eu-v0.toml now; every
+    // profile_vars("wwhd*") below reads them through the title config.
+    setenv("NWIIU_TITLE_CONFIG", NWIIU_CONFIGS_DIR "/wwhd-eu-v0.toml", 1);
+    test_title_profile_parser();
+    test_title_profile_env();
+    test_wwhd_rows_moved_unchanged();
+    test_checked_in_title_profiles_parse();
+    test_pm_keeps_title_gates_off();
     test_block_chain_resolves_profile_row();
     test_trig_turns();
     test_spike_gates();

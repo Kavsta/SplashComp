@@ -157,6 +157,16 @@ void test_malformed_input_names_the_line() {
             "project_name = \"x\"\n[shader_list]\nlist = \"configs/t/t.nwpl\"\ngates = \"raster,formats\"\n");
         test::require(cfg.project_name == "x", "[shader_list] table is accepted (read by the runtime)");
     }
+    {  // wiiusplit: [env_profile.<name>] tables are the runtime's (NWIIU_PROFILE rows)
+        const auto cfg = parse_game_config(
+            "project_name = \"x\"\n[env_profile.x-fast]\nbase = \"x\"\nNWIIU_A = \"1\"\n"
+            "[target]\ntitle_id = \"0005000010143600\"\n");
+        test::require(cfg.project_name == "x" && cfg.target.title_id == "0005000010143600",
+                      "[env_profile.*] tables are accepted (read by the runtime), later tables still parse");
+    }
+    test::require_throws(
+        [] { parse_game_config("[env_profile.x y]\n"); }, "unsupported character",
+        "an env_profile name is a bare key");
     test::require_throws(
         [] { parse_game_config("project_name = \"x\"\n[target]\nname = 5\n"); },
         "expected a quoted string", "type mismatch is rejected");
