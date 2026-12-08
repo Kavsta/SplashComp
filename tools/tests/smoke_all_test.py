@@ -172,6 +172,17 @@ def test_end_to_end():
         expect(rc == 0 and "TITLE fake-a PASS" in o and "warmup:" not in o and
                not os.path.exists(os.path.join(tmp, "out", "nowarm", "fake-a", "warmup.log")),
                "--no-warmup runs only the scored run", o)
+        # A run that cannot start (disk below the floor) is NOT-RUN (exit 3), never a FAIL or a traceback:
+        # a control smoke that did not run must not read as a build verdict.
+        rc, o = smoke(root, local, "--label", "nodisk", "--env", "FAKE_X=1")
+        expect(rc == 0, "control still passes", o)
+        with open(local, "a") as f:
+            f.write("SMOKE_FLOOR_GB=99999999\n")
+        rc, o = smoke(root, local, "--label", "nodisk2")
+        expect(rc == 3 and "NOT-RUN" in o and "SMOKE NOT-RUN" in o and "Traceback" not in o and "FAIL" not in o,
+               "disk below the floor is NOT-RUN (exit 3), no traceback, no FAIL", o)
+        rc, o = smoke(root, local, "--label", "nodisk3", "--no-warmup")
+        expect(rc == 3 and "TITLE fake-a NOT-RUN" in o and "Traceback" not in o, "NOT-RUN also without warm-up", o)
         rc, o = smoke(root, local, "--label", "dry", "--dry-run")
         expect(rc == 0 and "(dry)" in o and not os.path.exists(os.path.join(tmp, "out", "dry")),
                "dry run plans without running", o)
