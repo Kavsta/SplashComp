@@ -15,7 +15,7 @@ comment blocks of `configs/color-splash.toml` and `configs/wwhd-eu-v0.toml`.
 | `color-splash-fast` | `color-splash` + the speed set (incl. `NWIIU_GMEM_FAST=1`, and since 2026-12-05 the render thread + block chaining stack; generate the runner with `configs/color-splash.toml` so it has `--chain-blocks --batch-accounting`). |
 | `wwhd` | Wind Waker HD rendering gates (`NWIIU_POS_INVARIANT=1` is required). |
 | `wwhd-fast` | `wwhd` + the speed set (incl. `NWIIU_GMEM_FAST=1`). |
-| `tphd` | Twilight Princess HD bring-up: the `wwhd` rendering gates plus `NWIIU_PACE_VSYNC_SLEEP=1`, `NWIIU_ALARM_FIRE=1`, `NWIIU_EABI_STACK_ARGS=1`, and (tphd-perf 2026-12-08) the exact speed gates `NWIIU_GMEM_FAST=1`, `NWIIU_SURFACE_COPY_TABLE=1`, `NWIIU_SCAN_COPY_TABLE=1`, `NWIIU_SCAN_COPY_FAST=1`, `NWIIU_RT_SNAPSHOT_GPU=1`, `NWIIU_APERTURE_FAST=1`. |
+| `tphd` | Twilight Princess HD bring-up: the `wwhd` rendering gates plus `NWIIU_PACE_VSYNC_SLEEP=1`, `NWIIU_ALARM_FIRE=1`, `NWIIU_EABI_STACK_ARGS=1`, and (tphd-perf 2026-12-08) the exact speed gates `NWIIU_GMEM_FAST=1`, `NWIIU_SURFACE_COPY_TABLE=1`, `NWIIU_SCAN_COPY_TABLE=1`, `NWIIU_SCAN_COPY_FAST=1`, `NWIIU_RT_SNAPSHOT_GPU=1`, `NWIIU_APERTURE_FAST=1`, and the chained-runner switches `NWIIU_NATIVE_CHAIN=2`, `NWIIU_BLOCK_CHAIN=1` (generate with `configs/tphd-eu-v81.toml`, which has `[generator]` chain_blocks / batch_accounting / lean_guard). |
 
 Unknown profile names export nothing.
 
@@ -91,8 +91,8 @@ Value is what the profile sets. Generated from `env_profile.h`.
 | `NWIIU_RENDER_THREAD_RING` | `2048` | `color-splash-fast` | Render-thread command ring slots. |
 | `NWIIU_RENDER_THREAD_SURF_ASYNC` | `2` | `color-splash-fast` | Clears, GX2CopySurface and depth converts queued without the surface fence (correct together with `SNAP`, read check 0). |
 | `NWIIU_RENDER_THREAD_SNAP` | `2` | `color-splash-fast` | Each queued draw carries a by-value copy of only the bytes its shaders read. |
-| `NWIIU_NATIVE_CHAIN` | `2` | `color-splash-fast` | Lean native re-dispatch, direct block entry (cschain F1). `2` needs a runner generated with `--chain-blocks`; otherwise it acts as `1`. |
-| `NWIIU_BLOCK_CHAIN` | `1` | `color-splash-fast` | Guarded block-to-block tail calls (cschain F2). Only in a runner generated with `--chain-blocks` (the default of `configs/color-splash.toml`); otherwise no effect. |
+| `NWIIU_NATIVE_CHAIN` | `2` | `color-splash-fast`, `tphd` | Lean native re-dispatch, direct block entry (cschain F1). `2` needs a runner generated with `--chain-blocks`; otherwise it acts as `1`. |
+| `NWIIU_BLOCK_CHAIN` | `1` | `color-splash-fast`, `tphd` | Guarded block-to-block tail calls (cschain F2). Only in a runner generated with `--chain-blocks` (the default of `configs/color-splash.toml`); otherwise no effect. |
 | `NWIIU_GX2_LEAN` | `1` | `color-splash-fast` | Cheaper GX2 / import handler entry on the guest thread (gx2lean). |
 | `NWIIU_BATCH_PASS_ALIGN` | `1` | `color-splash-fast` | Batches flush at render-pass boundaries, not inside the long G-buffer pass (gbuf 2026-12-06, USER decision 12-06). Measured with `NWIIU_MSL_SCALAR_REGS=1`; when testing `NWIIU_MSL_SCALAR_REGS=0`, also set `NWIIU_BATCH_PASS_ALIGN=0`. See the gbuf row below. |
 | `NWIIU_COPY_DEDUP` | `1` | `color-splash-fast` | A repeated identical texture copy in the same batch is skipped (gbuf 2026-12-06). |
