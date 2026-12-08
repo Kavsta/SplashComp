@@ -148,6 +148,26 @@ The executable is `build/wwhd/wwhd-native`. Run it like the Color Splash runner
 Generation writes about 3750 shards (~700 MB) and the build needs several GB of disk; keep Color Splash and WWHD
 in separate `export/` and `build/` subdirectories as above.
 
+Preview runner without the shard build (`--interpreter-only`)
+--------------------------------------------------------------
+
+For a first look at a title (menus, the first scenes) before the multi-GB
+native build exists, generate the project without recompiled blocks. The
+runner keeps the renderer and the profile; every guest instruction runs in the
+interpreter, so 3D scenes are slow (WWHD: menus at 30 fps, Outset cutscenes at
+6-9 fps on an M5), but the build takes about 20 s and 40 MB:
+
+    ./build/nWiiURecomp/nwiiu-recompile --interpreter-only \
+      --config configs/wwhd-eu-v0.toml "$GAME_RPX" export/wwhd-preview
+    cmake -S . -B build/wwhd-preview -DCMAKE_BUILD_TYPE=Release \
+      -DOPENSSL_ROOT_DIR="$(brew --prefix openssl@3)" \
+      -DCMAKE_PREFIX_PATH="$(brew --prefix)" \
+      -DNWIIU_GENERATED_PROGRAM="$PWD/export/wwhd-preview" \
+      -DNWIIU_GENERATED_PREFIX="wwhd"
+    cmake --build build/wwhd-preview --target wwhd-native -j8
+
+Run it exactly like the native runner (`--window`, the same `NWIIU_PROFILE`).
+
 Optional: PGO + ThinLTO build of the runner
 -------------------------------------------
 
