@@ -191,6 +191,33 @@ void test_per_target_blend() {
                   "per-target disabled keeps bit 31 clear");
 }
 
+// tphd-ingame NWIIU_ROP_BLEND: OR / AND logic ops as MAX / MIN blends.
+void test_rop_blend_word() {
+    static_assert(rop3_of(0x00CC0000u) == kRop3Copy && rop3_of(0x00EE0000u) == kRop3Or);
+    const uint32_t or_word = rop_blend_word(0x00EE0000u, 0);
+    test::require((or_word & 0x80000000u) != 0 && (or_word & 0x1Fu) == 1 &&
+                      ((or_word >> 5) & 7u) == 3 && ((or_word >> 8) & 0x1Fu) == 1 &&
+                      ((or_word >> 29) & 1u) == 0,
+                  "OR: blending on, ONE/ONE, MAX, alpha follows colour");
+    const uint32_t and_word = rop_blend_word(0x00880000u, 0);
+    test::require((and_word & 0x80000000u) != 0 && ((and_word >> 5) & 7u) == 2,
+                  "AND: MIN");
+    test::require(rop_blend_word(0x00CC0000u, 0) == 0 &&
+                      rop_blend_word(0x00CC0000u, 0x80010203u) == 0x80010203u,
+                  "copy keeps the game's blend word");
+    test::require(rop_blend_word(0x00EE0100u, 0x80000504u) == 0x80000504u,
+                  "a blending draw keeps its own equation");
+    test::require(rop_blend_word(0x00660000u, 0) == 0, "other ROPs (XOR) stay copy");
+    // exactness: for a source channel of 0x00 or 0xFF (the shadow-caster
+    // masks) OR == MAX and AND == MIN for every destination value
+    for (uint32_t d = 0; d < 256; ++d) {
+        for (uint32_t s : {0x00u, 0xFFu}) {
+            test::require((d | s) == (d > s ? d : s) && (d & s) == (d < s ? d : s),
+                          "mask source: OR == MAX, AND == MIN for any destination");
+        }
+    }
+}
+
 int main() {
     test_r16();
     test_active_mask_is_the_three_way_intersection();
@@ -203,5 +230,6 @@ int main() {
     test_vertex_int();
     test_misc();
     test_per_target_blend();
+    test_rop_blend_word();
     return 0;
 }

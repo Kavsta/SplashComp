@@ -5935,10 +5935,19 @@ private:
             const char* v = NWII_CACHED_GETENV("NWIIU_BLEND");
             return v == nullptr || v[0] != '0';
         }();
-        const uint32_t blend_word =
+        // tphd-ingame NWIIU_ROP_BLEND=1: ROP3 OR / AND as a MAX / MIN blend
+        // (exact for mask passes; gx2_mrt.h rop_blend_word). Off: copy.
+        static const bool rop_blend = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_ROP_BLEND");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        const uint32_t legacy_blend_word =
             blend_enabled_by_env && ((state.cb_color_control >> 8) & 1u) != 0
                 ? (0x80000000u | (state.cb_blend0_control & 0x3FFFFFFFu))
                 : uint32_t{0};
+        const uint32_t blend_word =
+            rop_blend ? rop_blend_word(state.cb_color_control, legacy_blend_word)
+                      : legacy_blend_word;
         if (NWII_CACHED_GETENV("NWIIU_BLEND_TRACE") != nullptr) {
             static std::set<uint64_t> seen;
             const uint64_t k = (static_cast<uint64_t>(blend_word) << 32) |
