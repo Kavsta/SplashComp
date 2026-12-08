@@ -1,4 +1,5 @@
 #include "runtime/gx2_draw_prep.h"
+#include "runtime/gx2_raster_state.h"
 #include "test_support.h"
 
 #include <array>
@@ -310,6 +311,45 @@ void test_triangles_all_modes_and_rebase() {
         test::require(!triangle_expandable(mode), "points/lines are skipped");
     for (uint32_t mode : {4u, 5u, 6u, 0x11u, 0x13u, 0x14u})
         test::require(triangle_expandable(mode), "triangle modes expand");
+}
+
+// tphd-ingame NWIIU_PRIM_LINES: line list / strip / loop as a line list.
+void test_lines_expand_to_line_lists() {
+    std::vector<uint32_t> o;
+    test::require(line_expandable(2) && line_expandable(3) && line_expandable(0x12) &&
+                      !line_expandable(1) && !line_expandable(4) && !line_expandable(6),
+                  "line modes: 2, 3, 0x12 only");
+    expand_lines(2, std::vector<uint32_t>{5, 6, 7, 8, 9}, 0, o);
+    test::require(o == std::vector<uint32_t>{5, 6, 7, 8}, "line list: pairs, odd tail dropped");
+    expand_lines(3, std::vector<uint32_t>{5, 6, 7, 8}, 0, o);
+    test::require(o == std::vector<uint32_t>{5, 6, 6, 7, 7, 8}, "line strip: consecutive pairs");
+    expand_lines(0x12, std::vector<uint32_t>{5, 6, 7}, 0, o);
+    test::require(o == std::vector<uint32_t>{5, 6, 6, 7, 7, 5}, "line loop: strip + closing pair");
+    expand_lines(0x12, std::vector<uint32_t>{5, 6}, 0, o);
+    test::require(o == std::vector<uint32_t>{5, 6}, "two-vertex loop: one segment, no duplicate");
+    expand_lines(3, std::vector<uint32_t>{5}, 0, o);
+    test::require(o.empty(), "one-vertex strip: nothing");
+    expand_lines(3, std::vector<uint32_t>{45, 46, 47}, 40, o);
+    test::require(o == std::vector<uint32_t>{5, 6, 6, 7}, "strip rebased");
+    expand_primitives(2, std::vector<uint32_t>{1, 2, 3, 4}, 0, o);
+    test::require(o == std::vector<uint32_t>{1, 2, 3, 4}, "expand_primitives: lines dispatch");
+    expand_primitives(6, std::vector<uint32_t>{0, 1, 2, 3}, 0, o);
+    test::require(o == std::vector<uint32_t>{0, 1, 2, 2, 1, 3},
+                  "expand_primitives: triangle strip dispatch keeps winding");
+    bool thrown = false;
+    try { expand_lines(1, std::vector<uint32_t>{1, 2}, 0, o); }
+    catch (const std::runtime_error&) { thrown = true; }
+    test::require(thrown, "points are not a line mode");
+    // the raster key bit that selects the line pipeline round-trips the state
+    nwii::runtime::RasterState rs;
+    rs.has_depth = true; rs.depth_test = true; rs.depth_func = 3; rs.cull = 2;
+    const uint64_t key = nwii::runtime::pack_raster_key(rs);
+    test::require(!nwii::runtime::raster_key_lines(key), "triangle keys carry no line bit");
+    const uint64_t line_key = key | nwii::runtime::kRasterKeyLines;
+    test::require(nwii::runtime::raster_key_lines(line_key) && line_key != key &&
+                      *nwii::runtime::unpack_raster_key(line_key) == rs &&
+                      (line_key & nwii::runtime::kRasterKeyAlphaOff) == 0,
+                  "line bit: own pipeline key, raster state unchanged, alpha-off bit free");
 }
 
 // Range + rebase renders the same vertices as the full decode for every mode.
@@ -1263,6 +1303,7 @@ int main() {
     test_invalid_endian_throws();
     test_indices_and_minmax_all_types();
     test_triangles_all_modes_and_rebase();
+    test_lines_expand_to_line_lists();
     test_range_rebase_equals_full_decode();
     test_read_ranges();
     test_stream_cache();

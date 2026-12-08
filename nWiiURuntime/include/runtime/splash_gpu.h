@@ -3040,7 +3040,10 @@ private:
                                    static_cast<uint32_t>(descriptions.size()),
                                    attributes.data(),
                                    static_cast<uint32_t>(attributes.size())};
-        info.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
+        // tphd-ingame NWIIU_PRIM_LINES: raster key bit 57 = line list.
+        info.primitive_type = raster_key_lines(raster_key)
+                                  ? SDL_GPU_PRIMITIVETYPE_LINELIST
+                                  : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
         info.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
         info.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;
         info.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;

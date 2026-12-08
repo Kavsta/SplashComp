@@ -771,6 +771,21 @@ private:
             drawprep::instance_fetch_enabled(NWII_CACHED_GETENV("NWIIU_INSTANCE_FETCH"));
         return on;
     }
+    // tphd-ingame NWIIU_PRIM_LINES=1 (default off; tphd profile): GX2 line
+    // list / strip / loop draws use a line-list pipeline (raster key bit 57)
+    // instead of being skipped. Needs NWIIU_RASTER_STATE (the bit rides on the
+    // raster key); points stay skipped.
+    static bool prim_lines_on() {
+        static const bool on = [] {
+            const char* v = NWII_CACHED_GETENV("NWIIU_PRIM_LINES");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        return on;
+    }
+    bool draws_lines(uint32_t mode) const {
+        return prim_lines_on() && raster_on_ && gpu_->depth_supported() &&
+               drawprep::line_expandable(mode);
+    }
     static bool instancing_on() {
         static const bool on = instance_fetch_on() &&
                                drawprep::instancing_enabled(NWII_CACHED_GETENV("NWIIU_INSTANCING"));
@@ -1533,6 +1548,8 @@ private:
             for (const uint32_t index : expanded) {
                 triangles.push_back(static_cast<int>(index));
             }
+        } else if (drawprep::line_expandable(mode)) {
+            // lines have no triangle form (the 2D software path draws none)
         } else {
             throw std::runtime_error("unsupported GX2 primitive mode " +
                                      std::to_string(mode));
@@ -4736,10 +4753,12 @@ private:
         if (skip_masked && !raster_on_ && state.cb_target_mask == 0) {
             return true;
         }
-        if (!drawprep::triangle_expandable(state.last_draw.mode)) {
+        if (!drawprep::triangle_expandable(state.last_draw.mode) &&
+            !draws_lines(state.last_draw.mode)) {
             // tphd: points / lines (Twilight Princess HD draws a line strip
             // at boot) have no triangle-list form; skip the draw (also on the
-            // software path) instead of aborting the run.
+            // software path) instead of aborting the run. NWIIU_PRIM_LINES
+            // draws the line modes with a line-list pipeline.
             note_primitive_skip(state.last_draw.mode);
             return true;
         }
@@ -5199,9 +5218,11 @@ private:
         if (prep_skip) {
             // indices come from the record (indices_use below)
         } else if (range_mode) {
-            drawprep::expand_triangles(state.last_draw.mode, source_indices,
-                                       range_first, prep_triangles_);
+            drawprep::expand_primitives(state.last_draw.mode, source_indices,
+                                        range_first, prep_triangles_);
             indices = prep_triangles_;
+        } else if (drawprep::line_expandable(state.last_draw.mode)) {
+            drawprep::expand_lines(state.last_draw.mode, source_indices, 0, indices);
         } else {
             const auto triangles =
                 triangle_indices(state.last_draw.mode, source_indices);
@@ -6463,10 +6484,14 @@ private:
         const auto decoded = decode_raster_state(
             state.depth_stencil.args, state.stencil_mask.args,
             state.polygon_control.args, target_mask, depth_bound);
-        if (decoded.cull_all) {
+        const bool lines = draws_lines(state.last_draw.mode);
+        if (decoded.cull_all && !lines) {  // face culling never removes lines
             return false;
         }
         out.key = pack_raster_key(decoded);
+        if (lines) {
+            out.key |= kRasterKeyLines;
+        }
         if (latte_alpha_test_enabled() && latte_alpha_fold_enabled() &&
             (alpha_test_folds(state.alpha_test.valid, state.alpha_test.args[0],
                               state.alpha_test.args[1]) ||
