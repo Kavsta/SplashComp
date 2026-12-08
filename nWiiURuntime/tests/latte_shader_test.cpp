@@ -1,6 +1,7 @@
 #include <array>
 #include <cmath>
 #include <cstdio>
+#include "runtime/gx2_bcn.h"
 #include "runtime/gx2_raster_state.h"
 #include "runtime/latte_shader.h"
 #include "test_support.h"
@@ -1269,6 +1270,47 @@ std::vector<uint8_t> nested_push_program(uint32_t depth, bool pixel) {
     return bytes;
 }
 
+// wwhd4 NWIIU_RT_COMP_MAP: the pixel slot's GX2 component select is applied
+// after SAMPLE / LD from the rsw uniform (render targets are bound unswizzled;
+// WWHD's materials read the shadow mask with compSel 0x01020300, x <- G).
+void test_rt_comp_map_gate() {
+    const auto fs = fetch_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto vs = nested_push_program(3, false);
+    auto ps = pixel_program();  // SAMPLE from resource 0
+    nwii::runtime::latte_set_rt_comp_map_for_test(0);
+    const auto off = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    nwii::runtime::latte_set_rt_comp_map_for_test(1);
+    const auto on = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    put_word(ps, 16, 0x03u);  // LD from resource 0
+    const auto ld = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    nwii::runtime::latte_set_rt_comp_map_for_test(-1);
+    test::require(!has(off.fragment_glsl, "rsw") && !has(off.fragment_glsl, "latte_rsw"),
+                  "gate off: no select uniform, no remap (old text)");
+    test::require(has(on.fragment_glsl, "uvec4 rsw[4];") &&
+                      has(on.fragment_glsl, "vec4 latte_rsw(vec4 t, uint m)") &&
+                      has(on.fragment_glsl, "texel = latte_rsw(texel, rsw[0][0]);"),
+                  "gate on: rsw uniform, helper, remap after SAMPLE");
+    test::require(has(ld.fragment_glsl, "texelFetch(tex0") &&
+                      has(ld.fragment_glsl, "texel = latte_rsw(texel, rsw[0][0]);"),
+                  "gate on: LD results are remapped too");
+    test::require(!has(on.vertex_glsl, "latte_rsw"), "vertex stage untouched");
+    test::require(!on.fragment_spirv.empty() && on.fragment_spirv.front() == 0x07230203u &&
+                      !ld.fragment_spirv.empty() && ld.fragment_spirv.front() == 0x07230203u,
+                  "remapped shaders compile to SPIR-V");
+    // the encoding the helper mirrors: the CPU decode's select (X in the top byte)
+    uint8_t texel[4] = {10, 20, 30, 40};
+    nwii::runtime::component_map_reference(0x01020300u, texel, 4, 255);
+    test::require(texel[0] == 20 && texel[1] == 30 && texel[2] == 40 && texel[3] == 10,
+                  "compSel 01020300 = (G, B, A, R)");
+    uint8_t consts[4] = {10, 20, 30, 40};
+    nwii::runtime::component_map_reference(0x00040506u, consts, 4, 255);
+    test::require(consts[0] == 10 && consts[1] == 0 && consts[2] == 255 && consts[3] == 0,
+                  "selector 4 = 0, 5 = one, 6 = 0");
+    test::require(has(nwii::runtime::latte_rt_comp_map_helper_text(), "s < 6u ? s : 4u"),
+                  "the GLSL helper maps selectors >= 6 to 0 like the CPU decode");
+}
+
 void test_exec_stack_fit_gate() {
     using nwii::runtime::latte_exec_stack_size_for;
     test::require(latte_exec_stack_size_for(0, true) == 4 && latte_exec_stack_size_for(4, true) == 4 &&
@@ -1772,6 +1814,7 @@ int main() {
     test_pixel_output_mask_scans_exports();
     test_depth_view_translation_compiles();
     test_exec_stack_fit_gate();
+    test_rt_comp_map_gate();
     test_discard_fragdepth_gate();
     test_alpha_fold_gate_guards_the_discard();
     test_kcache_rel_gate_indexes_the_window();

@@ -1039,6 +1039,7 @@ private:
                 } else {
                     output << "    vec4 texel = texelFetch(tex" << resource << ", ldCoord, ldMip);\n";
                 }
+                emit_resource_swizzle(output, resource);
                 emit_tex_result("texel", "float");
                 output << "  }\n";
                 continue;
@@ -1167,9 +1168,22 @@ private:
                 output << ", 0.0";
             }
             output << ");\n";
+            emit_resource_swizzle(output, resource);
             emit_tex_result("texel", "float");
             output << "  }\n";
         }
+    }
+
+    // wwhd4 NWIIU_RT_COMP_MAP: the texture's GX2 component select applied in
+    // the shader from the per-slot uniform rsw (identity for textures whose
+    // pixels were already swizzled on upload).
+    void emit_resource_swizzle(std::ostringstream& output, uint32_t resource) const {
+        if (!latte_rt_comp_map_enabled() || std::string_view(stage_) != "pixel" ||
+            resource >= kLatteRtCompMapSlots) {
+            return;
+        }
+        output << "    texel = latte_rsw(texel, rsw[" << (resource >> 2) << "]["
+               << (resource & 3u) << "]);\n";
     }
 
     void emit_export(std::ostringstream& output, uint32_t w0, uint32_t w1) {
@@ -1788,6 +1802,31 @@ uint32_t latte_exec_stack_size(uint32_t max_depth) {
     return latte_exec_stack_size_for(max_depth, true);
 }
 
+namespace {
+std::atomic<int> g_rt_comp_map_override{-1};
+}
+bool latte_rt_comp_map_enabled() {
+    const int o = g_rt_comp_map_override.load();
+    if (o >= 0) return o != 0;
+    static const bool on = [] {
+        const char* v = NWII_CACHED_GETENV("NWIIU_RT_COMP_MAP");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+void latte_set_rt_comp_map_for_test(int value) { g_rt_comp_map_override.store(value); }
+const char* latte_rt_comp_map_helper_text() {
+    // selectors 0-3 = R G B A, 4 = 0, 5 = 1, anything else = 0 (the CPU
+    // decode's component_map_reference); X in the top byte
+    return "uint latte_rsw_sel(uint s) { return s < 6u ? s : 4u; }\n"
+           "vec4 latte_rsw(vec4 t, uint m) {\n"
+           "  if (m == 0x00010203u) return t;\n"
+           "  float c[6] = float[6](t.x, t.y, t.z, t.w, 0.0, 1.0);\n"
+           "  return vec4(c[latte_rsw_sel((m >> 24) & 0xFFu)], c[latte_rsw_sel((m >> 16) & 0xFFu)],\n"
+           "              c[latte_rsw_sel((m >> 8) & 0xFFu)], c[latte_rsw_sel(m & 0xFFu)]);\n"
+           "}\n";
+}
+
 bool latte_tex_array_enabled() {
     const int o = g_tex_array_override.load();
     if (o >= 0) return o != 0;
@@ -1950,6 +1989,10 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
     if (alpha_test) {
         fragment << "vec4 at; ";
     }
+    // wwhd4 NWIIU_RT_COMP_MAP: one GX2 component-select word per pixel slot
+    if (latte_rt_comp_map_enabled()) {
+        fragment << "uvec4 rsw[" << (kLatteRtCompMapSlots / 4) << "]; ";
+    }
     fragment << "};\n";
     if (alpha_test && latte_alpha_fold_enabled()) {
         // NWIIU_ALPHA_FOLD: the pipeline folds this to false for draws whose
@@ -1970,7 +2013,9 @@ LatteStage translate_pixel_stage(std::span<const uint8_t> ps_program,
                           : ") uniform sampler2D tex")
                  << result.sampler_slots[i] << ";\n";
     }
-    fragment << kMulHiHelpers << (latte_mul_nonieee_enabled() ? latte_mul0_helper_text() : "") << "void main() {\n";
+    fragment << kMulHiHelpers << (latte_mul_nonieee_enabled() ? latte_mul0_helper_text() : "")
+             << (latte_rt_comp_map_enabled() ? latte_rt_comp_map_helper_text() : "")
+             << "void main() {\n";
     if (NWII_CACHED_GETENV("NWIIU_GPU_DEBUG_SAMPLE") != nullptr &&
         !result.sampler_slots.empty()) {
         fragment << "  outColor0 = texelFetch(tex"

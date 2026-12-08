@@ -565,6 +565,29 @@ void test_exec_stack_fit_salts_keys() {
     latte_set_exec_stack_fit_for_test(-1);
 }
 
+// wwhd4: NWIIU_RT_COMP_MAP adds the rsw uniform and a remap per fetch, so it
+// salts the content key, the stage keys and the stamp-free ids; off = old keys.
+void test_rt_comp_map_salts_keys() {
+    Fixture f;
+    const std::vector<uint8_t> ps{1, 2, 3, 4, 5, 6, 7, 8};
+    latte_set_rt_comp_map_for_test(0);
+    const auto k_off = content_key(f.input(), "s");
+    const auto st_off = ps_stage_key(ps, "s");
+    const auto id_off = ps_stage_id(ps);
+    latte_set_rt_comp_map_for_test(1);
+    const auto k_on = content_key(f.input(), "s");
+    const auto st_on = ps_stage_key(ps, "s");
+    const auto id_on = ps_stage_id(ps);
+    latte_set_rt_comp_map_for_test(-1);
+    test::require(!(k_off == k_on), "rt-comp-map salts the content key");
+    test::require(!(st_off == st_on), "rt-comp-map salts the PS stage key");
+    test::require(!(id_off == id_on), "rt-comp-map salts the stamp-free PS id");
+    latte_set_rt_comp_map_for_test(0);
+    test::require(content_key(f.input(), "s") == k_off && ps_stage_key(ps, "s") == st_off,
+                  "off: keys unchanged");
+    latte_set_rt_comp_map_for_test(-1);
+}
+
 // wwhd3: load_hit returns a stored translation (with its key) and never
 // translates or writes on a miss.
 void test_load_hit_never_translates() {
@@ -755,6 +778,7 @@ int main() {
     test_live_counter_split();
     test_trig_turns_salts_keys();
     test_exec_stack_fit_salts_keys();
+    test_rt_comp_map_salts_keys();
     test_load_hit_never_translates();
     test_hash_stability();
     test_serialization_roundtrip();
