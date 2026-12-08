@@ -3,6 +3,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_depth_array.h"
 #include "runtime/async_render.h"
 #include "test_support.h"
 
@@ -2535,6 +2536,65 @@ void test_replay_retirement_preserves_bound_descriptors() {
                   "a pending async snapshot retains descriptor bytes after arena reuse");
 }
 
+// wwhd4 NWIIU_DL_DEPTH_VIEW: a recorded GX2SetDepthBuffer replays the depth
+// buffer as it was at record time (view slice), not the live struct the game
+// has since moved to another slice; gate off = the live pointer (old).
+void test_display_list_depth_buffer_view_snapshot() {
+    constexpr uint32_t kDepthStruct = 0x2C100000;
+    for (const int gate : {0, 1}) {
+        nwii::runtime::dl_depth_view_set_for_test(gate);
+        auto image = make_image();
+        image.memory.map(kDisplayList, 0x400, {true, true, false});
+        image.memory.map(kDepthStruct, 0x100, {true, true, false});
+        const std::pair<uint32_t, const char*> imports[]{
+            {kBeginDisplayListImport, "GX2BeginDisplayListEx"},
+            {kEndDisplayListImport, "GX2EndDisplayList"},
+            {kCallDisplayListImport, "GX2CallDisplayList"},
+            {kSetDepthBufferImport, "GX2SetDepthBuffer"},
+        };
+        for (const auto& [at, name] : imports)
+            image.imports.emplace(at, nwii::runtime::ImportTarget{"gx2", name});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        const auto call = [&](uint32_t pc, uint32_t a = 0, uint32_t b = 0) {
+            CPUContext cpu;
+            cpu.pc = pc; cpu.lr = kReturn; cpu.gpr[3] = a; cpu.gpr[4] = b;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "depth view fixture imports succeed");
+            return cpu.gpr[3];
+        };
+        // a 3-slice 2D array depth buffer, view on slice 0 while recording
+        image.memory.write32(kDepthStruct + 0x00, 5, 0);
+        image.memory.write32(kDepthStruct + 0x0C, 3, 0);
+        image.memory.write32(kDepthStruct + 0x24, 0x21913800, 0);
+        image.memory.write32(kDepthStruct + 0x78, 0, 0);
+        image.memory.write32(kDepthStruct + 0x7C, 1, 0);
+        call(kBeginDisplayListImport, kDisplayList, 0x200);
+        call(kSetDepthBufferImport, kDepthStruct);
+        const auto size = call(kEndDisplayListImport);
+        image.memory.write32(kDepthStruct + 0x78, 2, 0);  // the game moves on
+        call(kCallDisplayListImport, kDisplayList, size);
+        const uint32_t bound = runtime.gx2().state().depth_buffer_address;
+        test::require(image.memory.read32(bound + 0x24, 0) == 0x21913800,
+                      "the replayed depth buffer describes the same surface");
+        if (gate == 1) {
+            test::require(bound != kDepthStruct && image.memory.read32(bound + 0x78, 0) == 0,
+                          "gate on: replay binds the recorded copy (viewFirstSlice 0)");
+            test::require(nwii::runtime::Gx2RuntimeTestAccess::pressure(runtime.gx2(), 400) == 0,
+                          "gate on: the bound depth copy keeps its replay block");
+        } else {
+            test::require(bound == kDepthStruct && image.memory.read32(bound + 0x78, 0) == 2,
+                          "gate off: replay binds the live struct (viewFirstSlice 2, old)");
+        }
+    }
+    nwii::runtime::dl_depth_view_set_for_test(-1);
+    test::require(nwii::runtime::dl_depth_payload_bytes(true, true, 0xAC) == 0xAC &&
+                      nwii::runtime::dl_depth_payload_bytes(false, true, 0xAC) == 0 &&
+                      nwii::runtime::dl_depth_payload_bytes(true, false, 0xAC) == 0,
+                  "payload only for depth-buffer commands with the gate on");
+}
+
 void test_uncalled_display_lists_do_not_reserve_replay_arena() {
     auto image = make_image();
     image.memory.map(kDisplayList, 257 * 0x200, {true, true, false});
@@ -4637,6 +4697,7 @@ int main() {
     test_display_list_counts_hle_commands();
     test_display_list_rerecord_reuses_transient_storage();
     test_replay_retirement_preserves_bound_descriptors();
+    test_display_list_depth_buffer_view_snapshot();
     test_uncalled_display_lists_do_not_reserve_replay_arena();
     test_idle_uncalled_display_list_stays_callable();
     // This fixture asserts persistent index addresses after later draws. The

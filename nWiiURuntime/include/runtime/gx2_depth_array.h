@@ -78,6 +78,36 @@ constexpr bool depth_only_pass_resize(bool on, uint8_t active_colour_mask, bool 
            (depth_w != colour_w || depth_h != colour_h);
 }
 
+// wwhd4 NWIIU_DL_DEPTH_VIEW=1 (default off; on in the wwhd profiles): a
+// GX2SetDepthBuffer / GX2ClearDepthStencilEx recorded into a display list keeps
+// the GX2DepthBuffer it was recorded with (a by-value copy, like the colour
+// buffer and texture setters already do), so a replay sees the view slice the
+// game had set at record time. On hardware the recorded PM4 carries
+// DB_DEPTH_VIEW computed at that moment (Cemu: GX2SetDepthBuffer writes
+// viewFirstSlice into DB_DEPTH_VIEW at call time). Wind Waker HD records its
+// three shadow cascades with one GX2DepthBuffer whose viewFirstSlice it moves
+// 0 -> 1 -> 2: replaying through the live pointer sent all three into slice 2.
+inline std::atomic<int>& dl_depth_view_override() {
+    static std::atomic<int> value{-1};
+    return value;
+}
+inline void dl_depth_view_set_for_test(int value) { dl_depth_view_override().store(value); }
+inline bool dl_depth_view_enabled() {
+    const int o = dl_depth_view_override().load();
+    if (o >= 0) return o != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_DL_DEPTH_VIEW");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+// Display-list payload bytes for a recorded GX2 command that takes a depth
+// buffer in r3 (0 = the live pointer is replayed, the old behaviour).
+inline uint32_t dl_depth_payload_bytes(bool on, bool depth_buffer_command,
+                                       uint32_t depth_buffer_size) {
+    return on && depth_buffer_command ? depth_buffer_size : 0u;
+}
+
 inline constexpr uint32_t kGx2SurfaceDim2DArray = 5;
 
 // Slices of a GX2 view (depth / colour buffer viewFirstSlice, viewNumSlices)

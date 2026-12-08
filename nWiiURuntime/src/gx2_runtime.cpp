@@ -9,6 +9,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_depth_array.h"
 #include "runtime/render_thread.h"
 #include "runtime/display_list_retire.h"
 #include "runtime/dl_slow.h"
@@ -2116,7 +2117,12 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
         : (state_regs_on() && (name == "GX2SetAlphaTestReg" ||
                                name == "GX2SetStencilMaskReg"))
             ? 8u
-            : 0);
+            // wwhd4 NWIIU_DL_DEPTH_VIEW: the depth buffer (its view slice)
+            // as it was when the command was recorded
+            : dl_depth_payload_bytes(dl_depth_view_enabled(),
+                                     name == "GX2SetDepthBuffer" ||
+                                         name == "GX2ClearDepthStencilEx",
+                                     kDepthBufferSize));
     display_list_payload_arg_.push_back(
         name == "GX2DrawIndexedEx" ? PayloadArg::indices_r6
         : (name == "GX2SetVertexUniformReg" || name == "GX2SetPixelUniformReg")
@@ -2262,6 +2268,8 @@ bool Gx2Runtime::replay_block_is_bound(uint32_t address, uint32_t capacity) cons
         if (contains(pointer)) return true;
     for (const auto& buffer : state_.color_buffers)
         if (buffer.valid && contains(buffer.args[0])) return true;
+    // wwhd4 NWIIU_DL_DEPTH_VIEW: a replayed depth buffer copy stays bound too
+    if (contains(state_.depth_buffer_address)) return true;
     return false;
 }
 
@@ -2409,6 +2417,7 @@ void Gx2Runtime::retire_stale_display_lists() {
         for (const auto pointer : state_.vertex_texture_addresses) bound_ranges.add(pointer);
         for (const auto& buffer : state_.color_buffers)
             if (buffer.valid) bound_ranges.add(buffer.args[0]);
+        bound_ranges.add(state_.depth_buffer_address);  // wwhd4 NWIIU_DL_DEPTH_VIEW
     }
     for (auto it = recorded_display_lists_.begin();
          it != recorded_display_lists_.end(); ++it) {
@@ -4574,10 +4583,13 @@ runtime.register_handler(
             // after the draws whose output the copy is meant to consume.
             // GPU-resident source: the renderer copies on the GPU and the
             // guest-memory copy (8-10 ms/swap in Color Splash) is skipped.
+            // color[] = srcMip, srcSlice, dstMip, dstSlice (wwhd4: traces)
             if (surface_op({Gx2SurfaceOp::Kind::copy, cpu.gpr[3], cpu.gpr[6],
                             0,
                             cpu.gpr[4] | cpu.gpr[5] | cpu.gpr[7] |
-                                cpu.gpr[8], {}, cpu.pc})) {
+                                cpu.gpr[8],
+                            {cpu.gpr[4], cpu.gpr[5], cpu.gpr[7], cpu.gpr[8]},
+                            cpu.pc})) {
                 return HleAction::return_to_lr;
             }
             flush_lazy_scan_all();
@@ -5957,7 +5969,8 @@ runtime.register_handler(
                 return HleAction::return_to_lr;
             }
             if (surface_op({Gx2SurfaceOp::Kind::copy, cpu.gpr[3], cpu.gpr[6], 0,
-                            cpu.gpr[4] | cpu.gpr[5] | cpu.gpr[7] | cpu.gpr[8], {}, cpu.pc})) {
+                            cpu.gpr[4] | cpu.gpr[5] | cpu.gpr[7] | cpu.gpr[8],
+                            {cpu.gpr[4], cpu.gpr[5], cpu.gpr[7], cpu.gpr[8]}, cpu.pc})) {
                 return HleAction::return_to_lr;
             }
             flush_lazy_scan_all();
