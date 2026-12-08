@@ -29,6 +29,18 @@ public:
 
     void register_handlers(CafeRuntime& runtime);
 
+    // tphd-render NWIIU_FS_EARLY_INIT=1 (default off; on in NWIIU_PROFILE=tphd):
+    // the filesystem counts as initialised before FSInit, like Cemu
+    // (coreinit_FS.cpp sFSInitialized = true: "some games rely on FSInit being
+    // called before main()? Twilight Princess for example reads files before it
+    // calls FSInit"). Off, FSAddClient / FSInitCmdBlock / commands before FSInit
+    // fail (FATAL / FS_ERROR_NOT_INIT), so Twilight Princess HD never loaded
+    // InputMap_game.binput (its controller mapping) and los.bin.
+    static bool early_init_enabled(const char* value) {
+        return value != nullptr && value[0] != '\0' && value[0] != '0';
+    }
+    bool initialized() const { return fs_initialized_; }
+
     // tphd-hle: FS*Async completion. The async entry points run the matching
     // synchronous command at once (the content is local) and then post the
     // FSAsyncResult message to the caller's ioMsgQueue through this hook

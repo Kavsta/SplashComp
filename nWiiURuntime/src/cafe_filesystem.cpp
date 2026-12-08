@@ -235,6 +235,9 @@ CafeFilesystem::CafeFilesystem(
     if (save_root) {
         save_root_ = canonical_root(*save_root);
     }
+    // NWIIU_FS_EARLY_INIT: initialised from the start (Cemu); FSShutdown still
+    // resets it and FSInit sets it again.
+    fs_initialized_ = early_init_enabled(std::getenv("NWIIU_FS_EARLY_INIT"));
 }
 
 std::filesystem::path CafeFilesystem::canonical_root(

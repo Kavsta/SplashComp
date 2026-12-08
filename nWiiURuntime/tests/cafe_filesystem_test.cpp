@@ -824,6 +824,51 @@ void test_system_language_resource() {
                   "system language file closes normally");
 }
 
+// tphd-render NWIIU_FS_EARLY_INIT: Twilight Princess HD adds its client, inits a
+// command block and opens InputMap_game.binput / los.bin before it calls
+// FSInit. Cemu treats the filesystem as initialised from the start; with the
+// gate the runtime does the same (read when the filesystem is constructed),
+// FSShutdown still tears it down and FSInit brings it back.
+void test_early_init_gate() {
+    TempTree tree;
+    test::require(!CafeFilesystem::early_init_enabled(nullptr) &&
+                      !CafeFilesystem::early_init_enabled("0") &&
+                      !CafeFilesystem::early_init_enabled("") &&
+                      CafeFilesystem::early_init_enabled("1"),
+                  "NWIIU_FS_EARLY_INIT parses like the other gates");
+    {
+        Fixture off(tree.title, tree.save);
+        test::require(!off.filesystem.initialized() &&
+                          off.call("FSAddClient", {kClientA, kAllErrors}) == kFatal,
+                      "gate off: client add before FSInit still fails");
+    }
+    setenv("NWIIU_FS_EARLY_INIT", "1", 1);
+    Fixture early(tree.title, tree.save);
+    unsetenv("NWIIU_FS_EARLY_INIT");
+    test::require(early.filesystem.initialized(), "gate on: initialised before FSInit");
+    early.call("FSInitCmdBlock", {kCmdA});
+    test::require(early.call("FSAddClient", {kClientA, kAllErrors}) == kOk,
+                  "gate on: client add before FSInit succeeds");
+    early.string(kPath, "/vol/content/Common/test.bin");
+    early.string(kMode, "r");
+    test::require(early.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle,
+                                            kAllErrors}) == kOk &&
+                      early.handle() != 0,
+                  "gate on: a content file opens before FSInit");
+    test::require(early.call("FSCloseFile", {kClientA, kCmdA, early.handle(),
+                                             kAllErrors}) == kOk,
+                  "gate on: and closes");
+    test::require(early.call("FSInit") == kOk &&
+                      early.call("FSAddClient", {kClientA, kAllErrors}) == kAlreadyOpen,
+                  "a later FSInit keeps the early client");
+    early.call("FSShutdown");
+    test::require(early.call("FSGetLastError", {kClientA}) == kErrorNotInit,
+                  "FSShutdown still uninitialises");
+    early.call("FSInit");
+    test::require(early.call("FSAddClient", {kClientA, kAllErrors}) == kOk,
+                  "FSInit after shutdown initialises again");
+}
+
 int main() {
     test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
@@ -833,6 +878,7 @@ int main() {
     test_save_write_preflights_entire_guest_buffer();
     test_save_init_dir_uses_declared_save_status();
     test_modes_save_absence_state_and_exception_translation();
+    test_early_init_gate();
     // hitches NWIIU_FS_READ_BULK: the end-to-end reads give the same results
     // with the bulk copy (1 MiB stream chunks, validated memcpy or fallback).
     nwii::runtime::fsbulk::override_mode() = 1;
