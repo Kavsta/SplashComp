@@ -856,6 +856,12 @@ def cmd_coverage(args):
       ' (+%d without), %d distinct identities.' % (
           len(st), sum(r['stage'] == 'VS' for r in rows), sum(r['stage'] == 'PS' for r in rows), len(doc['pipelines']),
           ', '.join('%s %d' % kv for kv in sorted(conv.recipe_count.items())), len(units), no_src, len(J)))
+    game_vs = sum(1 for k in progs.by if k[0] == 'VS')
+    game_ps = sum(1 for k in progs.by if k[0] == 'PS')
+    w('')
+    w('The template holds what its contributors played: %d VS / %d PS programs of the %d / %d in this dump\'s shader '
+      'files. 100 %% here = everything they saw, not the whole game.' % (
+          len({s['hash'] for s in st if s['vertex']}), len({s['hash'] for s in st if not s['vertex']}), game_vs, game_ps))
     w('')
     w('| | covered | of | % |')
     w('|---|---|---|---|')
