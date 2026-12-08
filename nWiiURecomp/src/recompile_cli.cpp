@@ -137,6 +137,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> batch_accounting;
     std::optional<bool> lean_guard;
     std::string tar_path;
+    bool interpreter_only = false;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -162,6 +163,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                 break;
             }
             tar_path = std::string(arguments[index]);
+        } else if (arguments[index] == "--interpreter-only") {
+            interpreter_only = true;
         } else {
             positional.push_back(arguments[index]);
         }
@@ -170,7 +173,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] [--tar <file|->] "
+                 "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
@@ -191,6 +194,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         project_options.lean_guard =
             lean_guard.value_or(config.generator_lean_guard);
         project_options.tar_path = tar_path;
+        project_options.interpreter_only = interpreter_only;
         if (project_options.lean_guard && !project_options.chain_blocks) {
             std::fprintf(stderr,
                          "warning: --lean-guard has no effect without "
@@ -220,7 +224,11 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
              << (project_options.lean_guard
                     ? (project_options.chain_blocks ? " lean-guard=on"
                                                     : " lean-guard=on (inactive)")
-                    : "") << '\n';
+                    : "")
+             << (project_options.interpreter_only
+                     ? " interpreter-only=on (no recompiled blocks)"
+                     : "")
+             << '\n';
         for (const uint32_t hook : summary.uncovered_hooks) {
             text << "WARNING: hook " << std::hex << std::uppercase
                  << std::setw(8) << std::setfill('0') << hook << std::dec
