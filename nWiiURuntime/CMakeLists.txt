@@ -662,6 +662,11 @@ target_include_directories(cafe_fs_trace_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_fs_trace_on COMMAND cafe_fs_trace_test on)
 add_test(NAME cafe_fs_trace_off COMMAND cafe_fs_trace_test off)
 
+add_executable(gx2_poly_offset_test tests/gx2_poly_offset_test.cpp)
+target_include_directories(gx2_poly_offset_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(gx2_poly_offset_test PRIVATE ZLIB::ZLIB)
+add_test(NAME gx2_poly_offset_test COMMAND gx2_poly_offset_test)
+
 add_executable(gx2_depth_array_test tests/gx2_depth_array_test.cpp)
 target_include_directories(gx2_depth_array_test PRIVATE include ../nWiiUAnalyzer/tests)
 target_link_libraries(gx2_depth_array_test PRIVATE ZLIB::ZLIB)

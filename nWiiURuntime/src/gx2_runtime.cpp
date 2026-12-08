@@ -10,6 +10,7 @@
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/gx2_poly_offset.h"
 #include "runtime/render_thread.h"
 #include "runtime/display_list_retire.h"
 #include "runtime/dl_slow.h"
@@ -2122,6 +2123,8 @@ uint32_t Gx2Runtime::register_display_list_handler(std::string name,
         : (state_regs_on() && (name == "GX2SetAlphaTestReg" ||
                                name == "GX2SetStencilMaskReg"))
             ? 8u
+        // wwhd4 NWIIU_POLY_OFFSET: the register words as recorded
+        : (poly_offset_enabled() && name == "GX2SetPolygonOffsetReg") ? 20u
             // wwhd4 NWIIU_DL_DEPTH_VIEW: the depth buffer (its view slice)
             // as it was when the command was recorded
             : dl_depth_payload_bytes(dl_depth_view_enabled(),
@@ -3409,7 +3412,9 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
     runtime.register_handler(
         "gx2", "GX2SetPolygonOffset",
         [this](CPUContext& cpu, GuestMemory&) {
-            const auto values = float_arguments<3>(cpu);
+            // wwhd4: all five (frontOffset, frontScale, backOffset, backScale,
+            // clamp) as float bits; NWIIU_POLY_OFFSET reads them.
+            const auto values = float_arguments<5>(cpu);
             std::copy(values.begin(), values.end(),
                       state_.polygon_offset.args.begin());
             state_.polygon_offset.valid = true;
@@ -5076,6 +5081,17 @@ runtime.register_handler(
                 for (uint32_t i = 0; i < 5; ++i) w.push_back(memory_.read32(cpu.gpr[3] + 4 * i, cpu.pc));
                 polyofs_log("GX2SetPolygonOffsetReg(words)", w);
             }
+            // wwhd4: the register words (FRONT_SCALE x16, FRONT_OFFSET, BACK_SCALE
+            // x16, BACK_OFFSET, CLAMP) stored like GX2SetPolygonOffset's floats.
+            std::array<uint32_t, 5> words{};
+            for (uint32_t i = 0; i < 5; ++i) words[i] = memory_.read32(cpu.gpr[3] + 4 * i, cpu.pc);
+            const auto o = poly_offset_from_reg(words);
+            state_.polygon_offset.args[0] = std::bit_cast<uint32_t>(o.front_offset);
+            state_.polygon_offset.args[1] = std::bit_cast<uint32_t>(o.front_scale);
+            state_.polygon_offset.args[2] = std::bit_cast<uint32_t>(o.back_offset);
+            state_.polygon_offset.args[3] = std::bit_cast<uint32_t>(o.back_scale);
+            state_.polygon_offset.args[4] = std::bit_cast<uint32_t>(o.clamp);
+            state_.polygon_offset.valid = true;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
