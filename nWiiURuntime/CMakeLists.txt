@@ -158,6 +158,23 @@ add_test(NAME cafe_runtime_test COMMAND cafe_runtime_test)
 add_test(NAME cafe_script_only_active_test COMMAND cafe_runtime_test --script-only-active)
 add_test(NAME cafe_script_only_idle_test COMMAND cafe_runtime_test --script-only-idle)
 
+# pm33: macOS menu controls through AppKit's action dispatch on a synthetic menu bar
+if(APPLE)
+    add_executable(mac_menu_controls_test tests/mac_menu_controls_test.cpp)
+    set_source_files_properties(tests/mac_menu_controls_test.cpp PROPERTIES
+        COMPILE_OPTIONS "-x;objective-c++;-fobjc-arc")
+    target_link_libraries(mac_menu_controls_test PRIVATE nwiiu_runtime "-framework AppKit")
+    target_include_directories(mac_menu_controls_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME mac_menu_controls_test COMMAND mac_menu_controls_test)
+    set_tests_properties(mac_menu_controls_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# pm33: DsuController over loopback UDP (fake DSU server, synthetic packets)
+add_executable(dsu_controller_test tests/dsu_controller_test.cpp)
+target_link_libraries(dsu_controller_test PRIVATE nwiiu_runtime)
+target_include_directories(dsu_controller_test PRIVATE ../nWiiUAnalyzer/tests)
+add_test(NAME dsu_controller_test COMMAND dsu_controller_test)
+
 add_executable(cafe_proc_ui_test tests/cafe_proc_ui_test.cpp)
 target_link_libraries(cafe_proc_ui_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_proc_ui_test PRIVATE ../nWiiUAnalyzer/tests)
@@ -545,6 +562,13 @@ if(TARGET SDL3::SDL3)
     target_include_directories(sdl_controller_test PRIVATE ../nWiiUAnalyzer/tests)
     add_test(NAME sdl_controller_test COMMAND sdl_controller_test)
     set_tests_properties(sdl_controller_test PROPERTIES SKIP_RETURN_CODE 77)
+
+    # pm33: GamePad touch mapping + SDL controller at 1 kHz, dummy video driver, virtual pads
+    add_executable(sdl_input_e2e_test tests/sdl_input_e2e_test.cpp)
+    target_link_libraries(sdl_input_e2e_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(sdl_input_e2e_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME sdl_input_e2e_test COMMAND sdl_input_e2e_test)
+    set_tests_properties(sdl_input_e2e_test PROPERTIES SKIP_RETURN_CODE 77)
 
     add_executable(sdl_present_geometry_test tests/sdl_present_geometry_test.cpp)
     target_link_libraries(sdl_present_geometry_test PRIVATE nwiiu_runtime SDL3::SDL3)
