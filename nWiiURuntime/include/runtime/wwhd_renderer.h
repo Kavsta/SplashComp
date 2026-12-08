@@ -4303,6 +4303,21 @@ private:
     }
 
     // Unbound hole below an active colour slot: a same-size scratch target.
+    // wwhd4 NWIIU_DEPTH_ONLY_PASS: never-written colour target of a depth-only
+    // pass, sized like its depth buffer (format kept: same pipeline formats).
+    WwhdGpu::Texture depth_only_placeholder(uint32_t width, uint32_t height,
+                                            HostFormat format) {
+        const auto key = std::tuple{width, height, static_cast<uint32_t>(format)};
+        auto found = depth_only_placeholders_.find(key);
+        if (found == depth_only_placeholders_.end()) {
+            found = depth_only_placeholders_
+                        .emplace(key, gpu_->create_target(width, height, {}, format,
+                                                          rs(width, height)))
+                        .first;
+        }
+        return found->second;
+    }
+
     WwhdGpu::Texture mrt_placeholder(uint32_t width, uint32_t height) {
         const auto key = std::pair{width, height};
         auto found = mrt_placeholders_.find(key);
@@ -5628,6 +5643,26 @@ private:
                     kRoleColor);
             }
         }
+        // wwhd4 NWIIU_DEPTH_ONLY_PASS: a draw that writes no colour renders at
+        // the depth buffer's size (colour placeholder, MRT slots dropped);
+        // `pass_output` replaces `output` as the pass target from here on.
+        WwhdGpu::Texture pass_output = output;
+        if (mrt_active_on_ && raster_on_ && gpu_->depth_supported() &&
+            state.depth_buffer_address != 0 && depth_only_pass_enabled()) {
+            const auto ds = depth_view_surface(state.depth_buffer_address);
+            if (depth_only_pass_resize(true, mrt_plan.active, ds.image != 0, output.width,
+                                       output.height, ds.width, ds.height)) {
+                pass_output = depth_only_placeholder(ds.width, ds.height, output.format);
+                mrt_targets.clear();
+                if (++depth_only_passes_ <= 4 || visual_trace_active()) {
+                    std::fprintf(stderr,
+                                 "DEPTH-ONLY-PASS swap=%llu d=%llu depth=%08X %ux%u colour0 %ux%u\n",
+                                 static_cast<unsigned long long>(swap_count_),
+                                 static_cast<unsigned long long>(state.draw_count), ds.image,
+                                 ds.width, ds.height, output.width, output.height);
+                }
+            }
+        }
         std::vector<SDL_GPUSampler*> ps_samplers;
         if (sampler_state_on_) {
             size_t sampler_index = 0;
@@ -6047,7 +6082,7 @@ private:
                 vertex_uniforms.end(),
                 {std::bit_cast<uint32_t>(vertex_zmode_value(state.clip_half_z)),
                  0u, 0u, 0u});
-            if (!build_raster(state, output, target_mask, raster_storage)) {
+            if (!build_raster(state, pass_output, target_mask, raster_storage)) {
                 return true;  // culled both faces / empty scissor: nothing to draw
             }
             if (mrt_active_on_) {
@@ -6070,7 +6105,7 @@ private:
                        blend_word};
         TargetDumpGroup dump_group;
         const bool dumping =
-            target_dump_begin(state, output, mrt_targets, raster, dump_group);
+            target_dump_begin(state, pass_output, mrt_targets, raster, dump_group);
         draw_input_dump(state, translated);
         if (state.last_draw.mode == 0x13 &&
             uses_constant_indexed_rect_shader(translated)) {
@@ -6133,7 +6168,7 @@ private:
                              source_indices.size(), rects->size());
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
-            gpu_->draw_rects(pipeline_key, translated, output, streams, *rects,
+            gpu_->draw_rects(pipeline_key, translated, pass_output, streams, *rects,
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
                              sampled, extras, raster);
         } else {
@@ -6175,7 +6210,7 @@ private:
                 }
             }
             CostScope submit_cost(render_timing_ ? &render_cost_.submit_ns : nullptr);
-            gpu_->draw(pipeline_key, translated, output, streams_use, indices_use,
+            gpu_->draw(pipeline_key, translated, pass_output, streams_use, indices_use,
                        vertex_uniforms, pixel_uniforms, vertex_sampled, sampled,
                        extras, raster);
             // Miss path: build the record from what was just drawn (admitted
@@ -10587,6 +10622,9 @@ private:
     std::map<uint64_t, uint32_t> ps_export_masks_;
     std::map<uint32_t, std::pair<uint64_t, uint64_t>> gpu_write_stamps_;
     std::map<std::pair<uint32_t, uint32_t>, WwhdGpu::Texture> mrt_placeholders_;
+    std::map<std::tuple<uint32_t, uint32_t, uint32_t>, WwhdGpu::Texture>
+        depth_only_placeholders_;  // wwhd4 NWIIU_DEPTH_ONLY_PASS
+    uint64_t depth_only_passes_{};
     std::map<DepthMapKey, WwhdGpu::Texture> depth_snapshots_;
     std::map<TargetKey, DepthArrayEntry> depth_arrays_;  // wwhd4 NWIIU_DEPTH_ARRAY
     uint64_t depth_array_copies_{};

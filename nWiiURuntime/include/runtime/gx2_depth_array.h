@@ -47,6 +47,37 @@ inline bool depth_array_enabled() {
     return on;
 }
 
+// wwhd4 NWIIU_DEPTH_ONLY_PASS=1 (default off; on in the wwhd profiles): a draw
+// that writes no colour renders at its depth buffer's size. Latte has no
+// render-area limit from an unwritten colour buffer (the scissor bounds the
+// draw) and Cemu attaches no colour buffer to such a pass, so a 1024x1024
+// shadow cascade drawn while a smaller colour buffer 0 stays bound fills the
+// whole cascade. SDL_GPU clips the pass to the smallest attachment, so the
+// draw gets a colour placeholder of the depth size (never written) instead of
+// the bound buffer. Runtime only, no shader key changes.
+inline std::atomic<int>& depth_only_pass_override() {
+    static std::atomic<int> value{-1};
+    return value;
+}
+inline void depth_only_pass_set_for_test(int value) { depth_only_pass_override().store(value); }
+inline bool depth_only_pass_enabled() {
+    const int o = depth_only_pass_override().load();
+    if (o >= 0) return o != 0;
+    static const bool on = [] {
+        const char* v = std::getenv("NWIIU_DEPTH_ONLY_PASS");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
+}
+// The pass size decision: a placeholder only when no colour slot is written,
+// a depth surface is bound and its size differs from colour buffer 0.
+constexpr bool depth_only_pass_resize(bool on, uint8_t active_colour_mask, bool depth_bound,
+                                      uint32_t colour_w, uint32_t colour_h, uint32_t depth_w,
+                                      uint32_t depth_h) {
+    return on && active_colour_mask == 0 && depth_bound && depth_w != 0 && depth_h != 0 &&
+           (depth_w != colour_w || depth_h != colour_h);
+}
+
 inline constexpr uint32_t kGx2SurfaceDim2DArray = 5;
 
 // Slices of a GX2 view (depth / colour buffer viewFirstSlice, viewNumSlices)

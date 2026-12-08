@@ -1,6 +1,7 @@
-// wwhd4 NWIIU_DEPTH_ARRAY: pure helpers for GPU-rendered depth arrays
-// (render-to-slice keys, clear ranges, the slot dim of the shader key, stale
-// layers of an assembled array). Synthetic data only.
+// wwhd4 NWIIU_DEPTH_ARRAY / NWIIU_DEPTH_ONLY_PASS: pure helpers for
+// GPU-rendered depth arrays (render-to-slice keys, clear ranges, the slot dim
+// of the shader key, stale layers of an assembled array) and the depth-only
+// pass size. Synthetic data only.
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_format.h"
 #include "test_support.h"
@@ -103,6 +104,29 @@ void test_gate() {
                   "env follows NWIIU_DEPTH_ARRAY (default off)");
 }
 
+// wwhd4 NWIIU_DEPTH_ONLY_PASS: the pass follows the depth buffer only for
+// draws that write no colour and whose depth size differs from colour 0.
+void test_depth_only_pass_resize() {
+    test::require(depth_only_pass_resize(true, 0, true, 1280, 720, 1024, 1024),
+                  "cascade drawn with a 1280x720 colour buffer bound: depth size");
+    test::require(!depth_only_pass_resize(false, 0, true, 1280, 720, 1024, 1024),
+                  "gate off: colour buffer size (old)");
+    test::require(!depth_only_pass_resize(true, 1, true, 1280, 720, 1024, 1024),
+                  "a draw that writes colour 0 keeps its colour target");
+    test::require(!depth_only_pass_resize(true, 2, true, 1280, 720, 1024, 1024),
+                  "a draw that writes an MRT slot keeps the colour set");
+    test::require(!depth_only_pass_resize(true, 0, true, 1024, 1024, 1024, 1024),
+                  "same size: nothing to change (depth pre-pass of the scene)");
+    test::require(!depth_only_pass_resize(true, 0, false, 1280, 720, 1024, 1024) &&
+                      !depth_only_pass_resize(true, 0, true, 1280, 720, 0, 1024),
+                  "no depth surface: nothing to size by");
+    depth_only_pass_set_for_test(1);
+    test::require(depth_only_pass_enabled(), "override on");
+    depth_only_pass_set_for_test(0);
+    test::require(!depth_only_pass_enabled(), "override off");
+    depth_only_pass_set_for_test(-1);
+}
+
 }  // namespace
 
 int main() {
@@ -111,6 +135,7 @@ int main() {
     test_slot_layer_dim();
     test_stale_layers();
     test_gate();
+    test_depth_only_pass_resize();
     std::puts("gx2_depth_array_test ok");
     return 0;
 }
