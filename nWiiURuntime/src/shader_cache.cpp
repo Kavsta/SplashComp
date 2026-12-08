@@ -335,6 +335,10 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     if (latte_pos_invariant_enabled()) {
         field("pos-invariant", 14);
     }
+    // wwhd3 NWIIU_EXEC_STACK_FIT: salted only when on (gate off = old keys).
+    if (latte_exec_stack_fit_enabled()) {
+        field("exec-stack-fit", 15);
+    }
     if (latte_trig_turns_enabled()) {
         field("trig-turns", 11);
     }
@@ -392,6 +396,9 @@ public:
         if (latte_pos_invariant_enabled()) {
             field("pos-invariant", 14);
         }
+        if (latte_exec_stack_fit_enabled()) {
+            field("exec-stack-fit", 15);
+        }
         if (latte_alpha_test_enabled()) {
             field("alpha-test", 11);
         }
@@ -439,6 +446,9 @@ public:
         }
         if (latte_tex_array_enabled()) {
             field("tex-array", 10);
+        }
+        if (latte_exec_stack_fit_enabled()) {
+            field("exec-stack-fit", 15);
         }
         if (latte_fetch4_enabled()) {
             field("fetch4", 7);
