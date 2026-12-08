@@ -136,6 +136,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> chain_blocks;
     std::optional<bool> batch_accounting;
     std::optional<bool> lean_guard;
+    std::string tar_path;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -155,6 +156,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             lean_guard = true;
         } else if (arguments[index] == "--no-lean-guard") {
             lean_guard = false;
+        } else if (arguments[index] == "--tar") {
+            if (++index == arguments.size()) {
+                positional.clear();
+                break;
+            }
+            tar_path = std::string(arguments[index]);
         } else {
             positional.push_back(arguments[index]);
         }
@@ -163,7 +170,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     if (positional.size() != 2) {
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-                 "[--[no-]lean-guard] "
+                 "[--[no-]lean-guard] [--tar <file|->] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
@@ -183,6 +190,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             batch_accounting.value_or(config.generator_batch_accounting);
         project_options.lean_guard =
             lean_guard.value_or(config.generator_lean_guard);
+        project_options.tar_path = tar_path;
         if (project_options.lean_guard && !project_options.chain_blocks) {
             std::fprintf(stderr,
                          "warning: --lean-guard has no effect without "
@@ -220,7 +228,8 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                  << " is inside a recompiled block; the runtime will refuse "
                     "it (hooks must sit at a block start)\n";
         }
-        output << text.str();
+        // --tar -: stdout carries the archive, the summary goes to stderr.
+        (tar_path == "-" ? error : output) << text.str();
         return 0;
     } catch (const std::exception& exception) {
         error << "nwiiu-recompile: " << exception.what() << '\n';
