@@ -67,7 +67,7 @@ for swap in range(1, last + 1):
         os.makedirs(dump, exist_ok=True)
         j = rnd.randint(0, 1)  # run-to-run noise: one level
         def px(x, y, s=swap):
-            if spot and 20 <= x < 28 and 8 <= y < 12:
+            if spot and 20 <= x < 24 and 8 <= y < 12:  # one 4x4 cell of the 16x9 grid
                 return (255, 255, 255)
             v = ((x * 3 + y * 5 + s) & 0x7F) + 60 + j
             return (v // 4, v // 4, v // 4) if dark else (v, v + 20, v // 2)
@@ -217,6 +217,20 @@ def test_units():
         pct, mad, blk = smoke_check.compare(a, b, 320)
         expect(pct < 2.0 and mad < 3.0 and blk > 30.0, "compare: a local patch stays under the pct / mad floors but shows in blk",
                "%.2f %.2f %.2f" % (pct, mad, blk))
+        # blk is held to its floor against the closer golden: goldens that differ locally (two valid outcomes)
+        # do not widen it, so a third local variant fails with --blk-fail while a copy of either golden passes.
+        for name, spot in (("g1", None), ("g2", (4, 2)), ("bad", (40, 20)), ("ok", (4, 2))):
+            d = os.path.join(tmp, name)
+            os.makedirs(d)
+            write_bmp24(os.path.join(d, "frame_10.bmp"), 64, 36,
+                        lambda x, y, sp=spot: (250, 250, 250) if sp and sp[0] <= x < sp[0] + 6 and sp[1] <= y < sp[1] + 6
+                        else (40, 80, 120))
+        for cand, want in (("ok", 0), ("bad", 1)):
+            p = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tools", "smoke_check.py"), "frames",
+                                "--cand", os.path.join(tmp, cand), "--golden", os.path.join(tmp, "g1"),
+                                "--golden", os.path.join(tmp, "g2"), "--swaps", "10", "--blk-fail"],
+                               capture_output=True, text=True)
+            expect(p.returncode == want, "blk vs the closer golden, not widened by golden noise: %s" % cand, p.stdout)
         s = os.path.join(tmp, "s.tsv")
         for text, why in (("rpx\tx\n", "missing keys"),
                           ("rpx\tx\nprofile\tp\ncap\t500\nexit_swap\t1\ndumps\t1:2:1\n", "cap over 180 s"),

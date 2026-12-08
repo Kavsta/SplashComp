@@ -17,8 +17,11 @@ Every check prints `CHECK <name> PASS|FAIL <detail>` lines and a final `VERDICT 
   blk = the largest mean absolute difference of one cell of a 16x9 grid over the thumbnail (a local change such as a
         missing title card or a wrong glyph run moves blk long before it moves pct or mad).
 A candidate frame passes when, against the closer golden, pct <= max(P, K * noise_pct + 0.5) and
-mad <= max(M, K * noise_mad + 0.5), where noise_* is golden-vs-golden at that swap (0 with one golden). blk over
-max(B, K * noise_blk + 2) is a WARN (look at that frame) unless --blk-fail makes it a FAIL: a build that shifts the
+mad <= max(M, K * noise_mad + 0.5), where noise_* is golden-vs-golden at that swap (0 with one golden). blk is
+held to the floor B against the closer golden, not widened by the golden noise (two goldens that differ, e.g. a
+dialogue box one frame apart, are two valid outcomes: a good build matches one of them; a widened limit let a missing
+title card through, wiiusplit 12-08 WWHD NWIIU_TEX_ARRAY=0). blk over B is a WARN (look at that frame) unless
+--blk-fail makes it a FAIL: a build that shifts the
 guest-time phase (another analyzer / generator, other HLE timing) moves blinking prompts and character animation by a
 frame or two, which only blk sees, while the two goldens of one binary agree (wiiusplit 12-08: PM title screen).
 """
@@ -320,7 +323,7 @@ def cmd_frames(args):
         pct, mad, blk = min(res, key=lambda r: (r[1], r[2], r[0]))
         lim_pct = max(args.pct, args.k * npct + 0.5)
         lim_mad = max(args.mad, args.k * nmad + 0.5)
-        lim_blk = max(args.blk, args.k * nblk + 2.0)
+        lim_blk = args.blk
         good = pct <= lim_pct and mad <= lim_mad and (blk <= lim_blk or not args.blk_fail)
         worst = (max(worst[0], pct / lim_pct), max(worst[1], mad / lim_mad), max(worst[2], blk / lim_blk))
         ok &= out("frame %d" % s, good,
