@@ -70,9 +70,14 @@ int main() {
         std::puts("SKIP: set NWIIU_GPU_RENDER_TEST=1 for actual GPU rendering");
         return 77;
     }
+    if (!SDL_Init(SDL_INIT_VIDEO)) {
+        std::fprintf(stderr, "SDL_Init: %s\n", SDL_GetError());
+        return 1;
+    }
     snapshot_paths_agree(64, 32);
     snapshot_paths_agree(1920, 1080);
     snapshot_paths_agree(854, 480);
+    SDL_Quit();
     std::puts("PASS: GPU-copy RT snapshots match the CPU snapshots");
     return 0;
 }
