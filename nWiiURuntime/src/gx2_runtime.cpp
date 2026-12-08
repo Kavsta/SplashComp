@@ -25,6 +25,7 @@
 #include "runtime/memory.h"
 #include "runtime/latte_shader.h"
 #include "runtime/pm4_shader.h"
+#include "runtime/gx2_tv_mode.h"
 #include "runtime/machine.h"
 
 #include <algorithm>
@@ -3510,7 +3511,11 @@ void Gx2Runtime::register_handlers(CafeRuntime& runtime) {
 runtime.register_handler(
     "gx2", "GX2GetSystemTVScanMode",
     [](CPUContext& cpu, GuestMemory&) {
-        cpu.gpr[3] = 3; // GX2_TV_SCAN_MODE_720P
+        // 3 = GX2_TV_SCAN_MODE_480P (the long-standing answer); wwhd3
+        // NWIIU_TV_SCAN_MODE overrides it (1080p = what Cemu reports).
+        static const uint32_t mode =
+            tv_scan_mode_from(NWII_CACHED_GETENV("NWIIU_TV_SCAN_MODE"));
+        cpu.gpr[3] = mode;
         return HleAction::return_to_lr;
     });
 runtime.register_handler(
