@@ -112,6 +112,33 @@ struct TargetBlend {
     bool operator==(const TargetBlend&) const = default;
 };
 
+// ---- ROP3 logic ops as blend equations (tphd-ingame, gate NWIIU_ROP_BLEND) --
+// CB_COLOR_CONTROL bits 16..23 = ROP3 (0xCC copy). Metal, and so SDL_GPU on
+// either backend, has no logic op (Cemu on macOS: "LogicOp not supported",
+// drawn as copy). When every source channel is all-zeros or all-ones (mask
+// passes: Twilight Princess HD ORs its shadow casters, one colour channel per
+// caster group, into one texture) OR equals MAX and AND equals MIN exactly,
+// whatever the destination holds (x | 0 = max(x, 0), x | 1s = max(x, 1s)).
+// Returns the legacy pipeline blend word (bit 31 = on, ONE/ONE, op MAX/MIN,
+// alpha follows colour) that stands in for the logic op, or `blend_word`
+// unchanged for copy, other ROPs, or when the draw blends anyway.
+constexpr uint32_t kRop3Copy = 0xCC, kRop3Or = 0xEE, kRop3And = 0x88;
+constexpr uint32_t rop3_of(uint32_t cb_color_control) { return (cb_color_control >> 16) & 0xFFu; }
+constexpr uint32_t rop_blend_word(uint32_t cb_color_control, uint32_t blend_word) {
+    if ((blend_word & 0x80000000u) != 0) {
+        return blend_word;
+    }
+    const uint32_t rop = rop3_of(cb_color_control);
+    constexpr uint32_t one = 1, op_min = 2, op_max = 3;
+    if (rop == kRop3Or) {
+        return 0x80000000u | one | (op_max << 5) | (one << 8);
+    }
+    if (rop == kRop3And) {
+        return 0x80000000u | one | (op_min << 5) | (one << 8);
+    }
+    return blend_word;
+}
+
 // `set_mask` bit i = the game wrote CB_BLENDi_CONTROL; an unwritten target
 // falls back to target 0's word.
 constexpr TargetBlend target_blend(uint32_t cb_color_control,
