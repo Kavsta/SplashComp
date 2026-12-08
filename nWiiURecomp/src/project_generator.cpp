@@ -751,7 +751,12 @@ ProjectSummary generate_native_project(
         }
     }
 
-    for (const auto& block : blocks) {
+    // --interpreter-only: no block is translated (all of them stay with the
+    // interpreter); hook addresses all stay covered because no recompiled
+    // block can run through them.
+    for (const auto& block : options.interpreter_only
+                                 ? std::span<const analyzer::BasicBlock>{}
+                                 : std::span<const analyzer::BasicBlock>{blocks}) {
         try {
             auto instructions =
                 extract_instructions(image, execution_image.memory, block);

@@ -20,7 +20,7 @@ namespace {
 constexpr std::string_view kUsage =
     "usage: nwiiu-recompile [--config <profile.toml>] "
     "[--[no-]chain-blocks] [--[no-]batch-accounting] "
-    "[--[no-]lean-guard] [--tar <file|->] "
+    "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
     "<game.rpx> <output-directory>\n"
     "       nwiiu-recompile shader-extract --content <dir> --out <file.raw>\n"
     "       nwiiu-recompile shader-inspect --in <file.raw> [--id <hex>]\n";
@@ -293,6 +293,22 @@ int main() {
         test::require(tree_bytes(temp.path() / "lean-no") ==
                           tree_bytes(by_flags),
                       "--no-lean-guard generates the unflagged bytes");
+
+        // wwhd2 --interpreter-only: reported, no shard emitted, the rest of
+        // the project (runner, registry, module, program.cmake) is.
+        const auto interp = temp.path() / "interp";
+        const auto [io_code, io_out] =
+            run(fixture_profile, {"--interpreter-only"}, interp);
+        test::require(io_code == 0 &&
+                          io_out.find("\nBlocks: 0\nInstructions: 0\nShards: 0\n") !=
+                              std::string::npos &&
+                          io_out.find(" interpreter-only=on (no recompiled blocks)\n") !=
+                              std::string::npos,
+                      "--interpreter-only reported: " + io_out);
+        test::require(!std::filesystem::exists(interp / "block_0000.cpp") &&
+                          std::filesystem::is_regular_file(interp / "main.cpp") &&
+                          std::filesystem::is_regular_file(interp / "program.cmake"),
+                      "--interpreter-only emits the project without shards");
     }
 
     std::filesystem::path log;

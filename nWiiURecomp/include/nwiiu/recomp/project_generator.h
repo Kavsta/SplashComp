@@ -39,6 +39,12 @@ struct ProjectOptions {
     // --lean-guard (pm19): the chain tails use the one-global lean guard
     // (block_chain.h chain_ok_lean); only with chain_blocks. Off = unchanged.
     bool lean_guard{false};
+    // --interpreter-only (wwhd2 bring-up preview): emit the runner, registry,
+    // module and program.cmake but no recompiled blocks, so `<prefix>-native`
+    // builds in about a minute and runs the whole game through the
+    // interpreter with the full renderer (--window). For looking at a new
+    // title's menus before the multi-GB shard build exists; not for play.
+    bool interpreter_only{false};
     // Blocks per block_NNNN.cpp shard. Tests use small shards to get
     // cross-shard edges from a handful of blocks.
     size_t blocks_per_shard{128};

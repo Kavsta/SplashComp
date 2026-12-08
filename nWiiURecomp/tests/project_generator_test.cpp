@@ -450,6 +450,67 @@ void test_strict_diagnostics_preserve_existing_output() {
                   "failed generation does not partially replace output");
     std::filesystem::remove_all(output);
 }
+
+// wwhd2 --interpreter-only: the runner, registry, module and program.cmake
+// without any recompiled block, so a new title's renderer runner builds in a
+// minute. Blocks are not even translated (an unsupported word does not fail
+// the generation) and every hook address stays covered.
+void test_interpreter_only_project() {
+    auto image = make_image({0x60000000, 0x04000000, 0x4E800020});
+    Analysis analysis;
+    add_block(analysis, kTextAddress);
+    add_block(analysis, kTextAddress + 4, 2);  // holds an unsupported word
+
+    auto config = profile();
+    config.hle_hooks = {{0x02000004u, "Yaz0Decode"}};
+    nwiiu::recomp::ProjectOptions options;
+    options.interpreter_only = true;
+
+    const auto root = std::filesystem::temp_directory_path() /
+                      "nwiiu_project_generator_interp_test";
+    std::filesystem::remove_all(root);
+    const auto summary =
+        generate_native_project(image, analysis, root, config, options);
+
+    const std::vector<std::filesystem::path> expected_files{
+        "registry.cpp", "main.cpp", "module.cpp", "program.cmake"};
+    test::require(summary.emitted_files == expected_files,
+                  "interpreter-only emits no shard");
+    test::require(summary.block_count == 0 && summary.instruction_count == 0 &&
+                      summary.shard_count == 0,
+                  "interpreter-only summary counts nothing");
+    test::require(summary.uncovered_hooks.empty(),
+                  "interpreter-only leaves no hook uncovered");
+    for (const auto& entry : std::filesystem::directory_iterator(root)) {
+        test::require(entry.path().filename().string().rfind("block_", 0) != 0,
+                      "no block_NNNN.cpp on disk");
+    }
+
+    const auto cmake = read_file(root / "program.cmake");
+    require_contains(cmake, "add_executable(wwhd-native",
+                     "the renderer runner target is still emitted");
+    test::require(cmake.find("block_") == std::string::npos,
+                  "program.cmake lists no shard");
+    const auto registry = read_file(root / "registry.cpp");
+    require_contains(registry, "std::array<RecompiledBlock, 0> kRecompiledBlocks",
+                     "empty block table");
+    require_contains(registry, "std::array<uint32_t, 1> kPatchCoverage{{0x02000004, }}",
+                     "the hook stays in the patch coverage");
+    require_contains(registry, "void register_recompiled_blocks(",
+                     "the runner's registration entry point exists");
+    require_contains(read_file(root / "main.cpp"), "nwii::runtime::WwhdRenderer",
+                     "the runner keeps the renderer");
+
+    // Same inputs without the option still translate (and fail on the word).
+    bool threw = false;
+    try {
+        generate_native_project(image, analysis, root / "full", config);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    test::require(threw, "the default generation still translates every block");
+    std::filesystem::remove_all(root);
+}
 } // namespace
 
 // tphd-perf --tar: the archive holds the same files as the directory output,
@@ -544,5 +605,6 @@ int main() {
     test_branch_override_is_sliced_into_own_block();
     test_strict_diagnostics_preserve_existing_output();
     test_tar_output_matches_directory_output();
+    test_interpreter_only_project();
     return 0;
 }
