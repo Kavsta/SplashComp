@@ -1675,6 +1675,43 @@ void test_mul_nonieee_gate() {
     nwii::runtime::latte_set_mul_nonieee_for_test(-1);
 }
 
+void test_ps_debug_in_gate() {
+    const auto ps = fetch4_pixel_program();
+    const auto fs = fetch_program();
+    const auto vs = dot_vertex_program();
+    const std::array<uint32_t, 1> no_registers{};
+    const auto has = [](const std::string& text, const char* needle) {
+        return text.find(needle) != std::string::npos;
+    };
+    nwii::runtime::latte_set_ps_debug_in_for_test(-1);
+    const auto off = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    test::require(!has(off.fragment_glsl, "nwiiuDebugIn"),
+                  "ps debug off: fragment shader untouched");
+    nwii::runtime::latte_set_ps_debug_in_for_test(2);
+    const auto on = translate_latte(LatteShaderInput{no_registers, vs, no_registers, ps, fs});
+    const auto& g = on.fragment_glsl;
+    const size_t capture = g.find("vec4 nwiiuDebugIn = R[2];");
+    const size_t first_alu = g.find("float alu");
+    const size_t first_tex = g.find("vec4 texel");
+    const size_t first_body = std::min(first_alu, first_tex);
+    const size_t override_at = g.rfind("outColor0 = any(isnan(nwiiuDebugIn))");
+    test::require(capture != std::string::npos && override_at != std::string::npos,
+                  "ps debug on: input captured and colour 0 overridden");
+    test::require(first_body == std::string::npos || capture < first_body,
+                  "ps debug on: the input is captured before the shader body runs");
+    test::require(g.find("outColor0 = ") < override_at && g.rfind("outColor0 = ") == override_at,
+                  "ps debug on: the shader's own export stays, the override is the last colour-0 write");
+    test::require(has(g, "vec4(1.0, 0.0, 1.0, 1.0)") && has(g, "vec4(1.0, 1.0, 0.0, 1.0)") &&
+                      on.fragment_spirv.front() == 0x07230203u,
+                  "ps debug on: NaN magenta / inf yellow markers and the shader compiles");
+    test::require(on.vertex_glsl == off.vertex_glsl,
+                  "ps debug on: vertex shader untouched");
+    test::require(nwii::runtime::latte_ps_debug_in_glsl(5).find("NWIIU_PS_DEBUG_IN=5") !=
+                      std::string::npos,
+                  "ps debug glsl names the register");
+    nwii::runtime::latte_set_ps_debug_in_for_test(-2);
+}
+
 void test_pos_invariant_gate() {
     const auto ps = fetch4_pixel_program();
     const auto fs = fetch_program();
@@ -1740,6 +1777,7 @@ int main() {
     test_reached_literal_and_dot4_forms_translate();
     test_dot4_ieee_translates();
     test_mul_nonieee_gate();
+    test_ps_debug_in_gate();
     test_pos_invariant_gate();
     test_cube_reduction_translates();
     test_reached_alu_nop_continues_to_program_end();

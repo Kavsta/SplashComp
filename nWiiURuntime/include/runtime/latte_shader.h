@@ -173,6 +173,14 @@ void latte_set_trig_turns_for_test(int value);  // -1 = follow the env gate
 std::string latte_trig_expression(bool sine, const std::string& operand);
 bool latte_mul_nonieee_enabled();
 void latte_set_mul_nonieee_for_test(int value);  // -1 = follow the env gate
+// tphd-ingame NWIIU_PS_DEBUG_IN=<gpr> (diagnostic, default off, salted): every
+// translated pixel shader writes its INPUT register R[gpr] (as interpolated,
+// before any ALU) to colour 0 instead of its result: NaN -> magenta (1,0,1),
+// +-inf -> yellow (1,1,0), else (rgb, 1). With NWIIU_TARGET_PROBE this shows
+// the vertex shader output a draw really received on the GPU.
+int latte_ps_debug_in();                        // -1 = off
+void latte_set_ps_debug_in_for_test(int value);  // -2 = follow the env gate
+std::string latte_ps_debug_in_glsl(int gpr);     // the colour-0 override
 const char* latte_mul0_helper_text();
 unsigned latte_mul_nonieee_ops();
 bool latte_mul_nonieee_op(unsigned bit);  // gate on and op class (1 MUL, 2 MULADD, 4 DOT4) selected
