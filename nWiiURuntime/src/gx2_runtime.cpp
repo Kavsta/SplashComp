@@ -4786,6 +4786,16 @@ runtime.register_handler(
             if (scan == nullptr || !scan->valid || scan->width == 0 ||
                 scan->height == 0 || scan->pitch < scan->width ||
                 scan->format != 0x1A) {
+                // wwhd4: say once that a title asked and got "no frame"
+                // (e.g. an sRGB 0x41A TV buffer); behaviour unchanged.
+                static bool logged = false;
+                if (!logged) {
+                    logged = true;
+                    std::fprintf(stderr,
+                                 "GX2GetLastFrame(%u): no frame (valid=%d format=%X)\n",
+                                 target, scan != nullptr && scan->valid ? 1 : 0,
+                                 scan != nullptr ? scan->format : 0u);
+                }
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             }
