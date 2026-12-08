@@ -662,6 +662,11 @@ target_include_directories(cafe_fs_trace_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_fs_trace_on COMMAND cafe_fs_trace_test on)
 add_test(NAME cafe_fs_trace_off COMMAND cafe_fs_trace_test off)
 
+add_executable(gx2_depth_array_test tests/gx2_depth_array_test.cpp)
+target_include_directories(gx2_depth_array_test PRIVATE include ../nWiiUAnalyzer/tests)
+target_link_libraries(gx2_depth_array_test PRIVATE ZLIB::ZLIB)
+add_test(NAME gx2_depth_array_test COMMAND gx2_depth_array_test)
+
 add_executable(gx2_tv_mode_test tests/gx2_tv_mode_test.cpp)
 target_include_directories(gx2_tv_mode_test PRIVATE include)
 add_test(NAME gx2_tv_mode_test COMMAND gx2_tv_mode_test)

@@ -11,6 +11,7 @@
 #include "runtime/gx2_draw_prep.h"
 #include "runtime/gx2_prep_draw.h"
 #include "runtime/gx2_prep_index_hash.h"
+#include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_format.h"
 #include "runtime/latte_tiling.h"
 #include "runtime/frame_cost.h"
@@ -2582,6 +2583,12 @@ private:
                                   cube_format(value)))
                 .first->second;
         }
+        if (const auto depth_array = gpu_depth_array(descriptor)) {
+            // wwhd4 NWIIU_DEPTH_ARRAY: GPU-rendered depth slices as one array
+            // (the mask made this slot a sampler2DArray: gpu_depth_array_slot)
+            last_sample_src_ = TexSource::depth_gpu;
+            return *depth_array;
+        }
         if (static_array_texture(descriptor)) {
             // wwhd2 NWIIU_TEX_ARRAY: 2D array (dim 5) = every slice uploaded
             // into one array texture, static content, cached by key like the
@@ -3594,6 +3601,10 @@ private:
                 return false;
             }
         }
+        // wwhd4 NWIIU_DEPTH_ARRAY: a slice rendered as its own depth target
+        if (depth_array_enabled() && gpu_depth_array_slot(descriptor)) {
+            return false;
+        }
         return true;
     }
 
@@ -3615,7 +3626,11 @@ private:
                 if (d == 0) return 0u;
                 const uint32_t dim = mem_.read32(d, 0);
                 // a GPU-written 2D array stays a flat slot (static_array_texture)
-                return dim == 5u && !static_array_texture(d) ? 1u : dim;
+                // unless NWIIU_DEPTH_ARRAY binds its slices as one depth array
+                if (dim != kGx2SurfaceDim2DArray) return dim;
+                const bool is_static = static_array_texture(d);
+                return gx2_slot_layer_dim(dim, is_static,
+                                          !is_static && gpu_depth_array_slot(d));
             },
             latte_cube_enabled(), array_on);
     }
@@ -5278,7 +5293,7 @@ private:
         cur_depth_image_ = 0;
         if (raster_on_ && gpu_->depth_supported() &&
             state.depth_buffer_address != 0) {
-            const auto depth_surface = surface(state.depth_buffer_address);
+            const auto depth_surface = depth_view_surface(state.depth_buffer_address);
             if (depth_surface.image != 0 && depth_surface.width != 0 &&
                 depth_surface.height != 0) {
                 const auto decoded = decode_raster_state(
@@ -6296,6 +6311,7 @@ private:
         auto& target = depth_entry(target_key(destination), destination.width,
                                    destination.height);
         target.pending = {};
+        ++target.writes;
         gpu_->copy(source_entry->texture, target.texture, stream::CopyWhy::depth_copy);
         if (visual_trace_on_) {
             gpu_write_stamps_[destination.image] = {swap_count_, 0};
@@ -6425,8 +6441,140 @@ private:
     struct DepthEntry {
         WwhdGpu::Texture texture;
         DepthClear pending;
+        // wwhd4 NWIIU_DEPTH_ARRAY: bumped by every depth write / clear / copy
+        // into this target (an assembled depth array re-copies a layer when
+        // its source serial moved).
+        uint64_t writes{};
     };
     using DepthMapKey = std::tuple<TargetKey, uint32_t, uint32_t>;
+
+    // ---- wwhd4 NWIIU_DEPTH_ARRAY: sampled GPU depth arrays --------------------
+    // The per-slice GPU depth targets of a 2D array texture descriptor (one
+    // pointer per slice, nullptr = never rendered); empty = not a 2D array of
+    // GPU depth (gate off, needs NWIIU_TEX_ARRAY + RASTER_STATE + a device
+    // that samples depth 2D arrays).
+    std::vector<const DepthEntry*> gpu_depth_array_sources(uint32_t descriptor) const {
+        std::vector<const DepthEntry*> found;
+        if (!depth_array_enabled() || !latte_tex_array_enabled() || !raster_on_ ||
+            descriptor == 0 || mem_.read32(descriptor, 0) != kGx2SurfaceDim2DArray ||
+            depth_targets_.empty() || !gpu_->depth_array_supported()) {
+            return found;
+        }
+        const Surface value = surface(descriptor);
+        const auto slices = gx2_array_slices(value.image, value.image_size,
+                                             mem_.read32(descriptor + 0x0C, 0),
+                                             value.swizzle);
+        if (slices.size() < 2) {
+            return found;
+        }
+        found.assign(slices.size(), nullptr);
+        bool any = false;
+        for (const auto& [key, entry] : depth_targets_) {
+            const auto& depth_key = std::get<0>(key);
+            for (size_t i = 0; i < slices.size(); ++i) {
+                if (found[i] == nullptr &&
+                    depth_entry_matches(depth_fix_on_, std::get<0>(depth_key),
+                                        std::get<1>(depth_key), std::get<2>(depth_key),
+                                        slices[i].image, value.width, value.height)) {
+                    found[i] = &entry;
+                    any = true;
+                }
+            }
+        }
+        if (!any) {
+            found.clear();
+        }
+        return found;
+    }
+    // Mask / binding predicate (one test for both, like static_array_texture).
+    bool gpu_depth_array_slot(uint32_t descriptor) const {
+        return !gpu_depth_array_sources(descriptor).empty();
+    }
+    struct DepthArrayEntry {
+        WwhdGpu::Texture texture;
+        std::vector<DepthArrayLayerSource> copied;
+    };
+    // The array texture bound for `descriptor`: every slice's GPU depth target
+    // copied into its layer (only layers whose source was written since the
+    // last copy). Slices never rendered get a cleared (far) target first.
+    std::optional<WwhdGpu::Texture> gpu_depth_array(uint32_t descriptor) {
+        const auto found_sources = gpu_depth_array_sources(descriptor);
+        if (found_sources.empty()) {
+            return std::nullopt;
+        }
+        // the renderer owns the entries; the lookup above is const for the
+        // mask predicate
+        std::vector<DepthEntry*> sources;
+        sources.reserve(found_sources.size());
+        for (const auto* entry : found_sources) {
+            sources.push_back(const_cast<DepthEntry*>(entry));
+        }
+        const Surface value = surface(descriptor);
+        const auto slices = gx2_array_slices(value.image, value.image_size,
+                                             mem_.read32(descriptor + 0x0C, 0),
+                                             value.swizzle);
+        // size of the slices' GPU targets (= the output they were rendered with)
+        uint32_t width = 0, height = 0, scale = 1;
+        for (const auto* entry : sources) {
+            if (entry != nullptr) {
+                width = std::max(width, entry->texture.width);
+                height = std::max(height, entry->texture.height);
+                scale = entry->texture.scale;
+            }
+        }
+        for (size_t i = 0; i < sources.size(); ++i) {
+            if (sources[i] == nullptr) {
+                Surface slice = value;
+                slice.image = slices[i].image;
+                slice.image_size = slices[i].size;
+                slice.swizzle = slices[i].swizzle;
+                sources[i] = &depth_entry(target_key(slice), width, height);
+            }
+        }
+        const auto key = target_key(value);
+        auto found = depth_arrays_.find(key);
+        if (found != depth_arrays_.end() &&
+            (found->second.texture.width != width ||
+             found->second.texture.height != height ||
+             found->second.texture.scale != scale ||
+             found->second.copied.size() != sources.size())) {
+            gpu_->release(found->second.texture);
+            depth_arrays_.erase(found);
+            found = depth_arrays_.end();
+        }
+        if (found == depth_arrays_.end()) {
+            found = depth_arrays_
+                        .emplace(key, DepthArrayEntry{gpu_->create_depth_array(
+                                                          width, height,
+                                                          static_cast<uint32_t>(sources.size()),
+                                                          scale),
+                                                      {}})
+                        .first;
+            if (visual_trace_on_ || ++depth_array_logs_ <= 4) {
+                std::fprintf(stderr,
+                             "DEPTH-ARRAY swap=%llu image=%08X %ux%u slices=%zu target=%ux%u\n",
+                             static_cast<unsigned long long>(swap_count_), value.image,
+                             value.width, value.height, sources.size(), width, height);
+            }
+        }
+        std::vector<DepthArrayLayerSource> now(sources.size());
+        for (size_t i = 0; i < sources.size(); ++i) {
+            if (sources[i]->pending.pending()) {
+                gpu_->clear_depth(sources[i]->texture, sources[i]->pending);
+                sources[i]->pending = {};
+                ++sources[i]->writes;
+            }
+            now[i] = {reinterpret_cast<uintptr_t>(sources[i]->texture.handle),
+                      sources[i]->writes};
+        }
+        for (const uint32_t layer : depth_array_stale_layers(found->second.copied, now)) {
+            gpu_->copy(sources[layer]->texture, found->second.texture,
+                       stream::CopyWhy::depth_array, layer);
+            ++depth_array_copies_;
+        }
+        found->second.copied = std::move(now);
+        return found->second.texture;
+    }
 
     // GX2ClearDepthStencilEx / ClearBuffersEx: recorded, applied as the load
     // op of the next pass that binds this depth buffer (or when it is
@@ -6436,11 +6584,51 @@ private:
         if (!raster_on_ || args[0] == 0) {
             return;
         }
-        const auto key = target_key(surface(args[0]));
         const auto clear = decode_depth_clear(as_float(args[1]), args[2], args[3]);
         ++rt_.clears;
-        auto& pending = pending_depth_clears_[key];
-        pending = merge_depth_clear(pending, clear);
+        // wwhd4 NWIIU_DEPTH_ARRAY: a view of a 2D array clears its slices only.
+        const auto view = depth_view_slices(args[0]);
+        const uint32_t count = view.sliced() ? view.count : 1u;
+        for (uint32_t i = 0; i < count; ++i) {
+            const auto key = target_key(
+                view.sliced() ? depth_slice_surface(args[0], view.first + i)
+                              : surface(args[0]));
+            auto& pending = pending_depth_clears_[key];
+            pending = merge_depth_clear(pending, clear);
+        }
+    }
+
+    // wwhd4 NWIIU_DEPTH_ARRAY: the slices a GX2DepthBuffer view covers
+    // (viewFirstSlice 0x78, viewNumSlices 0x7C of a dim-5 surface).
+    Gx2ViewSlices depth_view_slices(uint32_t descriptor) const {
+        if (descriptor == 0 || !depth_array_enabled()) {
+            return {};
+        }
+        return gx2_view_slices(true, desc_read32(descriptor),
+                               desc_read32(descriptor + 0x0C),
+                               desc_read32(descriptor + 0x78),
+                               desc_read32(descriptor + 0x7C));
+    }
+    // Slice `slice` of a 2D array surface as its own surface (the memory a
+    // GPU target for it is keyed by); the whole surface when it does not split.
+    Surface depth_slice_surface(uint32_t descriptor, uint32_t slice) const {
+        Surface value = surface(descriptor);
+        const auto slices = gx2_array_slices(value.image, value.image_size,
+                                             desc_read32(descriptor + 0x0C),
+                                             value.swizzle);
+        if (slice < slices.size()) {
+            value.image = slices[slice].image;
+            value.image_size = slices[slice].size;
+            value.swizzle = slices[slice].swizzle;
+        }
+        return value;
+    }
+    // The surface a depth buffer view renders into: its first slice when the
+    // view is a slice of a 2D array (gate on), else the whole surface.
+    Surface depth_view_surface(uint32_t descriptor) const {
+        const auto view = depth_view_slices(descriptor);
+        return view.sliced() ? depth_slice_surface(descriptor, view.first)
+                             : surface(descriptor);
     }
 
     DepthEntry& depth_entry(const TargetKey& key, uint32_t width,
@@ -6480,11 +6668,13 @@ private:
                       uint32_t target_mask, WwhdGpu::Raster& out) {
         bool depth_bound = false;
         TargetKey depth_key{};
+        uint32_t depth_image = 0;
         if (state.depth_buffer_address != 0) {
-            const auto depth_surface = surface(state.depth_buffer_address);
+            const auto depth_surface = depth_view_surface(state.depth_buffer_address);
             depth_bound = depth_surface.image != 0 && depth_surface.width != 0 &&
                           depth_surface.height != 0;
             depth_key = target_key(depth_surface);
+            depth_image = depth_surface.image;
         }
         const auto decoded = decode_raster_state(
             state.depth_stencil.args, state.stencil_mask.args,
@@ -6538,7 +6728,10 @@ private:
             auto& entry = depth_entry(depth_key, output.width, output.height);
             out.depth = entry.texture;
             if (decoded.depth_write && depth_bound) {
-                note_gpu_write(surface(state.depth_buffer_address).image, state);
+                note_gpu_write(depth_image, state);
+            }
+            if ((decoded.depth_write && depth_bound) || entry.pending.pending()) {
+                ++entry.writes;
             }
             out.clear = entry.pending;
             entry.pending = {};
@@ -6579,6 +6772,7 @@ private:
             if (entry.pending.pending()) {
                 gpu_->clear_depth(entry.texture, entry.pending);
                 entry.pending = {};
+                ++entry.writes;
             }
             if (path == DepthSamplePath::gpu_bind) {
                 return entry.texture;
@@ -6677,6 +6871,25 @@ private:
             return;
         }
         if (!state.color_buffers[0].valid) {
+            // wwhd4: a draw with no colour buffer 0 (a depth-only pass on a
+            // context that never set one) is not executed; say so in traces.
+            if (visual_trace_active()) {
+                std::fprintf(stderr, "VISDRAW-NOCB swap=%llu d=%llu ps=%08X vs=%08X cnt=%u",
+                             static_cast<unsigned long long>(swap_count_),
+                             static_cast<unsigned long long>(state.draw_count),
+                             state.pixel_shader_address, state.vertex_shader_address,
+                             state.last_draw.count);
+                if (state.depth_buffer_address != 0) {
+                    const uint32_t db = state.depth_buffer_address;
+                    const auto ds = surface(db);
+                    std::fprintf(stderr, " depth=%08X/%X/%ux%u dview=%u,%u,%u ddim=%u,%u",
+                                 ds.image, ds.format, ds.width, ds.height,
+                                 mem_.read32(db + 0x74, 0), mem_.read32(db + 0x78, 0),
+                                 mem_.read32(db + 0x7C, 0), mem_.read32(db, 0),
+                                 mem_.read32(db + 0x0C, 0));
+                }
+                std::fputc('\n', stderr);
+            }
             return;
         }
         flightrec::rec_verbose(
@@ -10375,6 +10588,9 @@ private:
     std::map<uint32_t, std::pair<uint64_t, uint64_t>> gpu_write_stamps_;
     std::map<std::pair<uint32_t, uint32_t>, WwhdGpu::Texture> mrt_placeholders_;
     std::map<DepthMapKey, WwhdGpu::Texture> depth_snapshots_;
+    std::map<TargetKey, DepthArrayEntry> depth_arrays_;  // wwhd4 NWIIU_DEPTH_ARRAY
+    uint64_t depth_array_copies_{};
+    uint32_t depth_array_logs_{};
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;
     // csplazapre: last member, so its workers are joined before anything a
     // decode job reads is destroyed.

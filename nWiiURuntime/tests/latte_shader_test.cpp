@@ -1157,6 +1157,26 @@ void test_sample_c_gate() {
     unsetenv("NWIIU_TEX_SAMPLE_C");
 }
 
+// wwhd4 NWIIU_DEPTH_ARRAY: the cascaded shadow map is a 2D array of depth
+// sampled with SAMPLE_C at (s, t, cascade); with the slot's array bit set
+// (layer mask bit 16+slot) the compare reads the slice the shader selected.
+void test_sample_c_on_array_slot() {
+    auto ps = pixel_program();
+    put_word(ps, 16, 0x18u);
+    setenv("NWIIU_TEX_SAMPLE_C", "1", 1);
+    nwii::runtime::latte_set_tex_array_for_test(1);
+    const auto flat = nwii::runtime::translate_pixel_stage(ps, {}, 0u).glsl;
+    test::require(has(flat, "uniform sampler2D tex0;") && has(flat, "cmpd = texture(tex0, vec2("),
+                  "no array bit: flat compare (slice dropped, the old path)");
+    const auto arr = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 16).glsl;
+    test::require(has(arr, "uniform sampler2DArray tex0;") &&
+                      has(arr, "cmpd = texture(tex0, vec3(") &&
+                      has(arr, ".w <= cmpd ? 1.0 : 0.0"),
+                  "array bit: SAMPLE_C at (s, t, slice) against src.w");
+    nwii::runtime::latte_set_tex_array_for_test(-1);
+    unsetenv("NWIIU_TEX_SAMPLE_C");
+}
+
 void test_fetch4_gathers() {
     auto ps = pixel_program();
     put_word(ps, 16, 0x0Fu);
@@ -1747,6 +1767,7 @@ int main() {
     test_vertex_point_size_position_export();
     test_sample_lb_applies_bias();
     test_sample_c_gate();
+    test_sample_c_on_array_slot();
     test_program_extent_covers_trailing_fetch_clauses();
     test_pixel_output_mask_scans_exports();
     test_depth_view_translation_compiles();

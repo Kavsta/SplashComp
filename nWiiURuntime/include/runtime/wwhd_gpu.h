@@ -471,6 +471,44 @@ public:
                        static_cast<uint8_t>(scale)};
     }
 
+    // wwhd4 NWIIU_DEPTH_ARRAY: a depth 2D array texture that is only sampled
+    // and filled by copy_layer() from per-slice depth targets (same format).
+    bool depth_array_supported() {
+        if (depth_array_support_ == 0) {
+            depth_array_support_ =
+                depth_supported() &&
+                        SDL_GPUTextureSupportsFormat(device_, depth_format_,
+                                                     SDL_GPU_TEXTURETYPE_2D_ARRAY,
+                                                     SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
+                                                         SDL_GPU_TEXTUREUSAGE_SAMPLER)
+                    ? 1
+                    : 2;
+        }
+        return depth_array_support_ == 1;
+    }
+    Texture create_depth_array(uint32_t width, uint32_t height, uint32_t layers,
+                               uint32_t scale = 1) {
+        if (!depth_array_supported()) {
+            fail("no depth array format");
+        }
+        SDL_GPUTextureCreateInfo info{};
+        info.type = SDL_GPU_TEXTURETYPE_2D_ARRAY;
+        info.format = depth_format_;
+        info.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET |
+                     SDL_GPU_TEXTUREUSAGE_SAMPLER;
+        info.width = width * scale;
+        info.height = height * scale;
+        info.layer_count_or_depth = layers;
+        info.num_levels = 1;
+        info.sample_count = SDL_GPU_SAMPLECOUNT_1;
+        auto* texture = SDL_CreateGPUTexture(device_, &info);
+        if (texture == nullptr) {
+            fail("SDL_CreateGPUTexture depth array");
+        }
+        return Texture{texture, width, height, HostFormat::rgba8, 1,
+                       static_cast<uint8_t>(scale)};
+    }
+
     // Standalone depth/stencil clear (a pending clear that must land before
     // the texture is sampled or released).
     void clear_depth(Texture depth, const DepthClear& clear) {
@@ -592,7 +630,8 @@ public:
     // to sample a render target that is also the draw's output without a
     // CPU round trip; the queue orders it before the following draw.
     void copy(Texture source, Texture destination,
-              stream::CopyWhy why = stream::CopyWhy::unknown) {
+              stream::CopyWhy why = stream::CopyWhy::unknown,
+              uint32_t dst_layer = 0) {
         if (source.scale != destination.scale) {
             // pmload: a scaled and an unscaled target never share a region copy
             // (the allowlist is by size, so same-size copies match).
@@ -604,12 +643,12 @@ public:
         const uint32_t ch = std::min(source.height, destination.height) * source.scale;
         if (gpu_batch_mode() == 2) {
             if (const char* why = gate_.before_new_pass()) flush(why);
-            if (copy_dedup_on() &&
+            if (dst_layer == 0 && copy_dedup_on() &&
                 stream_.repeats_pending_copy(source.handle, destination.handle, cw, ch, copy_dedup_ds())) {
                 ++copy_dedup_skipped_;
                 return;
             }
-            stream_.add_copy(source.handle, destination.handle, cw, ch, why);
+            stream_.add_copy(source.handle, destination.handle, cw, ch, why, dst_layer);
             maybe_full();
             return;
         }
@@ -618,7 +657,7 @@ public:
         auto* command = command_buffer();
         auto* pass = SDL_BeginGPUCopyPass(command);
         const SDL_GPUTextureLocation from{source.handle, 0, 0, 0, 0, 0};
-        const SDL_GPUTextureLocation to{destination.handle, 0, 0, 0, 0, 0};
+        const SDL_GPUTextureLocation to{destination.handle, 0, dst_layer, 0, 0, 0};
         SDL_CopyGPUTextureToTexture(pass, &from, &to, cw, ch, 1, false);
         SDL_EndGPUCopyPass(pass);
         submit(command);
@@ -1525,7 +1564,7 @@ public:
                 const SDL_GPUTextureLocation to{
                     const_cast<SDL_GPUTexture*>(
                         static_cast<const SDL_GPUTexture*>(step.other)),
-                    0, 0, 0, 0, 0};
+                    0, step.copy_dst_layer, 0, 0, 0};
                 SDL_CopyGPUTextureToTexture(cp, &from, &to, step.copy_w,
                                             step.copy_h, 1, false);
                 SDL_EndGPUCopyPass(cp);
@@ -3186,6 +3225,7 @@ private:
     std::map<PipelineKey, SDL_GPUGraphicsPipeline*> pipelines_;
     std::mutex sampler_mutex_;
     std::array<uint8_t, 32> bc_support_{};  // cscemu: 0 unknown, 1 yes, 2 no
+    uint8_t depth_array_support_{};  // wwhd4: 0 unknown, 1 yes, 2 no
     std::map<uint64_t, SDL_GPUSampler*> samplers_;
     SDL_GPUTextureFormat depth_format_{SDL_GPU_TEXTUREFORMAT_INVALID};
 };
