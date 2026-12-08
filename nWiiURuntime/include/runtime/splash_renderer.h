@@ -4272,6 +4272,12 @@ private:
     }
 
     // ---- pmfix helpers ---------------------------------------------------
+    // wwhd4 NWIIU_RT_COMP_MAP: sources bound without a CPU decode (the decode
+    // applies the component select itself).
+    static constexpr bool rt_comp_map_applies(TexSource source) {
+        return source == TexSource::rt_bind || source == TexSource::rt_gpucopy ||
+               source == TexSource::depth_gpu;
+    }
     struct SampleTag {
         uint32_t slot{};
         TexSource source{};
@@ -5524,6 +5530,28 @@ private:
                      on ? static_cast<float>(state.alpha_test.args[1] + 1u)
                         : 0.0f),
                  on ? state.alpha_test.args[2] : 0u, 0u, 0u});
+        }
+        if (latte_rt_comp_map_enabled()) {
+            // wwhd4 NWIIU_RT_COMP_MAP: `uvec4 rsw[4]` after `at` (or after the
+            // fetch blocks): the GX2 component select of every pixel slot whose
+            // texture is bound straight from the GPU (render target / depth),
+            // identity where the upload already applied it.
+            const size_t base =
+                4u * (256u + std::max<size_t>(1, translated.fragment_uniform_blocks.size()) +
+                      static_cast<size_t>(kLatteFetchBlockVectors) *
+                          translated.fragment_fetch_blocks.size()) +
+                (latte_alpha_test_enabled() ? 4u : 0u);
+            pixel_uniforms.resize(base, 0u);  // gpu_uniforms never exceeds the declared prefix
+            std::array<uint32_t, kLatteRtCompMapSlots> words;
+            words.fill(kLatteCompMapIdentity);
+            for (const auto& tag : sample_tags) {
+                if (tag.slot < kLatteRtCompMapSlots && rt_comp_map_applies(tag.source) &&
+                    tag.slot < state.pixel_texture_addresses.size() &&
+                    state.pixel_texture_addresses[tag.slot] != 0) {
+                    words[tag.slot] = surface(state.pixel_texture_addresses[tag.slot]).component_map;
+                }
+            }
+            pixel_uniforms.insert(pixel_uniforms.end(), words.begin(), words.end());
         }
         if (NWII_CACHED_GETENV("NWIIU_GPU_DRAW_TRACE") != nullptr &&
             state.draw_count >= (NWII_CACHED_GETENV("NWIIU_DIAG_LO") ? std::strtoull(NWII_CACHED_GETENV("NWIIU_DIAG_LO"), nullptr, 10) : 265ull) &&

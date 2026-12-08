@@ -116,6 +116,20 @@ bool latte_cube_enabled();
 // are exactly as before (slice 0 only, multi-sheet fonts show sheet-0 glyphs).
 bool latte_tex_array_enabled();
 void latte_set_tex_array_for_test(int value);  // -1 = follow the env gate
+// wwhd4 NWIIU_RT_COMP_MAP=1 (default off, salted): the GX2 texture component
+// select (GX2Texture compSel, X in the top byte; 0-3 = R G B A, 4 = 0, 5 = 1)
+// of a pixel slot is applied in the shader after SAMPLE* / LD, from the
+// uniform `uvec4 rsw[4]` appended to PsRegs (after `at`), one word per slot
+// 0-15. Textures uploaded from guest memory are already swizzled on the CPU
+// (their word is the identity 0x00010203); render targets and depth sampled
+// on the GPU were bound unswizzled, so a select such as Wind Waker HD's shadow
+// mask read (x <- G, compSel 0x01020300) returned the wrong channel. Cemu puts
+// the select into the texture view; SDL_GPU views have no swizzle.
+inline constexpr uint32_t kLatteRtCompMapSlots = 16;
+inline constexpr uint32_t kLatteCompMapIdentity = 0x00010203u;
+bool latte_rt_comp_map_enabled();
+void latte_set_rt_comp_map_for_test(int value);  // -1 = follow the env gate
+const char* latte_rt_comp_map_helper_text();
 // wwhd3 NWIIU_EXEC_STACK_FIT=1 (default off, salted): the emitted predicate
 // stack `bool execStack[N]` is sized to the deepest PUSH nesting of the
 // program instead of a fixed 4. NintendoWare layout shaders (WWHD menus)
