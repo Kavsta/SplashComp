@@ -15,6 +15,7 @@
 #include <sstream>
 #include <cstring>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -511,6 +512,39 @@ void test_interpreter_only_project() {
     test::require(threw, "the default generation still translates every block");
     std::filesystem::remove_all(root);
 }
+// wwhd2 --only-functions: only functions containing a listed address are
+// translated (an exec-profile subset); the rest stay with the interpreter.
+void test_only_functions_subset() {
+    auto image = make_image({0x60000000, 0x4E800020, 0x60000000, 0x4E800020,
+                             0x60000000, 0x4E800020});
+    Analysis analysis;
+    add_block(analysis, kTextAddress, 2);       // function A: 0x02000000-08
+    add_block(analysis, kTextAddress + 8, 2);   // function B: 0x02000008-10
+    add_block(analysis, kTextAddress + 16, 2);  // function C: 0x02000010-18
+    nwiiu::recomp::ProjectOptions options;
+    options.only_functions = std::set<uint32_t>{kTextAddress + 12, 0x02100000u};
+    const auto root = std::filesystem::temp_directory_path() /
+                      "nwiiu_project_generator_only_test";
+    std::filesystem::remove_all(root);
+    const auto summary =
+        generate_native_project(image, analysis, root, profile(), options);
+    test::require(summary.block_count == 1 && summary.instruction_count == 2 &&
+                      summary.functions_kept == 1 && summary.functions_total == 3,
+                  "only the function containing 0x0200000C is translated");
+    const auto shard = read_file(root / "block_0000.cpp");
+    require_contains(shard, "recomp_02000008", "function B emitted");
+    test::require(shard.find("recomp_02000000") == std::string::npos &&
+                      shard.find("recomp_02000010") == std::string::npos,
+                  "functions A and C stay with the interpreter");
+    options.only_functions = std::set<uint32_t>{};
+    const auto none = generate_native_project(image, analysis, root / "none", profile(), options);
+    test::require(none.block_count == 0 && none.shard_count == 0 && none.functions_kept == 0,
+                  "an empty list keeps no function");
+    const auto all = generate_native_project(image, analysis, root / "all", profile());
+    test::require(all.block_count == 3 && all.functions_kept == 3,
+                  "without the option every function is translated");
+    std::filesystem::remove_all(root);
+}
 } // namespace
 
 // tphd-perf --tar: the archive holds the same files as the directory output,
@@ -606,5 +640,6 @@ int main() {
     test_strict_diagnostics_preserve_existing_output();
     test_tar_output_matches_directory_output();
     test_interpreter_only_project();
+    test_only_functions_subset();
     return 0;
 }

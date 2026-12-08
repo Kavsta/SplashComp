@@ -4,7 +4,9 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <ostream>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -24,6 +26,9 @@ struct ProjectSummary {
     // Profile hook addresses strictly inside a recompiled block. The chained
     // dispatchers cannot stop there, so the runtime refuses these hooks.
     std::vector<uint32_t> uncovered_hooks;
+    // With ProjectOptions::only_functions: functions kept / functions analysed.
+    uint64_t functions_kept{};
+    uint64_t functions_total{};
 };
 
 struct ProjectOptions {
@@ -45,6 +50,11 @@ struct ProjectOptions {
     // interpreter with the full renderer (--window). For looking at a new
     // title's menus before the multi-GB shard build exists; not for play.
     bool interpreter_only{false};
+    // --only-functions <file> (wwhd2): translate only the functions that
+    // contain at least one of these guest addresses (e.g. the PCs of an
+    // NWIIU_EXEC_PROFILE run); every other function stays with the
+    // interpreter. Unset = every function (unchanged output).
+    std::optional<std::set<uint32_t>> only_functions;
     // Blocks per block_NNNN.cpp shard. Tests use small shards to get
     // cross-shard edges from a handful of blocks.
     size_t blocks_per_shard{128};

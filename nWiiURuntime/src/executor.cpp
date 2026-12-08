@@ -1,4 +1,5 @@
 #include "runtime/executor.h"
+#include "runtime/exec_profile.h"
 #include "runtime/block_chain.h"
 #include "runtime/env_cache.h"
 #include "runtime/gx2_lean.h"
@@ -1493,14 +1494,20 @@ ExecutionSlice Executor::run_slice(
             if (on) hostpc::current_guest_thread().store(0, std::memory_order_relaxed);
         }
     } host_pc_thread{active_thread};
+    // wwhd2 NWIIU_EXEC_PROFILE: per-PC dispatch counts (runtime/exec_profile.h).
+    static execprofile::ExecProfile* const exec_profile = execprofile::global();
     // cschain F1: per-slice, so a test can flip the mode between slices.
     const bool lean = native_chain_ != 0 && !sample_scope.enabled &&
-                      !profile_opening;
+                      !profile_opening && exec_profile == nullptr;
     while (true) {
         // Enablement is process-cached; avoid the helper call and argument
         // loads on every dispatched block when PC sampling is disabled.
         if (sample_scope.enabled) {
             framecost::pc_sample_target(cpu.pc, cpu.lr, active_thread);
+        }
+        if (exec_profile != nullptr) [[unlikely]] {
+            exec_profile->hit(cpu.pc);
+            exec_profile->maybe_write(execprofile::global_path());
         }
         if (!cpu.running) {
             return terminal(make_stop(StopCategory::guest_exit,

@@ -9,6 +9,10 @@
 
 #include <cstdio>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <set>
+#include <stdexcept>
 #include <iomanip>
 #include <locale>
 #include <ostream>
@@ -19,6 +23,40 @@
 
 namespace nwiiu::recomp {
 namespace {
+// --only-functions: one guest address per line (hex, optional 0x), the first
+// token of the line; blank lines and '#' comments are skipped. An
+// NWIIU_EXEC_PROFILE file ("PC COUNT" lines) is accepted as it is.
+std::set<uint32_t> read_address_list(const std::filesystem::path& path) {
+    std::ifstream input(path);
+    if (!input) {
+        throw std::runtime_error("cannot read --only-functions file: " + path.string());
+    }
+    std::set<uint32_t> addresses;
+    std::string line;
+    size_t number = 0;
+    while (std::getline(input, line)) {
+        ++number;
+        const size_t first = line.find_first_not_of(" \t\r");
+        if (first == std::string::npos || line[first] == '#') {
+            continue;
+        }
+        const size_t end = line.find_first_of(" \t\r#", first);
+        const std::string token = line.substr(first, end == std::string::npos ? std::string::npos : end - first);
+        size_t used = 0;
+        unsigned long value = 0;
+        try {
+            value = std::stoul(token, &used, 16);
+        } catch (const std::exception&) {
+            used = 0;
+        }
+        if (used != token.size() || value > 0xFFFFFFFFul) {
+            throw std::runtime_error("--only-functions " + path.string() + ":" +
+                                     std::to_string(number) + ": not a hex address: " + token);
+        }
+        addresses.insert(static_cast<uint32_t>(value));
+    }
+    return addresses;
+}
 
 const char* shader_stage_name(Stage stage) {
     switch (stage) {
@@ -138,6 +176,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
     std::optional<bool> lean_guard;
     std::string tar_path;
     bool interpreter_only = false;
+    std::string_view only_functions_path;
     for (size_t index = 0; index < arguments.size(); ++index) {
         if (arguments[index] == "--config") {
             if (++index == arguments.size()) {
@@ -165,6 +204,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             tar_path = std::string(arguments[index]);
         } else if (arguments[index] == "--interpreter-only") {
             interpreter_only = true;
+        } else if (arguments[index] == "--only-functions") {
+            if (++index == arguments.size()) {
+                positional.clear();
+                break;
+            }
+            only_functions_path = arguments[index];
         } else {
             positional.push_back(arguments[index]);
         }
@@ -174,6 +219,7 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
         error << "usage: nwiiu-recompile [--config <profile.toml>] "
                  "[--[no-]chain-blocks] [--[no-]batch-accounting] "
                  "[--[no-]lean-guard] [--tar <file|->] [--interpreter-only] "
+                 "[--only-functions <pcs.txt>] "
                  "<game.rpx> <output-directory>\n"
               << "       nwiiu-recompile shader-extract --content <dir> "
                  "--out <file.raw>\n"
@@ -195,6 +241,10 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
             lean_guard.value_or(config.generator_lean_guard);
         project_options.tar_path = tar_path;
         project_options.interpreter_only = interpreter_only;
+        if (!only_functions_path.empty()) {
+            project_options.only_functions =
+                read_address_list(std::filesystem::path(only_functions_path));
+        }
         if (project_options.lean_guard && !project_options.chain_blocks) {
             std::fprintf(stderr,
                          "warning: --lean-guard has no effect without "
@@ -227,8 +277,12 @@ int run_recompile_cli(std::span<const std::string_view> arguments,
                     : "")
              << (project_options.interpreter_only
                      ? " interpreter-only=on (no recompiled blocks)"
-                     : "")
-             << '\n';
+                     : "");
+        if (project_options.only_functions) {
+            text << " only-functions=" << summary.functions_kept << '/'
+                 << summary.functions_total;
+        }
+        text << '\n';
         for (const uint32_t hook : summary.uncovered_hooks) {
             text << "WARNING: hook " << std::hex << std::uppercase
                  << std::setw(8) << std::setfill('0') << hook << std::dec
