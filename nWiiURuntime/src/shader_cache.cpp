@@ -341,7 +341,7 @@ ShaderKey content_key(const LatteShaderInput& in, std::string_view stamp) {
     }
     // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
     if (latte_rt_comp_map_enabled()) {
-        field("rt-comp-map", 11);
+        field("rt-comp-map-2", 13);  // -2: select chain, no array
     }
     if (latte_trig_turns_enabled()) {
         field("trig-turns", 11);
@@ -410,7 +410,7 @@ public:
         }
         // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
         if (latte_rt_comp_map_enabled()) {
-            field("rt-comp-map", 11);
+            field("rt-comp-map-2", 13);  // -2: select chain, no array
         }
         if (latte_alpha_test_enabled()) {
             field("alpha-test", 11);
@@ -481,7 +481,7 @@ public:
         }
         // wwhd4 NWIIU_RT_COMP_MAP: rsw uniform + per-fetch select, salted when on
         if (latte_rt_comp_map_enabled()) {
-            field("rt-comp-map", 11);
+            field("rt-comp-map-2", 13);  // -2: select chain, no array
         }
         if (latte_fetch4_enabled()) {
             field("fetch4", 7);

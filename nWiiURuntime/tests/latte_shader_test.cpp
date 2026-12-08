@@ -1307,8 +1307,9 @@ void test_rt_comp_map_gate() {
     nwii::runtime::component_map_reference(0x00040506u, consts, 4, 255);
     test::require(consts[0] == 10 && consts[1] == 0 && consts[2] == 255 && consts[3] == 0,
                   "selector 4 = 0, 5 = one, 6 = 0");
-    test::require(has(nwii::runtime::latte_rt_comp_map_helper_text(), "s < 6u ? s : 4u"),
-                  "the GLSL helper maps selectors >= 6 to 0 like the CPU decode");
+    const std::string helper = nwii::runtime::latte_rt_comp_map_helper_text();
+    test::require(has(helper, "s == 5u ? 1.0 : 0.0") && !has(helper, "float c[6]"),
+                  "the GLSL helper: 5 = one, other selectors >= 4 = 0 (CPU decode), no local array");
 }
 
 void test_exec_stack_fit_gate() {

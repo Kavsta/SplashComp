@@ -1818,12 +1818,17 @@ void latte_set_rt_comp_map_for_test(int value) { g_rt_comp_map_override.store(va
 const char* latte_rt_comp_map_helper_text() {
     // selectors 0-3 = R G B A, 4 = 0, 5 = 1, anything else = 0 (the CPU
     // decode's component_map_reference); X in the top byte
-    return "uint latte_rsw_sel(uint s) { return s < 6u ? s : 4u; }\n"
+    // No local array (dynamic indexing into one spills to memory on Apple
+    // GPUs): a select chain per channel, and the identity word (every
+    // CPU-decoded texture) skips it on a uniform branch.
+    return "float latte_rsw_sel(vec4 t, uint s) {\n"
+           "  return s == 0u ? t.x : s == 1u ? t.y : s == 2u ? t.z : s == 3u ? t.w"
+           " : s == 5u ? 1.0 : 0.0;\n"
+           "}\n"
            "vec4 latte_rsw(vec4 t, uint m) {\n"
            "  if (m == 0x00010203u) return t;\n"
-           "  float c[6] = float[6](t.x, t.y, t.z, t.w, 0.0, 1.0);\n"
-           "  return vec4(c[latte_rsw_sel((m >> 24) & 0xFFu)], c[latte_rsw_sel((m >> 16) & 0xFFu)],\n"
-           "              c[latte_rsw_sel((m >> 8) & 0xFFu)], c[latte_rsw_sel(m & 0xFFu)]);\n"
+           "  return vec4(latte_rsw_sel(t, (m >> 24) & 0xFFu), latte_rsw_sel(t, (m >> 16) & 0xFFu),\n"
+           "              latte_rsw_sel(t, (m >> 8) & 0xFFu), latte_rsw_sel(t, m & 0xFFu));\n"
            "}\n";
 }
 
