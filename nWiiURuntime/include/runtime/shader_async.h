@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <map>
@@ -50,6 +51,7 @@ struct Stats {
     uint64_t inline_fallback{0}; // requests that hit the skip cap / failed key
     uint64_t max_queue{0};       // high-water mark of jobs waiting
     uint64_t build_ms{0};        // summed worker build time
+    uint64_t disk_hits{0};       // wwhd3: translations adopted in-line from the disk cache
 };
 
 enum class Verdict {
@@ -178,6 +180,12 @@ public:
         std::lock_guard lock(m_);
         return stats_;
     }
+    // wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: a translation the caller loaded in-line
+    // from the disk cache instead of queueing it (no draw skipped).
+    void note_disk_hit() {
+        std::lock_guard lock(m_);
+        ++stats_.disk_hits;
+    }
     const Config& config() const { return config_; }
 
     std::string summary_line(const char* tag) {
@@ -196,6 +204,11 @@ public:
             static_cast<unsigned long long>(s.inline_fallback),
             static_cast<unsigned long long>(s.max_queue),
             static_cast<unsigned long long>(s.build_ms));
+        if (s.disk_hits != 0) {  // only with NWIIU_SHADER_ASYNC_DISK_HIT: the old line otherwise
+            const size_t used = std::strlen(buf);
+            std::snprintf(buf + used, sizeof(buf) - used, " disk_hits=%llu",
+                          static_cast<unsigned long long>(s.disk_hits));
+        }
         return buf;
     }
     void log_summary(const char* tag) {
@@ -297,6 +310,40 @@ inline bool enabled() {
     }();
     return on;
 }
+
+// wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT (default off): with the async gate on, a
+// translation miss whose translation is already in the disk cache (tr/ hit,
+// ~0.1 ms) is loaded in-line and the draw goes ahead, instead of queueing a
+// worker job and skipping the draw until the job is adopted (one skipped draw
+// per new shader on every warm run). At most `budget` in-line loads per swap,
+// the rest takes the queue as before. Value: unset / 0 = off, 1 = 64 per swap,
+// n > 1 = n per swap (max 4096).
+inline uint32_t disk_hit_budget(const char* v) {
+    if (v == nullptr || v[0] == '\0' || v[0] == '0') {
+        return 0;
+    }
+    const long n = std::strtol(v, nullptr, 10);
+    if (n <= 1) {
+        return 64;
+    }
+    return static_cast<uint32_t>(std::min<long>(n, 4096));
+}
+// Per-swap allowance: take() is true at most `cap` times per swap number.
+struct SwapBudget {
+    uint64_t swap = ~uint64_t{0};
+    uint32_t used = 0;
+    bool take(uint64_t now_swap, uint32_t cap) {
+        if (now_swap != swap) {
+            swap = now_swap;
+            used = 0;
+        }
+        if (used >= cap) {
+            return false;
+        }
+        ++used;
+        return true;
+    }
+};
 
 inline Config config_from_env() {
     Config c;

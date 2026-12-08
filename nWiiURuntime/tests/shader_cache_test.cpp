@@ -565,6 +565,28 @@ void test_exec_stack_fit_salts_keys() {
     latte_set_exec_stack_fit_for_test(-1);
 }
 
+// wwhd3: load_hit returns a stored translation (with its key) and never
+// translates or writes on a miss.
+void test_load_hit_never_translates() {
+    test::TempDir tmp;
+    Fixture f;
+    g_translations = 0;
+    ShaderCache cache(tmp.path() / "c", "s1", &stub_translate);
+    LatteTranslation out;
+    test::require(!cache.load_hit(f.input(), out), "empty cache: no hit");
+    test::require(g_translations == 0 && !std::filesystem::exists(tmp.path() / "c" / "tr"),
+                  "a miss neither translates nor writes");
+    const auto stored = cache.translate(f.input());
+    test::require(g_translations == 1, "translate stores the entry");
+    test::require(cache.load_hit(f.input(), out) && g_translations == 1,
+                  "now a hit, still one translation");
+    test::require(same_translation(out, stored) && out.cache_key == stored.cache_key &&
+                      (out.cache_key[0] != 0 || out.cache_key[1] != 0),
+                  "the hit equals the stored translation and carries its key");
+    ShaderCache other(tmp.path() / "c", "s2", &stub_translate);
+    test::require(!other.load_hit(f.input(), out), "another translator stamp misses");
+}
+
 // csplazapre NWIIU_SHADER_CACHE_PAGEIN helper: reads whole files of the named
 // subdirectories only, stops at the byte cap, skips missing directories.
 void test_page_in_dir() {
@@ -733,6 +755,7 @@ int main() {
     test_live_counter_split();
     test_trig_turns_salts_keys();
     test_exec_stack_fit_salts_keys();
+    test_load_hit_never_translates();
     test_hash_stability();
     test_serialization_roundtrip();
     test_cache_hit_miss_and_persistence();

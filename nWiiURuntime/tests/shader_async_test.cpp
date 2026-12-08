@@ -239,9 +239,33 @@ void test_gate_off_default() {
     test::require(c.threads == 2 && c.max_skip_ms == 2000, "defaults: 2 threads, 2000 ms cap");
 }
 
+// wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: value parse, per-swap budget, summary line.
+void test_disk_hit_budget() {
+    test::require(disk_hit_budget(nullptr) == 0 && disk_hit_budget("") == 0 &&
+                      disk_hit_budget("0") == 0,
+                  "unset / empty / 0 = off");
+    test::require(disk_hit_budget("1") == 64 && disk_hit_budget("8") == 8 &&
+                      disk_hit_budget("100000") == 4096,
+                  "1 = default 64, n = n, capped at 4096");
+    SwapBudget b;
+    test::require(b.take(7, 2) && b.take(7, 2) && !b.take(7, 2), "two per swap, the third waits");
+    test::require(b.take(8, 2), "a new swap refills the allowance");
+    test::require(!b.take(9, 0), "cap 0 never allows");
+    Queue q(Config{1, 2000, false});
+    const std::string before = q.summary_line("t");
+    test::require(before.find("disk_hits") == std::string::npos,
+                  "no disk hits: the summary line is the old one");
+    q.note_disk_hit();
+    q.note_disk_hit();
+    test::require(q.stats().disk_hits == 2 &&
+                      q.summary_line("t") == before + " disk_hits=2",
+                  "disk hits are counted and appended to the summary");
+}
+
 }  // namespace
 
 int main() {
+    test_disk_hit_budget();
     test_gate_off_default();
     test_inflight_dedupe();
     test_publish_before_unflight();

@@ -414,6 +414,12 @@ public:
     // Cache hit -> stored translation; miss -> translate (counted as a live
     // compile on non-prewarm threads), store, remember the source.
     LatteTranslation translate(const LatteShaderInput& input);
+    // wwhd3 NWIIU_SHADER_ASYNC_DISK_HIT: the stored translation of `input` (tr/
+    // entry under the current stamp and gates) WITHOUT translating on a miss:
+    // true + `out` (with its cache key) on a hit, false on a miss or damage.
+    // Never writes. Lets the async path adopt a disk hit in-line instead of
+    // skipping the draw until a worker has loaded it.
+    bool load_hit(const LatteShaderInput& input, LatteTranslation& out);
     // pmprep: journal a built pipeline with its full key (format pack, raster
     // word) and stamp-free shader ids (looked up from the src/ blob) into the
     // extended journal. Deduplicated.

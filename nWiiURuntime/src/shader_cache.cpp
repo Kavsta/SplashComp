@@ -1543,6 +1543,16 @@ LatteTranslation ShaderCache::build(const LatteShaderInput& input,
     return assemble_latte(std::move(vs), std::move(ps), std::move(inputs));
 }
 
+bool ShaderCache::load_hit(const LatteShaderInput& input, LatteTranslation& out) {
+    const ShaderKey key = content_key(input, stamp_);
+    LatteTranslation t;
+    if (disk_.load(key, t) != ShaderDiskCache::Load::hit) {
+        return false;
+    }
+    out = std::move(t);
+    return true;
+}
+
 LatteTranslation ShaderCache::translate(const LatteShaderInput& input) {
     const ShaderKey key = content_key(input, stamp_);
     LatteTranslation t;
