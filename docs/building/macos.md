@@ -167,6 +167,9 @@ interpreter, so 3D scenes are slow (WWHD: menus at 30 fps, Outset cutscenes at
     cmake --build build/wwhd-preview --target wwhd-native -j8
 
 Run it exactly like the native runner (`--window`, the same `NWIIU_PROFILE`).
+A preview that renders below the game's frame rate can starve lower-priority
+guest threads (Twilight Princess HD stalls after its Controller Selection);
+add `NWIIU_STARVE_GUARD_MS=20` to such preview runs.
 
 Optional: PGO + ThinLTO build of the runner
 -------------------------------------------
