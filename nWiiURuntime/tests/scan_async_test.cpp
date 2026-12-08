@@ -94,6 +94,24 @@ void test_eligibility() {
     test::require(!scan_async_eligible(true, 1, true, true), "rgba8 source = sync");
 }
 
+// tphd-perf NWIIU_SCAN_ASYNC=2: level parsing, and the plain RGBA8 TV copy
+// (no transfer) joins the ring only at level 2.
+void test_level_two_plain_rgba8() {
+    test::require(scan_async_level(nullptr) == 0 && scan_async_level("") == 0 &&
+                      scan_async_level("0") == 0,
+                  "unset / empty / 0 = level 0");
+    test::require(scan_async_level("1") == 1 && scan_async_level("yes") == 1 &&
+                      scan_async_level("22") == 1,
+                  "any other on value keeps level 1 (the existing meaning)");
+    test::require(scan_async_level("2") == 2, "2 = level 2");
+    test::require(scan_async_plain(2, 1, false, true), "level 2: plain RGBA8 TV copy goes async");
+    test::require(!scan_async_plain(1, 1, false, true), "level 1 keeps plain copies sync");
+    test::require(!scan_async_plain(0, 1, false, true), "off keeps plain copies sync");
+    test::require(!scan_async_plain(2, 4, false, true), "GamePad target stays sync");
+    test::require(!scan_async_plain(2, 1, true, true), "a copy with a transfer is not plain");
+    test::require(!scan_async_plain(2, 1, false, false), "a non-RGBA8 source is not plain");
+}
+
 void test_first_frame_is_synchronous() {
     Model m;
     m.submit(true);  // nothing to show yet: the renderer drains right away
@@ -148,6 +166,7 @@ int main() {
     test_fill_and_resolve_in_order();
     test_random_matches_queue_model();
     test_eligibility();
+    test_level_two_plain_rgba8();
     test_first_frame_is_synchronous();
     test_ring_full_blocks_and_keeps_order();
     test_not_ready_stops_at_oldest();

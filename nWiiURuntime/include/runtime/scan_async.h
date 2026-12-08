@@ -14,6 +14,13 @@ namespace nwii::runtime {
 inline bool scan_async_enabled(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
+// tphd-perf: NWIIU_SCAN_ASYNC=2 also takes the plain RGBA8 TV copy (no
+// transfer: the readback bytes are the presented bytes) through the ring.
+// 0 = off, 1 = the sRGB-encoding float copies only (as before), 2 = both.
+inline int scan_async_level(const char* value) {
+    if (!scan_async_enabled(value)) return 0;
+    return value[0] == '2' && value[1] == '\0' ? 2 : 1;
+}
 
 template <std::size_t N>
 class ScanAsyncRing {
@@ -81,6 +88,12 @@ private:
 constexpr bool scan_async_eligible(bool gate_on, uint32_t scan_target,
                                    bool encode_transfer, bool source_rgba8) {
     return gate_on && scan_target == 1 && encode_transfer && !source_rgba8;
+}
+// Level 2 (tphd-perf): also a TV copy without any transfer from an RGBA8
+// source; the slot is resolved as a plain byte copy (scan_async_plain).
+constexpr bool scan_async_plain(int level, uint32_t scan_target, bool any_transfer,
+                                bool source_rgba8) {
+    return level >= 2 && scan_target == 1 && !any_transfer && source_rgba8;
 }
 
 // Resolves the oldest in-flight slot: `ready(slot)` (only asked when !wait)

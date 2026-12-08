@@ -6838,6 +6838,11 @@ private:
             scan_async_enabled(NWII_CACHED_GETENV("NWIIU_SCAN_ASYNC"));
         return on;
     }
+    static int scan_async_level_on() {
+        static const int level =
+            scan_async_level(NWII_CACHED_GETENV("NWIIU_SCAN_ASYNC"));
+        return level;
+    }
 
     // Resolves the oldest in-flight scan readback: encode + upload into its
     // scan texture. Blocks on the fence only when `wait` is set.
@@ -6859,7 +6864,13 @@ private:
                 if (!keep) {
                     return;  // the scan target was resized meanwhile
                 }
-                if (scan_copy_fast_on()) {
+                if (slot.plain) {
+                    // NWIIU_SCAN_ASYNC=2: RGBA8 texels are the presented bytes
+                    // (the sync path's download + no transfer).
+                    const size_t bytes = static_cast<size_t>(slot.width) * slot.height * 4;
+                    destination.pixels.resize(bytes);
+                    std::memcpy(destination.pixels.data(), raw, bytes);
+                } else if (scan_copy_fast_on()) {
                     // heapscan: same bytes, reused buffer, row bands in parallel
                     encode_raw_to_srgb_rgba8_into(
                         slot.format, slot.bytes_per_texel, raw,
@@ -6981,7 +6992,11 @@ private:
                 return;
             }
             std::vector<uint8_t> pixels;
-            if (scan_async_eligible(
+            const bool async_plain = scan_async_plain(
+                scan_async_level_on(), scan_target, scan_xfer != ScanTransfer::none,
+                WwhdGpu::is_rgba8_family(gpu_source->second.format));
+            if (async_plain ||
+                scan_async_eligible(
                     scan_async_on(), scan_target,
                     scan_xfer == ScanTransfer::encode,
                     WwhdGpu::is_rgba8_family(gpu_source->second.format))) {
@@ -6997,6 +7012,7 @@ private:
                 slot.format = t.format;
                 slot.bytes_per_texel = WwhdGpu::texel_bytes(t.format);
                 slot.scan_target = scan_target;
+                slot.plain = async_plain;
                 slot.width = t.width * t.scale;
                 slot.height = t.height * t.scale;
                 slot.up = scan_up;
@@ -10130,6 +10146,7 @@ private:
         uint32_t scan_target{};
         uint32_t width{};
         uint32_t height{};
+        bool plain{};  // tphd-perf NWIIU_SCAN_ASYNC=2: RGBA8 bytes, no encode
     };
     ScanAsyncRing<3> scan_ring_;
     std::array<ScanAsyncSlot, 3> scan_slots_{};
