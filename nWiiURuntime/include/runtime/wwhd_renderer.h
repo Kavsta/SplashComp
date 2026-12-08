@@ -2565,6 +2565,47 @@ private:
                                   cube_format(value)))
                 .first->second;
         }
+        if (static_array_texture(descriptor)) {
+            // wwhd2 NWIIU_TEX_ARRAY: 2D array (dim 5) = every slice uploaded
+            // into one array texture, static content, cached by key like the
+            // cube maps (the PS samples it as sampler2DArray at (s, t, slice)).
+            const auto key = texture_key(value);
+            if (const auto found = gpu_cube_textures_.find(key);
+                found != gpu_cube_textures_.end()) {
+                last_sample_src_ = TexSource::static_upload;
+                return found->second;
+            }
+            auto slices = gx2_array_slices(value.image, value.image_size,
+                                           mem_.read32(descriptor + 0x0C, 0),
+                                           value.swizzle);
+            if (slices.empty()) {  // uneven size: one slice, as before
+                slices.push_back({value.image, value.image_size, value.swizzle});
+            }
+            std::vector<uint8_t> all;
+            for (const auto& slice : slices) {
+                Surface s = value;
+                s.image = slice.image;
+                s.image_size = slice.size;
+                s.swizzle = slice.swizzle;
+                auto px = decoded_pixels(s);
+                px.resize(static_cast<size_t>(value.width) * value.height * 4, 0);
+                all.insert(all.end(), px.begin(), px.end());
+            }
+            const uint32_t guest_mips = mem_.read32(descriptor + 0x10, 0);
+            if (NWII_CACHED_GETENV("NWIIU_VISUAL_TRACE") != nullptr) {
+                std::fprintf(stderr, "TEX-ARRAY image=%08X %ux%u fmt=%X slices=%zu mips=%u\n",
+                             value.image, value.width, value.height, value.format,
+                             slices.size(), guest_mips);
+            }
+            last_sample_src_ = TexSource::static_upload;
+            return gpu_cube_textures_
+                .emplace(key, gpu_->create_texture_array(
+                                  value.width, value.height,
+                                  static_cast<uint32_t>(slices.size()), all,
+                                  guest_mips > 1 ? guest_mips : 1u,
+                                  cube_format(value)))
+                .first->second;
+        }
         if (const auto depth = gpu_sampled_depth(value)) {
             last_sample_src_ = TexSource::depth_gpu;
             return *depth;
@@ -3512,23 +3553,54 @@ private:
         return HostFormat::rgba8;
     }
 
+    // wwhd2 NWIIU_TEX_ARRAY: a 2D array texture (dim 5) the array path
+    // uploads from guest memory. A surface the GPU renders into (colour or
+    // depth target with that image, e.g. a cascaded shadow map) keeps the old
+    // single-slice path, and its slot stays a sampler2D: the mask and the
+    // bound texture are decided by this one test.
+    bool static_array_texture(uint32_t descriptor) const {
+        if (!latte_tex_array_enabled() || descriptor == 0 ||
+            mem_.read32(descriptor, 0) != 5u) {
+            return false;
+        }
+        const uint32_t image = surface(descriptor).image;
+        if (image == 0) {
+            return false;
+        }
+        if (const auto it = gpu_targets_.lower_bound(TargetKey{image, 0, 0, 0, 0, 0, 0, 0});
+            it != gpu_targets_.end() && std::get<0>(it->first) == image) {
+            return false;
+        }
+        for (const auto& [key, entry] : depth_targets_) {
+            static_cast<void>(entry);
+            if (std::get<0>(std::get<0>(key)) == image) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     uint32_t ps_cube_mask(const Gx2State& state) const {
-        if (!latte_cube_enabled()) {
+        const bool array_on = latte_tex_array_enabled();
+        if (!latte_cube_enabled() && !array_on) {
             return 0;
         }
         // csrender stage 2d: taken by value when the draw was queued
         if (current_live_ != nullptr && current_live_->cube_valid &&
             &state == &current_live_->state)
             return current_live_->cube_mask;
-        uint32_t mask = 0;
-        for (size_t slot = 0; slot < state.pixel_texture_addresses.size() && slot < 32;
-             ++slot) {
-            const uint32_t d = state.pixel_texture_addresses[slot];
-            if (d != 0 && mem_.read32(d, 0) == 3u) {
-                mask |= 1u << slot;
-            }
-        }
-        return mask;
+        // wwhd2: cube slots (dim 3) and, with NWIIU_TEX_ARRAY, 2D array slots
+        // (dim 5) in bits 16+ (latte_layer_mask); gate off = the old mask.
+        return latte_layer_mask(
+            state.pixel_texture_addresses.size(),
+            [&](size_t slot) {
+                const uint32_t d = state.pixel_texture_addresses[slot];
+                if (d == 0) return 0u;
+                const uint32_t dim = mem_.read32(d, 0);
+                // a GPU-written 2D array stays a flat slot (static_array_texture)
+                return dim == 5u && !static_array_texture(d) ? 1u : dim;
+            },
+            latte_cube_enabled(), array_on);
     }
 
     // NWIIU_SHADER_MEMO=1: at most one full hash per (vs, ps, fs) per swap
@@ -9101,7 +9173,9 @@ private:
     template <class Add, class Flush>
     void live_snap_narrow(LiveCommand& command, const Gx2State& state,
                           const rthread::DrawUse& use, Add&& add, Flush&& flush) {
-        const bool cube = latte_cube_enabled();
+        // wwhd2: with NWIIU_TEX_ARRAY the mask depends on the renderer's
+        // target maps (static_array_texture), so it is read live, not snapped.
+        const bool cube = latte_cube_enabled() && !latte_tex_array_enabled();
         const rthread::PlanOptions options{vtx_range_on_, ub_oor_read_enabled(), false};
         if (cube) {
             uint32_t mask = 0;

@@ -1177,6 +1177,57 @@ void test_cube_slot_samples_as_array() {
                   "non-cube slot unchanged");
 }
 
+// wwhd2 NWIIU_TEX_ARRAY: 2D array slot (layer mask bit 16+slot) is a
+// sampler2DArray sampled at (s, t, slice); gate off = today's GLSL.
+void test_tex_array_slot_samples_as_array() {
+    auto ps = pixel_program();
+    put_word(ps, 16, 0x10u);  // SAMPLE from slot 0
+    const auto off = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 16).glsl;
+    test::require(has(off, "uniform sampler2D tex0;") && has(off, "texture(tex0, vec2("),
+                  "gate off: the array bit is ignored, flat 2D sample as before");
+    nwii::runtime::latte_set_tex_array_for_test(1);
+    const auto arr = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 16).glsl;
+    test::require(has(arr, "uniform sampler2DArray tex0;") && has(arr, "texture(tex0, vec3(") &&
+                      !has(arr, " - 1.0, "),
+                  "array slot: sampler2DArray at (s, t, slice), no cube offset");
+    const auto cube = nwii::runtime::translate_pixel_stage(ps, {}, 1u).glsl;
+    test::require(has(cube, "uniform sampler2DArray tex0;") && has(cube, " - 1.0, floor("),
+                  "with the array gate the low bits are still cube slots");
+    const auto flat = nwii::runtime::translate_pixel_stage(ps, {}, 0u).glsl;
+    test::require(has(flat, "uniform sampler2D tex0;") && has(flat, "texture(tex0, vec2("),
+                  "no bit: flat 2D");
+    put_word(ps, 16, 0x03u);  // LD from slot 0
+    const auto ld = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 16).glsl;
+    test::require(has(ld, "texelFetch(tex0, ivec3(ldCoord, floatBitsToInt(") &&
+                      has(ld, "ldMip).xy - 1"),
+                  "LD on an array slot fetches (x, y, slice)");
+    put_word(ps, 16, 0x04u);  // GET_TEXTURE_RESINFO
+    const auto info = nwii::runtime::translate_pixel_stage(ps, {}, 1u << 16).glsl;
+    test::require(has(info, "ivec4 info = ivec4(textureSize(tex0, mip), levels);"),
+                  "RESINFO on an array slot = (w, h, slices, levels)");
+    nwii::runtime::latte_set_tex_array_for_test(-1);
+
+    // the pure mask helpers
+    using nwii::runtime::latte_layer_mask;
+    const uint32_t dims[4] = {1u, 3u, 5u, 0u};
+    const auto dim_of = [&](size_t s) { return s < 4 ? dims[s] : 0u; };
+    test::require(latte_layer_mask(4, dim_of, true, false) == 0x2u,
+                  "cube gate only: slot 1 cube bit, array slot ignored");
+    test::require(latte_layer_mask(4, dim_of, true, true) == (0x2u | (1u << 18)),
+                  "both gates: cube bit 1, array slot 2 -> bit 18");
+    test::require(latte_layer_mask(4, dim_of, false, true) == (1u << 18),
+                  "array gate only: no cube bits");
+    const auto high = [](size_t s) { return s == 20 ? 3u : s == 17 ? 5u : 0u; };
+    test::require(latte_layer_mask(32, high, true, false) == (1u << 20) &&
+                      latte_layer_mask(32, high, true, true) == 0u,
+                  "gate off keeps cube bits of every slot; with the array gate only slots 0-15");
+    test::require(nwii::runtime::latte_layer_cube_bits(0x12345678u, false) == 0x12345678u &&
+                      nwii::runtime::latte_layer_cube_bits(0x12345678u, true) == 0x5678u &&
+                      nwii::runtime::latte_layer_array_bits(0x12345678u, true) == 0x1234u &&
+                      nwii::runtime::latte_layer_array_bits(0x12345678u, false) == 0u,
+                  "cube / array halves of the word");
+}
+
 void test_program_extent_covers_trailing_fetch_clauses() {
     // CF0: TEX clause at 64-bit address 0x70 (byte 896), 1 fetch; CF1: export + end.
     std::vector<uint8_t> prog(40);
@@ -1610,6 +1661,7 @@ int main() {
     test_export_burst();
     test_spi_map_locations();
     test_cube_slot_samples_as_array();
+    test_tex_array_slot_samples_as_array();
     test_fetch4_gathers();
     test_shader_mask_slots();
     test_spi_map_pixel_inputs();

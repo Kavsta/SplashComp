@@ -133,6 +133,24 @@ void test_array_slice_swizzle() {
                   "other swizzle bits are preserved, base bank/pipe is added");
 }
 
+// wwhd2 NWIIU_TEX_ARRAY: 2D array slices (a 2-sheet NintendoWare font).
+void test_array_slices() {
+    const auto two = gx2_array_slices(0x20000000u, 0x100000u, 2, 0x10000u);
+    test::require(two.size() == 2 && two[0].image == 0x20000000u && two[0].size == 0x80000u &&
+                      two[1].image == 0x20080000u && two[1].size == 0x80000u,
+                  "two equal slices back to back");
+    test::require(((two[0].swizzle >> 8) & 7u) == 0u && ((two[1].swizzle >> 8) & 7u) == 2u &&
+                      (two[1].swizzle & ~(7u << 8)) == 0x10000u,
+                  "each slice gets the per-slice bank/pipe swizzle");
+    const auto one = gx2_array_slices(0x1000u, 0x400u, 0, 0);
+    test::require(one.size() == 1 && one[0].image == 0x1000u && one[0].size == 0x400u,
+                  "depth 0 counts as one slice");
+    test::require(gx2_array_slices(0x1000u, 0x401u, 2, 0).empty() &&
+                      gx2_array_slices(0x1000u, 0, 2, 0).empty() &&
+                      gx2_array_slices(0x1000u, 0x1000u, 4096, 0).empty(),
+                  "uneven / empty / absurd sizes give no slices (caller keeps one slice)");
+}
+
 void test_comp_sel_replicate() {
     // BC4 (0x34) and R8 (0x01): selectors 1..3 read R; 0, 4, 5 unchanged
     for (const uint32_t fmt : {0x34u, 0x01u}) {
@@ -185,6 +203,7 @@ void test_r4g4_r5g6b5_texels() {
 int main() {
     test_comp_sel_replicate();
     test_array_slice_swizzle();
+    test_array_slices();
     test_format_table();
     test_pack_is_zero_for_legacy();
     test_texel_conversion();
