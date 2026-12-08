@@ -4671,6 +4671,9 @@ runtime.register_handler(
             const auto& layout = std::get<LatteScanBufferLayout>(result);
             write_be32(memory_, cpu.gpr[6], layout.size, cpu.pc);
             write_be32(memory_, cpu.gpr[7], layout.alignment, cpu.pc);
+            // wwhd4: the TV render mode a title asks for (rare call; WWHD 720p vs Cemu 1080p)
+            std::fprintf(stderr, "GX2-TV CalcTVSize mode=%u (%ux%u) format=%X buffering=%u lr=%08X\n",
+                         cpu.gpr[3], layout.width, layout.height, cpu.gpr[4], cpu.gpr[5], cpu.lr);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -4706,6 +4709,8 @@ runtime.register_handler(
             memory_.validate_range(cpu.gpr[3], cpu.gpr[4], cpu.pc,
                                    MemoryAccess::write);
             flush_lazy_scan_target(0);
+            std::fprintf(stderr, "GX2-TV SetTVBuffer mode=%u (%ux%u) format=%X buffering=%u lr=%08X\n",
+                         cpu.gpr[5], layout.width, layout.height, cpu.gpr[6], cpu.gpr[7], cpu.lr);
             state_.tv_scan_buffer = {
                 true,         cpu.gpr[3],   cpu.gpr[4],
                 cpu.gpr[5],   cpu.gpr[6],   cpu.gpr[7],
