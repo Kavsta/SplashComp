@@ -6557,8 +6557,9 @@ private:
             for (size_t i = 0; i < slices.size(); ++i) {
                 if (found[i] == nullptr &&
                     depth_entry_matches(depth_fix_on_, std::get<0>(depth_key),
-                                        std::get<1>(depth_key), std::get<2>(depth_key),
-                                        slices[i].image, value.width, value.height)) {
+                                        {std::get<1>(depth_key), std::get<2>(depth_key)},
+                                        {entry.texture.width, entry.texture.height},
+                                        slices[i].image, {value.width, value.height})) {
                     found[i] = &entry;
                     any = true;
                 }
