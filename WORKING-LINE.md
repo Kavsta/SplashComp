@@ -30,6 +30,22 @@ profile. Game-specific status is in the [current handoff](docs/handoffs/current.
 and [active backlog](TODO.md). The [changelog](CHANGELOG.md) records published
 work.
 
+## Shared base and game branches
+
+The shared line carries generic analysis/recompilation/runtime code, its tests and
+the Color Splash data. Work for another title that is specific to that title
+(its `configs/<title>.toml` with the `[env_profile.<name>]` rows, shader lists,
+pad scripts, bring-up notes, title-only workarounds) lives on a game branch on
+top of the shared line, for example `wiiu/game-tphd-*` and `wiiu/game-wwhd-*`;
+generic fixes found during a bring-up go to the shared line, default off.
+
+`tools/smoke_all.sh` is the regression smoke test for one build: ctest, then for
+every title whose `configs/<title>/smoke.tsv` is in the checkout and whose dump
+and runner are on the machine, a short scripted run (crash / exit swap / profile,
+live-compile gate, fps and game speed, frame diff at fixed swaps against local
+goldens within golden-vs-golden noise). Goldens, saves, dumps and caches stay on
+the machine; see the script header for the machine file.
+
 ## Build and collaboration
 
 Use the [macOS build guide](docs/building/macos.md) for setup and game builds.
