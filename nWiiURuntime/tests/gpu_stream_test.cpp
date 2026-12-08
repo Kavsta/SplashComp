@@ -188,6 +188,22 @@ void test_copy_closes_and_reopens() {
                   "copy payload");
 }
 
+// wwhd4 NWIIU_DEPTH_ARRAY: a copy into a layer of an array texture carries
+// the destination layer to the plan step; plain copies stay at layer 0.
+void test_copy_destination_layer() {
+    Stream s;
+    s.add_copy(H(1), H(3), 64, 64);
+    s.add_copy(H(4), H(3), 64, 64, CopyWhy::depth_array, 2);
+    const auto plan = build_plan(s);
+    test::require(plan.size() == 2 && plan[0].kind == StepKind::copy &&
+                      plan[1].kind == StepKind::copy,
+                  "two copies");
+    test::require(plan[0].copy_dst_layer == 0, "plain copy: layer 0");
+    test::require(plan[1].copy_dst_layer == 2 && plan[1].target == H(4) &&
+                      plan[1].other == H(3) && plan[1].copy_why == CopyWhy::depth_array,
+                  "layer copy: destination layer 2");
+}
+
 void test_copy_settles_pending_clear() {
     Stream s;
     s.add_clear(H(3), {1, 1, 1, 1});
@@ -419,6 +435,7 @@ int main() {
     test_clear_not_folded_when_sampled();
     test_clear_ordering_last_wins();
     test_copy_closes_and_reopens();
+    test_copy_destination_layer();
     test_copy_settles_pending_clear();
     test_sample_after_render_needs_no_flush();
     test_sample_attachment_of_open_pass_breaks();
