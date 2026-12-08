@@ -6,6 +6,8 @@
 // Analog left stick: "<swap> LS:<x>:<y> <frames>" holds lStick at (x, y) in [-1,1]
 // (overrides the digital LS* bits; last matching line wins).
 // Held from swap <swap> for <frames> swaps. '#' starts a comment line.
+// GamePad touch (wwhd3): "<swap> TOUCH:<x>:<y> <frames>" holds a touch at (x, y), fractions of
+// the GamePad screen from its top-left corner (0..1); released after the last frame.
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,6 +35,15 @@ public:
             float sx = 0.f, sy = 0.f;
             if (std::sscanf(names + 3, "%f:%f", &sx, &sy) != 2) return false;
             entries_.push_back({s, 0, frames, sx, sy, true});
+            return true;
+        }
+        if (std::strncmp(names, "TOUCH:", 6) == 0) {
+            float tx = 0.f, ty = 0.f;
+            if (std::sscanf(names + 6, "%f:%f", &tx, &ty) != 2 || !(tx >= 0.f && tx <= 1.f) ||
+                !(ty >= 0.f && ty <= 1.f)) {
+                return false;
+            }
+            entries_.push_back({s, 0, frames, tx, ty, false, true});
             return true;
         }
         if (names[0] >= '0' && names[0] <= '9') {
@@ -71,7 +82,7 @@ public:
     uint32_t mask(uint32_t swap) const {
         uint32_t held = 0;
         for (const auto& e : entries_)
-            if (!e.stick && swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
+            if (!e.stick && !e.touch && swap >= e.swap && swap < e.swap + e.frames) held |= e.buttons;
         return held;
     }
     // VPAD button word (stick bits stripped).
@@ -94,10 +105,28 @@ public:
             }
         return any;
     }
+    // Scripted GamePad touch active at `swap` (screen fractions); false when none.
+    bool touch_point(uint32_t swap, float& x, float& y) const {
+        bool any = false;
+        for (const auto& e : entries_)
+            if (e.touch && swap >= e.swap && swap < e.swap + e.frames) {
+                x = e.sx;
+                y = e.sy;
+                any = true;
+            }
+        return any;
+    }
+    // Screen fraction -> raw VPAD touch panel value, the mapping the window's
+    // mouse-on-GamePad path uses (x 0..4095 left to right, y 4095..1 top to bottom).
+    static void touch_raw(float x, float y, uint16_t& raw_x, uint16_t& raw_y) {
+        const auto clamp01 = [](float v) { return v < 0.f ? 0.f : (v > 1.f ? 1.f : v); };
+        raw_x = static_cast<uint16_t>(clamp01(x) * 4095.0f + 0.5f);
+        raw_y = static_cast<uint16_t>((1.0f - clamp01(y)) * 4094.0f + 1.0f + 0.5f);
+    }
     size_t size() const { return entries_.size(); }
 
 private:
-    struct Entry { uint32_t swap, buttons, frames; float sx, sy; bool stick; };
+    struct Entry { uint32_t swap, buttons, frames; float sx, sy; bool stick; bool touch = false; };
     std::vector<Entry> entries_;
 };
 
