@@ -4,6 +4,7 @@
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
 #include "runtime/gx2_depth_array.h"
+#include "runtime/latte_shader.h"
 #include "runtime/async_render.h"
 #include "test_support.h"
 
@@ -13,6 +14,7 @@
 #include <cstdlib>
 #include <string>
 #include <type_traits>
+#include <vector>
 
 namespace nwii::runtime {
 struct Gx2RuntimeTestAccess {
@@ -1568,6 +1570,56 @@ void test_init_fetch_shader_emits_exact_latte_program() {
                       image.memory.read32(kFetchShader + 0x18, 0) == 0 &&
                       image.memory.read32(kFetchShader + 0x1C, 0) == 0,
                   "no divisors for a fully per-vertex fetch shader");
+}
+
+// GX2 attribute format 0x0B (TYPE_10_10_10_2, here SNORM 0x20B) fetches as
+// FMT_2_10_10_10 (0x19), R in the low bits. Expected words = the fetch
+// microcode Wind Waker HD builds itself for its 10_10_10_2 normals (same
+// three words), and the vertex input the translator reads back.
+void test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10() {
+    auto image = make_image();
+    image.memory.map(kFetchShader, 0x20, {true, true, false});
+    image.memory.map(kFetchBuffer, 0x40, {true, true, false});
+    image.memory.map(kAttribStreams, 0x20, {true, true, false});
+    image.imports.emplace(
+        kInitFetchShaderImport,
+        nwii::runtime::ImportTarget{"gx2", "GX2InitFetchShaderEx"});
+    write_attrib_stream(image, 0, 1, 0, 0x08, 0x20B, 0, 0, 0x00010203, 3);
+    CafeRuntime runtime(image);
+    Executor executor(image);
+    runtime.register_imports(executor);
+    auto cpu = init_fetch_cpu(1);
+    const auto stop = executor.run(cpu, 1);
+    test::require(stop.category == StopCategory::instruction_budget,
+                  "GX2InitFetchShaderEx (10_10_10_2) returns to caller");
+    const uint32_t expected[8] = {
+        0x00000002, 0x01800000, 0x00000000, 0x8A000000,
+        0x0C00A001, 0x464D1001, 0x000A0008, 0x00000000,
+    };
+    std::vector<uint8_t> program(sizeof expected);
+    for (uint32_t i = 0; i < program.size(); ++i) {
+        program[i] = image.memory.read8(kFetchBuffer + i, 0);
+    }
+    for (uint32_t i = 0; i < 8; ++i) {
+        const uint32_t got = static_cast<uint32_t>(program[i * 4]) |
+                             static_cast<uint32_t>(program[i * 4 + 1]) << 8 |
+                             static_cast<uint32_t>(program[i * 4 + 2]) << 16 |
+                             static_cast<uint32_t>(program[i * 4 + 3]) << 24;
+        test::require(got == expected[i],
+                      "10_10_10_2 fetch word matches FMT_2_10_10_10 encoding");
+    }
+    test::require(((expected[5] >> 22) & 0x3Fu) == 0x19u,
+                  "DATA_FORMAT field is FMT_2_10_10_10");
+    std::vector<uint32_t> vs_regs(52, 0);
+    vs_regs[16] = 1;     // one semantic
+    vs_regs[17] = 0x01;  // semantic 1
+    const auto inputs = nwii::runtime::latte_vertex_inputs(program, vs_regs);
+    test::require(inputs.size() == 1 && inputs[0].semantic == 1 &&
+                      inputs[0].data_format == 25 && inputs[0].is_signed &&
+                      inputs[0].offset == 8 && inputs[0].endian == 2,
+                  "translator reads the 10_10_10_2 input as signed FMT_2_10_10_10");
+    test::require(nwii::runtime::latte_format_components(inputs[0].data_format) == 4,
+                  "FMT_2_10_10_10 has four components");
 }
 
 void test_init_fetch_shader_empty_attrib_set() {
@@ -4663,6 +4715,7 @@ int main() {
     test_invalidate_unmapped_buffer_faults_atomically();
     test_calc_fetch_shader_size_matches_latte_formula();
     test_init_fetch_shader_emits_exact_latte_program();
+    test_init_fetch_shader_10_10_10_2_is_fmt_2_10_10_10();
     test_init_fetch_shader_empty_attrib_set();
     test_init_fetch_shader_struct_fault_is_atomic();
     test_init_fetch_shader_buffer_fault_is_atomic();

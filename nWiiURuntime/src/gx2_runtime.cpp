@@ -537,7 +537,12 @@ uint32_t attrib_data_format(uint32_t format, uint32_t pc) {
     case 0x08: return 16;  // FMT_16_16_FLOAT
     case 0x09: return 22;  // FMT_10_11_11_FLOAT
     case 0x0A: return 26;  // FMT_8_8_8_8
-    case 0x0B: return 27;  // FMT_10_10_10_2
+    // GX2 TYPE_10_10_10_2 is R10 G10 B10 A2 with R in the low bits: Latte
+    // FMT_2_10_10_10 (0x19), as in Cemu's GX2 fetch-format table and in the
+    // fetch microcode the games build themselves (Wind Waker HD: 0x19 in
+    // every 10_10_10_2 attribute). 0x1B (FMT_10_10_10_2) is the reversed
+    // packing, and the renderer has no vertex path for it.
+    case 0x0B: return 25;  // FMT_2_10_10_10
     case 0x0C: return 29;  // FMT_32_32
     case 0x0D: return 30;  // FMT_32_32_FLOAT
     case 0x0E: return 31;  // FMT_16_16_16_16
