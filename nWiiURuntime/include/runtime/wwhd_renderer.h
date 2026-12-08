@@ -5794,10 +5794,10 @@ private:
                         // wwhd3: GX2DepthBuffer view (viewMip, viewFirstSlice,
                         // viewNumSlices) + surface dim / depth
                         const uint32_t db = state.depth_buffer_address;
-                        std::fprintf(stderr, " dview=%u,%u,%u ddim=%u,%u",
+                        std::fprintf(stderr, " dview=%u,%u,%u ddim=%u,%u dba=%08X",
                                      mem_.read32(db + 0x74, 0), mem_.read32(db + 0x78, 0),
                                      mem_.read32(db + 0x7C, 0), mem_.read32(db, 0),
-                                     mem_.read32(db + 0x0C, 0));
+                                     mem_.read32(db + 0x0C, 0), db);
                     } else {
                         std::fprintf(stderr, " depth=none attached=0");
                     }
@@ -6287,6 +6287,26 @@ private:
     }
 
     bool surface_hook(const Gx2SurfaceOp& op) {
+        // wwhd4: with NWIIU_VISUAL_TRACE, surface copies / depth converts in
+        // the traced swaps (image, format, size, dim / depth, mip / slice args).
+        if (op.kind == Gx2SurfaceOp::Kind::copy || op.kind == Gx2SurfaceOp::Kind::copy_depth) {
+            if (visual_trace_active()) {
+                const auto describe = [&](uint32_t d) {
+                    if (d == 0) return std::string("-");
+                    const auto v = surface(d);
+                    char text[96];
+                    std::snprintf(text, sizeof(text), "%08X/%X/%ux%u/dim%u,%u", v.image,
+                                  v.format, v.width, v.height, desc_read32(d),
+                                  desc_read32(d + 0x0C));
+                    return std::string(text);
+                };
+                std::fprintf(stderr, "VISOP swap=%llu %s src=%s dst=%s args=%u,%u,%u,%u\n",
+                             static_cast<unsigned long long>(swap_count_),
+                             op.kind == Gx2SurfaceOp::Kind::copy ? "copy" : "copy_depth",
+                             describe(op.a).c_str(), describe(op.b).c_str(), op.color[0],
+                             op.color[1], op.color[2], op.color[3]);
+            }
+        }
         switch (op.kind) {
         case Gx2SurfaceOp::Kind::invalidate:
             readback_for_invalidate(op.mode, op.a, op.b);
