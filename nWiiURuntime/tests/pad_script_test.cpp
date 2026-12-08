@@ -30,6 +30,21 @@ int main() {
     assert(p.buttons(405) == 0 && p.mask(405) == 0);
     assert(p.left_stick(405, lx, ly) && lx == 0.5f && ly == -1.f);
     assert(!p.left_stick(399, lx, ly) && !p.left_stick(410, lx, ly));
+    // wwhd3: scripted GamePad touch, screen fractions -> raw panel values
+    assert(p.add_line("500 TOUCH:0.25:0.75 4\n"));
+    assert(!p.add_line("500 TOUCH:1.5:0.5 4\n") && !p.add_line("500 TOUCH:x 4\n"));
+    float tx = -1.f, ty = -1.f;
+    assert(p.touch_point(500, tx, ty) && tx == 0.25f && ty == 0.75f);
+    assert(p.touch_point(503, tx, ty) && !p.touch_point(504, tx, ty) && !p.touch_point(499, tx, ty));
+    assert(p.buttons(501) == 0 && p.mask(501) == 0);  // a touch presses no button
+    assert(!p.left_stick(501, lx, ly));
+    uint16_t raw_x = 0, raw_y = 0;
+    PadScript::touch_raw(0.f, 0.f, raw_x, raw_y);
+    assert(raw_x == 0 && raw_y == 4095);  // top-left
+    PadScript::touch_raw(1.f, 1.f, raw_x, raw_y);
+    assert(raw_x == 4095 && raw_y == 1);  // bottom-right
+    PadScript::touch_raw(0.25f, 0.75f, raw_x, raw_y);
+    assert(raw_x == 1024 && raw_y == 1025);  // lround as the mouse path
     std::puts("pad_script_test ok");
     return 0;
 }

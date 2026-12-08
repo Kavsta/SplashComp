@@ -1166,6 +1166,15 @@ CafeRuntime::CafeRuntime(ExecutionImage& image)
                                 touch = vpad_touch_;
                             }
                         }
+                        // wwhd3: scripted GamePad touch (pad script TOUCH:x:y) wins
+                        // while held (also under NWIIU_PAD_SCRIPT_ONLY); released
+                        // (down=0) once its frames end.
+                        if (float tx = 0.f, ty = 0.f;
+                            scripted_pad().touch_point(input_swap, tx, ty)) {
+                            uint16_t rx = 0, ry = 0;
+                            PadScript::touch_raw(tx, ty, rx, ry);
+                            touch = VpadTouch{rx, ry, true, false, 0};
+                        }
                         // The normal and two filtered slots share one sample.
                         for (const uint32_t offset : {0x52u, 0x5Au, 0x62u}) {
                             if (touch.x != 0 || touch.y != 0 || touch.down) {
