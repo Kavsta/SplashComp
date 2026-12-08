@@ -19,6 +19,7 @@ is independent of Nintendo. Build the runner from your own Wii U game dump.
   visible GamePad display to touch it.
 - The menu bar’s **Upscaler** menu selects native presentation, MetalFX 2×,
   or MetalFX 3×. With the game's 1280×720 TV image, 3× produces 3840×2160.
+  The TV picture stays 16:9 in fullscreen and adds black bars where needed.
   The launcher's 30 FPS cap stays active at each scale. Demanding scenes
   can fall below 30 FPS.
 - The menu bar’s **Audio** menu toggles mute for the game.

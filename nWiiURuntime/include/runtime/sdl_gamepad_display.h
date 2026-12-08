@@ -2,6 +2,7 @@
 
 #include "runtime/cafe_runtime.h"
 #include "runtime/env_cache.h"
+#include "runtime/sdl_present_geometry.h"
 
 #include <SDL3/SDL.h>
 
@@ -96,15 +97,10 @@ public:
     }
 
     bool draw_corner(SDL_Texture* scan, uint32_t width, uint32_t height,
-                     int output_width, int output_height) {
-        if (layout_ != GamePadLayout::corner || !scan || width == 0 || height == 0 ||
-            output_width <= 0 || output_height <= 0) {
-            return true;
-        }
-        const float scale = std::min(output_width / (3.0f * width),
-                                     output_height / (2.0f * height));
-        const float w = width * scale, h = height * scale;
-        const SDL_FRect rect{output_width - w, output_height - h, w, h};
+                     const SDL_FRect& tv_rect, int output_width, int output_height) {
+        if (layout_ != GamePadLayout::corner || !scan) return true;
+        const SDL_FRect rect = present_geometry::gamepad_inset(tv_rect, width, height);
+        if (rect.w <= 0 || rect.h <= 0) return true;
         if (!SDL_RenderTexture(tv_renderer_, scan, nullptr, &rect)) {
             return false;
         }
@@ -146,10 +142,7 @@ public:
             output_width <= 0 || output_height <= 0) {
             return;
         }
-        const float scale = std::min(static_cast<float>(output_width) / width,
-                                     static_cast<float>(output_height) / height);
-        const float w = width * scale, h = height * scale;
-        const SDL_FRect rect{(output_width - w) / 2, (output_height - h) / 2, w, h};
+        const SDL_FRect rect = present_geometry::fit(output_width, output_height, width, height);
         if (!SDL_SetRenderDrawColor(popup_renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(popup_renderer_) ||
             !SDL_RenderTexture(popup_renderer_, popup_texture_, nullptr, &rect) ||

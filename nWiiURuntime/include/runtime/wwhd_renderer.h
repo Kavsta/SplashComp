@@ -37,6 +37,7 @@
 #include "runtime/metalfx_upscale.h"
 #include "runtime/latte_shader.h"
 #include "runtime/sdl_gamepad_display.h"
+#include "runtime/sdl_present_geometry.h"
 #include "runtime/sdl_controller.h"
 #include "runtime/dsu_controller.h"
 #include "runtime/mac_menu_controls.h"
@@ -7206,9 +7207,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
-        const SDL_FRect destination{
-            0.0f, 0.0f, static_cast<float>(output_width),
-            static_cast<float>(output_height)};
+        const SDL_FRect destination = present_geometry::tv(output_width, output_height);
         gamepad_display_.clear_touch_area();
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
@@ -7398,9 +7397,7 @@ private:
                                      &output_height)) {
             fail("SDL_GetRenderOutputSize");
         }
-        const SDL_FRect destination{
-            0.0f, 0.0f, static_cast<float>(output_width),
-            static_cast<float>(output_height)};
+        const SDL_FRect destination = present_geometry::tv(output_width, output_height);
         // pmload: while the frame is not a valid game picture the loading card
         // replaces it (cross-fades back over load_view.alpha).
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
@@ -7410,7 +7407,7 @@ private:
              !SDL_RenderTexture(renderer_,
                                 source.present != nullptr ? source.present : source.texture,
                                 nullptr, &destination)) ||
-            !gamepad_display_.draw_corner(drc.texture, drc.width, drc.height,
+            !gamepad_display_.draw_corner(drc.texture, drc.width, drc.height, destination,
                                          output_width, output_height)) {
             fail("SDL GX2 present");
         }
