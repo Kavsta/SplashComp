@@ -1,5 +1,6 @@
 #pragma once
 #include <array>
+#include "runtime/gx2_aperture_fast.h"
 #include "runtime/swap_pacer.h"
 #include "runtime/display_list_arena.h"
 #include "runtime/executor.h"
@@ -592,6 +593,10 @@ private:
         std::vector<uint8_t> handed_out;  // linear bytes as allocated
     };
     std::array<TilingAperture, 32> apertures_{};
+    // tphd-perf NWIIU_APERTURE_FAST=1: plan + last-result de-tile
+    // (gx2_aperture_fast.h); off = the per-pixel aperture_copy.
+    aperture::Detiler aperture_detiler_;
+    uint64_t aperture_stats_logged_{};
     std::string prepared_replay_control_;
     uint64_t prepared_replay_swap_{~uint64_t{0}};
     uint64_t prepared_replay_commands_{}, generic_replay_commands_{};

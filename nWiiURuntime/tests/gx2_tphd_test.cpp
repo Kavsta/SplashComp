@@ -286,6 +286,54 @@ void test_copy_surface_generic_formats_and_mips() {
     }
 }
 
+// tphd-perf: a surface mapped every frame (TPHD's depth peek) through
+// allocate / free pairs; the window must hold the current tiled bytes each
+// time, also when NWIIU_APERTURE_FAST=1 reuses the previous result (ctest
+// runs this binary with the gate off and on).
+void test_tiling_aperture_repeat_sees_changes() {
+    Rig rig({"GX2AllocateTilingApertureEx", "GX2FreeTilingAperture"});
+    constexpr uint32_t desc = kData + 0x100, image = kData + 0x40000, outs = kData + 0x200;
+    constexpr uint32_t w = 64, h = 32;
+    put_surface(rig, desc, image, w, h, 4);
+    rig.w32(desc + 0x20, w * h * 4);
+    rig.w32(desc + 0x3C, w);
+    rig.w32(desc + 0x34, 0x00000500);
+    for (uint32_t i = 0; i < w * h; ++i) rig.w32(image + i * 4, 0xA0000000u | i);
+    const auto check = [&](uint32_t frame, const char* what) {
+        auto c = rig.cpu_for("GX2AllocateTilingApertureEx", {desc, 0, 0, 0, outs, outs + 4});
+        test::require(rig.run(c) == StopCategory::instruction_budget, "allocate returns");
+        const uint32_t window = rig.r32(outs + 4);
+        bool ok = true;
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const uint32_t t = nwii::runtime::latte::tiled_offset(x, y, w, 4, 0x500, 4);
+                ok = ok && rig.r32(window + (y * w + x) * 4) == rig.r32(image + t);
+            }
+        }
+        test::require(ok, what);
+        c = rig.cpu_for("GX2FreeTilingAperture", {rig.r32(outs)});
+        rig.run(c);
+        static_cast<void>(frame);
+    };
+    check(0, "frame 0: window holds the detiled surface");
+    check(1, "frame 1 (unchanged surface): same window bytes");
+    rig.w32(image + 4 * 77, 0x12345678);  // one element changed between peeks
+    check(2, "frame 2: the changed element is visible in the window");
+    for (uint32_t i = 0; i < w * h; ++i) rig.w32(image + i * 4, 0x0F000000u ^ (i * 2654435761u));
+    check(3, "frame 3: a rewritten surface is detiled again");
+    check(4, "frame 4 (unchanged again): same window bytes");
+    // a CPU write through the window is written back and seen by the next peek
+    auto c = rig.cpu_for("GX2AllocateTilingApertureEx", {desc, 0, 0, 0, outs, outs + 4});
+    rig.run(c);
+    const uint32_t window = rig.r32(outs + 4);
+    rig.w32(window + (9 * w + 3) * 4, 0xCAFEF00D);
+    c = rig.cpu_for("GX2FreeTilingAperture", {rig.r32(outs)});
+    rig.run(c);
+    const uint32_t t = nwii::runtime::latte::tiled_offset(3, 9, w, 4, 0x500, 4);
+    test::require(rig.r32(image + t) == 0xCAFEF00D, "window write reached the surface");
+    check(5, "frame 5: the written-back element is in the next window");
+}
+
 void test_tiling_aperture_round_trip() {
     Rig rig({"GX2AllocateTilingApertureEx", "GX2FreeTilingAperture"});
     // 2D thin1 RGBA8 64x32 surface (pitch 64): tiled image filled with its own offsets
@@ -378,6 +426,7 @@ int main() {
     test_copy_surface_ex_full_rect_copies();
     test_copy_surface_generic_formats_and_mips();
     test_tiling_aperture_round_trip();
+    test_tiling_aperture_repeat_sees_changes();
     test_eabi_stack_args_gate();
     std::printf("gx2_tphd_test: ok\n");
     return 0;
