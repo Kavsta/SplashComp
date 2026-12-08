@@ -96,4 +96,35 @@ constexpr bool rt_direct_sample_enabled(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
+// tphd-perf NWIIU_RT_SNAPSHOT_GPU=1: the legacy cpu_snapshot (RT_DIRECT_SAMPLE
+// off) downloads the target as RGBA8 bytes (device-wide wait for idle) and
+// uploads them into an RGBA8, one-level, scale-1 snapshot texture of the
+// target's size. When the target itself is plain RGBA8 at scale 1 (every
+// target without NWIIU_RT_FORMATS / RES_SCALE) that round trip is a byte copy,
+// so a GPU-to-GPU copy into the same snapshot texture, recorded at the same
+// point of the command stream, gives identical texels without the CPU wait
+// (Twilight Princess HD: download + upload were ~18 % of the render thread).
+// Anything else (sRGB / float / scaled target, a snapshot of another shape)
+// keeps the CPU path: there the download converts or box-filters.
+struct RtSnapshotShape {
+    bool rgba8{};  // HostFormat::rgba8 exactly (not the sRGB / SNORM members)
+    uint32_t width{}, height{}, scale{}, levels{};
+};
+constexpr bool rt_snapshot_gpu_exact(bool enabled, const RtSnapshotShape& target,
+                                     const RtSnapshotShape* snapshot) {
+    if (!enabled || !target.rgba8 || target.scale != 1 || target.width == 0 ||
+        target.height == 0) {
+        return false;
+    }
+    if (snapshot == nullptr) {
+        return true;  // created like the CPU path: RGBA8, 1 level, target size
+    }
+    return snapshot->rgba8 && snapshot->scale == 1 && snapshot->levels == 1 &&
+           snapshot->width == target.width && snapshot->height == target.height;
+}
+// Parses NWIIU_RT_SNAPSHOT_GPU: exactly "1" enables it.
+constexpr bool rt_snapshot_gpu_enabled(const char* value) {
+    return value != nullptr && value[0] == '1' && value[1] == '\0';
+}
+
 }  // namespace nwii::runtime

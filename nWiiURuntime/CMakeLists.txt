@@ -609,6 +609,12 @@ if(TARGET SDL3::SDL3)
     add_test(NAME shader_optimizer_render_test COMMAND shader_optimizer_render_test)
     set_tests_properties(shader_optimizer_render_test PROPERTIES SKIP_RETURN_CODE 77
         ENVIRONMENT "NWIIU_GPU_BATCH=2;NWIIU_BATCH_FLUSH=8")
+    add_executable(rt_snapshot_render_test tests/rt_snapshot_render_test.cpp)
+    target_link_libraries(rt_snapshot_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
+    target_include_directories(rt_snapshot_render_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME rt_snapshot_render_test COMMAND rt_snapshot_render_test)
+    set_tests_properties(rt_snapshot_render_test PROPERTIES SKIP_RETURN_CODE 77
+        ENVIRONMENT "NWIIU_GPU_BATCH=2;NWIIU_BATCH_FLUSH=8")
     add_executable(resident_geometry_render_test tests/resident_geometry_render_test.cpp)
     target_link_libraries(resident_geometry_render_test PRIVATE nwiiu_runtime SDL3::SDL3)
     target_include_directories(resident_geometry_render_test PRIVATE ../nWiiUAnalyzer/tests)
