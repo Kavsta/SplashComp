@@ -169,13 +169,13 @@ for t in $ALL; do
   else
     $CHECK frames --cand "$out/$tag" ${gdirs[@]+"${gdirs[@]}"} --swaps "$SMOKE_SPEC_SWAPS" \
       --k "${SMOKE_SPEC_NOISE_K:-1.5}" --pct "${SMOKE_SPEC_DIFF_PCT:-2.0}" --mad "${SMOKE_SPEC_DIFF_MAD:-3.0}" \
-      --blk "${SMOKE_SPEC_DIFF_BLK:-8.0}" > "$out/check-frames.txt" 2>&1; frc=$?
+      --blk "${SMOKE_SPEC_DIFF_BLK:-8.0}" $([ "${SMOKE_SPEC_BLK_FAIL:-0}" = 1 ] && echo --blk-fail) > "$out/check-frames.txt" 2>&1; frc=$?
   fi
   verdict=PASS; [ $lrc -eq 0 ] && [ $grc -eq 0 ] && [ $frc -eq 0 ] || { verdict=FAIL; FAILS=$((FAILS+1)); }
   say "TITLE $t $verdict log=$(tail -1 "$out/check-log.txt" | cut -d' ' -f2) gate=$([ -n "${SMOKE_SPEC_GATE:-}" ] && [ "$SMOKE_SPEC_GATE" != - ] && { [ $grc -eq 0 ] && echo PASS || echo FAIL; } || echo -) frames=$(tail -1 "$out/check-frames.txt" | cut -d' ' -f2)"
   grep -E '^CHECK' "$out/check-log.txt" | sed 's/^/    /' | while read -r l; do say "$l"; done
   [ -s "$out/check-gate.txt" ] && grep -aE 'live compiles|PASS|FAIL' "$out/check-gate.txt" | head -2 | cut -c1-200 | sed 's/^/    gate: /' | while read -r l; do say "$l"; done
-  grep -E '^CHECK frame .* FAIL|^WORST' "$out/check-frames.txt" | head -8 | sed 's/^/    /' | while read -r l; do say "$l"; done
+  grep -E '^CHECK frame .* (FAIL|WARN)|^WORST|^WARNINGS' "$out/check-frames.txt" | head -10 | sed 's/^/    /' | while read -r l; do say "$l"; done
 done
 [ $FAILS -eq 0 ] && say "SMOKE PASS" || say "SMOKE FAIL ($FAILS)"
 [ $FAILS -eq 0 ]

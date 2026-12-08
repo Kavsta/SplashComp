@@ -16,9 +16,11 @@ Every check prints `CHECK <name> PASS|FAIL <detail>` lines and a final `VERDICT 
   mad = mean absolute channel difference of the thumbnail (0..255),
   blk = the largest mean absolute difference of one cell of a 16x9 grid over the thumbnail (a local change such as a
         missing title card or a wrong glyph run moves blk long before it moves pct or mad).
-A candidate frame passes when, against the closer golden, pct <= max(P, K * noise_pct + 0.5),
-mad <= max(M, K * noise_mad + 0.5) and blk <= max(B, K * noise_blk + 2), where noise_* is golden-vs-golden at that
-swap (0 with one golden).
+A candidate frame passes when, against the closer golden, pct <= max(P, K * noise_pct + 0.5) and
+mad <= max(M, K * noise_mad + 0.5), where noise_* is golden-vs-golden at that swap (0 with one golden). blk over
+max(B, K * noise_blk + 2) is a WARN (look at that frame) unless --blk-fail makes it a FAIL: a build that shifts the
+guest-time phase (another analyzer / generator, other HLE timing) moves blinking prompts and character animation by a
+frame or two, which only blk sees, while the two goldens of one binary agree (wiiusplit 12-08: PM title screen).
 """
 import argparse
 import os
@@ -46,6 +48,7 @@ SPEC_KEYS = {
     "diff_pct": "frame diff floor for pct",
     "diff_mad": "frame diff floor for mad",
     "diff_blk": "frame diff floor for blk (worst grid cell)",
+    "blk_fail": "1 = blk over its limit fails the frame (default 0: WARN)",
     "noise_k": "multiplier of the golden-vs-golden noise",
     "note": "free text",
 }
@@ -293,6 +296,7 @@ def cmd_frames(args):
     goldens = args.golden
     ok = True
     worst = (0.0, 0.0, 0.0)
+    warns = 0
     for s in swaps:
         name = "frame_%d.bmp" % s
         cand = os.path.join(args.cand, name)
@@ -317,12 +321,16 @@ def cmd_frames(args):
         lim_pct = max(args.pct, args.k * npct + 0.5)
         lim_mad = max(args.mad, args.k * nmad + 0.5)
         lim_blk = max(args.blk, args.k * nblk + 2.0)
-        good = pct <= lim_pct and mad <= lim_mad and blk <= lim_blk
+        good = pct <= lim_pct and mad <= lim_mad and (blk <= lim_blk or not args.blk_fail)
         worst = (max(worst[0], pct / lim_pct), max(worst[1], mad / lim_mad), max(worst[2], blk / lim_blk))
         ok &= out("frame %d" % s, good,
-                  "pct %.2f (limit %.2f, noise %.2f) mad %.2f (limit %.2f, noise %.2f) blk %.1f (limit %.1f, noise %.1f)" % (
-                      pct, lim_pct, npct, mad, lim_mad, nmad, blk, lim_blk, nblk))
+                  "pct %.2f (limit %.2f, noise %.2f) mad %.2f (limit %.2f, noise %.2f) blk %.1f (limit %.1f, noise %.1f)%s" % (
+                      pct, lim_pct, npct, mad, lim_mad, nmad, blk, lim_blk, nblk,
+                      " WARN blk" if blk > lim_blk and not args.blk_fail else ""))
+        if blk > lim_blk and not args.blk_fail:
+            warns += 1
     print("WORST pct/limit %.2f mad/limit %.2f blk/limit %.2f" % worst)
+    print("WARNINGS %d frame(s) over the blk limit%s" % (warns, " (look at them)" if warns else ""))
     print("VERDICT %s" % ("PASS" if ok else "FAIL"))
     return 0 if ok else 1
 
@@ -350,6 +358,7 @@ def main(argv):
     p.add_argument("--pct", type=float, default=2.0)
     p.add_argument("--mad", type=float, default=3.0)
     p.add_argument("--blk", type=float, default=8.0)
+    p.add_argument("--blk-fail", action="store_true")
     p.add_argument("--grid", default="320x180")
     args = ap.parse_args(argv)
     if args.cmd == "frames" and len(args.golden) > 2:

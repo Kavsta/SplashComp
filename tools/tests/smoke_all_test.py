@@ -105,7 +105,7 @@ def setup(tmp):
         with open(os.path.join(d, "smoke.tsv"), "w") as f:
             f.write("# synthetic title\nrpx\tcode/main.rpx\nprofile\t%s\npad\t-\nsave\tslot\ncap\t60\n"
                     "exit_swap\t1000\ndumps\t200:800:200\nwarmup\t1\ngate\t%s\nfps_from\t100\nfps_min\t25\n"
-                    "fps_drop\t3\nspeed_tol\t0.01\ndiff_pct\t2.0\ndiff_mad\t3.0\nnoise_k\t1.5\n" % (t, gate))
+                    "fps_drop\t3\nspeed_tol\t0.01\ndiff_pct\t2.0\ndiff_mad\t3.0\nnoise_k\t1.5\nblk_fail\t%s\n" % (t, gate, "1" if t == "fake-a" else "0"))
     game = os.path.join(tmp, "game")
     os.makedirs(os.path.join(game, "code"))
     open(os.path.join(game, "code", "main.rpx"), "w").close()
@@ -148,7 +148,7 @@ def test_end_to_end():
         expect(rc == 2 and "exists" in o, "a label is never reused", o)
         cases = [
             ("dark", "FAKE_DARK=1", "frames=FAIL"),
-            ("spot", "FAKE_SPOT=1", "frames=FAIL"),
+            ("spot", "FAKE_SPOT=1", "frames=FAIL"),  # the spec of fake-a sets blk_fail 1
             ("crash", "FAKE_CRASH=1", "CHECK crash FAIL"),
             ("slow", "FAKE_SLOW=1", "CHECK fps FAIL"),
             ("speed", "FAKE_SLOWGAME=1", "CHECK speed FAIL"),
@@ -160,6 +160,14 @@ def test_end_to_end():
             rc, o = smoke(root, local, "--label", label, "--env", env)
             expect(rc == 1 and "TITLE fake-a FAIL" in o and want in o and "SMOKE FAIL" in o,
                    "regression %s is caught (%s)" % (env, want), o)
+        # blk_fail 0 (default): the same local change is a WARN, the title passes.
+        spec_a = os.path.join(root, "configs", "fake-a", "smoke.tsv")
+        txt = open(spec_a).read()
+        open(spec_a, "w").write(txt.replace("blk_fail\t1", "blk_fail\t0"))
+        rc, o = smoke(root, local, "--label", "spotwarn", "--env", "FAKE_SPOT=1")
+        expect(rc == 0 and "TITLE fake-a PASS" in o and "WARN blk" in o,
+               "blk_fail 0: a local change is a WARN, not a FAIL", o)
+        open(spec_a, "w").write(txt)
         rc, o = smoke(root, local, "--label", "nowarm", "--no-warmup")
         expect(rc == 0 and "TITLE fake-a PASS" in o and "warmup:" not in o and
                not os.path.exists(os.path.join(tmp, "out", "nowarm", "fake-a", "warmup.log")),
