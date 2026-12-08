@@ -260,7 +260,18 @@ GameConfig parse_game_config(std::string_view text,
             if (line.back() != ']' || line.size() < 3) {
                 config_error(number, "malformed table header");
             }
-            table = decode_key(trim(line.substr(1, line.size() - 2)), number);
+            const std::string_view header = trim(line.substr(1, line.size() - 2));
+            // wiiusplit: [env_profile.<name>] = runtime environment profile rows
+            // (read by the runtime, envprofile::parse_title_profile), not here.
+            constexpr std::string_view kEnvProfile = "env_profile.";
+            if (header.substr(0, kEnvProfile.size()) == kEnvProfile) {
+                table = "env_profile." + decode_key(header.substr(kEnvProfile.size()), number);
+                if (break_at == std::string_view::npos) {
+                    break;
+                }
+                continue;
+            }
+            table = decode_key(header, number);
             if (table != "target" && table != "hle_hooks" &&
                 table != "system" && table != "shader_scan" &&
                 table != "shader_list" && table != "generator") {
@@ -283,7 +294,8 @@ GameConfig parse_game_config(std::string_view text,
             config_error(number, "missing value");
         }
 
-        if (table == "shader_scan" || table == "shader_list") {
+        if (table == "shader_scan" || table == "shader_list" ||
+            table.rfind("env_profile.", 0) == 0) {
             // read by the runtime (shader scanner / titlecfg shipped list), not here
         } else if (table.empty()) {
             assign_root(config, key, value, number);

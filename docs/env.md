@@ -2,10 +2,22 @@
 
 The runtime is configured with environment variables. Almost every gate is
 **default off** in code. `NWIIU_PROFILE=<name>` exports a game's recommended set
-before any gate is read (`nWiiURuntime/include/runtime/env_profile.h`); variables
-you set yourself are never overridden, so an explicit `NWIIU_X=0` wins. With no
-profile, nothing is set. The per-game rationale and measured numbers are in the
-comment blocks of `configs/color-splash.toml` and `configs/wwhd-eu-v0.toml`.
+before any gate is read; variables you set yourself are never overridden, so an
+explicit `NWIIU_X=0` wins. With no profile, nothing is set. The Color Splash
+profiles are built in (`nWiiURuntime/include/runtime/env_profile.h`); every other
+title's profile is data in that title's config, `[env_profile.<name>]` rows of
+`configs/<title>.toml`, read from `NWIIU_TITLE_CONFIG=<that file>` (the run script
+or launcher sets it; without it a title profile exports nothing). A section may
+start from another profile with `base = "<name>"`. The startup line
+`ENV-PROFILE name=<n> source=builtin|config:<file>|none (...)|error (...) set=<k>`
+shows which rows were applied. The per-game rationale and measured numbers are in
+the comments of `configs/color-splash.toml` and of each title's config.
+
+Branches (wiiusplit 2026-12-08): the shared base (`wiiu/main`) carries the generic
+runtime, the Color Splash data and `configs/wwhd-eu-v0.toml` with the 11-25 WWHD
+rows; the newer WWHD rows and the Twilight Princess HD config live on the game
+branches `wiiu/game-wwhd-*` / `wiiu/game-tphd-*`. The tables below describe the
+whole family, so a profile named here may come from a game branch.
 
 ## Profiles
 
@@ -21,7 +33,7 @@ Unknown profile names export nothing.
 
 ## Gates set by the profiles
 
-Value is what the profile sets. Generated from `env_profile.h`.
+Value is what the profile sets (`env_profile.h` for the built-in profiles, the title configs for the others).
 
 | Gate | Value | Profiles | What it does |
 | --- | --- | --- | --- |

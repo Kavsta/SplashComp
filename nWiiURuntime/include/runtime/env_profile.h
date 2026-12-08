@@ -9,11 +9,26 @@
 // Variables the user already set are never overridden (an explicit
 // NWIIU_X=0 wins). Default: no profile, nothing happens.
 //
-//   NWIIU_PROFILE=color-splash        correctness set
-//   NWIIU_PROFILE=color-splash-fast   + speed set (GMEM_FAST, async scan, ...)
-//   NWIIU_PROFILE=wwhd                Wind Waker HD rendering gates (POS_INVARIANT=1 required)
-//   NWIIU_PROFILE=wwhd-fast           + wwhd8 speed set + GMEM_FAST (wwhd9: +50 % swaps)
+//   NWIIU_PROFILE=color-splash        correctness set (built in)
+//   NWIIU_PROFILE=color-splash-fast   + speed set (GMEM_FAST, async scan, ...) (built in)
+//
+// Title profiles (wiiusplit 2026-12-08): every other profile is data in its
+// title config, read from NWIIU_TITLE_CONFIG=<configs/<title>.toml> (the
+// launcher / run script sets it), so a game's rows live with the game:
+//
+//   [env_profile.wwhd-fast]
+//   base = "wwhd"                  # optional: that profile's rows first
+//   NWIIU_GMEM_FAST = "1"          # one quoted value per variable
+//
+// `base` names a profile in the same file or a built-in one; a row of the
+// section replaces the base row of the same variable. Built-in names are never
+// read from a file. A malformed section exports nothing (fail closed) and
+// `describe()` says why. Wind Waker HD's `wwhd` / `wwhd-fast` are in
+// configs/wwhd-eu-v0.toml; Twilight Princess HD's `tphd` is on its game branch.
 
+#include <cstdlib>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,30 +38,13 @@ namespace nwii::runtime::envprofile {
 
 using Vars = std::vector<std::pair<std::string, std::string>>;
 
-inline Vars profile_vars(std::string_view name) {
+inline bool is_builtin(std::string_view name) {
+    return name == "color-splash" || name == "color-splash-fast";
+}
+
+// The built-in (Color Splash) rows; empty for any other name.
+inline Vars builtin_profile_vars(std::string_view name) {
     Vars v;
-    if (name == "wwhd" || name == "wwhd-fast") {
-        for (const char* k :
-             {"NWIIU_IDLE_SKIP", "NWIIU_SWAP_PACE", "NWIIU_SWKBD", "NWIIU_POS_INVARIANT", "NWIIU_TEX_SRGB",
-              "NWIIU_SCAN_SRGB", "NWIIU_RT_MIP", "NWIIU_SHADER_MASK", "NWIIU_CUBE",
-              "NWIIU_FETCH4", "NWIIU_COMP_REPLICATE"}) {
-            v.emplace_back(k, "1");
-        }
-        v.emplace_back("NWIIU_GPU_BATCH", "2");
-        if (name == "wwhd-fast") {
-            for (const char* k :
-                 {"NWIIU_SHADER_MEMO", "NWIIU_SCAN_SKIP_DRC", "NWIIU_SCAN_ASYNC",
-                  "NWIIU_VTX_RANGE", "NWIIU_VTX_CACHE", "NWIIU_SYNTH_FAST",
-                  "NWIIU_SCAN_COPY_TABLE", "NWIIU_SCAN_RGB10_TABLE",
-                  "NWIIU_SCAN_SKIP_DRC_GUEST", "NWIIU_GMEM_FAST", "NWIIU_SCAN_GUEST_LAZY",
-                  "NWIIU_VTX_VIEW"}) {
-                v.emplace_back(k, "1");
-            }
-            v.emplace_back("NWIIU_TRANSLATION_CAP", "8192");
-            v.emplace_back("NWIIU_BATCH_FLUSH", "128");
-        }
-        return v;
-    }
     const bool fast = name == "color-splash-fast";
     if (name != "color-splash" && !fast) {
         return v;
@@ -269,6 +267,191 @@ inline Vars profile_vars(std::string_view name) {
         v.emplace_back("NWIIU_RESIDENT_SLAB", "1");
     }
     return v;
+}
+
+struct TitleProfile {
+    Vars vars;
+    bool found = false;  // the file has [env_profile.<name>] (or the name is built in)
+    std::string error;   // malformed section / bad base: vars stays empty
+};
+
+namespace detail {
+
+inline std::string trim(std::string_view s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r')) --b;
+    return std::string(s.substr(a, b - a));
+}
+
+inline bool bare_key(std::string_view k) {
+    if (k.empty()) return false;
+    for (const char c : k) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool env_name(std::string_view k) {
+    if (k.empty() || !(k[0] >= 'A' && k[0] <= 'Z')) return false;
+    for (const char c : k) {
+        if (!((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) return false;
+    }
+    return true;
+}
+
+struct Section {
+    std::string name, base;
+    Vars rows;
+};
+
+// All [env_profile.*] sections of a title config, in file order.
+inline std::vector<Section> parse_sections(std::string_view text, std::string& error) {
+    std::vector<Section> out;
+    Section* cur = nullptr;
+    std::istringstream input{std::string(text)};
+    std::string line;
+    size_t number = 0;
+    auto fail = [&](const std::string& why) {
+        error = "line " + std::to_string(number) + ": " + why;
+        out.clear();
+        return out;
+    };
+    while (std::getline(input, line)) {
+        ++number;
+        bool quoted = false;
+        for (size_t i = 0; i < line.size(); ++i) {
+            if (line[i] == '"') quoted = !quoted;
+            else if (line[i] == '#' && !quoted) { line.erase(i); break; }
+        }
+        const std::string t = trim(line);
+        if (t.empty()) continue;
+        if (t.front() == '[') {
+            cur = nullptr;
+            if (t.back() != ']') return fail("malformed table header");
+            const std::string table = trim(std::string_view(t).substr(1, t.size() - 2));
+            static constexpr std::string_view kPrefix = "env_profile.";
+            if (table.rfind(kPrefix, 0) != 0) continue;  // another table: not ours
+            const std::string name = table.substr(kPrefix.size());
+            if (!bare_key(name)) return fail("bad profile name '" + name + "'");
+            if (is_builtin(name)) return fail("[env_profile." + name + "] shadows a built-in profile");
+            for (const auto& s : out) {
+                if (s.name == name) return fail("[env_profile." + name + "] appears twice");
+            }
+            out.push_back(Section{name, {}, {}});
+            cur = &out.back();
+            continue;
+        }
+        if (cur == nullptr) continue;
+        const auto eq = t.find('=');
+        if (eq == std::string::npos) return fail("expected KEY = \"value\"");
+        const std::string key = trim(std::string_view(t).substr(0, eq));
+        const std::string val = trim(std::string_view(t).substr(eq + 1));
+        if (val.size() < 2 || val.front() != '"' || val.back() != '"' ||
+            val.find('"', 1) != val.size() - 1 || val.find('\\') != std::string::npos) {
+            return fail(key + ": the value must be one plain quoted string");
+        }
+        const std::string v = val.substr(1, val.size() - 2);
+        if (key == "base") {
+            if (!cur->base.empty()) return fail("base set twice");
+            if (!bare_key(v)) return fail("bad base '" + v + "'");
+            cur->base = v;
+            continue;
+        }
+        if (!env_name(key)) return fail("'" + key + "' is not an environment variable name");
+        for (const auto& [k, x] : cur->rows) {
+            if (k == key) return fail(key + " set twice in [env_profile." + cur->name + "]");
+        }
+        cur->rows.emplace_back(key, v);
+    }
+    return out;
+}
+
+inline TitleProfile resolve(const std::vector<Section>& sections, std::string_view name, int depth) {
+    TitleProfile r;
+    if (is_builtin(name)) {
+        r.vars = builtin_profile_vars(name);
+        r.found = true;
+        return r;
+    }
+    const Section* sec = nullptr;
+    for (const auto& s : sections) {
+        if (s.name == name) sec = &s;
+    }
+    if (sec == nullptr) return r;
+    r.found = true;
+    if (depth > 8) {
+        r.error = "base chain deeper than 8 (a cycle?) at '" + std::string(name) + "'";
+        return r;
+    }
+    if (!sec->base.empty()) {
+        TitleProfile b = resolve(sections, sec->base, depth + 1);
+        if (!b.error.empty()) { r.error = b.error; return r; }
+        if (!b.found) { r.error = "base '" + sec->base + "' of '" + sec->name + "' not found"; return r; }
+        r.vars = std::move(b.vars);
+    }
+    for (const auto& [k, v] : sec->rows) {
+        bool replaced = false;
+        for (auto& [bk, bv] : r.vars) {
+            if (bk == k) { bv = v; replaced = true; }
+        }
+        if (!replaced) r.vars.emplace_back(k, v);
+    }
+    return r;
+}
+
+}  // namespace detail
+
+// Pure: the rows of [env_profile.<name>] in `toml_text` (base chain resolved).
+inline TitleProfile parse_title_profile(std::string_view toml_text, std::string_view name) {
+    std::string error;
+    const auto sections = detail::parse_sections(toml_text, error);
+    TitleProfile r;
+    if (!error.empty()) {
+        r.error = error;
+        return r;
+    }
+    return detail::resolve(sections, name, 0);
+}
+
+// Reads `toml_path` (a title config) for profile `name`; a missing file is an error.
+inline TitleProfile title_profile_vars(std::string_view name, const char* toml_path) {
+    TitleProfile r;
+    if (toml_path == nullptr || toml_path[0] == '\0') {
+        return r;
+    }
+    std::ifstream in(toml_path, std::ios::binary);
+    if (!in) {
+        r.error = std::string("cannot read ") + toml_path;
+        return r;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return parse_title_profile(ss.str(), name);
+}
+
+// Built-in rows, else the title config's section (NWIIU_TITLE_CONFIG).
+inline Vars profile_vars(std::string_view name) {
+    if (is_builtin(name)) {
+        return builtin_profile_vars(name);
+    }
+    auto r = title_profile_vars(name, std::getenv("NWIIU_TITLE_CONFIG"));
+    return r.error.empty() ? std::move(r.vars) : Vars{};
+}
+
+// One word + detail for the startup log: builtin | config:<file> | none (<why>) | error (<why>).
+inline std::string describe(const char* profile) {
+    if (profile == nullptr || profile[0] == '\0') return "none (NWIIU_PROFILE unset)";
+    if (is_builtin(profile)) return "builtin";
+    const char* toml = std::getenv("NWIIU_TITLE_CONFIG");
+    if (toml == nullptr || toml[0] == '\0') return "none (not built in; NWIIU_TITLE_CONFIG unset)";
+    const auto r = title_profile_vars(profile, toml);
+    if (!r.error.empty()) return "error (" + r.error + ")";
+    if (!r.found) return std::string("none (no [env_profile.") + profile + "] in " + toml + ")";
+    return std::string("config:") + toml;
 }
 
 // Returns how many variables were set. `get` = getenv-like, `set` = setenv-like.

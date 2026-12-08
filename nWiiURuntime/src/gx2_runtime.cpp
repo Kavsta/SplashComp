@@ -6361,9 +6361,17 @@ void Gx2Runtime::pace_stats(uint64_t flips) {
 namespace {
 __attribute__((constructor)) void nwiiu_apply_env_profile() {
     g_dl_arena_env_preset = std::getenv("NWIIU_DL_ARENA_FAST") != nullptr;
-    nwii::runtime::envprofile::apply(
-        std::getenv("NWIIU_PROFILE"), [](const char* k) { return std::getenv(k); },
+    const char* profile = std::getenv("NWIIU_PROFILE");
+    const size_t set = nwii::runtime::envprofile::apply(
+        profile, [](const char* k) { return std::getenv(k); },
         [](const char* k, const char* v) { setenv(k, v, 0); });
+    if (profile != nullptr && profile[0] != '\0') {
+        // wiiusplit: which table the profile came from (built in / title config),
+        // so a run log proves the rows were applied (title profiles need
+        // NWIIU_TITLE_CONFIG).
+        std::fprintf(stderr, "ENV-PROFILE name=%s source=%s set=%zu\n", profile,
+                     nwii::runtime::envprofile::describe(profile).c_str(), set);
+    }
     // csshaderlist S1: the profile's [shader_list] (NWIIU_SHADER_LIST=1).
     nwii::runtime::titlecfg::apply_env();
 }

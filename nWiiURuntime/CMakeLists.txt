@@ -700,6 +700,7 @@ add_test(NAME card_text_test COMMAND card_text_test)
 add_executable(env_profile_test tests/env_profile_test.cpp)
 target_link_libraries(env_profile_test PRIVATE nwiiu_runtime)
 target_include_directories(env_profile_test PRIVATE ../nWiiUAnalyzer/tests)
+target_compile_definitions(env_profile_test PRIVATE NWIIU_CONFIGS_DIR="${PROJECT_SOURCE_DIR}/configs")
 add_test(NAME env_profile_test COMMAND env_profile_test)
 
 add_executable(env_parse_test tests/env_parse_test.cpp)
