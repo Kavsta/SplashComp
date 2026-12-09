@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rebranded repository-facing documentation as SplashComp while preserving
+  the existing runner target, launcher name and `nWiiURecomp` save/cache paths.
 - Fixed missing unpainted spots by honoring GX2 color-write disables and
   reading the correct Cafe stack arguments for depth and stencil state.
 - Fixed incorrect battle card colors by sizing the shader execution-mask

@@ -1,4 +1,4 @@
-# Build on macOS
+# Build SplashComp on macOS
 
 Use an Apple silicon Mac with Xcode Command Line Tools and Homebrew. The
 standalone game runner uses SDL3 and Metal. MetalFX is optional and requires
@@ -19,8 +19,8 @@ Install MoltenVK separately if you plan to select the Vulkan backend.
 ## 2. Clone and build the toolchain
 
 ```sh
-git clone --branch main https://github.com/Kavsta/Paper-Mario-Color-Splash-Recomp.git
-cd Paper-Mario-Color-Splash-Recomp
+git clone --branch main https://github.com/Kavsta/SplashComp.git
+cd SplashComp
 export PKG_CONFIG_PATH="$(brew --prefix shaderc)/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
 cmake -S . -B build -G Ninja \
   -DCMAKE_BUILD_TYPE=Release \
@@ -30,7 +30,9 @@ cmake --build build --parallel 4
 ctest --test-dir build --output-on-failure
 ```
 
-While the GitHub repository is private, use a GitHub account with access.
+The GitHub repository is currently private. Use an account with access.
+The `v0.1.0-rc.1` release provides source archives and a SHA-256 checksum.
+Follow these steps to build the toolchain and generate a runner locally.
 Studio is a separate prototype and its build option stays off for these
 commands. The CTest suite uses synthetic fixtures. The graphical tests
 need access to a macOS graphics session and can skip when a backend or

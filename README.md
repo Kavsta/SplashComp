@@ -1,20 +1,22 @@
-# Paper Mario: Color Splash Recomp
+# SplashComp
 
-An experimental native recompilation of Paper Mario: Color Splash for Apple
-silicon Macs, built on the shared nWiiURecomp Wii U toolchain. This fan project
-is independent of Nintendo. Build the runner from your own Wii U game dump.
+SplashComp is an experimental native recompilation of Paper Mario: Color
+Splash for Apple silicon Macs, built on the shared nWiiURecomp Wii U toolchain.
+It is an independent fan project developed separately from Nintendo.
+Players build the runner locally from their own Wii U game dump, which stays
+on their machine.
 
-## What works
+## What has been exercised
 
-- The native Metal runner reaches the title screen, world map and gameplay.
+- The native Metal runner has reached the title screen, world map and gameplay.
   Port Prisma, the adjoining route, shader-sweep rooms and a Ruddy Road card
-  battle have been exercised. Wind Waker HD EU v0 is a separate experimental
-  profile.
+  battle have been exercised. Full-game completion testing remains open. Wind
+  Waker HD EU v0 is a separate experimental profile.
 - Color Splash ships a 1,337-entry pipeline list captured from New Game and
   early-story saves. On first launch, the runner scans your game dump, prepares
   the listed pipelines and keeps a per-user cache. Your save tracks which
-  objects you have repainted. A new cutscene, effect or other unrecorded draw
-  can still compile during play.
+  objects you have repainted. This catalog covers captured draws. An unrecorded
+  cutscene, effect or other draw can trigger live compilation during play.
 - The macOS menu bar’s **GamePad** menu moves the Wii U screen between the
   corner inset, a separate window, and hidden. Click and drag in either
   visible GamePad display to touch it.
@@ -32,7 +34,7 @@ See [release notes and verification](docs/release.md) and the
 
 Install Xcode Command Line Tools and Homebrew, then use the
 [macOS build guide](docs/building/macos.md) to build the tools and generate the
-runner. No game files are needed to build the tools or run their tests.
+runner. Build the tools and run their synthetic tests without game files.
 The runner needs the game's main RPX and the rest of the associated game dump
 in its original directory structure.
 
@@ -50,14 +52,12 @@ Keep game dumps, keys, saves, private caches and generated game code out of Git.
 
 ## Controls
 
-### Mouse and native USB or Bluetooth controllers
+### Mouse, trackpad and SDL gamepads
 
-Use the mouse or trackpad for GamePad touch. A supported wired or Bluetooth
-controller works through SDL in the shared runner. Xbox, PlayStation, Nintendo
-Switch and other SDL-mapped controllers can be connected before launch or
-plugged in while playing. The first available gamepad maps to Wii U VPAD
-channel 0. Face buttons map by position. The right face button is Wii U A,
-and the bottom face button is Wii U B.
+Use the mouse or trackpad for GamePad touch. A gamepad exposed to SDL uses the
+shared runner's VPAD mapping. The first available gamepad maps to Wii U VPAD
+channel 0. Face buttons map by position. The right face button is Wii U A, and
+the bottom face button is Wii U B.
 
 To remap a controller, use **Setup Mapping** and **Copy** in SDL's
 [`testcontroller`](https://github.com/libsdl-org/SDL/blob/main/test/testcontroller.c)
@@ -66,9 +66,9 @@ tool. Save the copied mapping line in
 launcher, or set `NWIIU_CONTROLLER_MAPPINGS` for any shared runner.
 See [SDL's mapping format](https://wiki.libsdl.org/SDL3/SDL_AddGamepadMapping).
 
-For a Wii Remote or extension, macOS must expose it to SDL, such as through
-a compatible HID adapter. Wii Remote buttons and axes can map to the VPAD.
-Dolphin handles its direct Wii Remote mode internally. Guest Wii Remote
+For a Wii Remote or extension, macOS must expose it to SDL, such as through a
+compatible HID adapter. Exposed Wii Remote buttons and axes can map to the
+VPAD. Dolphin handles its direct Wii Remote mode internally. Guest Wii Remote
 channels and IR pointing are outside the VPAD mapping.
 
 ### Original Wii U GamePad
@@ -80,9 +80,23 @@ line of `~/Library/Application Support/nWiiURecomp/dsu-server.txt`, or set
 default UDP port is 26760.
 
 RWUG sends button, stick, touch and motion samples. The Mac displays the
-GamePad screen, and mouse input remains available. Direct Wi-Fi and video
-streaming with [Cemu-GP](https://github.com/Towphy/Cemu-GP) require Linux and
-a compatible Wi-Fi adapter.
+GamePad screen, and mouse input remains available. The RWUG network-input path
+has loopback coverage. Physical Wii U GamePad and Wii Remote testing remains
+open. Direct Wi-Fi and video streaming with
+[Cemu-GP](https://github.com/Towphy/Cemu-GP) require Linux and a compatible
+Wi-Fi adapter.
+
+## Current source release
+
+The [`v0.1.0-rc.1` GitHub release](https://github.com/Kavsta/SplashComp/releases/tag/v0.1.0-rc.1)
+provides source archives and a SHA-256 checksum. Build the toolchain and
+generate the game runner locally from your own dump. The repository is
+currently private and requires an account with access. See the
+[macOS build guide](docs/building/macos.md) and
+[release notes and verification](docs/release.md).
+
+The runner stores saves, shader caches and controller settings in the
+established `nWiiURecomp` application-support and cache directories.
 
 ## Project documentation
 
@@ -93,7 +107,7 @@ a compatible Wi-Fi adapter.
 - [Documentation index](docs/README.md)
 - [Licensing and third-party attribution](docs/licensing.md)
 
-nWiiURecomp originated with Volodymyr Vovchok (BlackLine Interactive).
-See the [inherited license](LICENSE) and the
-[proposed MPL 2.0 transition](docs/licensing.md). The Git history records
+SplashComp descends from nWiiURecomp, which originated with Volodymyr Vovchok
+(BlackLine Interactive). See the current [project license](LICENSE) and
+[licensing and attribution notes](docs/licensing.md). The Git history records
 additional contributors, including computerguy526 and Kavsta.

@@ -1,57 +1,76 @@
-# Color Splash release notes
+# SplashComp release notes
 
-## macOS release candidate
+## v0.1.0-rc.1 macOS source prerelease
 
-The macOS menu bar shows **GamePad** and **Upscaler** next to **Window**.
-Color Splash can display its Wii U GamePad as a corner inset or a separate
-window, with mouse and trackpad touch in either layout. USB and
-Bluetooth controllers exposed to SDL use the shared runner's VPAD mapping.
-The original Wii U GamePad can send input over the network from RWUG on a
-powered Wii U. See the [controls guide](../README.md#controls).
-
-The source build generates the runner locally from the player's game dump.
-The Color Splash profile includes the LZMA decoder for resource loading,
-fixes for unpainted spots and battle card colors, and a 1,337-entry shader
-pipeline list. The catalog comes from New Game and early-story checkpoints.
-The runner scans the player's dump and prepares the known pipelines on
-first launch. Repainting progress follows the save. See the
+The [private GitHub prerelease](https://github.com/Kavsta/SplashComp/releases/tag/v0.1.0-rc.1)
+is tagged `v0.1.0-rc.1` at commit `4c7463df99356283ea38e1c58b8681b1af510e0a`.
+Its assets are source archives and a SHA-256 checksum. The repository currently
+requires GitHub account access. Players build the toolchain and generate the
+game runner locally from their own Wii U dump. Follow the
 [macOS build guide](building/macos.md).
+
+All 461 regular files in the local release archive match the tagged source
+byte-for-byte. Its SHA-256 matches both GitHub's release asset digest and the
+checksum file. The archive inventory contains zero game-data files and zero
+`.pkg` installers. These release notes follow the existing tag. Its archive
+uses commit `4c7463df99356283ea38e1c58b8681b1af510e0a`.
+
+## What has been exercised
+
+The native Metal runner has reached the title screen, world map and gameplay.
+Port Prisma, its adjoining route, shader-sweep rooms and a Ruddy Road card
+battle have been exercised. Full-game completion testing remains open.
+
+The macOS menu bar includes **GamePad**, **Upscaler** and **Audio** controls.
+The GamePad appears as an inset or separate window, with mouse and trackpad
+touch. The shared SDL path maps an SDL-exposed gamepad to VPAD channel 0, and
+virtual SDL hotplug has been exercised. The RWUG network-input path has
+loopback coverage. Physical Wii U GamePad and Wii Remote testing remains open.
+MetalFX 2×/3× presentation and fullscreen 16:9 output have been exercised. The
+launcher targets 30 FPS, and recorded demanding scenes have fallen below that
+target.
 
 ## Shader coverage
 
-The room sweep logged 549 coordinate samples across 41 zones. With its
-follow-up checks, early-save runs showed rendered geometry in 265 of 267
-direct-warp rooms. The remaining two only had completed-save render
-evidence, which was excluded from this catalog. Normal play contributed
-additional captures from the opening, Port Prisma fountain and Blue
-District. The Theater room is also covered by its authored doorway route.
+The bundled list has 1,337 pipeline entries captured from New Game and
+early-story saves. The room sweep logged 549 coordinate samples across 41
+zones. Early-save runs showed rendered geometry in 265 of 267 direct-warp
+rooms. The remaining two had completed-save evidence only, which the catalog
+excluded. Normal play contributed captures from the opening, Port Prisma
+fountain and Blue District. The Theater room is covered by its authored
+doorway route.
 
-The list stores pipeline metadata and signatures. First-time cutscenes,
-alternate battles and effects can still trigger live compilation.
+An empty-cache New Game preview prepared all 1,337 listed entries and logged
+zero live shader compiles through swap 1880. One test Mac completed the
+preparation stage in 14.4 seconds. This records that preview run. New cutscenes,
+alternate battles, effects and other unrecorded draws can trigger live
+compilation during play.
 
-## Verification
+## Verification record
 
 | Check | Result |
 | --- | --- |
 | Clean toolchain at `53da7ab` | Built on an Apple M4 with stock Homebrew SDL. CTest recorded 142 passes and two optional graphics skips. |
 | Clean game project generation | Generated 3,081 shards with chain blocks, batch accounting and the lean guard enabled. |
 | Catalog scan from the clean toolchain | Resolved all 1,337 entries, 337 signatures and 10 register variants from the European version 0 dump. |
-| Local 1,337-pipeline preview | An empty-cache New Game run prepared all 1,337 entries and logged zero live shader compiles through swap 1880. The prepare stage took 14.4 seconds on the test Mac. |
-| Earlier 428-pipeline preview | Cold Blue District and Theater fixtures prepared all catalog entries and passed their zero-live-compile checks. |
-| Display, audio and controllers | Earlier controls checks covered all GamePad layouts, mouse touch, MetalFX presentation, virtual SDL hotplug and loopback DSU. Physical Wii U GamePad and Wii Remote hardware are unverified. |
-| 4K pacing | The launch target is 30 FPS. The earlier 4K smoke route sustained about 22–25 FPS on the test Mac. |
+| Earlier catalog preview | Cold Blue District and Theater fixtures prepared all listed entries and passed their zero-live-compile checks. |
+| Display, audio and input | Earlier checks covered GamePad layouts, mouse touch, MetalFX presentation, virtual SDL hotplug and loopback DSU. Physical Wii U GamePad and Wii Remote testing remains open. |
+| 4K smoke route | Recorded about 22–25 FPS on the test Mac. |
 
-Windows, Intel Macs and full-game completion remain unverified.
+The build guide targets Apple silicon. Windows, Intel Macs and full-game
+completion testing remain open. The evidence in this section comes from the
+cited builds and runs.
 
-## Publication status
+## License and review status
 
-The first public release is planned as a tagged source release. Players
-build the toolchain and generate the native runner with their own game
-files. The release package should contain the documented build entry
-points, reviewed shader metadata and applicable notices.
+The project's current governing terms remain in the root [LICENSE](../LICENSE).
+They define non-commercial use, attribution, redistribution and AI-training
+conditions. The proposed MPL 2.0 transition remains pending permission and
+rights review. See the [licensing notes](licensing.md).
 
-Confirm the [MPL 2.0 transition and asset rights](licensing.md) before
-publication. A local scan of the candidate history found personal paths
-in five historical file paths. The current tree uses generalized paths.
-Review the history planned for publication and confirm the rights to the
-tracked artwork and imported material before changing repository visibility.
+Broader publication still requires review of rights for the tracked project
+and Studio images, the Studio import's provenance, and the scope of the
+generated shader metadata. A historical path audit found six distinct source
+paths with old `/Users/…` patterns across the available Git history. The
+current tracked tree uses generalized paths. Review the planned history and
+notices before changing repository visibility.
