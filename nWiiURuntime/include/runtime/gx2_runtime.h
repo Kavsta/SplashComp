@@ -4,6 +4,7 @@
 #include "runtime/swap_pacer.h"
 #include "runtime/display_list_arena.h"
 #include "runtime/executor.h"
+#include "runtime/gx2_sampler_value.h"
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -630,6 +631,10 @@ private:
     // Re-recorded lists may abandon a block while its descriptors remain bound.
     std::vector<std::pair<uint32_t, uint32_t>> retained_replay_blocks_;
     std::vector<uint32_t> active_replay_lists_;
+    // zgfx3 NWIIU_SAMPLER_VALUE: call-time sampler word copies (gx2_sampler_value.h)
+    SamplerValueState sampler_value_{};
+    bool sampler_value_mapped_{};
+    void sampler_value_census(uint32_t pc);
     uint32_t replay_data_cursor_{0x1000};
     bool transient_indices_{};
     uint32_t index_scratch_cursor_{};

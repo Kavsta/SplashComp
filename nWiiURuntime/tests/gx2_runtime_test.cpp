@@ -26,6 +26,9 @@ struct Gx2RuntimeTestAccess {
         gx2.state_.swap_count = swap;
         gx2.retire_stale_display_lists();
     }
+    static uint64_t sampler_stale_draws(Gx2Runtime& gx2) {
+        return gx2.sampler_value_.stale_draws;
+    }
 };
 }
 
@@ -2647,6 +2650,96 @@ void test_display_list_depth_buffer_view_snapshot() {
                   "payload only for depth-buffer commands with the gate on");
 }
 
+// zgfx3 NWIIU_SAMPLER_VALUE: an immediate GX2SetPixelSampler binds the words of
+// call time; the game may overwrite its (temporary) GX2Sampler before the draw.
+void test_pixel_sampler_value() {
+    namespace rt = nwii::runtime;
+    constexpr uint32_t kSamplerStruct = 0x2C210000;
+    constexpr uint32_t kOther = 0x2C210100;
+    // pure helpers: per-slot entry ranges, wrap after 256 sets of the same slot
+    test::require(rt::sampler_value_entry(0, 0) == rt::kSamplerValueBase &&
+                      rt::sampler_value_entry(0, 1) == rt::kSamplerValueBase + 0x10 &&
+                      rt::sampler_value_entry(0, 256) == rt::kSamplerValueBase &&
+                      rt::sampler_value_entry(1, 0) == rt::kSamplerValueBase + 256 * 0x10 &&
+                      rt::sampler_value_entry(17, 255) + 0x10 <=
+                          rt::kSamplerValueBase + rt::kSamplerValueSize,
+                  "sampler copies: per-slot entries inside the private region");
+    test::require(rt::sampler_value_is_copy(rt::kSamplerValueBase) &&
+                      !rt::sampler_value_is_copy(rt::kSamplerValueBase - 4) &&
+                      !rt::sampler_value_is_copy(kSamplerStruct) &&
+                      !rt::sampler_value_is_copy(rt::kSamplerValueBase + rt::kSamplerValueSize),
+                  "sampler copies: region bounds");
+    for (const int gate : {0, 1}) {
+        rt::sampler_value_set_for_test(gate);
+        rt::sampler_value_log_set_for_test(1);
+        auto image = make_image();
+        image.memory.map(kSamplerStruct, 0x200, {true, true, false});
+        image.memory.map(kIndexData, 0x100, {true, true, false});
+        image.imports.emplace(kSetPixelSamplerImport, rt::ImportTarget{"gx2", "GX2SetPixelSampler"});
+        image.imports.emplace(kDrawIndexedImport, rt::ImportTarget{"gx2", "GX2DrawIndexedEx"});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        const auto set = [&](uint32_t at, uint32_t slot) {
+            CPUContext cpu;
+            cpu.pc = kSetPixelSamplerImport; cpu.lr = kReturn; cpu.gpr[3] = at; cpu.gpr[4] = slot;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "sampler value: GX2SetPixelSampler succeeds");
+            return runtime.gx2().state().pixel_sampler_addresses[slot];
+        };
+        const auto draw = [&] {
+            CPUContext cpu;
+            cpu.pc = kDrawIndexedImport; cpu.lr = kReturn;
+            cpu.gpr[3] = 4; cpu.gpr[4] = 3; cpu.gpr[5] = 0; cpu.gpr[6] = kIndexData;
+            test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                          "sampler value: draw succeeds");
+        };
+        const auto put = [&](uint32_t at, uint32_t w0, uint32_t w1, uint32_t w2) {
+            image.memory.write32(at, w0, 0);
+            image.memory.write32(at + 4, w1, 0);
+            image.memory.write32(at + 8, w2, 0);
+        };
+        const auto word0 = [&](uint32_t at) { return image.memory.read32(at, 0); };
+        // clamp / bilinear, then the game reuses its temporary before the draw
+        put(kSamplerStruct, 0x02029292, 0x000FFC00, 0x80000000);
+        const uint32_t bound = set(kSamplerStruct, 1);
+        put(kSamplerStruct, 0x4FFFF3D8, 0x02992430, 0xC36FD7A3);
+        draw();
+        test::require(rt::Gx2RuntimeTestAccess::sampler_stale_draws(runtime.gx2()) == 1,
+                      "census: the draw's slot struct changed after the set (either gate)");
+        if (gate == 1) {
+            test::require(bound != kSamplerStruct && rt::sampler_value_is_copy(bound) &&
+                              word0(bound) == 0x02029292 &&
+                              image.memory.read32(bound + 4, 0) == 0x000FFC00 &&
+                              image.memory.read32(bound + 8, 0) == 0x80000000,
+                          "gate on: the slot binds the call-time words");
+            // the same words again keep the same copy (no churn)
+            put(kSamplerStruct, 0x02029292, 0x000FFC00, 0x80000000);
+            test::require(set(kSamplerStruct, 1) == bound, "gate on: same words keep the copy");
+            // new words take a new entry; the old one is not rewritten
+            put(kSamplerStruct, 0x00049280, 0x000FFC00, 0x80000000);
+            const uint32_t second = set(kSamplerStruct, 1);
+            test::require(second != bound && word0(second) == 0x00049280 && word0(bound) == 0x02029292,
+                          "gate on: changed words get their own copy");
+            // a slot set once keeps its words while another slot is set 300 times
+            put(kOther, 0x00009292, 0x000FFC00, 0x80000000);
+            const uint32_t once = set(kOther, 2);
+            for (uint32_t i = 0; i < 300; ++i) {
+                put(kSamplerStruct, 0x00149280 + i, 0x000FFC00, 0x80000000);
+                set(kSamplerStruct, 3);
+            }
+            test::require(runtime.gx2().state().pixel_sampler_addresses[2] == once &&
+                              word0(once) == 0x00009292,
+                          "gate on: other slots' sets never rewrite a bound copy");
+        } else {
+            test::require(bound == kSamplerStruct && word0(bound) == 0x4FFFF3D8,
+                          "gate off: the slot binds the struct (old behaviour)");
+        }
+    }
+    rt::sampler_value_set_for_test(-1);
+    rt::sampler_value_log_set_for_test(-1);
+}
+
 void test_uncalled_display_lists_do_not_reserve_replay_arena() {
     auto image = make_image();
     image.memory.map(kDisplayList, 257 * 0x200, {true, true, false});
@@ -4751,6 +4844,7 @@ int main() {
     test_display_list_rerecord_reuses_transient_storage();
     test_replay_retirement_preserves_bound_descriptors();
     test_display_list_depth_buffer_view_snapshot();
+    test_pixel_sampler_value();
     test_uncalled_display_lists_do_not_reserve_replay_arena();
     test_idle_uncalled_display_list_stays_callable();
     // This fixture asserts persistent index addresses after later draws. The
