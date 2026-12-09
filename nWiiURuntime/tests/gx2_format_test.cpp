@@ -188,6 +188,17 @@ void test_r4g4_r5g6b5_texels() {
     test::require(r4g4_to_rgba8(0xF0) == std::array<uint8_t, 4>{255, 0, 0, 255}, "R4G4 red = high nibble");
     test::require(r4g4_to_rgba8(0x0F) == std::array<uint8_t, 4>{0, 255, 0, 255}, "R4G4 green = low nibble");
     test::require(r4g4_to_rgba8(0x5A) == std::array<uint8_t, 4>{0x55, 0xAA, 0, 255}, "R4G4 x17 replication");
+    // NWIIU_TEX_R4G4_SWAP order (Cemu's view swaps red / green): R low nibble, G high.
+    test::require(r4g4_to_rgba8_sampled(0x0F) == std::array<uint8_t, 4>{255, 0, 0, 255},
+                  "R4G4 sampled red = low nibble");
+    test::require(r4g4_to_rgba8_sampled(0xF0) == std::array<uint8_t, 4>{0, 255, 0, 255},
+                  "R4G4 sampled green = high nibble");
+    test::require(r4g4_to_rgba8_sampled(0x5A) == std::array<uint8_t, 4>{0xAA, 0x55, 0, 255},
+                  "R4G4 sampled x17 replication");
+    // GX IA4 ripple mask texel (alpha 0x3 high, intensity 0xF low) through the XXXY map:
+    // white colour, alpha 0x33 - not colour 0x33 with alpha 1 (opaque dark square).
+    const auto ia4 = r4g4_to_rgba8_sampled(0x3F);
+    test::require(ia4[0] == 255 && ia4[1] == 0x33, "R4G4 sampled IA4: intensity -> red, alpha -> green");
     // R5G6B5 little-endian texel: R bits 0-4, G 5-10, B 11-15
     test::require(r5g6b5_to_rgba8(0x001F) == std::array<uint8_t, 4>{255, 0, 0, 255}, "R5G6B5 red = low 5 bits");
     test::require(r5g6b5_to_rgba8(0x07E0) == std::array<uint8_t, 4>{0, 255, 0, 255}, "R5G6B5 green = middle 6 bits");

@@ -981,7 +981,8 @@ private:
                 if (source >= surface.image_size) {
                     throw std::runtime_error("R4G4 pixel exceeds GX2 surface");
                 }
-                const auto rgba = r4g4_to_rgba8(src8(surface.image + source));
+                const uint8_t texel = src8(surface.image + source);
+                const auto rgba = tex_r4g4_swap_ ? r4g4_to_rgba8_sampled(texel) : r4g4_to_rgba8(texel);
                 std::memcpy(pixels.data() + (static_cast<size_t>(y) * surface.width + x) * 4,
                             rgba.data(), 4);
             }
@@ -10665,6 +10666,8 @@ private:
         NWII_CACHED_GETENV("NWIIU_DEPTH_SAMPLE_FIX"))};
     bool rt_mip_on_{rt_mip_enabled(NWII_CACHED_GETENV("NWIIU_RT_MIP"))};
     bool tex_r16_on_{tex_r16_enabled(NWII_CACHED_GETENV("NWIIU_TEX_R16"))};
+    // zgfx2: R4_G4 in the sampled (red = low nibble) order, gx2_format.h.
+    bool tex_r4g4_swap_{envparse::flag(NWII_CACHED_GETENV("NWIIU_TEX_R4G4_SWAP"))};
     bool vtx_int_on_{vtx_int_enabled(NWII_CACHED_GETENV("NWIIU_VTX_INT"))};
     // pm-prepdraw: NWIIU_PREP_DRAW (stage 0 implements only =profile; =1 and
     // =verify are not implemented yet and behave as off).

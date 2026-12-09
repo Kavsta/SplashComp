@@ -240,6 +240,17 @@ constexpr std::array<uint8_t, 4> r4g4_to_rgba8(uint8_t texel) {
     return {static_cast<uint8_t>((texel >> 4) * 17u), static_cast<uint8_t>((texel & 0xFu) * 17u), 0,
             255};
 }
+// zgfx2 NWIIU_TEX_R4G4_SWAP=1: the order the GPU samples. Cemu uploads R4_G4
+// as above but swaps red and green in every texture view
+// (LatteTexture{Vk,Mtl}_AdjustTextureCompSel: "red and green swapped"), so
+// the sampled texel is R = LOW nibble, G = HIGH nibble. GX IA4 art kept as
+// is (low = intensity, high = alpha) then reads right through the usual
+// XXXY component map; with the old order the alpha mask became the colour
+// and alpha stayed 1 (TPHD water ripples / shadows: opaque dark squares).
+constexpr std::array<uint8_t, 4> r4g4_to_rgba8_sampled(uint8_t texel) {
+    return {static_cast<uint8_t>((texel & 0xFu) * 17u), static_cast<uint8_t>((texel >> 4) * 17u), 0,
+            255};
+}
 constexpr std::array<uint8_t, 4> r5g6b5_to_rgba8(uint16_t texel) {
     const uint32_t r = texel & 0x1Fu, g = (texel >> 5) & 0x3Fu, b = (texel >> 11) & 0x1Fu;
     return {static_cast<uint8_t>((r << 3) | (r >> 2)), static_cast<uint8_t>((g << 2) | (g >> 4)),
