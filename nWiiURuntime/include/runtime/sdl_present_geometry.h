@@ -1,11 +1,16 @@
 #pragma once
 
 #include <SDL3/SDL_rect.h>
+#include <SDL3/SDL_video.h>
 
 #include <algorithm>
 #include <cstdint>
 
 namespace nwii::runtime::present_geometry {
+
+inline constexpr bool window_presentable(SDL_WindowFlags flags) {
+    return (flags & (SDL_WINDOW_OCCLUDED | SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) == 0;
+}
 
 inline SDL_FRect fit(int output_width, int output_height,
                      uint32_t picture_width, uint32_t picture_height) {

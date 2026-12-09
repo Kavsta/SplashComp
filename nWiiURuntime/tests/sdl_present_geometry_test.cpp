@@ -16,6 +16,16 @@ static void require_rect(SDL_FRect actual, SDL_FRect expected, const char* messa
 }
 
 int main() {
+    test::require(window_presentable(SDL_WINDOW_INPUT_FOCUS),
+                  "focused window can present");
+    test::require(window_presentable(SDL_WINDOW_FULLSCREEN),
+                  "visible fullscreen window can present without focus");
+    for (auto flag : {SDL_WINDOW_OCCLUDED, SDL_WINDOW_HIDDEN, SDL_WINDOW_MINIMIZED}) {
+        test::require(!window_presentable(SDL_WINDOW_FULLSCREEN | flag),
+                      "covered or hidden fullscreen window skips presentation");
+        test::require(!window_presentable(flag | SDL_WINDOW_INPUT_FOCUS),
+                      "focus cannot override the visibility flags");
+    }
     require_rect(tv(1920, 1080), {0, 0, 1920, 1080}, "16:9 fills the drawable");
     const auto laptop = tv(1440, 900);
     require_rect(laptop, {0, 45, 1440, 810}, "16:10 adds even bars above and below");

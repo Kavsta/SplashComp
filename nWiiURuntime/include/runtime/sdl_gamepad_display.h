@@ -71,9 +71,13 @@ public:
             break;
         case SDL_EVENT_WINDOW_FOCUS_LOST:
         case SDL_EVENT_WINDOW_HIDDEN:
+        case SDL_EVENT_WINDOW_MINIMIZED:
+        case SDL_EVENT_WINDOW_OCCLUDED:
             if (drag_window_ != 0 && drag_window_ == event.window.windowID) cancel_touch();
             break;
         case SDL_EVENT_WINDOW_EXPOSED:
+        case SDL_EVENT_WINDOW_SHOWN:
+        case SDL_EVENT_WINDOW_RESTORED:
         case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
             if (popup_ && event.window.windowID == SDL_GetWindowID(popup_)) {
                 popup_dirty_ = true;
@@ -112,7 +116,7 @@ public:
                        const std::vector<uint8_t>& pixels, uint64_t revision) {
         if (!popup_ || !scan || width == 0 || height == 0 ||
             (!popup_dirty_ && uploaded_revision_ == revision) ||
-            (SDL_GetWindowFlags(popup_) & SDL_WINDOW_MINIMIZED)) {
+            !present_geometry::window_presentable(SDL_GetWindowFlags(popup_))) {
             return;
         }
         if (!popup_texture_ || width != popup_width_ || height != popup_height_) {

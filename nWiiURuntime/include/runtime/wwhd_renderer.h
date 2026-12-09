@@ -3087,6 +3087,10 @@ private:
                         break;
                     }
                 }
+                if (!present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+                    SDL_Delay(16);
+                    continue;
+                }
                 auto view = overlay.step(progress::read(), progress::now_ms());
                 if (view.mode != progress::Mode::Card) {
                     view.mode = progress::Mode::Card;  // job still starting
@@ -3255,6 +3259,10 @@ private:
                         prewarm_job_->wait();
                         break;
                     }
+                }
+                if (!present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+                    SDL_Delay(16);
+                    continue;
                 }
                 auto view = overlay.step(progress::read(), progress::now_ms());
                 if (view.mode != progress::Mode::Card) {
@@ -7208,6 +7216,10 @@ private:
                              frame->serial);
             }
         }
+        gamepad_display_.clear_touch_area();
+        if (!present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+            return true;
+        }
         int output_width = 0;
         int output_height = 0;
         if (!SDL_GetRenderOutputSize(renderer_, &output_width,
@@ -7215,7 +7227,6 @@ private:
             fail("SDL_GetRenderOutputSize");
         }
         const SDL_FRect destination = present_geometry::tv(output_width, output_height);
-        gamepad_display_.clear_touch_area();
         if (!SDL_SetRenderTarget(renderer_, nullptr) ||
             !SDL_SetRenderDrawColor(renderer_, 0, 0, 0, 255) ||
             !SDL_RenderClear(renderer_) ||
@@ -7398,6 +7409,18 @@ private:
         if (source.texture == nullptr && !load_view.show) {
             return;
         }
+        const char* dump_dir = present_dump_directory();
+        // Skip the backbuffer work before SDL can wait on an occluded Metal
+        // drawable. Keep guest rendering, audio, and a visible GamePad running.
+        if (dump_dir == nullptr &&
+            !present_geometry::window_presentable(SDL_GetWindowFlags(window_))) {
+            if (gamepad_display_.layout() == GamePadLayout::corner) {
+                gamepad_display_.clear_touch_area();
+            }
+            gamepad_display_.present_popup(drc.texture, drc.width, drc.height,
+                                           drc.pixels, drc.revision);
+            return;
+        }
         int output_width = 0;
         int output_height = 0;
         if (!SDL_GetRenderOutputSize(renderer_, &output_width,
@@ -7425,7 +7448,7 @@ private:
             fail("SDL GX2 present");
         }
         if (!draw_audio_button()) fail("SDL audio button");
-        present_dump();
+        if (dump_dir != nullptr) present_dump(dump_dir);
         if (!SDL_RenderPresent(renderer_)) {
             fail("SDL GX2 present");
         }
@@ -7438,10 +7461,10 @@ private:
     // present_<swap>.bmp, every NWIIU_FRAME_DUMP_INTERVAL swaps inside the
     // NWIIU_FRAME_DUMP_FROM/_TO window. Optional NWIIU_PRESENT_DUMP_CROP=x,y,w,h
     // in window pixels.
-    void present_dump() {
+    const char* present_dump_directory() const {
         const char* dir = NWII_CACHED_GETENV("NWIIU_PRESENT_DUMP");
         if (dir == nullptr) {
-            return;
+            return nullptr;
         }
         static const uint64_t interval = [] {
             const char* v = NWII_CACHED_GETENV("NWIIU_FRAME_DUMP_INTERVAL");
@@ -7449,9 +7472,10 @@ private:
                                 : std::max(uint64_t{1}, static_cast<uint64_t>(
                                                             std::strtoull(v, nullptr, 10)));
         }();
-        if (swap_count_ % interval != 0 || !frame_dump_window_open(swap_count_)) {
-            return;
-        }
+        return swap_count_ % interval == 0 && frame_dump_window_open(swap_count_) ? dir : nullptr;
+    }
+
+    void present_dump(const char* dir) {
         std::filesystem::create_directories(dir);
         SDL_Rect crop{};
         unsigned x = 0, y = 0, w = 0, h = 0;

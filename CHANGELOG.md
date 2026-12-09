@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Skip window presentation while macOS reports the window as covered, hidden,
+  or minimized. The game, audio, and any visible GamePad window keep running.
 - Prevented inherited rendering diagnostics from freezing the title screen
   during normal macOS launches. The launcher accepts `--debug-env` for
   intentional diagnostic sessions.
