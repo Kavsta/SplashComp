@@ -130,19 +130,22 @@ inline constexpr uint32_t kLatteCompMapIdentity = 0x00010203u;
 bool latte_rt_comp_map_enabled();
 void latte_set_rt_comp_map_for_test(int value);  // -1 = follow the env gate
 const char* latte_rt_comp_map_helper_text();
-// wwhd3 NWIIU_EXEC_STACK_FIT=1 (default off, salted): the emitted predicate
-// stack `bool execStack[N]` is sized to the deepest PUSH nesting of the
-// program instead of a fixed 4. NintendoWare layout shaders (WWHD menus)
-// nest ALU_PUSH_BEFORE / ELSE chains 10-13 deep (a switch on the material's
-// texgen / combiner mode); with 4 entries the pushes past index 3 write out of
-// bounds (undefined: flat-coloured panes). Programs that stay within 4 keep
-// the exact old text either way, so only the overflowing shaders change.
-bool latte_exec_stack_fit_enabled();
+// wwhd3 / upstream 203ec86: the emitted predicate stack `bool execStack[N]` is
+// sized to the deepest PUSH nesting of the program instead of a fixed 4.
+// NintendoWare layout shaders (WWHD menus) nest ALU_PUSH_BEFORE / ELSE chains
+// 10-13 deep (a switch on the material's texgen / combiner mode); with 4
+// entries the pushes past index 3 write out of bounds (undefined:
+// flat-coloured panes). Programs that
+// stay within 4 keep the exact old text, so only the overflowing shaders
+// change. Always on since upstream 203ec86; NWIIU_EXEC_STACK_FIT=1 now only
+// salts the shader cache keys (title lists harvested under the former gate
+// keep their keys).
+bool latte_exec_stack_fit_enabled();  // the key salt
 void latte_set_exec_stack_fit_for_test(int value);  // -1 = follow the env gate
 inline uint32_t latte_exec_stack_size_for(uint32_t max_depth, bool fit_on) {
     return (fit_on && max_depth > 4u) ? max_depth : 4u;
 }
-uint32_t latte_exec_stack_size(uint32_t max_depth);  // with the env gate
+uint32_t latte_exec_stack_size(uint32_t max_depth);  // always fitted
 // Pure helpers for the layer mask word (array gate passed in for tests).
 inline uint32_t latte_layer_cube_bits(uint32_t mask, bool array_on) {
     return array_on ? (mask & 0xFFFFu) : mask;
