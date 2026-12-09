@@ -107,6 +107,11 @@ pipeline entries from your game data. Repainting progress follows the save
 directory. Describe any launch failure using the terminal output. Omit
 personal paths and keep game files and saves local.
 
+Normal launches clear inherited draw tracing, shader diagnostics, and the
+frame dump interval to avoid stalls during play. For an intentional
+diagnostic run, pass `--debug-env` before `"$GAME_RPX"` and set the runtime
+diagnostic variables you need.
+
 The helper can optionally use a Wii U shared font from an existing Cemu
 installation, or from a path set in `NWIIU_SHARED_FONT`. The native
 runner does not require Cemu. See the [controller and GamePad setup](../../README.md#controls)

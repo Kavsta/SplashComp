@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Prevented inherited rendering diagnostics from freezing the title screen
+  during normal macOS launches. The launcher accepts `--debug-env` for
+  intentional diagnostic sessions.
 - Rebranded repository-facing documentation as SplashComp while preserving
   the existing runner target, launcher name and `nWiiURecomp` save/cache paths.
 - Fixed missing unpainted spots by honoring GX2 color-write disables and

@@ -9,7 +9,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 LAUNCHER = os.path.join(os.path.dirname(HERE), "run-color-splash-macos.sh")
 
 
-def launch(tmp, extra_env):
+def launch(tmp, extra_env, launcher_options=()):
     binary = os.path.join(tmp, "fake-native")
     with open(binary, "w") as f:
         f.write("#!/bin/sh\nenv | grep '^NWIIU_' | sort\necho ARGS \"$@\"\n")
@@ -21,8 +21,10 @@ def launch(tmp, extra_env):
     env.update({"NWIIU_NATIVE_BINARY": binary, "NWIIU_SHARED_FONT": "/nonexistent",
                 "HOME": tmp})
     env.update(extra_env)
-    out = subprocess.run(["bash", LAUNCHER, os.path.join(tmp, "game")], env=env,
-                         check=True, capture_output=True, text=True).stdout
+    out = subprocess.run(
+        ["bash", LAUNCHER, *launcher_options, os.path.join(tmp, "game")],
+        env=env, check=True, capture_output=True, text=True,
+    ).stdout
     return dict(line.split("=", 1) for line in out.splitlines() if "=" in line
                 and line.startswith("NWIIU_")), out
 
@@ -50,6 +52,21 @@ with tempfile.TemporaryDirectory() as tmp:
     env, out = launch(tmp, {"NWIIU_HOST_THREADS": "3", "NWIIU_ASYNC_RENDER": "1"})
     expect(env.get("NWIIU_HOST_THREADS") == "3" and env.get("NWIIU_ASYNC_RENDER") == "1",
            "explicit opt-in is honoured", out)
+
+with tempfile.TemporaryDirectory() as tmp:
+    debug_env = {
+        "NWIIU_GPU_DRAW_TRACE": "1",
+        "NWIIU_SHADER_TRACE": "1",
+        "NWIIU_SHADER_DUMP": os.path.join(tmp, "shader dump"),
+        "NWIIU_FRAME_DUMP_INTERVAL": "1",
+    }
+    env, out = launch(tmp, debug_env)
+    expect(debug_env.keys().isdisjoint(env), "play clears inherited diagnostics", out)
+    env, out = launch(tmp, debug_env, ("--debug-env",))
+    expect(all(env.get(key) == value for key, value in debug_env.items()),
+           "debug mode retains requested diagnostics", out)
+    expect("--debug-env" not in out.split("ARGS", 1)[1],
+           "the debug option belongs to the launcher", out)
 
 with tempfile.TemporaryDirectory() as tmp:
     controller_dir = os.path.join(tmp, "Library", "Application Support", "nWiiURecomp")

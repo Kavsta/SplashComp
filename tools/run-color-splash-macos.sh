@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-game=${1:?usage: tools/run-color-splash-macos.sh /absolute/path/to/game [runner-options...]}
+if [[ ${1:-} == --debug-env ]]; then
+    shift
+else
+    # Login sessions can keep draw tracing and synchronous shader dumps enabled.
+    unset NWIIU_GPU_DRAW_TRACE NWIIU_SHADER_TRACE NWIIU_SHADER_DUMP NWIIU_FRAME_DUMP_INTERVAL
+fi
+game=${1:?usage: tools/run-color-splash-macos.sh [--debug-env] /absolute/path/to/game [runner-options...]}
 shift
 binary=${NWIIU_NATIVE_BINARY:-$root/build/color-splash/paper-mario-color-splash-native}
 if [[ -d "$game" ]]; then game="$game/code/main.rpx"; fi
