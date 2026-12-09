@@ -2626,6 +2626,36 @@ void Gx2Runtime::report_replay_arena(bool failure, uint32_t failed_list) {
     }
 }
 
+// zgfx3 NWIIU_SAMPLER_VALUE_LOG: draws whose sampler structs changed after the
+// GX2SetPixelSampler call (with the gate these draws bind the call-time copy).
+void Gx2Runtime::sampler_value_census(uint32_t pc) {
+    for (uint32_t slot = 0; slot < kSamplerValueSlots; ++slot) {
+        SamplerWords now{};
+        bool readable = true;
+        const auto read_words = [&](uint32_t at) {
+            try {
+                for (uint32_t k = 0; k < kSamplerValueWords; ++k)
+                    now[k] = memory_.read32(at + 4 * k, pc);
+            } catch (const GuestFault&) {
+                readable = false;
+            }
+            return now;
+        };
+        if (!sampler_value_stale(sampler_value_, slot, read_words)) continue;
+        const uint64_t n = ++sampler_value_.stale_draws;
+        if (n > 16 && n % 4096 != 0) continue;
+        const auto& w = sampler_value_.words[slot];
+        std::fprintf(stderr,
+                     "SAMPLER-VALUE stale swap=%llu draw=%llu slot=%u src=%08X set=%08X,%08X,%08X "
+                     "now=%08X,%08X,%08X%s bound=%08X gate=%d n=%llu\n",
+                     static_cast<unsigned long long>(state_.swap_count),
+                     static_cast<unsigned long long>(state_.draw_count), slot,
+                     sampler_value_.source[slot], w[0], w[1], w[2], now[0], now[1], now[2],
+                     readable ? "" : " (unmapped)", state_.pixel_sampler_addresses[slot],
+                     sampler_value_enabled() ? 1 : 0, static_cast<unsigned long long>(n));
+    }
+}
+
 void Gx2Runtime::reserve_display_list_replay(uint32_t address, uint32_t pc,
                                             bool transient_indices) {
     auto& list = recorded_display_lists_.at(address);
@@ -4547,7 +4577,35 @@ runtime.register_handler(
             }
             memory_.validate_range(cpu.gpr[3], 0x0C, cpu.pc,
                                    MemoryAccess::read);
-            state_.pixel_sampler_addresses[id] = cpu.gpr[3];
+            // zgfx3 NWIIU_SAMPLER_VALUE: bind the words of call time (the
+            // hardware call writes the sampler registers at once)
+            const bool by_value = sampler_value_enabled();
+            if (!by_value && !sampler_value_log_enabled()) {
+                state_.pixel_sampler_addresses[id] = cpu.gpr[3];
+                return HleAction::return_to_lr;
+            }
+            if (by_value && !sampler_value_mapped_) {
+                try {
+                    memory_.validate_range(kSamplerValueBase, kSamplerValueSize, 0,
+                                           MemoryAccess::write);
+                } catch (const GuestFault&) {
+                    memory_.map(kSamplerValueBase, kSamplerValueSize, {true, true, false});
+                }
+                sampler_value_mapped_ = true;
+            }
+            const auto read_words = [this, pc = cpu.pc](uint32_t at) {
+                SamplerWords w{};
+                for (uint32_t k = 0; k < kSamplerValueWords; ++k)
+                    w[k] = memory_.read32(at + 4 * k, pc);
+                return w;
+            };
+            const auto write_words = [this, pc = cpu.pc](uint32_t at, const SamplerWords& w) {
+                for (uint32_t k = 0; k < kSamplerValueWords; ++k)
+                    memory_.write32(at + 4 * k, w[k], pc);
+            };
+            state_.pixel_sampler_addresses[id] = sampler_value_bind(
+                by_value, sampler_value_, id, state_.pixel_sampler_addresses[id], cpu.gpr[3],
+                read_words(cpu.gpr[3]), read_words, write_words);
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
@@ -5242,6 +5300,7 @@ runtime.register_handler(
             state_.last_draw = {true, false, cpu.gpr[3], cpu.gpr[4], 0, 0,
                                 cpu.gpr[5], cpu.gpr[6]};
             ++state_.draw_count;
+            if (sampler_value_log_enabled()) sampler_value_census(cpu.pc);
             notify(Gx2Event::draw);
             return HleAction::return_to_lr;
         });
@@ -5280,6 +5339,7 @@ runtime.register_handler(
             state_.last_draw = {true, true, cpu.gpr[3], count, index_type,
                                 cpu.gpr[6], cpu.gpr[7], cpu.gpr[8]};
             ++state_.draw_count;
+            if (sampler_value_log_enabled()) sampler_value_census(cpu.pc);
             notify(Gx2Event::draw);
             return HleAction::return_to_lr;
         });
