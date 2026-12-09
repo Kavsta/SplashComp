@@ -8,7 +8,9 @@
 // Twilight Princess HD's half-resolution glow sprites (Hyrule Castle courtyard,
 // additive into the light-shaft buffer) sampled with words 4FFFF3D8,02992430,
 // C36FD7A3 (whatever the game had stored there since) where Cemu has 02029292,
-// 000FFC00,80000000 (clamp, bilinear): the glow came out far too strong.
+// 000FFC00,80000000 (clamp, bilinear). (The glow's brightness difference there
+// turned out to be game randomness; with this blob texture wrap vs clamp is
+// invisible, and no frame checked so far changes with the gate.)
 //
 // With the gate, the words are copied into a private guest region and the slot
 // binds the copy, so every reader (renderer, snapshots, render thread, VISDRAW)
