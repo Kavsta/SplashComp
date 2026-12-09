@@ -15,6 +15,22 @@ checksum file. The archive inventory contains zero game-data files and zero
 `.pkg` installers. These release notes follow the existing tag. Its archive
 uses commit `4c7463df99356283ea38e1c58b8681b1af510e0a`.
 
+## Focus switching on main
+
+The macOS runner at `b4f5b3f` skips window presentation while SDL reports
+the window as covered, hidden, or minimized. Guest rendering and audio
+continue, and a visible separate GamePad window can still present.
+
+On an Apple M4, I switched the game to a placeholder app and back three
+times each in a windowed Port Prisma run and a native fullscreen run.
+The previous fullscreen run recorded five covered-window presentation
+waits of 430–458 ms. The rebuilt runner recorded zero presentation waits
+above 100 ms during both switch tests. One fullscreen switch still
+coincided with a 209 ms audio queue gap during guest and render work.
+The separate GamePad presented while the main window was minimized.
+The minimize and restore animations still produced audio gaps in that
+separate check.
+
 ## What has been exercised
 
 The native Metal runner has reached the title screen, world map and gameplay.
