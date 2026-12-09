@@ -199,6 +199,10 @@ void test_r4g4_r5g6b5_texels() {
     // white colour, alpha 0x33 - not colour 0x33 with alpha 1 (opaque dark square).
     const auto ia4 = r4g4_to_rgba8_sampled(0x3F);
     test::require(ia4[0] == 255 && ia4[1] == 0x33, "R4G4 sampled IA4: intensity -> red, alpha -> green");
+    // Gate: default on (unset / empty / "1"), "0" = the old upload order.
+    test::require(tex_r4g4_swap_enabled(nullptr) && tex_r4g4_swap_enabled("") &&
+                      tex_r4g4_swap_enabled("1") && !tex_r4g4_swap_enabled("0"),
+                  "R4G4 swap gate default on, =0 opts out");
     // R5G6B5 little-endian texel: R bits 0-4, G 5-10, B 11-15
     test::require(r5g6b5_to_rgba8(0x001F) == std::array<uint8_t, 4>{255, 0, 0, 255}, "R5G6B5 red = low 5 bits");
     test::require(r5g6b5_to_rgba8(0x07E0) == std::array<uint8_t, 4>{0, 255, 0, 255}, "R5G6B5 green = middle 6 bits");
