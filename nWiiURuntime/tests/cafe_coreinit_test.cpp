@@ -1629,6 +1629,90 @@ void test_auto_reset_event_wakes_one_waiter() {
         "woken event waiter returns without blocking again");
 }
 
+// NWIIU_WAIT_TIMEOUT_ABI: OSWaitEventWithTimeout(OSEvent*, OSTime) and
+// OSSwapAtomic64(u64*, u64) take their 64-bit argument in r5:r6 (EABI odd
+// register pair); r4 is caller scratch. The SDK's try-wait wrapper sets only
+// r5 = r6 = 0, so reading r4:r5 turned a poll into a (r4 << 32)-tick sleep
+// (an amiibo detection thread stalled ~69 s per poll with r4 = 1).
+void test_wait_timeout_and_swap64_use_the_r5_r6_pair() {
+    constexpr uint32_t init_event = kImportBase;
+    constexpr uint32_t wait_timeout = kImportBase + 4;
+    constexpr uint32_t swap64 = kImportBase + 8;
+    auto add_imports = [&](ExecutionImage& image) {
+        image.memory.map(kData, 0x100, {true, true, false});
+        image.imports.emplace(init_event, nwii::runtime::ImportTarget{
+                                              "coreinit", "OSInitEvent"});
+        image.imports.emplace(wait_timeout,
+                              nwii::runtime::ImportTarget{
+                                  "coreinit", "OSWaitEventWithTimeout"});
+        image.imports.emplace(swap64, nwii::runtime::ImportTarget{
+                                          "coreinit", "OSSwapAtomic64"});
+    };
+
+    unsetenv("NWIIU_WAIT_TIMEOUT_ABI");
+    {
+        auto image = make_image();
+        add_imports(image);
+        Machine machine(image);
+        test::require(machine.coreinit().wait_timeout_abi(),
+                      "NWIIU_WAIT_TIMEOUT_ABI is on by default");
+        invoke(machine, init_event, {kData, 0, 1});
+        // Garbage in r4, timeout 0 in r5:r6: an immediate FALSE, no sleep.
+        const uint64_t before = machine.coreinit().ticks();
+        const auto stop = invoke(machine, wait_timeout, {kData, 1, 0, 0});
+        test::require(stop.category == StopCategory::instruction_budget &&
+                          machine.main_context().gpr[3] == 0 &&
+                          machine.main_context().pc != wait_timeout &&
+                          machine.coreinit().ticks() - before < 0x1000,
+                      "timeout-0 poll with r4 = 1 returns FALSE at once");
+        // Timeout 100 ticks in r5:r6 (r4 garbage): a lone waiter times out
+        // after ~100 ticks, not after r4 << 32.
+        const uint64_t start = machine.coreinit().ticks();
+        machine.main_context().gpr[3] = 0xFFFFFFFFu;
+        invoke(machine, wait_timeout, {kData, 7, 0, 100});
+        machine.run(4, 4);
+        test::require(machine.main_context().gpr[3] == 0 &&
+                          machine.coreinit().ticks() - start >= 100 &&
+                          machine.coreinit().ticks() - start < 0x10000,
+                      "a 100-tick timeout in r5:r6 expires after ~100 ticks");
+        // A signalled event still returns TRUE whatever r4 holds.
+        image.memory.write32(kData + abi::kEventValueOffset, 1, 0);
+        invoke(machine, wait_timeout, {kData, 9, 0, 0});
+        test::require(machine.main_context().gpr[3] == 1,
+                      "a signalled event polls TRUE");
+        // OSSwapAtomic64(p, 1) as compiled: r5 = 0, r6 = 1, r4 untouched.
+        image.memory.write32(kData + 0x80, 0x11111111, 0);
+        image.memory.write32(kData + 0x84, 0x22222222, 0);
+        invoke(machine, swap64, {kData + 0x80, 0xDEAD, 0, 1});
+        test::require(image.memory.read32(kData + 0x80, 0) == 0 &&
+                          image.memory.read32(kData + 0x84, 0) == 1 &&
+                          machine.main_context().gpr[3] == 0x11111111 &&
+                          machine.main_context().gpr[4] == 0x22222222,
+                      "OSSwapAtomic64 stores r5:r6 and returns the old value "
+                      "in r3:r4");
+    }
+    setenv("NWIIU_WAIT_TIMEOUT_ABI", "0", 1);
+    {
+        auto image = make_image();
+        add_imports(image);
+        Machine machine(image);
+        test::require(!machine.coreinit().wait_timeout_abi(),
+                      "NWIIU_WAIT_TIMEOUT_ABI=0 restores the r4:r5 read");
+        invoke(machine, swap64, {kData + 0x80, 0xDEAD, 0, 1});
+        test::require(image.memory.read32(kData + 0x80, 0) == 0xDEAD &&
+                          image.memory.read32(kData + 0x84, 0) == 0,
+                      "legacy: OSSwapAtomic64 stores r4:r5");
+        invoke(machine, init_event, {kData, 0, 1});
+        const uint64_t start = machine.coreinit().ticks();
+        invoke(machine, wait_timeout, {kData, 1, 0, 0});
+        machine.run(4, 4);
+        test::require(machine.main_context().gpr[3] == 0 &&
+                          machine.coreinit().ticks() - start >= (1ull << 32),
+                      "legacy: r4 = 1 turns the poll into a 2^32-tick wait");
+    }
+    unsetenv("NWIIU_WAIT_TIMEOUT_ABI");
+}
+
 void test_os_init_message_queue() {
     constexpr uint32_t init = kImportBase;
     constexpr uint32_t queue = kData;
@@ -2642,6 +2726,7 @@ int main() {
     test_interrupt_enable_state_round_trip();
     test_os_receive_message_fifo_wrap_and_atomicity();
     test_auto_reset_event_wakes_one_waiter();
+    test_wait_timeout_and_swap64_use_the_r5_r6_pair();
     test_os_create_thread_abi_and_atomic_validation();
     test_os_set_thread_name_preserves_guest_pointer();
     test_os_set_thread_affinity_updates_scheduler_metadata();

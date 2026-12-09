@@ -146,6 +146,10 @@ CafeCoreinit::CafeCoreinit(
                         {},
                         0,
                         false}}} {
+    if (const char* abi_gate = std::getenv("NWIIU_WAIT_TIMEOUT_ABI");
+        abi_gate != nullptr && abi_gate[0] != '\0') {
+        pair_abi_ = std::string(abi_gate) != "0";
+    }
     constexpr std::array ranges{
         std::pair{abi::kCafeSystemStart, abi::kCafeSystemEnd},
         std::pair{abi::kMem2Heap, abi::kMem2End},
@@ -3024,6 +3028,18 @@ HleAction CafeCoreinit::wait_event(CPUContext& cpu) {
     return HleAction::reschedule;
 }
 
+uint64_t CafeCoreinit::pair_argument(const CPUContext& cpu,
+                                     uint32_t first) const {
+    // EABI: a 64-bit argument after one 32-bit argument starts at the next
+    // odd register (r5:r6), r4 is skipped. The legacy read took r4:r5.
+    const uint32_t hi = pair_abi_ ? first : first - 1;
+    return (static_cast<uint64_t>(cpu.gpr[hi]) << 32) | cpu.gpr[hi + 1];
+}
+
+uint64_t CafeCoreinit::wait_timeout_argument(const CPUContext& cpu) const {
+    return pair_argument(cpu, 5);
+}
+
 HleAction CafeCoreinit::wait_event_with_timeout(CPUContext& cpu) {
     const uint32_t address = cpu.gpr[3];
     auto& state = event(address, cpu.pc);
@@ -3073,8 +3089,7 @@ HleAction CafeCoreinit::wait_event_with_timeout(CPUContext& cpu) {
 
     uint64_t timeout = 0;
     if (deadline == state.timed_wait_deadlines.end()) {
-        // OSTime is a 64-bit argument in r4:r5 on this 32-bit PPC ABI.
-        timeout = (static_cast<uint64_t>(cpu.gpr[4]) << 32) | cpu.gpr[5];
+        timeout = wait_timeout_argument(cpu);
         if (static_cast<int64_t>(timeout) <= 0) {
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
@@ -4416,11 +4431,10 @@ runtime.register_handler(
         });
     runtime.register_handler(
         "coreinit", "OSSwapAtomic64",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
             const uint32_t address = cpu.gpr[3];
             const uint64_t old_value = memory.read64(address, cpu.pc);
-            const uint64_t new_value =
-                (static_cast<uint64_t>(cpu.gpr[4]) << 32) | cpu.gpr[5];
+            const uint64_t new_value = pair_argument(cpu, 5);
             memory.write64(address, new_value, cpu.pc);
             cpu.gpr[3] = static_cast<uint32_t>(old_value >> 32);
             cpu.gpr[4] = static_cast<uint32_t>(old_value);
