@@ -3,6 +3,7 @@
 #include "runtime/cafe_runtime.h"
 #include "runtime/executor.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/latte_shader.h"
 #include "runtime/async_render.h"
@@ -1800,6 +1801,46 @@ void test_init_sampler_emits_exact_sampler_registers() {
                   "sampler word1 sets MAX_LOD raw 1023");
     test::require(image.memory.read32(kSampler + 0x08, 0) == 0x80000000,
                   "sampler word2 sets TYPE");
+}
+
+// zgfx3 NWIIU_SAMPLER_INIT_DEFAULTS: GX2InitSampler with Cemu's defaults
+// (Z / MIP filter POINT, TEX_ARRAY_OVERRIDE). Reached case: clamp 2, filter 1 =
+// Twilight Princess HD's glow sampler; Cemu's draw log shows 02029292.
+void test_init_sampler_defaults_gate() {
+    for (const int gate : {0, 1}) {
+        nwii::runtime::sampler_init_defaults_set_for_test(gate);
+        auto image = make_image();
+        image.memory.map(kSampler, 0x0C, {true, true, false});
+        image.imports.emplace(kInitSamplerImport,
+                              nwii::runtime::ImportTarget{"gx2", "GX2InitSampler"});
+        image.imports.emplace(kInitSamplerZMFilterImport,
+                              nwii::runtime::ImportTarget{"gx2", "GX2InitSamplerZMFilter"});
+        CafeRuntime runtime(image);
+        Executor executor(image);
+        runtime.register_imports(executor);
+        CPUContext cpu;
+        cpu.pc = kInitSamplerImport; cpu.lr = kReturn;
+        cpu.gpr[3] = kSampler; cpu.gpr[4] = 2; cpu.gpr[5] = 1;
+        test::require(executor.run(cpu, 1).category == StopCategory::instruction_budget,
+                      "GX2InitSampler (defaults gate) returns");
+        test::require(image.memory.read32(kSampler + 0x00, 0) == (gate ? 0x02029292u : 0x00001292u),
+                      gate ? "gate on: Z / MIP filter POINT + array override (Cemu 02029292)"
+                           : "gate off: decaf word0 unchanged");
+        test::require(image.memory.read32(kSampler + 0x04, 0) == 0x000FFC00 &&
+                          image.memory.read32(kSampler + 0x08, 0) == 0x80000000,
+                      "defaults gate leaves word1 / word2 alone");
+        // an explicit GX2InitSamplerZMFilter still wins (NONE / LINEAR)
+        CPUContext zm;
+        zm.pc = kInitSamplerZMFilterImport; zm.lr = kReturn;
+        zm.gpr[3] = kSampler; zm.gpr[4] = 0; zm.gpr[5] = 2;
+        executor.run(zm, 1);
+        test::require(((image.memory.read32(kSampler + 0x00, 0) >> 15) & 0xF) == 0x8,
+                      "ZMFilter after the defaults replaces both filters");
+    }
+    nwii::runtime::sampler_init_defaults_set_for_test(-1);
+    test::require(nwii::runtime::sampler_init_default_bits(false) == 0 &&
+                      nwii::runtime::sampler_init_default_bits(true) == 0x02028000u,
+                  "defaults bits: Z POINT (15), MIP POINT (17), TEX_ARRAY_OVERRIDE (25)");
 }
 
 void test_init_sampler_struct_fault_is_atomic() {
@@ -4815,6 +4856,7 @@ int main() {
     test_init_fetch_shader_attribs_fault_is_atomic();
     test_init_fetch_shader_rejects_tessellation();
     test_init_sampler_emits_exact_sampler_registers();
+    test_init_sampler_defaults_gate();
     test_init_sampler_struct_fault_is_atomic();
     test_calc_gs_output_ring_size_matches_decaf_formula();
     test_calc_gs_input_ring_size_matches_decaf_formula();

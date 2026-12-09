@@ -9,6 +9,7 @@
 #include "runtime/tex_preload.h"
 #include "runtime/flightrec.h"
 #include "runtime/gx2_runtime.h"
+#include "runtime/gx2_sampler_init.h"
 #include "runtime/gx2_depth_array.h"
 #include "runtime/gx2_poly_offset.h"
 #include "runtime/render_thread.h"
@@ -772,6 +773,9 @@ void init_sampler(GuestMemory& memory, CPUContext& cpu) {
     word0 = set_field(word0, clamp_mode, 6, 3);        // CLAMP_Z
     word0 = set_field(word0, min_mag_filter, 9, 3);    // XY_MAG_FILTER
     word0 = set_field(word0, min_mag_filter, 12, 3);   // XY_MIN_FILTER
+    // zgfx3 NWIIU_SAMPLER_INIT_DEFAULTS: Cemu's defaults (Z / MIP filter POINT,
+    // TEX_ARRAY_OVERRIDE); off = the decaf words above.
+    word0 |= sampler_init_default_bits(sampler_init_defaults_enabled());
 
     // WORD1: MAX_LOD (bits 10-19) = fixed_from_data<ufixed_4_6_t>(1023),
     // i.e. the raw 10-bit fixed-point representation 1023. MIN_LOD/LOD_BIAS 0.
