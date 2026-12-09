@@ -48,8 +48,9 @@ target.
 
 ## Shader coverage
 
-The bundled list has 1,337 pipeline entries captured from New Game and
-early-story saves. The room sweep logged 549 coordinate samples across 41
+The bundled list has 1,729 pipeline entries: the 1,337 captured from New Game
+and early-story saves (53da7ab) merged with the earlier route, room-sweep and
+battle harvests (nothing trimmed). The room sweep logged 549 coordinate samples across 41
 zones. Early-save runs showed rendered geometry in 265 of 267 direct-warp
 rooms. The remaining two had completed-save evidence only, which the catalog
 excluded. Normal play contributed captures from the opening, Port Prisma

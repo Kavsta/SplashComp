@@ -5,6 +5,9 @@ S0-S5 are implemented, unit tested and env/profile-gated (default off), and
 Color Splash has a harvested list in `configs/color-splash/`. The rehearsal
 results (R) and the profile switch are recorded at the end of this file.
 
+This line ships that catalog as a union with the earlier harvests (1,729
+records, 355 signatures; `shader_list_test` S5 checks the union form), so a
+catalog from another save lineage is added with `--add`, not swapped in.
 For the current Color Splash source release, build the list from documented
 New Game and early-story captures. The 1,337-entry catalog combines normal
 story footage and shader journals from room landings on early saves. A

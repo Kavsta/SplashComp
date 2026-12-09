@@ -14,7 +14,9 @@
 - Fixed incorrect battle card colors by sizing the shader execution-mask
   stack for the translated program.
 - Updated the bundled prewarm metadata to 1,337 pipelines captured from New
-  Game and early-story saves. The first launch prepares the full list.
+  Game and early-story saves. The first launch prepares the full list. (This
+  line ships them merged with the earlier harvests: 1,729 pipelines and 355
+  vertex signatures.)
 - Preserved 16:9 fullscreen presentation and moved mute to the macOS
   **Audio** menu.
 - Added **GamePad** and **Upscaler** to the macOS menu bar. The shared

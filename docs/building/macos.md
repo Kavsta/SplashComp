@@ -102,7 +102,7 @@ described in the [controls guide](../../README.md#controls).
 Use the same save root for future runs. Use a copy of that directory for
 test builds, or point the launcher at a new empty directory to start a fresh
 playthrough. The helper sets the Color Splash fast profile and cache paths.
-A loading card can appear while the runner prepares the 1,337 bundled
+A loading card can appear while the runner prepares the 1,729 bundled
 pipeline entries from your game data. Repainting progress follows the save
 directory. Describe any launch failure using the terminal output. Omit
 personal paths and keep game files and saves local.

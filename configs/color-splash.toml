@@ -170,8 +170,9 @@ skip_streamout = true
 max_vs_signatures_per_program = 8
 
 # Shipped shader list (csshaderlist S1/S2, docs/games/bringup-shader-list.md).
-# Keys and pipeline state from selected New Game and early-story captures
-# (tools/pm_harvest_pipelines.sh). Used
+# Keys and pipeline state only (no shader code): the union of the New Game /
+# early-story catalog (upstream 53da7ab) with every earlier harvested session,
+# box and level, never trimmed (tools/pm_harvest_pipelines.sh). Used
 # when NWIIU_SHADER_LIST=1 and NWIIU_TITLE_CONFIG names this file (the launcher
 # sets it): the first launch scans the player's dump ([shader_scan] above) and
 # builds every listed pipeline behind the progress card. NWIIU_PREWARM_LIST=0

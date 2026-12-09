@@ -12,8 +12,9 @@ on their machine.
   Port Prisma, the adjoining route, shader-sweep rooms and a Ruddy Road card
   battle have been exercised. Full-game completion testing remains open. Wind
   Waker HD EU v0 is a separate experimental profile.
-- Color Splash ships a 1,337-entry pipeline list captured from New Game and
-  early-story saves. On first launch, the runner scans your game dump, prepares
+- Color Splash ships a 1,729-entry pipeline list: 1,337 pipelines captured
+  from New Game and early-story saves merged with the earlier route, room and
+  battle harvests. On first launch, the runner scans your game dump, prepares
   the listed pipelines and keeps a per-user cache. Your save tracks which
   objects you have repainted. This catalog covers captured draws. An unrecorded
   cutscene, effect or other draw can trigger live compilation during play.
