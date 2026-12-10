@@ -2,7 +2,7 @@
 
 // pmr2a (NWIIU_GPU_BATCH=2): recorded command stream with render-pass
 // coalescing. Pure logic, no GPU types: handles are opaque pointers. The
-// backend (wwhd_gpu.h) records draws / clears / copies in order, then
+// backend (splash_gpu.h) records draws / clears / copies in order, then
 // build_plan() turns them into steps: one render pass per run of draws with
 // the same attachment set, colour/depth clears folded into the load op of the
 // next pass that attaches the target, copies closing the open pass.
@@ -61,7 +61,7 @@ inline bool parse_loadstore(const char* value) {
     return value != nullptr && value[0] != '\0' && value[0] != '0';
 }
 
-// gbuf: the batch limits of the stream recorder (WwhdGpu::maybe_full),
+// gbuf: the batch limits of the stream recorder (SplashGpu::maybe_full),
 // checked after every recorded entry.
 struct BatchCaps {
     size_t max_bytes;  // staged arena bytes (24 MB)

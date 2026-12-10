@@ -40,7 +40,7 @@
 
 namespace nwii::runtime {
 
-class WwhdGpu {
+class SplashGpu {
 public:
     void stage_settings(bool reuse, bool trace, uint32_t swap,
                         bool resident = false) {
@@ -256,7 +256,7 @@ public:
         std::array<uint32_t, 7> mrt_blend{};
     };
 
-    explicit WwhdGpu(bool optimize_fragments = spirvopt::enabled())
+    explicit SplashGpu(bool optimize_fragments = spirvopt::enabled())
         : optimize_fragments_(optimize_fragments && spirvopt::available()) {
         backend_ = msl::selected_backend();
         device_ = backend_ == msl::Backend::metal
@@ -369,7 +369,7 @@ public:
         }
     }
 
-    ~WwhdGpu() {
+    ~SplashGpu() {
         shader_async::shutdown_global();  // workers touch pipelines_/device_
         try {
             flush();
@@ -402,8 +402,8 @@ public:
         SDL_DestroyGPUDevice(device_);
     }
 
-    WwhdGpu(const WwhdGpu&) = delete;
-    WwhdGpu& operator=(const WwhdGpu&) = delete;
+    SplashGpu(const SplashGpu&) = delete;
+    SplashGpu& operator=(const SplashGpu&) = delete;
 
     Texture create_target(uint32_t width, uint32_t height,
                           std::span<const uint8_t> pixels = {},

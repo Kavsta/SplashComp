@@ -15,7 +15,7 @@ namespace nwii::runtime {
 // step 7). GX2 format = (number format << 8) | Latte data format; number
 // format 0x000 unorm, 0x100 uint, 0x200 snorm, 0x300 sint, 0x400 srgb,
 // 0x800 float. Latte data formats follow the SQ_DATA_FORMAT numbering.
-// Pure logic: wwhd_gpu.h maps HostFormat to SDL_GPUTextureFormat.
+// Pure logic: splash_gpu.h maps HostFormat to SDL_GPUTextureFormat.
 enum class HostFormat : uint8_t {
     rgba8,       // also the fallback for formats we do not model
     rgba8_srgb,

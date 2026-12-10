@@ -52,14 +52,30 @@ Keep game dumps, keys, saves, private caches and generated game code out of Git.
 
 ## Controls
 
+Open **Controls → Configure…** from the macOS menu bar while the game is
+running. Choose Player 1's input source and connected controller, then click
+a binding and press a key, controller button, or stick direction. If that
+input already belongs to another action, the two bindings swap. Use
+**Clear** to remove a binding or **Restore Defaults** to put the original
+bindings back. Color Splash has one player slot.
+
+The keyboard defaults are **A = Space**, **B = Enter**, **X = T**, and
+**Y = Y**. **WASD** and **IJKL** control the left and right sticks.
+The arrow keys are the D-pad, and **P** is Plus.
+
+For manual edits, choose **Controls → Edit Bindings File…** to open
+`~/Library/Application Support/nWiiURecomp/splash-controls.ini`. Save your
+changes and choose **Controls → Reload Bindings** to apply them. Blank values
+clear bindings. Wii U GamePad input through DSU uses the physical GamePad's
+button layout.
+
 ### Mouse, trackpad and SDL gamepads
 
 Use the mouse or trackpad for GamePad touch. A gamepad exposed to SDL uses the
-shared runner's VPAD mapping. The first available gamepad maps to Wii U VPAD
-channel 0. Face buttons map by position. The right face button is Wii U A, and
-the bottom face button is Wii U B.
+VPAD mapping. By default, the first available gamepad maps to Wii U VPAD
+channel 0. The right face button is Wii U A, and the bottom face button is Wii U B.
 
-To remap a controller, use **Setup Mapping** and **Copy** in SDL's
+If SDL does not recognize a controller layout, use **Setup Mapping** and **Copy** in SDL's
 [`testcontroller`](https://github.com/libsdl-org/SDL/blob/main/test/testcontroller.c)
 tool. Save the copied mapping line in
 `~/Library/Application Support/nWiiURecomp/controllers.txt` for the Color Splash

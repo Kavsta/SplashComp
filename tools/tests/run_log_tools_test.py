@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Unit test for tools/run_pace.py and tools/run_summary.py on a synthetic runner log
-# (same line formats as wwhd_renderer.h FPS / FRAME-SPIKE and gx2_runtime.cpp PACE-STATS).
+# (same line formats as splash_renderer.h FPS / FRAME-SPIKE and gx2_runtime.cpp PACE-STATS).
 import os, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))

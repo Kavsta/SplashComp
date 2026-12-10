@@ -31,7 +31,7 @@ struct Counts {
 };
 
 // Fragment MSL entries, one per pipeline state the stage can meet. The steps and
-// their order are the pipeline build's (wwhd_gpu.h): strip the injected depth
+// their order are the pipeline build's (splash_gpu.h): strip the injected depth
 // write unless the pipeline keeps it (only possible with a depth target), fold the
 // alpha test constant (on = the pipeline's alpha test is not switched off), run
 // the optimizer, convert with the frag_depth flag = has depth target. The cache

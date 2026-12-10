@@ -206,7 +206,7 @@ void test_deterministic_project() {
                      "runner reports native dispatch count");
     require_contains(runner, "Native fallbacks: ",
                      "runner reports native fallback count");
-    require_contains(runner, "nwii::runtime::WwhdRenderer display",
+    require_contains(runner, "nwii::runtime::SplashRenderer display",
                      "window mode starts the GX2 event renderer");
 
     test::require(sizeof(((nwiiu_static_module*)nullptr)->title_version) ==

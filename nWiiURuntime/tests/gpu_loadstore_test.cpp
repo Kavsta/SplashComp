@@ -611,7 +611,7 @@ void test_copy_dedup_bound() {
 }
 
 // Review round 1: flush labels and the due flag, against the pre-review
-// conditions of WwhdGpu::maybe_full (flush decision and due flag unchanged;
+// conditions of SplashGpu::maybe_full (flush decision and due flag unchanged;
 // NWIIU_GPU_BATCH_LIMIT now has its own label instead of "full" / "cap").
 void test_batch_gate_labels() {
     const auto label = [](const char* why) { return std::string(why ? why : "-"); };
@@ -667,7 +667,7 @@ void test_batch_gate_labels() {
     }
 }
 
-// Review round 1 (frame end): the WwhdGpu wiring of BatchGate driven over
+// Review round 1 (frame end): the SplashGpu wiring of BatchGate driven over
 // frames. Draws that continue the last pass never end a pass, so before the
 // review a due batch whose frame ended inside such a pass was carried into the
 // next frame and grew up to the hard cap. With the frame-end hook no batch is

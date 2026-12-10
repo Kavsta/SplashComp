@@ -4,7 +4,7 @@
 // size (N = 2..4). Pure helpers, no SDL: unit tested in tests/res_scale_test.cpp.
 //
 // The renderer keeps working in GUEST pixels (surface sizes, viewport,
-// scissor, guest readbacks); WwhdGpu::Texture carries a `scale` and the real
+// scissor, guest readbacks); SplashGpu::Texture carries a `scale` and the real
 // GPU texture is width*scale x height*scale. Only targets whose guest size is
 // on the allowlist are scaled (game profile): the scene colour / G-buffer /
 // depth targets, never shadow maps, small effect targets or the GamePad

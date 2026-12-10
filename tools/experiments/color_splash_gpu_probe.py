@@ -19,7 +19,7 @@ if P==R or P in R.parents or R in P.parents:parser.error('output must be outside
 if P.exists() and (not P.is_dir() or any(P.iterdir())):parser.error('output must be a new or empty directory')
 P.mkdir(parents=True,exist_ok=True);(P/'.gitignore').write_text('*\n')
 H=P/'include/runtime';H.mkdir(parents=True,exist_ok=True)
-s=(R/'nWiiURuntime/include/runtime/wwhd_gpu.h').read_text()
+s=(R/'nWiiURuntime/include/runtime/splash_gpu.h').read_text()
 s=s.replace('SDL_DrawGPUIndexedPrimitives(pass,','workload_draw(pass,')
 needle='    void stage_settings(';assert s.count(needle)==1
 s=s.replace(needle,'''    // Diagnostic only: compare unchanged CPU recording against tiny/no draw work.
@@ -38,8 +38,8 @@ s=s.replace(needle,needle+'''    unsigned workload_probe_{};
         SDL_DrawGPUIndexedPrimitives(pass,indices,instances,first_index,vertex_offset,first_instance);
     }
 ''')
-(H/'wwhd_gpu.h').write_text(s)
-s=(R/'nWiiURuntime/include/runtime/wwhd_renderer.h').read_text();s=s.replace('stage_profile, resident_geometry };','stage_profile, resident_geometry, fragment_probe, draw_probe };')
+(H/'splash_gpu.h').write_text(s)
+s=(R/'nWiiURuntime/include/runtime/splash_renderer.h').read_text();s=s.replace('stage_profile, resident_geometry };','stage_profile, resident_geometry, fragment_probe, draw_probe };')
 s=s.replace('const auto next = text == "resident-geometry"','const auto next = text == "probe-fragments" ? CaptureExperiment::fragment_probe\n            : text == "probe-draws" ? CaptureExperiment::draw_probe\n            : text == "resident-geometry"')
 s=s.replace('next == CaptureExperiment::resident_geometry ? "resident-geometry" :','next == CaptureExperiment::fragment_probe ? "probe-fragments" :\n                next == CaptureExperiment::draw_probe ? "probe-draws" :\n                next == CaptureExperiment::resident_geometry ? "resident-geometry" :')
 s=s.replace('sync_experiment == CaptureExperiment::resident_geometry;','sync_experiment == CaptureExperiment::resident_geometry ||\n                                        sync_experiment == CaptureExperiment::fragment_probe ||\n                                        sync_experiment == CaptureExperiment::draw_probe;')
@@ -47,9 +47,9 @@ needle='        uniform_reserve_ = async != nullptr';assert s.count(needle)==1
 s=s.replace(needle,'''        if(gpu_)gpu_->workload_probe(sync_experiment==CaptureExperiment::fragment_probe?1:
                                     sync_experiment==CaptureExperiment::draw_probe?2:0);
 '''+needle)
-(H/'wwhd_renderer.h').write_text(s)
+(H/'splash_renderer.h').write_text(s)
 
-s=(H/'wwhd_gpu.h').read_text()
+s=(H/'splash_gpu.h').read_text()
 s=s.replace('    unsigned workload_probe_{};','    unsigned workload_probe_{},workload_width_{},workload_height_{};')
 s=s.replace('if(workload_probe_==1) {', '''if(workload_probe_==1 ||
             (workload_probe_==3 && workload_width_==1024 && workload_height_==1024) ||
@@ -60,8 +60,8 @@ s=s.replace('if(workload_probe_==1) {', '''if(workload_probe_==1 ||
             (workload_probe_==6 && workload_width_==0)) {''')
 needle='case stream::StepKind::begin_pass: {\n                const auto& rec = stream_.draws()[step.draw];';assert needle in s;s=s.replace(needle,needle+'\n                workload_width_=rec.width;workload_height_=rec.height;')
 s=s.replace('        if (trace_batch) SDL_PopGPUDebugGroup(command);','        workload_width_=workload_height_=0;\n        if (trace_batch) SDL_PopGPUDebugGroup(command);')
-(H/'wwhd_gpu.h').write_text(s)
-s=(H/'wwhd_renderer.h').read_text();s=s.replace('fragment_probe, draw_probe };','fragment_probe, draw_probe, shadow_probe, scene_probe, small_probe, direct_probe, shader_map };')
+(H/'splash_gpu.h').write_text(s)
+s=(H/'splash_renderer.h').read_text();s=s.replace('fragment_probe, draw_probe };','fragment_probe, draw_probe, shadow_probe, scene_probe, small_probe, direct_probe, shader_map };')
 s=s.replace('const auto next = text == "probe-fragments"','''const auto next = text == "probe-shadow" ? CaptureExperiment::shadow_probe
             : text == "probe-scene" ? CaptureExperiment::scene_probe
             : text == "probe-small" ? CaptureExperiment::small_probe
@@ -103,16 +103,16 @@ s=s.replace(needle,r'''        if(capture_experiment_==CaptureExperiment::shader
             }
         }
 '''+needle)
-(H/'wwhd_renderer.h').write_text(s)
+(H/'splash_renderer.h').write_text(s)
 
 # Make suppression visible even when the caller supplies a baseline window title.
-s=(H/'wwhd_renderer.h').read_text()
+s=(H/'splash_renderer.h').read_text()
 condition=' || '.join('capture_experiment_==CaptureExperiment::'+name for name in
     ['fragment_probe','draw_probe','shadow_probe','scene_probe','small_probe','direct_probe'])
 needle_title='base_env != nullptr ? base_env : "nWiiURecomp", fps,'
 assert s.count(needle_title)==1
 s=s.replace(needle_title,'('+condition+') ? "GPU DIAGNOSTIC (reduced rendering)" : ('+needle_title.split(', fps,')[0]+'), fps,')
-(H/'wwhd_renderer.h').write_text(s)
+(H/'splash_renderer.h').write_text(s)
 if args.emit_only:
  print(json.dumps({'output':str(P),'emitted_only':True}));raise SystemExit(0)
 

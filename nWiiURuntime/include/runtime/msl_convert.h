@@ -1,6 +1,6 @@
 #pragma once
 
-// Metal backend support for WwhdGpu: SPIR-V (the translator's canonical
+// Metal backend support for SplashGpu: SPIR-V (the translator's canonical
 // output) -> MSL via SPIRV-Cross, with the resource binding convention of
 // SDL_GPU's Metal driver, plus a small on-disk MSL cache.
 //

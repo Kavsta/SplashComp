@@ -39,6 +39,7 @@
 #include "runtime/sdl_gamepad_display.h"
 #include "runtime/sdl_present_geometry.h"
 #include "runtime/sdl_controller.h"
+#include "runtime/splash_input_bindings.h"
 #include "runtime/dsu_controller.h"
 #include "runtime/mac_menu_controls.h"
 #include "runtime/shader_async.h"
@@ -47,7 +48,7 @@
 #include "runtime/pretranslate.h"
 #include "runtime/title_config.h"
 #include "runtime/gx2_raster_state.h"
-#include "runtime/wwhd_gpu.h"
+#include "runtime/splash_gpu.h"
 #include "runtime/async_render.h"
 #include "runtime/render_thread.h"
 #include "runtime/snap_plan.h"
@@ -92,9 +93,9 @@ extern "C" int __llvm_profile_write_file(void);
 
 namespace nwii::runtime {
 
-class WwhdRenderer {
+class SplashRenderer {
 public:
-    WwhdRenderer(ExecutionImage& image, CafeRuntime& cafe)
+    SplashRenderer(ExecutionImage& image, CafeRuntime& cafe)
         : image_(image), cafe_(cafe), gx2_(cafe.gx2()), gamepad_display_(cafe) {
         if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
             fail("SDL_Init");
@@ -141,15 +142,22 @@ public:
             SDL_Quit();
             fail("SDL audio");
         }
-        gpu_ = std::make_unique<WwhdGpu>();
+        gpu_ = std::make_unique<SplashGpu>();
         const auto initial_layout = NWII_CACHED_GETENV("NWIIU_DRC_PRESENT")
             ? GamePadLayout::corner : GamePadLayout::hidden;
 #if defined(__APPLE__)
         menu_controls_.attach(this, request_menu_control, static_cast<int>(initial_layout),
-                              active_upscale(), !res_cfg_.on() && metalfx::available());
+                              active_upscale(), !res_cfg_.on() && metalfx::available(),
+                              input_control);
 #endif
         run_startup_prewarm();
         controller_.initialize(NWII_CACHED_GETENV("NWIIU_CONTROLLER_MAPPINGS"));
+        std::error_code bindings_ec;
+        if (std::filesystem::exists(bindings_.path(), bindings_ec)) {
+            std::string error;
+            if (!bindings_.load(error)) std::fprintf(stderr, "CONTROLS: %s\n", error.c_str());
+        }
+        controller_.select(bindings_.device);
         dsu_.initialize(NWII_CACHED_GETENV("NWIIU_DSU_SERVER"));
         gamepad_display_.initialize(window_, renderer_, initial_layout);
         gx2_.attach_event_callback(this, render_event);
@@ -259,7 +267,7 @@ public:
         }
     }
 
-    ~WwhdRenderer() {
+    ~SplashRenderer() {
         shader_async::shutdown_global();  // jobs reference this renderer
         if (async_) {
             gx2_.set_render_live({}, {}, {});
@@ -306,8 +314,8 @@ public:
         SDL_Quit();
     }
 
-    WwhdRenderer(const WwhdRenderer&) = delete;
-    WwhdRenderer& operator=(const WwhdRenderer&) = delete;
+    SplashRenderer(const SplashRenderer&) = delete;
+    SplashRenderer& operator=(const SplashRenderer&) = delete;
 
     bool pump_events() {
         if (NWII_CACHED_GETENV("NWIIU_EVENT_PUMP_TRACE") != nullptr) {
@@ -318,6 +326,19 @@ public:
                              static_cast<unsigned long long>(swap_count_));
             }
             event_pump_ms_ = now;
+        }
+        const bool capture = menu_controls_.wants_gamepad_capture();
+        if (capture != capturing_gamepad_) {
+            if (capture) {
+                const char* hint = SDL_GetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+                previous_background_hint_ = hint ? std::optional<std::string>(hint) : std::nullopt;
+                SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+            } else if (previous_background_hint_) {
+                SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, previous_background_hint_->c_str());
+            } else {
+                SDL_ResetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS);
+            }
+            capturing_gamepad_ = capture;
         }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
@@ -332,6 +353,26 @@ public:
                 gamepad_display_.cycle_layout();
             }
             controller_.handle(event);
+            if (event.type == SDL_EVENT_GAMEPAD_ADDED ||
+                event.type == SDL_EVENT_GAMEPAD_REMAPPED ||
+                event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+                menu_controls_.input_devices_changed();
+            }
+            if (menu_controls_.wants_gamepad_capture() && controller_.id() != 0) {
+                if (event.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN && event.gbutton.which == controller_.id()) {
+                    const char* button = SplashInputBindings::button_name(
+                        static_cast<SDL_GamepadButton>(event.gbutton.button));
+                    if (button) menu_controls_.capture_gamepad(button);
+                }
+                if (event.type == SDL_EVENT_GAMEPAD_AXIS_MOTION && event.gaxis.which == controller_.id() &&
+                    std::abs(int(event.gaxis.value)) >= 24576) {
+                    const char* axis = SDL_GetGamepadStringForAxis(static_cast<SDL_GamepadAxis>(event.gaxis.axis));
+                    if (axis) {
+                        const auto binding = std::string(event.gaxis.value < 0 ? "-" : "+") + axis;
+                        menu_controls_.capture_gamepad(binding.c_str());
+                    }
+                }
+            }
             if (!gamepad_display_.handle(event)) {
                 handle_audio_button(event);
             }
@@ -346,29 +387,19 @@ public:
                     static_cast<unsigned long long>(swap_count_), focused);
             }
         }
-        const bool* key = SDL_GetKeyboardState(nullptr);
-        uint32_t buttons = 0;
-        if (key[SDL_SCANCODE_P]) {
-            buttons |= 1u << 3;
+        const bool editing = menu_controls_.editing_input();
+        const auto source = bindings_.source;
+        const auto enabled = [source, editing](InputSource type) {
+            return !editing && (source == InputSource::automatic || source == type);
+        };
+        VpadInput keyboard;
+        if (enabled(InputSource::keyboard)) {
+            int num_keys{};
+            const bool* keys = SDL_GetKeyboardState(&num_keys);
+            keyboard = bindings_.keyboard_input(keys, num_keys);
+            normalize_vpad_sticks(keyboard.sticks);
         }
-        if (key[SDL_SCANCODE_DOWN]) {
-            buttons |= 1u << 8;
-        }
-        if (key[SDL_SCANCODE_UP]) {
-            buttons |= 1u << 9;
-        }
-        if (key[SDL_SCANCODE_RIGHT]) {
-            buttons |= 1u << 10;
-        }
-        if (key[SDL_SCANCODE_LEFT]) {
-            buttons |= 1u << 11;
-        }
-        if (key[SDL_SCANCODE_ESCAPE]) {
-            buttons |= 1u << 14;
-        }
-        if (key[SDL_SCANCODE_RETURN] || key[SDL_SCANCODE_SPACE]) {
-            buttons |= 1u << 15;
-        }
+        uint32_t buttons = keyboard.buttons;
         const char* auto_a_duration = NWII_CACHED_GETENV("NWIIU_AUTO_A_MS");
         const uint64_t auto_a_limit =
             auto_a_duration == nullptr
@@ -384,15 +415,12 @@ public:
             (SDL_GetTicks() / 500) % 2 == 0) {
             buttons |= 1u << 3;
         }
+        // Read DSU each pump so switching sources does not leave old samples queued.
         VpadInput input = dsu_.read();
-        const VpadInput local = controller_.read();
+        if (!enabled(InputSource::dsu)) input = {};
+        const auto local = enabled(InputSource::gamepad)
+            ? bindings_.gamepad_input(controller_.gamepad()) : VpadInput{};
         input.buttons |= buttons | local.buttons;
-        std::array keyboard{
-            float(key[SDL_SCANCODE_D]) - float(key[SDL_SCANCODE_A]),
-            float(key[SDL_SCANCODE_W]) - float(key[SDL_SCANCODE_S]),
-            float(key[SDL_SCANCODE_L]) - float(key[SDL_SCANCODE_J]),
-            float(key[SDL_SCANCODE_I]) - float(key[SDL_SCANCODE_K])};
-        normalize_vpad_sticks(keyboard);
         for (size_t i = 0; i < input.sticks.size(); i += 2) {
             const auto magnitude = [i](const auto& sticks) {
                 return sticks[i] * sticks[i] + sticks[i + 1] * sticks[i + 1];
@@ -401,9 +429,9 @@ public:
                 input.sticks[i] = local.sticks[i];
                 input.sticks[i + 1] = local.sticks[i + 1];
             }
-            if (magnitude(keyboard) > 0.0f) {
-                input.sticks[i] = keyboard[i];
-                input.sticks[i + 1] = keyboard[i + 1];
+            if (magnitude(keyboard.sticks) > 0.0f) {
+                input.sticks[i] = keyboard.sticks[i];
+                input.sticks[i + 1] = keyboard.sticks[i + 1];
             }
         }
         cafe_.set_vpad_input(input);
@@ -1476,13 +1504,13 @@ private:
                    "c[4 + int(AR.x)].x") != std::string::npos;
     }
 
-    static std::optional<std::vector<WwhdGpu::RectQuad>>
+    static std::optional<std::vector<SplashGpu::RectQuad>>
     expand_constant_rects(const std::vector<uint32_t>& indices,
                           std::span<const uint32_t> uniforms) {
         if (uniforms.size() < 256 * 4 || indices.size() < 3) {
             return std::nullopt;
         }
-        std::vector<WwhdGpu::RectQuad> rects;
+        std::vector<SplashGpu::RectQuad> rects;
         rects.reserve(indices.size() / 3);
         const auto read_vector = [uniforms](uint32_t index) {
             std::array<uint32_t, 4> result{};
@@ -1516,7 +1544,7 @@ private:
                 return std::nullopt;
             }
             const std::array<uint32_t, 3> ids{i0, i1, i2};
-            std::array<WwhdGpu::RectVertex, 3> input{};
+            std::array<SplashGpu::RectVertex, 3> input{};
             for (size_t vertex = 0; vertex < input.size(); ++vertex) {
                 input[vertex].position = read_vector(ids[vertex]);
                 input[vertex].varying = read_vector(ids[vertex] + 4);
@@ -1532,7 +1560,7 @@ private:
             const float d02 = distance_squared(input[0], input[2]);
             const float d12 = distance_squared(input[1], input[2]);
 
-            WwhdGpu::RectQuad rect{};
+            SplashGpu::RectQuad rect{};
             if (d01 > d02 && d01 > d12) {
                 rect = {input[2], input[1], input[0],
                         {generate(input[0].position, input[1].position,
@@ -1580,7 +1608,7 @@ private:
 
     // MRT colour targets 1..7 (NWIIU_RT_FORMATS=1): created empty, rendered
     // by the GPU path only.
-    WwhdGpu::Texture& gpu_target_unseeded(uint32_t descriptor) {
+    SplashGpu::Texture& gpu_target_unseeded(uint32_t descriptor) {
         const auto value = color_surface(descriptor);
         const auto key = target_key(value);
         if (const auto found = gpu_targets_.find(key);
@@ -1594,7 +1622,7 @@ private:
             .first->second;
     }
 
-    WwhdGpu::Texture& gpu_target(uint32_t descriptor,
+    SplashGpu::Texture& gpu_target(uint32_t descriptor,
                                  SDL_Texture* software_target) {
         const auto value = color_surface(descriptor);
         const auto key = target_key(value);
@@ -2207,9 +2235,9 @@ private:
     // (NWIIU_RT_DIRECT_SAMPLE=1): the target itself is bound, or a GPU copy
     // of it when it is also the colour output of this draw. Returns a null
     // texture when the legacy CPU snapshot must be used.
-    WwhdGpu::Texture gpu_direct_target_sample(
+    SplashGpu::Texture gpu_direct_target_sample(
         const TargetKey& sampled_key, const TargetKey& live_key,
-        WwhdGpu::Texture live, const TargetKey* output_key,
+        SplashGpu::Texture live, const TargetKey* output_key,
         const Surface& value) {
         const RtSamplePath sample_path =
             mrt_active_on_
@@ -2260,7 +2288,7 @@ private:
         return snapshot->second;
     }
 
-    WwhdGpu::Texture gpu_sampled_texture(
+    SplashGpu::Texture gpu_sampled_texture(
         uint32_t descriptor, const TargetKey* output_key = nullptr,
         uint32_t sampler_address = 0) {
         last_sample_src_ = TexSource::null_texture;
@@ -2332,15 +2360,15 @@ private:
         }
         // Only targets with this view's image address can share its backing
         // (rt_same_backing); walk that key range, not the whole map.
-        std::optional<WwhdGpu::Texture> aliased;
+        std::optional<SplashGpu::Texture> aliased;
         for_each_same_backing(
             gpu_targets_, target_key_value,
-            [&](const TargetKey& candidate_key, const WwhdGpu::Texture& candidate) {
+            [&](const TargetKey& candidate_key, const SplashGpu::Texture& candidate) {
             if (surface_cache_on_ &&
                 !(cached_source && *cached_source == candidate_key)) {
                 return false;
             }
-            aliased = [&]() -> WwhdGpu::Texture {
+            aliased = [&]() -> SplashGpu::Texture {
                 // A GX2 texture view can describe the same backing image with
                 // reduced logical dimensions while preserving its full pitch and
                 // allocation size. Sample the live GPU target instead of stale
@@ -2560,7 +2588,7 @@ private:
     // First-use creation of a static (CPU-decoded) sampled texture from its
     // level-0 RGBA8 pixels: signature record, mips, sRGB/snorm format,
     // upload. Shared by the draw path and NWIIU_TEX_PRELOAD adoption.
-    WwhdGpu::Texture& create_static_texture(const TextureKey& key, const Surface& value,
+    SplashGpu::Texture& create_static_texture(const TextureKey& key, const Surface& value,
                                             uint32_t descriptor,
                                             const std::vector<uint8_t>& pixels) {
         if (texture_revalidate_ && !snapshot_async()) {
@@ -2815,7 +2843,7 @@ private:
         }
         return true;
     }
-    std::optional<WwhdGpu::Texture> create_bc_native(const TextureKey& key, const Surface& value,
+    std::optional<SplashGpu::Texture> create_bc_native(const TextureKey& key, const Surface& value,
                                                      uint32_t descriptor) {
         static const bool tex_mips = NWII_CACHED_GETENV("NWIIU_TEX_MIPS") != nullptr;
         static const bool tex_srgb = NWII_CACHED_GETENV("NWIIU_TEX_SRGB") != nullptr;
@@ -2833,7 +2861,7 @@ private:
             // the RGBA8 path would build a mip chain: take the guest's levels
             if (tex_bc_native_mode() == 2) return std::nullopt;
             levels = std::min<uint32_t>(guest_mips,
-                                        WwhdGpu::mip_levels_for(value.width, value.height));
+                                        SplashGpu::mip_levels_for(value.width, value.height));
             bc.mips = guest_mips_of(descriptor, value, levels);
             if (bc.mips.levels <= 1) return std::nullopt;  // not a plain 2D texture
         }
@@ -2856,7 +2884,7 @@ private:
     }
 
     void refresh_gpu_texture(const TextureKey& key, const Surface& value,
-                             WwhdGpu::Texture& texture) {
+                             SplashGpu::Texture& texture) {
         if (const auto tag = movie_tag(value)) {
             // The guest bytes behind a tag never change (only the tag does),
             // so the content signature cannot see a new frame: compare serials.
@@ -3431,7 +3459,7 @@ private:
     // ---- pmfix NWIIU_TARGET_DUMP ----------------------------------------
     struct DumpTarget {
         unsigned slot{};
-        WwhdGpu::Texture texture;
+        SplashGpu::Texture texture;
         uint32_t image{};
         uint32_t format{};
         bool active{true};
@@ -3445,7 +3473,7 @@ private:
         bool range{};  // per-draw (range) mode
         bool probe{};  // TPROBE lines
         std::vector<DumpTarget> targets;
-        WwhdGpu::Texture depth{};
+        SplashGpu::Texture depth{};
         uint32_t depth_image{};
         bool valid{};
         bool same_set(const TargetDumpGroup& other) const {
@@ -3513,9 +3541,9 @@ private:
 
     // Before the draw is issued. Group mode (no draw range): the previous
     // group is written now, before this draw can overwrite a shared target.
-    bool target_dump_begin(const Gx2State& state, WwhdGpu::Texture& output,
-                           const std::vector<WwhdGpu::Texture>& mrt,
-                           const WwhdGpu::Raster* raster,
+    bool target_dump_begin(const Gx2State& state, SplashGpu::Texture& output,
+                           const std::vector<SplashGpu::Texture>& mrt,
+                           const SplashGpu::Raster* raster,
                            TargetDumpGroup& group) {
         const auto& files = target_dump_list();
         const auto& probes = target_probe_list();
@@ -3535,7 +3563,7 @@ private:
         group.probe = probe_here;
         group.last_draw = state.draw_count;
         group.ps = state.pixel_shader_address;
-        const auto add = [&](unsigned slot, const WwhdGpu::Texture& texture) {
+        const auto add = [&](unsigned slot, const SplashGpu::Texture& texture) {
             DumpTarget target;
             target.slot = slot;
             target.texture = texture;
@@ -3676,7 +3704,7 @@ private:
                 const auto raw = gpu_->download_raw(t);
                 DumpStats stats;
                 const auto rgba = dump_rgba8(
-                    t.format, WwhdGpu::texel_bytes(t.format), raw.data(),
+                    t.format, SplashGpu::texel_bytes(t.format), raw.data(),
                     static_cast<size_t>(t.width) * t.height, &stats);
                 const auto name = group.range
                     ? dump_file_name_indexed("t", group.swap, group.swap_index, target.slot,
@@ -3722,16 +3750,16 @@ private:
                                                          : latte_depth_view_translation();
                 auto scratch = gpu_->create_target(group.depth.width,
                                                    group.depth.height);
-                WwhdGpu::Raster raster;
+                SplashGpu::Raster raster;
                 raster.key = (uint64_t{1} << 63) | (uint64_t{0xF} << 34);
                 const std::tuple<uint32_t, uint32_t, uint32_t> key{0xD0D0D0D0u,
                                                                    0xD0D0D0D1u, 0u};
                 const std::array<uint32_t, 4> zero{};
                 const std::array<uint32_t, 3> indices{0, 1, 2};
-                const std::array<WwhdGpu::Texture, 1> sampled{group.depth};
+                const std::array<SplashGpu::Texture, 1> sampled{group.depth};
                 gpu_->draw(key, view, scratch,
-                           std::span<const WwhdGpu::VertexStream>{}, indices,
-                           zero, zero, std::span<const WwhdGpu::Texture>{},
+                           std::span<const SplashGpu::VertexStream>{}, indices,
+                           zero, zero, std::span<const SplashGpu::Texture>{},
                            sampled, {}, &raster);
                 auto view_pixels = gpu_->download(scratch);
                 const size_t texels = static_cast<size_t>(scratch.width) * scratch.height;
@@ -4035,7 +4063,7 @@ private:
     }
 
     // Unbound hole below an active colour slot: a same-size scratch target.
-    WwhdGpu::Texture mrt_placeholder(uint32_t width, uint32_t height) {
+    SplashGpu::Texture mrt_placeholder(uint32_t width, uint32_t height) {
         const auto key = std::pair{width, height};
         auto found = mrt_placeholders_.find(key);
         if (found == mrt_placeholders_.end()) {
@@ -4143,7 +4171,7 @@ private:
         bool built{};
         uint8_t stale{};
         uint32_t max_index{}, range_first{};
-        std::vector<WwhdGpu::VertexStream> streams;  // view set, data empty
+        std::vector<SplashGpu::VertexStream> streams;  // view set, data empty
         std::shared_ptr<const std::vector<uint32_t>> indices;
         std::vector<std::pair<drawprep::StreamKey, uint64_t>> spans;
         size_t bytes{};
@@ -4650,7 +4678,7 @@ private:
             max_index = prep_rec->max_index;
             range_first = prep_rec->range_first;
         }
-        std::vector<WwhdGpu::VertexStream> streams;
+        std::vector<SplashGpu::VertexStream> streams;
         streams.reserve(translated.vertex_inputs.size());
         const auto& rates = instance_fetch_on() ? fetch_rates(state)
                                                 : no_fetch_rates();
@@ -4706,12 +4734,12 @@ private:
             const uint32_t vertices = source.stride == 0
                                           ? max_index + 1
                                           : source.size / source.stride;
-            WwhdGpu::VertexStream stream{
+            SplashGpu::VertexStream stream{
                 input.semantic, format, components * 4, {}};
             if (range_mode || vtx_cache_on_) {
                 const auto prep_t0 = prep_clock();
                 struct PrepTimer {
-                    WwhdRenderer* self;
+                    SplashRenderer* self;
                     std::chrono::steady_clock::time_point t0;
                     ~PrepTimer() { self->prep_ns_streams_ += self->prep_since(t0); }
                 } prep_timer{this, prep_t0};
@@ -5032,7 +5060,7 @@ private:
             ps_exports = pixel_export_mask(state);
         }
         std::vector<SampleTag> sample_tags;
-        std::vector<WwhdGpu::Texture> vertex_sampled;
+        std::vector<SplashGpu::Texture> vertex_sampled;
         vertex_sampled.reserve(translated.vs_sampler_slots.size());
         for (const uint32_t slot : translated.vs_sampler_slots) {
             if (slot >= state.vertex_texture_addresses.size() ||
@@ -5052,7 +5080,7 @@ private:
                 return fallback(error.what());
             }
         }
-        std::vector<WwhdGpu::Texture> sampled;
+        std::vector<SplashGpu::Texture> sampled;
         sampled.reserve(translated.ps_sampler_slots.size());
         for (const uint32_t slot : translated.ps_sampler_slots) {
             if (slot >= state.pixel_texture_addresses.size() ||
@@ -5292,7 +5320,7 @@ private:
             pending_clears_.erase(clear);
         }
         // pmfmt: extra colour targets (MRT) and per-slot GX2 samplers.
-        std::vector<WwhdGpu::Texture> mrt_targets;
+        std::vector<SplashGpu::Texture> mrt_targets;
         if (rt_formats_on_ && mrt_active_on_) {
             // Only the active buffers are written; an inactive slot below the
             // highest active one stays attached with a zero write mask (an
@@ -5349,7 +5377,7 @@ private:
                 ps_samplers.push_back(sampler);
             }
         }
-        const WwhdGpu::DrawExtras extras{mrt_targets, ps_samplers};
+        const SplashGpu::DrawExtras extras{mrt_targets, ps_samplers};
         // pmvisual: NWIIU_VISUAL_TRACE=<lo>-<hi> prints one VISDRAW line per
         // draw while swap_count_ is in [lo, hi] (target / blend / alpha test /
         // every sampled texture with format, mips, tile mode, sampler words).
@@ -5718,8 +5746,8 @@ private:
         }
         // pmrender step 6 (NWIIU_RASTER_STATE=1): depth attachment, depth /
         // stencil / cull / colour-mask pipeline state, viewport, scissor.
-        WwhdGpu::Raster raster_storage;
-        const WwhdGpu::Raster* raster = nullptr;
+        SplashGpu::Raster raster_storage;
+        const SplashGpu::Raster* raster = nullptr;
         if (raster_on_ && gpu_->depth_supported()) {
             vertex_uniforms.insert(
                 vertex_uniforms.end(),
@@ -5815,7 +5843,7 @@ private:
                              vertex_uniforms, pixel_uniforms, vertex_sampled,
                              sampled, extras, raster);
         } else {
-            std::span<const WwhdGpu::VertexStream> streams_use = streams;
+            std::span<const SplashGpu::VertexStream> streams_use = streams;
             std::span<const uint32_t> indices_use = indices;
             if (prep_skip) {
                 streams_use = prep_rec->streams;
@@ -5868,7 +5896,7 @@ private:
                     r.range_first = range_first;
                     r.streams.reserve(streams.size());
                     for (size_t i = 0; i < streams.size(); ++i) {
-                        WwhdGpu::VertexStream v{streams[i].location, streams[i].format,
+                        SplashGpu::VertexStream v{streams[i].location, streams[i].format,
                                                 streams[i].pitch, {}, streams[i].view};
                         if (v.view == nullptr) {
                             v.view = std::make_shared<const std::vector<uint8_t>>(streams[i].data);
@@ -6116,7 +6144,7 @@ private:
 
     // ---- pmrender step 6: depth / raster state --------------------------------
     struct DepthEntry {
-        WwhdGpu::Texture texture;
+        SplashGpu::Texture texture;
         DepthClear pending;
     };
     using DepthMapKey = std::tuple<TargetKey, uint32_t, uint32_t>;
@@ -6169,8 +6197,8 @@ private:
     }
 
     // Fills `out`; false = the draw rasterises nothing.
-    bool build_raster(const Gx2State& state, const WwhdGpu::Texture& output,
-                      uint32_t target_mask, WwhdGpu::Raster& out) {
+    bool build_raster(const Gx2State& state, const SplashGpu::Texture& output,
+                      uint32_t target_mask, SplashGpu::Raster& out) {
         bool depth_bound = false;
         TargetKey depth_key{};
         if (state.depth_buffer_address != 0) {
@@ -6242,7 +6270,7 @@ private:
     // reads the GPU depth, not stale guest RAM. Not while it is the depth
     // attachment of the current draw (feedback), and only for a surface that
     // was rendered here.
-    std::optional<WwhdGpu::Texture> gpu_sampled_depth(const Surface& value) {
+    std::optional<SplashGpu::Texture> gpu_sampled_depth(const Surface& value) {
         if (!raster_on_ || value.image == 0) {
             return std::nullopt;
         }
@@ -6820,7 +6848,7 @@ private:
             if (scan_async_eligible(
                     scan_async_on(), scan_target,
                     scan_xfer == ScanTransfer::encode,
-                    WwhdGpu::is_rgba8_family(gpu_source->second.format))) {
+                    SplashGpu::is_rgba8_family(gpu_source->second.format))) {
                 const auto& t = gpu_source->second;
                 // Resolve whatever the GPU has finished; block only when every
                 // slot is still in flight.
@@ -6831,7 +6859,7 @@ private:
                 auto& slot = scan_slots_[index];
                 slot.read = gpu_->begin_download_raw_async(t, true);
                 slot.format = t.format;
-                slot.bytes_per_texel = WwhdGpu::texel_bytes(t.format);
+                slot.bytes_per_texel = SplashGpu::texel_bytes(t.format);
                 slot.scan_target = scan_target;
                 slot.width = t.width * t.scale;
                 slot.height = t.height * t.scale;
@@ -6845,12 +6873,12 @@ private:
             // Any synchronous writer must not be overtaken by older frames.
             scan_async_drain();
             if (scan_xfer == ScanTransfer::encode &&
-                !WwhdGpu::is_rgba8_family(gpu_source->second.format)) {
+                !SplashGpu::is_rgba8_family(gpu_source->second.format)) {
                 const auto& t = gpu_source->second;
                 const auto raw = gpu_->download_raw(t, true);
                 // hitches: the readback holds the target's texels (in_w x
                 // in_h); scan_w x scan_h also carries the present factor.
-                pixels = scan_sync_encode(t.format, WwhdGpu::texel_bytes(t.format), raw,
+                pixels = scan_sync_encode(t.format, SplashGpu::texel_bytes(t.format), raw,
                                           scan_size);
             } else {
                 pixels = gpu_->download(gpu_source->second, true);
@@ -7773,7 +7801,7 @@ private:
 
     static void render_event(void* context, Gx2Event event,
                              const Gx2State& state) {
-        auto& self = *static_cast<WwhdRenderer*>(context);
+        auto& self = *static_cast<SplashRenderer*>(context);
         if (self.live_) {
             self.live_record(event, state);
             return;
@@ -9405,6 +9433,10 @@ private:
     Gx2Runtime& gx2_;
     SdlGamePadDisplay gamepad_display_;
     SdlController controller_;
+    SplashInputBindings bindings_{input_config_path()};
+    bool capturing_gamepad_{};
+    std::optional<std::string> previous_background_hint_;
+
     DsuController dsu_;
     // all renderer guest reads go through mem_ (live in sync mode,
     // the command's snapshot in async mode).
@@ -9552,16 +9584,16 @@ private:
     SDL_AudioStream* audio_{};
     bool audio_muted_{};
     std::string audio_experiment_mode_;
-    std::unique_ptr<WwhdGpu> gpu_;
+    std::unique_ptr<SplashGpu> gpu_;
     std::unique_ptr<shcache::PrewarmJob> prewarm_job_;
     progress::Overlay progress_overlay_;
-    WwhdGpu::Texture gpu_null_texture_;
-    std::map<TargetKey, WwhdGpu::Texture> gpu_targets_;
-    std::map<TextureKey, WwhdGpu::Texture> gpu_textures_;
+    SplashGpu::Texture gpu_null_texture_;
+    std::map<TargetKey, SplashGpu::Texture> gpu_targets_;
+    std::map<TextureKey, SplashGpu::Texture> gpu_textures_;
     std::map<TextureKey, GuestMips> guest_mips_;
     std::map<TextureKey, BcNative> bc_native_;  // cscemu NWIIU_TEX_BC_NATIVE
     uint64_t bc_native_count_{};
-    std::map<TextureKey, WwhdGpu::Texture> gpu_cube_textures_;
+    std::map<TextureKey, SplashGpu::Texture> gpu_cube_textures_;
     // Content signatures of guest textures (render thread / sync mode) and
     // the guest thread's own view in async mode.
     std::map<TextureKey, TextureSignatureState> gpu_texture_sigs_;
@@ -9605,7 +9637,7 @@ private:
         parse_readback_policy(NWII_CACHED_GETENV("NWIIU_RT_READBACK"))};
     bool surface_cache_on_{rt_direct_sample_enabled(
         NWII_CACHED_GETENV("NWIIU_SURFACE_CACHE"))};
-    std::map<TargetKey, WwhdGpu::Texture> gpu_sample_copies_;
+    std::map<TargetKey, SplashGpu::Texture> gpu_sample_copies_;
     std::map<TargetKey, Target> targets_;
     std::map<TextureKey, SDL_Texture*> textures_;
     // csshaderlist task 4: translations are immutable once built and shared between
@@ -9708,8 +9740,101 @@ private:
     GamePadLayout shown_layout_{GamePadLayout::hidden};
     uint32_t shown_upscale_{};
 
+    static std::filesystem::path input_config_path() {
+        if (const char* custom = std::getenv("NWIIU_INPUT_CONFIG"); custom && *custom) {
+            return std::filesystem::absolute(custom);
+        }
+        if (const char* home = std::getenv("HOME"); home && *home) {
+#if defined(__APPLE__)
+            return std::filesystem::path(home) / "Library/Application Support/nWiiURecomp/splash-controls.ini";
+#else
+            return std::filesystem::path(home) / ".config/nWiiURecomp/splash-controls.ini";
+#endif
+        }
+        return std::filesystem::absolute("splash-controls.ini");
+    }
+
+    static void input_control(void* context, InputControlAction action, int index, const char* value,
+                              InputControlsView& view) {
+        auto& renderer = *static_cast<SplashRenderer*>(context);
+        auto& bindings = renderer.bindings_;
+        auto candidate = bindings;
+        auto& controller = renderer.controller_;
+        const auto devices = controller.devices();
+        view.status.clear();
+        bool save = false;
+        switch (action) {
+            case InputControlAction::source:
+                if (index >= 0 && index < int(std::size(SplashInputBindings::sources))) {
+                    candidate.source = static_cast<InputSource>(index);
+                    save = true;
+                }
+                break;
+            case InputControlAction::device:
+                if (index == 0) {
+                    candidate.device.clear();
+                    save = true;
+                } else if (index > 0 && size_t(index) <= devices.size()) {
+                    candidate.device = devices[index - 1].key;
+                    save = true;
+                }
+                break;
+            case InputControlAction::key:
+            case InputControlAction::gamepad:
+            case InputControlAction::clear_key:
+            case InputControlAction::clear_gamepad: {
+                const bool keyboard = action == InputControlAction::key || action == InputControlAction::clear_key;
+                save = candidate.rebind(size_t(index), keyboard, value ? value : "");
+                if (!save) view.status = "Input could not be bound.";
+                break;
+            }
+            case InputControlAction::reset:
+                candidate.reset();
+                save = true;
+                break;
+            case InputControlAction::reload:
+                if (candidate.load(view.status)) {
+                    bindings = std::move(candidate);
+                    controller.select(bindings.device);
+                    view.status = "Bindings reloaded.";
+                }
+                break;
+            case InputControlAction::edit_file: {
+                std::error_code ec;
+                if (!std::filesystem::exists(bindings.path(), ec)) {
+                    bindings.save(view.status);
+                }
+                break;
+            }
+            case InputControlAction::refresh:
+                break;
+        }
+        if (save && candidate.save(view.status)) {
+            bindings = std::move(candidate);
+            controller.select(bindings.device);
+            view.status = "Bindings saved.";
+        }
+        view.file = bindings.path().string();
+        view.source = static_cast<int>(bindings.source);
+        view.can_capture_gamepad = controller.gamepad() && SDL_GamepadConnected(controller.gamepad());
+        view.device = 0;
+        view.devices = {"First Available"};
+        for (const auto& device : devices) {
+            view.devices.push_back(device.name);
+            if (device.key == bindings.device) view.device = int(view.devices.size() - 1);
+        }
+        if (!bindings.device.empty() && view.device == 0) {
+            view.devices.emplace_back("Selected Controller Disconnected");
+            view.device = int(view.devices.size() - 1);
+        }
+        view.rows.clear();
+        for (size_t i = 0; i < SplashInputBindings::count; ++i) {
+            view.rows.push_back({splash_actions[i].label, bindings.name(i, true), bindings.name(i, false)});
+        }
+    }
+
     static void request_menu_control(void* context, MenuControl control, int value) {
-        auto& renderer = *static_cast<WwhdRenderer*>(context);
+        auto& renderer = *static_cast<SplashRenderer*>(context);
         switch (control) {
             case MenuControl::gamepad:
                 renderer.requested_layout_ = static_cast<GamePadLayout>(value);
@@ -9883,7 +10008,7 @@ private:
     }
     // pm-mfx step 3: the scaler reads the SDL_GPU target directly (see
     // metalfx::gpu_input_eligible). nullptr = not taken (caller reads back).
-    SDL_Texture* present_upscale_gpu(const WwhdGpu::Texture& source, uint32_t in_w,
+    SDL_Texture* present_upscale_gpu(const SplashGpu::Texture& source, uint32_t in_w,
                                      uint32_t in_h, uint32_t up, ScanTransfer xfer) {
         if (!mfx_gpu_in_gate_ || up <= 1 || mfx_failed_ ||
             (xfer != ScanTransfer::none && xfer != ScanTransfer::encode)) {
@@ -9942,7 +10067,7 @@ private:
     uint64_t load_unpatched_base_{};
     // pmspeed2 NWIIU_SCAN_ASYNC: fenced scan readbacks in flight.
     struct ScanAsyncSlot {
-        WwhdGpu::AsyncRead read;
+        SplashGpu::AsyncRead read;
         HostFormat format{};
         uint32_t bytes_per_texel{};
         uint32_t up{1};  // pmload: present upscale factor
@@ -10022,8 +10147,8 @@ private:
     std::vector<Gx2RtKey> sample_outputs_;
     std::map<uint64_t, uint32_t> ps_export_masks_;
     std::map<uint32_t, std::pair<uint64_t, uint64_t>> gpu_write_stamps_;
-    std::map<std::pair<uint32_t, uint32_t>, WwhdGpu::Texture> mrt_placeholders_;
-    std::map<DepthMapKey, WwhdGpu::Texture> depth_snapshots_;
+    std::map<std::pair<uint32_t, uint32_t>, SplashGpu::Texture> mrt_placeholders_;
+    std::map<DepthMapKey, SplashGpu::Texture> depth_snapshots_;
     std::set<std::tuple<uint32_t, uint32_t, uint32_t>> shader_traces_;
     // csplazapre: last member, so its workers are joined before anything a
     // decode job reads is destroyed.

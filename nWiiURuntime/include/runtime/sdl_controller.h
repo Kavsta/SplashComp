@@ -5,6 +5,8 @@
 #include <SDL3/SDL.h>
 
 #include <cstdio>
+#include <string>
+#include <vector>
 
 namespace nwii::runtime {
 
@@ -42,15 +44,47 @@ public:
     }
 
     void handle(const SDL_Event& event) {
-        if (event.type == SDL_EVENT_GAMEPAD_REMOVED && gamepad_ &&
-            event.gdevice.which == id_) {
-            close();
-            open_first();
-        } else if ((event.type == SDL_EVENT_GAMEPAD_ADDED ||
-                    event.type == SDL_EVENT_GAMEPAD_REMAPPED) && !gamepad_) {
-            open(event.gdevice.which);
+        if (event.type == SDL_EVENT_GAMEPAD_ADDED ||
+            event.type == SDL_EVENT_GAMEPAD_REMAPPED ||
+            event.type == SDL_EVENT_GAMEPAD_REMOVED) {
+            choose_device();
         }
     }
+
+    struct Device {
+        SDL_JoystickID id;
+        std::string key;
+        std::string name;
+    };
+
+    std::vector<Device> devices() const {
+        std::vector<Device> result;
+        if (!initialized_) return result;
+        int count = 0;
+        SDL_JoystickID* ids = SDL_GetGamepads(&count);
+        for (int i = 0; i < count; ++i) {
+            char guid[33]{};
+            SDL_GUIDToString(SDL_GetGamepadGUIDForID(ids[i]), guid, sizeof(guid));
+            size_t ordinal = 1;
+            const std::string prefix = std::string(guid) + ":";
+            for (const auto& existing : result) {
+                if (existing.key.starts_with(prefix)) ++ordinal;
+            }
+            const char* name = SDL_GetGamepadNameForID(ids[i]);
+            result.push_back({ids[i], prefix + std::to_string(ordinal),
+                              name ? name : "SDL Gamepad"});
+        }
+        SDL_free(ids);
+        return result;
+    }
+
+    void select(std::string key) {
+        requested_ = std::move(key);
+        choose_device();
+    }
+
+    SDL_Gamepad* gamepad() const { return gamepad_; }
+    SDL_JoystickID id() const { return id_; }
 
     VpadInput read() const {
         if (!gamepad_ || !SDL_GamepadConnected(gamepad_)) return {};
@@ -94,10 +128,20 @@ private:
     }
 
     void open_first() {
-        int count = 0;
-        SDL_JoystickID* ids = SDL_GetGamepads(&count);
-        for (int i = 0; i < count && !gamepad_; ++i) open(ids[i]);
-        SDL_free(ids);
+        choose_device();
+    }
+
+    void choose_device() {
+        const auto available = devices();
+        if (requested_.empty() && gamepad_ && SDL_GamepadConnected(gamepad_)) return;
+        for (const auto& device : available) {
+            if (!requested_.empty() && device.key != requested_) continue;
+            if (device.id == id_ && SDL_GamepadConnected(gamepad_)) return;
+            close();
+            open(device.id);
+            if (gamepad_) return;
+        }
+        close();
     }
 
     void close() {
@@ -114,6 +158,7 @@ private:
     SDL_Gamepad* gamepad_{};
     SDL_JoystickID id_{};
     bool initialized_{};
+    std::string requested_;
 };
 
 } // namespace nwii::runtime

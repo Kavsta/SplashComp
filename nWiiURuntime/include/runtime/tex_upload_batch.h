@@ -1,7 +1,7 @@
 #pragma once
 
 // cspresent 2026-12-04 NWIIU_TEX_UPLOAD_BATCH=1 (default off): staged texture
-// uploads. Without it every texture upload (WwhdGpu::upload / upload_levels /
+// uploads. Without it every texture upload (SplashGpu::upload / upload_levels /
 // upload_bc_levels) creates its own transfer buffer, acquires and submits its
 // own command buffer and releases the buffer again. With it the texel bytes
 // go into one persistent staging transfer buffer (mapped with cycle=true at
@@ -12,7 +12,7 @@
 // replace generated ones.
 //
 // When a batch is submitted: before ANY other GPU submission of the device
-// (WwhdGpu::command_buffer(), flush(), wait_idle(), downloads, draws), so the
+// (SplashGpu::command_buffer(), flush(), wait_idle(), downloads, draws), so the
 // queue order of every upload relative to every other command buffer is the
 // same as without batching. A texture already in the batch, or a batch that
 // would overflow the staging buffer, submits the batch first; an upload larger
@@ -22,7 +22,7 @@
 //   NWIIU_TEX_UPLOAD_BATCH_MB=<n>   staging buffer size, 1..256 MB (default 16)
 //
 // This file is the SDL-free planner (unit tested on synthetic data,
-// tests/tex_upload_batch_test.cpp); WwhdGpu applies the plan.
+// tests/tex_upload_batch_test.cpp); SplashGpu applies the plan.
 
 #include <cstddef>
 #include <cstdint>

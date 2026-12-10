@@ -357,7 +357,7 @@ inline uint64_t surface_request_key(uint32_t kind, const uint32_t* words, size_t
 }
 
 // pmfix (2026-12-07): the key of one renderer surface request
-// (WwhdRenderer::live_surface_request) from its by-value descriptor copies:
+// (SplashRenderer::live_surface_request) from its by-value descriptor copies:
 // kind, mode, sub-resource word, which descriptors are present, and their
 // bytes, concatenated. The descriptor addresses are not part of it: the
 // render thread answers from the copied bytes, so two requests with equal

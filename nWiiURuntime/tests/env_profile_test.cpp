@@ -476,7 +476,7 @@ void test_dl_arena_fast_row() {
 }
 
 // gbuf review round 2: the startup warning on the environment after the
-// profile is applied, wired as WwhdGpu's constructor does (stream mode ?
+// profile is applied, wired as SplashGpu's constructor does (stream mode ?
 // parse_pass_align(BATCH_PASS_ALIGN, BATCH_FLUSH) : 0; scalar regs on only
 // for exactly "1", as msl::scalar_regs_enabled reads it).
 const char* fast_profile_warning(Env e) {

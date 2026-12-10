@@ -9,7 +9,7 @@
 // $HOME/.cache/nwiiu/shaders/<NWIIU_SHADER_PROFILE|default>).
 #include "runtime/compile_progress.h"
 #include "runtime/shader_cache.h"
-#include "runtime/wwhd_gpu.h"
+#include "runtime/splash_gpu.h"
 
 #include <chrono>
 #include <cstdio>
@@ -43,14 +43,14 @@ int main(int argc, char** argv) {
         }
     }
     shcache::ShaderCache cache(dir, shcache::build_stamp());
-    std::unique_ptr<WwhdGpu> device;
+    std::unique_ptr<SplashGpu> device;
     if (gpu) {
         if (!SDL_Init(SDL_INIT_VIDEO)) {
             std::fprintf(stderr, "SDL_Init video failed: %s\n", SDL_GetError());
             return 3;
         }
         try {
-            device = std::make_unique<WwhdGpu>();
+            device = std::make_unique<SplashGpu>();
         } catch (const std::exception& e) {
             std::fprintf(stderr, "no GPU device: %s\n", e.what());
             return 3;

@@ -201,7 +201,7 @@ No arrays, no inline tables, and no external dependency.
 | `nWiiURecomp/src/project_generator.cpp` | Emission pipeline; `program.cmake` template at `:421-442`, generated `main()` at `:232`. |
 | `nWiiURecomp/src/native_generator.cpp` | PowerPC → C++ text, per instruction. 1147 lines; the golden-fixture test guards it. |
 | `nWiiURuntime/include/runtime/ppc_semantics_inl.h` | Inline by design. Editing it triggers the 25-minute rebuild. |
-| `nWiiURuntime/include/runtime/wwhd_renderer.h` | Header-only SDL3/Vulkan renderer; source of most `NWIIU_GPU_*` knobs. |
+| `nWiiURuntime/include/runtime/splash_renderer.h` | Header-only SDL3 GPU renderer; source of most `NWIIU_GPU_*` knobs. |
 | `nWiiURuntime/src/patch_guard.cpp` | Refuses blocks overlapping host-patched addresses. The `[lo, hi)` bracket is one load-and-compare on the fast path. |
 | `patches/cemu/0001-wwhd-recompiled-port.patch` | The entire port, ~30 files, incl. `PPCStaticRecompiler.*` and `PortMode.*`. |
 | `nWiiUAnalyzer/tests/test_support.h` | The only test helper in the repo. |
@@ -233,7 +233,7 @@ No arrays, no inline tables, and no external dependency.
   `/tmp/wwhd-recompiled-$UID-<cksum>` symlink (vcpkg breaks on the space). Do
   not `cmake --build build-wwhd-port/cemu` directly once that alias is gone.
 - Env knobs worth knowing (full lists are in `PPCStaticRecompiler.cpp` and
-  `wwhd_renderer.h`):
+  `splash_renderer.h`):
 
   | variable | effect |
   | --- | --- |

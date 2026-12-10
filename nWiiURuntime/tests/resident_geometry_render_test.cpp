@@ -1,4 +1,4 @@
-#include "runtime/wwhd_gpu.h"
+#include "runtime/splash_gpu.h"
 #include "test_support.h"
 
 #include <shaderc/shaderc.hpp>
@@ -17,9 +17,9 @@ std::vector<uint32_t> compile(const char* text, shaderc_shader_kind kind) {
 }
 
 std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
-    WwhdGpu gpu;
+    SplashGpu gpu;
     auto target = gpu.create_target(32, 32);
-    std::array<WwhdGpu::VertexStream, 3> streams;
+    std::array<SplashGpu::VertexStream, 3> streams;
     for (size_t i = 0; i < streams.size(); ++i) {
         auto& s = streams[i];
         s.location = 0;
@@ -58,7 +58,7 @@ std::vector<uint8_t> render(const LatteTranslation& shader, bool candidate) {
                                        draw % 2 ? 0.25f : 0.75f),
                 std::bit_cast<uint32_t>(1.0f)};
             gpu.draw({1, 2, 0}, shader, target,
-                     std::span<const WwhdGpu::VertexStream>(&streams[draw % 3], 1),
+                     std::span<const SplashGpu::VertexStream>(&streams[draw % 3], 1),
                      indices, vu, fu, {}, {});
         }
         auto pixels = gpu.download_raw(target);
