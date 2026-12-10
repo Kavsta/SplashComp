@@ -224,6 +224,16 @@ void test_copy_surface_ex_full_rect_copies() {
     test::require(rig.run(c) == StopCategory::instruction_budget && rig.r32(dst_img) == 0,
                   "GX2CopySurfaceEx skips a rect that does not cover the source");
     rig.w32(rects + 8, 64);
+    rig.w32(points, 4);
+    c = rig.cpu_for("GX2CopySurfaceEx", {src, 0, 0, dst, 0, 0, 1, rects});
+    test::require(rig.run(c) == StopCategory::instruction_budget && rig.r32(dst_img) == 0,
+                  "GX2CopySurfaceEx leaves the destination intact for an offset copy");
+    rig.w32(points, 0);
+    rig.w32(dst + 0x04, 128);
+    c = rig.cpu_for("GX2CopySurfaceEx", {src, 0, 0, dst, 0, 0, 1, rects});
+    test::require(rig.run(c) == StopCategory::instruction_budget && rig.r32(dst_img) == 0,
+                  "GX2CopySurfaceEx does not scale a rectangle into a larger destination");
+    rig.w32(dst + 0x04, 64);
     c = rig.cpu_for("GX2CopySurfaceEx", {src, 0, 0, dst, 0, 0, 1, rects});
     test::require(rig.run(c) == StopCategory::instruction_budget &&
                       rig.r32(dst_img) == 0xA0000000u && rig.r32(dst_img + (64 * 8 - 1) * 4) == 0xA00001FFu,

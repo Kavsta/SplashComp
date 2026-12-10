@@ -6025,34 +6025,44 @@ runtime.register_handler(
             state_.gx2r_allocator = {true, {cpu.gpr[3], cpu.gpr[4]}};
             return HleAction::return_to_lr;
         });
-    // GX2CopySurfaceEx(src, srcMip, srcSlice, dst, dstMip, dstSlice, numRects,
-    // srcRects, dstPoints): Cemu GX2_Surface_Copy.cpp copies only a rect that
-    // covers the whole source (as GX2CopySurface: same r3..r8 layout, so the
-    // same GPU / guest-memory paths run); other rects are skipped and logged.
+    // GX2CopySurfaceEx shares r3..r8 with GX2CopySurface. A single rectangle
+    // covering both surfaces at origin can use the whole-surface path. A
+    // partial or offset copy requires a separate path to preserve other texels.
     runtime.register_handler(
         "gx2", "GX2CopySurfaceEx",
         [this](CPUContext& cpu, GuestMemory&) {
             const uint32_t count = cpu.gpr[9], rects = cpu.gpr[10];
             bool full = false;
-            if (count != 0 && count <= 64 && rects != 0) {
-                memory_.validate_range(cpu.gpr[3], kCopySurfaceDescriptorSize, cpu.pc,
-                                       MemoryAccess::read);
-                memory_.validate_range(rects, count * 16, cpu.pc, MemoryAccess::read);
-                const int64_t width = read_be32(memory_, cpu.gpr[3] + 0x04, cpu.pc);
-                const int64_t height = read_be32(memory_, cpu.gpr[3] + 0x08, cpu.pc);
-                for (uint32_t i = 0; i < count && !full; ++i) {
-                    const auto v = [&](uint32_t k) {
-                        return static_cast<int64_t>(static_cast<int32_t>(
-                            read_be32(memory_, rects + i * 16 + k * 4, cpu.pc)));
+            if (count == 1 && rects != 0) {
+                const uint32_t points = integer_arguments<9>(cpu, memory_)[8];
+                if (points != 0) {
+                    const auto extent = [&](uint32_t surface, uint32_t level) {
+                        memory_.validate_range(surface, kCopySurfaceDescriptorSize, cpu.pc,
+                                               MemoryAccess::read);
+                        const uint32_t shift = std::min(level, 31u);
+                        return std::array{
+                            std::max(1u, read_be32(memory_, surface + 0x04, cpu.pc) >> shift),
+                            std::max(1u, read_be32(memory_, surface + 0x08, cpu.pc) >> shift),
+                        };
                     };
-                    full = v(0) == 0 && v(1) == 0 && v(2) == width && v(3) == height;
+                    const auto source = extent(cpu.gpr[3], cpu.gpr[4]);
+                    const auto destination = extent(cpu.gpr[6], cpu.gpr[7]);
+                    memory_.validate_range(rects, 16, cpu.pc, MemoryAccess::read);
+                    memory_.validate_range(points, 8, cpu.pc, MemoryAccess::read);
+                    full = source == destination &&
+                           read_be32(memory_, points, cpu.pc) == 0 &&
+                           read_be32(memory_, points + 4, cpu.pc) == 0 &&
+                           read_be32(memory_, rects, cpu.pc) == 0 &&
+                           read_be32(memory_, rects + 4, cpu.pc) == 0 &&
+                           read_be32(memory_, rects + 8, cpu.pc) == source[0] &&
+                           read_be32(memory_, rects + 12, cpu.pc) == source[1];
                 }
             }
             if (!full) {
                 static std::atomic<uint32_t> logged{0};
                 if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
                     std::fprintf(stderr,
-                                 "GX2-COPYSURFACEEX skipped: %u rect(s) not covering the source "
+                                 "GX2-COPYSURFACEEX skipped: %u rect(s) outside whole-surface support "
                                  "src=%08X dst=%08X pc=%08X\n",
                                  count, cpu.gpr[3], cpu.gpr[6], cpu.pc);
                 }
