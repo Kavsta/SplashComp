@@ -646,8 +646,16 @@ void ustar_member(std::ostream& output, const std::string& name, char type,
 
 void write_ustar(std::ostream& output, std::string_view directory,
                  const std::vector<GeneratedFile>& files, uint64_t mtime) {
-    if (directory.empty() || directory.find('/') != std::string_view::npos) {
-        throw std::invalid_argument("ustar directory must be one path component");
+    if (directory.empty() || directory == "." || directory == ".." ||
+        directory.find_first_of("/\\") != std::string_view::npos) {
+        throw std::invalid_argument("ustar directory must be one named path component");
+    }
+    for (const auto& [path, contents] : files) {
+        if (path.empty() || path.has_root_path() ||
+            path.generic_string().find('\\') != std::string::npos ||
+            std::any_of(path.begin(), path.end(), [](const auto& part) { return part == ".."; })) {
+            throw std::invalid_argument("ustar member must stay inside the project directory");
+        }
     }
     const std::string root(directory);
     ustar_member(output, root + "/", '5', 0755, 0, mtime);
@@ -715,7 +723,8 @@ ProjectSummary generate_native_project(
         throw std::invalid_argument("blocks_per_shard must be positive");
     }
     const size_t blocks_per_shard = options.blocks_per_shard;
-    if (output_directory.empty() || output_directory.filename().empty()) {
+    const auto output_name = output_directory.filename();
+    if (output_name.empty() || output_name == "." || output_name == "..") {
         throw std::invalid_argument("output directory must name a directory");
     }
     const std::string prefix = config.target_prefix();

@@ -629,6 +629,18 @@ void test_tar_output_matches_directory_output() {
         threw = true;
     }
     test::require(threw, "a name that cannot fit ustar is refused");
+    const auto reject_path = [](std::string_view directory, const std::filesystem::path& member) {
+        std::ostringstream sink;
+        try {
+            nwiiu::recomp::write_ustar(sink, directory, {{member, ""}}, 0);
+        } catch (const std::invalid_argument&) {
+            return sink.str().empty();
+        }
+        return false;
+    };
+    test::require(reject_path("..", "block.cpp"), "archive refuses a parent directory root");
+    test::require(reject_path("game", "nested/../../block.cpp"), "archive refuses parent traversal");
+    test::require(reject_path("game", "/block.cpp"), "archive refuses absolute file paths");
     std::filesystem::remove_all(root);
 }
 
