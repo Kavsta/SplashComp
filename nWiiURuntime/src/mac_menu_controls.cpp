@@ -156,6 +156,7 @@ const char* scancode_name(unsigned short key) {
 @property(nonatomic, assign) MacMenuControls::Action action;
 @property(nonatomic, assign) MacMenuControls::InputAction inputAction;
 @property(nonatomic, strong) NSPanel* inputPanel;
+@property(nonatomic, weak) NSWindow* windowBeforeControls;
 @property(nonatomic, strong) NSPopUpButton* sourcePicker;
 @property(nonatomic, strong) NSPopUpButton* devicePicker;
 @property(nonatomic, strong) NSScrollView* bindingScroll;
@@ -201,6 +202,16 @@ const char* scancode_name(unsigned short key) {
 - (void)windowWillClose:(NSNotification*)notification {
     (void)notification;
     [self stopKeyCapture];
+    if (self.inputAction && self.inputPanel.isKeyWindow) {
+        __weak NSWindow* previous = self.windowBeforeControls;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSWindow* window = previous;
+            if (NSApp.isActive && window.isVisible && !window.isMiniaturized && !NSApp.keyWindow) {
+                [window makeKeyWindow];
+            }
+        });
+    }
+    self.windowBeforeControls = nil;
 }
 
 - (void)showView:(const InputControlsView&)view {
@@ -347,6 +358,9 @@ const char* scancode_name(unsigned short key) {
                 }
                 return nil;
             }];
+    }
+    if (!self.inputPanel.isKeyWindow) {
+        self.windowBeforeControls = NSApp.keyWindow ?: NSApp.mainWindow;
     }
     [self.inputPanel makeKeyAndOrderFront:nil];
 }
