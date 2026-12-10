@@ -465,7 +465,7 @@ def _mix64(h, v):
 
 
 def pipeline_hash(vs_comp, ps_comp, fs_comp, cube):
-    """combine_shader_hashes + the cube mix of WwhdRenderer::shader_content_hash (shader memo form)."""
+    """combine_shader_hashes + the cube mix of SplashRenderer::shader_content_hash (shader memo form)."""
     h = 0x9AE16A3B2F90404F
     for c in (vs_comp, ps_comp, fs_comp):
         h = _mix64(h, c)
@@ -495,7 +495,7 @@ def vertex_inputs(fetch, vs_words):
     return out
 
 
-# WwhdRenderer draw path: narrow formats -> FLOAT4, wide float formats by component count; others = CPU fallback.
+# SplashRenderer draw path: narrow formats -> FLOAT4, wide float formats by component count; others = CPU fallback.
 SDL_FLOAT, SDL_FLOAT2, SDL_FLOAT3, SDL_FLOAT4 = 9, 10, 11, 12
 NARROW_FORMATS = {1, 25, 32, 16, 26, 7, 15, 31}
 WIDE_FORMATS = {13: (SDL_FLOAT, 1), 14: (SDL_FLOAT, 1), 29: (SDL_FLOAT2, 2), 30: (SDL_FLOAT2, 2),

@@ -2432,8 +2432,8 @@ private:
     VertexStageCache vertex_stage_cache_;
     // pm30 NWIIU_RESIDENT_SLAB (resident_slab.h): slab buffers for resident
     // vertex data. Render thread only. Shared so region holders that outlive
-    // the WwhdGpu members only touch the allocator (buffers are released in
-    // ~WwhdGpu before the device).
+    // the SplashGpu members only touch the allocator (buffers are released in
+    // ~SplashGpu before the device).
     struct SlabPool {
         SDL_GPUDevice* device{};
         rslab::Allocator alloc;

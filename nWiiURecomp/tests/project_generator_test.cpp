@@ -499,7 +499,7 @@ void test_interpreter_only_project() {
                      "the hook stays in the patch coverage");
     require_contains(registry, "void register_recompiled_blocks(",
                      "the runner's registration entry point exists");
-    require_contains(read_file(root / "main.cpp"), "nwii::runtime::WwhdRenderer",
+    require_contains(read_file(root / "main.cpp"), "nwii::runtime::SplashRenderer",
                      "the runner keeps the renderer");
 
     // Same inputs without the option still translate (and fail on the word).

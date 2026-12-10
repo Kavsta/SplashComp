@@ -4,7 +4,7 @@
 // RGBA8 texture), and the copy lands at its place in the command stream
 // (after the clears recorded before it, unaffected by the ones after it).
 #include "runtime/gx2_rt_sample.h"
-#include "runtime/wwhd_gpu.h"
+#include "runtime/splash_gpu.h"
 #include "test_support.h"
 
 #include <cstdio>
@@ -24,7 +24,7 @@ std::vector<uint8_t> pattern(uint32_t w, uint32_t h, uint32_t seed) {
 }
 
 void snapshot_paths_agree(uint32_t w, uint32_t h) {
-    WwhdGpu gpu;
+    SplashGpu gpu;
     const auto content = pattern(w, h, w * 131u + h);
     auto target = gpu.create_target(w, h, content);
     test::require(target.format == HostFormat::rgba8 && target.scale == 1,

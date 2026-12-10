@@ -3,7 +3,7 @@
 // pm30 NWIIU_RESIDENT_SLAB: resident vertex data (NWIIU_RESIDENT_GEOMETRY)
 // sub-allocated from a few large GPU buffers ("slabs") instead of one GPU
 // buffer per decoded vertex vector. Pure logic, no GPU types: slabs are
-// indices, the owner (wwhd_gpu.h) backs each live index with one buffer.
+// indices, the owner (splash_gpu.h) backs each live index with one buffer.
 //
 // Why: SDL's Metal backend tracks every buffer a command buffer binds in a
 // list it scans linearly on each changed vertex-buffer bind (SDL 3.4
