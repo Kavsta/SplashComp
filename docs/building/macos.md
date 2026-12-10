@@ -140,9 +140,10 @@ profile and the `wwhd` target prefix (also the CMake default):
 
 The executable is `build/wwhd/wwhd-native`. Run it like the Color Splash runner
 (RPX, `--max-instructions`, `--save-root`) with `NWIIU_PROFILE=wwhd` (or
-`wwhd-fast`) exported, see [README.md](../../README.md):
+`wwhd-fast`) and the runtime title config:
 
-    NWIIU_PROFILE=wwhd ./build/wwhd/wwhd-native "$GAME_RPX" \
+    NWIIU_TITLE_CONFIG="$PWD/configs/wwhd-eu-v0.toml" NWIIU_PROFILE=wwhd \
+      ./build/wwhd/wwhd-native "$GAME_RPX" \
       --max-instructions 4000000000 --save-root "$HOME/nwiiu-saves/wwhd"
 
 Generation writes about 3750 shards (~700 MB) and the build needs several GB of disk; keep Color Splash and WWHD
@@ -166,7 +167,8 @@ interpreter, so 3D scenes are slow (WWHD: menus at 30 fps, Outset cutscenes at
       -DNWIIU_GENERATED_PREFIX="wwhd"
     cmake --build build/wwhd-preview --target wwhd-native -j8
 
-Run it exactly like the native runner (`--window`, the same `NWIIU_PROFILE`).
+Run it like the native runner, with `--window` and the same `NWIIU_PROFILE`
+and `NWIIU_TITLE_CONFIG`.
 A preview that renders below the game's frame rate can starve lower-priority
 guest threads (Twilight Princess HD stalls after its Controller Selection);
 add `NWIIU_STARVE_GUARD_MS=20` to such preview runs.
