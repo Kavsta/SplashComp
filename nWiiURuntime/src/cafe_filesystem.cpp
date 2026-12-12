@@ -545,7 +545,27 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_wua(
                                                   : "content/" + std::string(relative),
                                  &canonical);
     if (!node) {
+        // Like the host filesystem: a path that walks through a file is NotDir.
         detail = kErrorNotFound;
+        std::string prefix = "content";
+        std::string_view rest = relative;
+        while (!rest.empty()) {
+            const auto cut = rest.find('/');
+            const auto part = rest.substr(0, cut);
+            rest = cut == std::string_view::npos ? std::string_view{} : rest.substr(cut + 1);
+            if (part.empty() || part == ".") {
+                continue;
+            }
+            prefix += "/" + std::string(part);
+            const auto ancestor = wua_->find(prefix);
+            if (!ancestor) {
+                break;
+            }
+            if (!ancestor->is_dir) {
+                detail = kErrorNotDir;
+                break;
+            }
+        }
         return std::nullopt;
     }
     detail = kErrorOk;
