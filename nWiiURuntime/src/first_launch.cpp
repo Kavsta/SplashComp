@@ -1,6 +1,7 @@
 #include "runtime/first_launch.h"
 
 #include "runtime/compile_progress.h"
+#include "runtime/wua_vfs.h"
 
 #include <algorithm>
 #include <cstdio>
