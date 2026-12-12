@@ -522,8 +522,9 @@ std::optional<std::filesystem::path> extract_main_rpx(
     auto dir = cache_env && *cache_env ? std::filesystem::path(cache_env)
                                        : std::filesystem::temp_directory_path(ec) / "nwiiu-wua-cache";
     // content-addressed by archive identity (size + mtime) and selected layer
-    const auto stamp = std::to_string(std::filesystem::file_size(wua_file, ec)) + "-" +
-                       std::to_string(std::filesystem::last_write_time(wua_file, ec).time_since_epoch().count()) +
+    const auto stamp = std::to_string(static_cast<unsigned long long>(std::filesystem::file_size(wua_file, ec))) + "-" +
+                       std::to_string(static_cast<long long>(
+                           std::filesystem::last_write_time(wua_file, ec).time_since_epoch().count())) +
                        "-" + archive->layers().front();
     dir /= stamp;
     std::filesystem::create_directories(dir, ec);
