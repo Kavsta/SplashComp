@@ -58,6 +58,9 @@ public:
     std::optional<std::filesystem::path>
     resolve_content_path(std::string_view guest_path) const noexcept;
 
+    // True when the title root is a .wua archive served in place.
+    bool wua_backed() const { return static_cast<bool>(wua_); }
+
     // The save root the launch was given (--save-root), canonical; nullopt without one.
     const std::optional<std::filesystem::path>& save_root() const { return save_root_; }
 
