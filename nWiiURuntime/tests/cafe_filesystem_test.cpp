@@ -903,7 +903,7 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
         // read across the 64 KiB block boundary in odd sizes, then seek back
         uint64_t total = 0;
         uint32_t sum = 0;
-        for (int round = 0; round < 40; ++round) {
+        for (int round = 0; round < 80; ++round) {
             const auto got = fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 3000, handle, 0, kAllErrors});
             if (got <= 0) {
                 break;
