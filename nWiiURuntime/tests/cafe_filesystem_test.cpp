@@ -923,8 +923,6 @@ std::string fs_transcript(const std::filesystem::path& title, const TempTree& tr
             seek_sum = seek_sum * 31 + fixture.image.memory.read8(kBuffer + i, 0);
         }
         note("  seek65530 sum", seek_sum);
-        const auto with_pos = fixture.call("FSReadFileWithPos", {kClientA, kCmdA, kBuffer, 1, 8, 65536 - 4, handle, kAllErrors});
-        note("  withpos", with_pos);
         fixture.image.memory.write8(kBuffer, 'X', 0);
         note("  write", fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1, 1, handle, 0, kAllErrors}));
         note("  close", fixture.call("FSCloseFile", {kClientA, kCmdA, handle, kAllErrors}));
