@@ -33,11 +33,14 @@ revision. See
 | SDL 3, including the patched SDL used for faster MetalFX presentation | [SDL zlib license and patch notes](../tools/sdl-patched/LICENSE.txt) |
 | xxHash | [BSD 2-Clause notice in the vendored header](../nWiiURuntime/include/runtime/third_party/xxhash.h) |
 | LZMA SDK 9.20 decoder | [Igor Pavlov's public-domain notice in the decoder header](../nWiiURuntime/third_party/lzma920/LzmaDec.h) |
+| ZArchive | [MIT No Attribution](../nWiiURuntime/third_party/zarchive/LICENSE) |
 | Inter in nWiiUStudio | [SIL Open Font License 1.1](../LICENSES/Inter-OFL.txt) |
 | DejaVu Sans Mono in nWiiUStudio | [Bitstream Vera and DejaVu notices](../LICENSES/DejaVu.txt) |
 
 The normal build links to locally installed OpenSSL, zlib, shaderc,
-SPIRV-Cross and SDL. SPIRV-Tools enables optional shader optimization.
+SPIRV-Cross and SDL. SPIRV-Tools enables optional shader optimization, and
+zstd enables WUA support. The [ZArchive notes](../nWiiURuntime/third_party/zarchive/README-nwiiu.txt)
+describe the local reader changes and the public-domain SHA-256 implementation.
 A future binary distribution should also include the applicable notices for
 the exact dependencies it bundles. The separate local Cemu port and the
 RWUG homebrew run outside the standalone runner. The main build keeps the

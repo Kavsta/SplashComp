@@ -256,7 +256,7 @@ namespace _ZARCHIVE
 
 			bool IsWithinValidRange(uint64_t fileSize) const
 			{
-				return (offset + size) <= fileSize;
+				return offset <= fileSize && size <= fileSize - offset;
 			}
 		};
 

@@ -7,11 +7,12 @@ else
     # Login sessions can keep draw tracing and synchronous shader dumps enabled.
     unset NWIIU_GPU_DRAW_TRACE NWIIU_SHADER_TRACE NWIIU_SHADER_DUMP NWIIU_FRAME_DUMP_INTERVAL
 fi
-game=${1:?usage: tools/run-color-splash-macos.sh [--debug-env] /absolute/path/to/game [runner-options...]}
+game=${1:?usage: tools/run-color-splash-macos.sh [--debug-env] <game-directory|main.rpx|game.wua> [runner-options...]}
 shift
 binary=${NWIIU_NATIVE_BINARY:-$root/build/color-splash/paper-mario-color-splash-native}
 if [[ -d "$game" ]]; then game="$game/code/main.rpx"; fi
-[[ -f "$game" && -x "$binary" ]] || { echo "Missing game RPX or built native runner" >&2; exit 2; }
+[[ -f "$game" ]] || { echo "Missing game RPX or WUA: $game" >&2; exit 2; }
+[[ -x "$binary" ]] || { echo "Missing built native runner: $binary" >&2; exit 2; }
 export NWIIU_PROFILE=${NWIIU_PROFILE:-color-splash-fast}
 # Host threads and the async renderer are left to the profile. The single-
 # host-thread boot stall they once worked around is fixed by the profile's

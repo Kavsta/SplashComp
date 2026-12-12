@@ -10,6 +10,7 @@
 // directory listings merge. DLC (0005000C) is listed but not overlaid: it
 // lives under /vol/aoc, not /vol/content.
 
+#include <atomic>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -80,7 +81,7 @@ public:
     std::optional<std::vector<uint8_t>> read_all(std::string_view relative);
 
     // Number of failed block reads since open (corrupt/truncated archive).
-    uint64_t read_errors() const { return read_errors_; }
+    uint64_t read_errors() const { return read_errors_.load(std::memory_order_relaxed); }
 
     // SHA-256 over the archive with the footer hash zeroed vs the stored one.
     static bool verify_integrity(const std::filesystem::path& path,
@@ -95,24 +96,31 @@ private:
     };
     std::optional<Resolved> resolve_locked(std::string_view relative);
     std::optional<Resolved> resolve_in_layer(size_t layer,
-                                             std::string_view relative);
+                                             std::string_view relative,
+                                             bool& blocked);
 
     std::filesystem::path path_;
+#ifdef NWIIU_HAVE_ZSTD
     std::unique_ptr<ZArchiveReader> reader_;
+#endif
     std::vector<TitleDir> titles_;
     std::vector<std::string> layers_;
     std::mutex mutex_;
     std::unordered_map<std::string, std::optional<Resolved>> cache_;
-    uint64_t read_errors_{};
+    std::atomic<uint64_t> read_errors_{};
     friend class FileBuf;
 };
 
 // For a runner given a .wua instead of <dump>/code/<name>.rpx: extracts the
 // title's main executable (the only code/*.rpx, else NWIIU_WUA_RPX, else the
-// first by name) next to a content-addressed cache dir and returns its path.
-// The cache is $NWIIU_WUA_CACHE or the system temp dir; an existing file of the
-// right size is reused. nullopt + *error on failure.
+// first by name) to <cache>/<digest>/code/ and returns its path. The cache is
+// $NWIIU_WUA_CACHE or the current user's cache directory. Returns nullopt on failure.
 std::optional<std::filesystem::path> extract_main_rpx(
+    const std::filesystem::path& wua_file, std::string* error);
+
+// Also materialize overlaid code/*.rpl and meta/meta.xml, when present, for
+// runners that load title modules and metadata from the executable's folder.
+std::optional<std::filesystem::path> extract_title_code(
     const std::filesystem::path& wua_file, std::string* error);
 
 // Picks the base title (and its update) out of `titles`. Rules: override name

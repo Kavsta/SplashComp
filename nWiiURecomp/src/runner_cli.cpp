@@ -51,7 +51,7 @@ std::string_view access_name(nwii::runtime::MemoryAccess access) {
 RunnerOptions parse_runner_options(std::span<const std::string_view> args) {
     if (args.empty() || args[0].empty()) {
         throw std::invalid_argument(
-            "usage: nwiiu-run <input.rpx> --max-instructions <positive> "
+            "usage: nwiiu-run <input.rpx|input.wua> --max-instructions <positive> "
             "[--config <profile.toml>] [--save-root <dir>] "
             "[--shared-font <ttf>] [--trace] [--window]");
     }

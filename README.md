@@ -13,9 +13,10 @@ on their machine.
   battle have been exercised. Full-game completion testing remains open. Wind
   Waker HD EU v0 is a separate experimental profile.
 - Color Splash ships a 1,337-entry pipeline list captured from New Game and
-  early-story saves. On first launch, the runner scans your game dump, prepares
-  the listed pipelines and keeps a per-user cache. Your save tracks which
-  objects you have repainted. This catalog covers captured draws. An unrecorded
+  early-story saves. On first launch from a decrypted folder, the runner scans
+  your game dump, prepares the listed pipelines and keeps a per-user cache.
+  Your save tracks which objects you have repainted. This catalog covers
+  captured draws. An unrecorded
   cutscene, effect or other draw can trigger live compilation during play.
 - The macOS menu bar’s **GamePad** menu moves the Wii U screen between the
   corner inset, a separate window, and hidden. Click and drag in either
@@ -35,8 +36,8 @@ See [release notes and verification](docs/release.md) and the
 Install Xcode Command Line Tools and Homebrew, then use the
 [macOS build guide](docs/building/macos.md) to build the tools and generate the
 runner. Build the tools and run their synthetic tests without game files.
-The runner needs the game's main RPX and the rest of the associated game dump
-in its original directory structure.
+Use the game’s main RPX to generate the runner. At launch the runner can
+read game data from the original decrypted folder or a `.wua` archive.
 
 After building the runner, launch it with a persistent save path.
 
@@ -45,9 +46,10 @@ After building the runner, launch it with a persistent save path.
   --save-root "$HOME/Library/Application Support/nWiiURecomp/saves/color-splash"
 ```
 
-The launcher accepts the game directory or the full path to `code/main.rpx`.
+The launcher accepts the game directory, `code/main.rpx` or a `.wua` file.
 Reuse the same save root to continue your existing progress. The default
 shader cache is `~/Library/Caches/nWiiURecomp/color-splash/shaders`.
+See the [WUA build and launch instructions](docs/building/macos.md#optional-use-a-wua-archive).
 Keep game dumps, keys, saves, private caches and generated game code out of Git.
 
 ## Controls

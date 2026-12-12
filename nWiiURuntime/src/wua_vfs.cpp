@@ -1,12 +1,16 @@
 #include "runtime/wua_vfs.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <ios>
+#include <limits>
+#include <random>
 
 #ifdef NWIIU_HAVE_ZSTD
 #include "zarchive/zarchivereader.h"
@@ -25,7 +29,8 @@ std::string lower(std::string_view text) {
     return out;
 }
 
-// Splits on '/' and '\\', drops empty and "." components; false on "..".
+#ifdef NWIIU_HAVE_ZSTD
+// Splits on '/' and '\\', drops empty and "." components.
 bool split_path(std::string_view path, std::vector<std::string>& out) {
     size_t start = 0;
     while (start <= path.size()) {
@@ -34,7 +39,7 @@ bool split_path(std::string_view path, std::vector<std::string>& out) {
             ++end;
         }
         const auto part = path.substr(start, end - start);
-        if (part == "..") {
+        if (part == ".." || part.find('\0') != std::string_view::npos) {
             return false;
         }
         if (!part.empty() && part != ".") {
@@ -55,6 +60,7 @@ std::string join(const std::vector<std::string>& parts) {
     }
     return out;
 }
+#endif
 
 bool hex16(std::string_view text, uint64_t& value) {
     if (text.size() != 16) {
@@ -162,6 +168,10 @@ std::optional<std::filesystem::path> extract_main_rpx(const std::filesystem::pat
     }
     return std::nullopt;
 }
+std::optional<std::filesystem::path> extract_title_code(const std::filesystem::path& path,
+                                                       std::string* error) {
+    return extract_main_rpx(path, error);
+}
 bool supported() { return false; }
 std::shared_ptr<Archive> Archive::open(const std::filesystem::path&, const std::string&,
                                        std::string* error, bool) {
@@ -225,7 +235,8 @@ std::shared_ptr<Archive> Archive::open(const std::filesystem::path& path,
 }
 
 std::optional<Archive::Resolved> Archive::resolve_in_layer(size_t layer,
-                                                           std::string_view relative) {
+                                                           std::string_view relative,
+                                                           bool& blocked) {
     std::vector<std::string> parts;
     if (!split_path(relative, parts)) {
         return std::nullopt;
@@ -237,6 +248,7 @@ std::optional<Archive::Resolved> Archive::resolve_in_layer(size_t layer,
     }
     for (const auto& part : parts) {
         if (!reader_->IsDirectory(handle)) {
+            blocked = true;
             return std::nullopt;
         }
         const auto count = reader_->GetDirEntryCount(handle);
@@ -274,7 +286,11 @@ std::optional<Archive::Resolved> Archive::resolve_locked(std::string_view relati
     }
     std::optional<Resolved> found;
     for (size_t layer = 0; layer < layers_.size() && !found; ++layer) {
-        found = resolve_in_layer(layer, relative);
+        bool blocked = false;
+        found = resolve_in_layer(layer, relative, blocked);
+        if (blocked) {
+            break;
+        }
     }
     if (cache_.size() > 65536) {
         cache_.clear();
@@ -300,8 +316,12 @@ std::optional<std::vector<Entry>> Archive::list(std::string_view relative) {
     std::vector<Entry> entries;
     bool any_dir = false;
     for (size_t layer = 0; layer < layers_.size(); ++layer) {
-        const auto found = resolve_in_layer(layer, relative);
-        if (!found || !found->node.is_dir) {
+        bool blocked = false;
+        const auto found = resolve_in_layer(layer, relative, blocked);
+        if (blocked || (found && !found->node.is_dir)) {
+            break;
+        }
+        if (!found) {
             continue;
         }
         any_dir = true;
@@ -339,8 +359,7 @@ uint64_t Archive::read(const Node& node, uint64_t offset, uint64_t length, void*
     }
     const uint64_t got = reader_->ReadFromFile(node.handle, offset, want, out);
     if (got != want) {
-        std::lock_guard lock(mutex_);
-        if (read_errors_++ == 0) {
+        if (read_errors_.fetch_add(1, std::memory_order_relaxed) == 0) {
             std::fprintf(stderr, "WUA read error: %s offset=%llu len=%llu (corrupt or truncated archive)\n",
                          path_.string().c_str(), static_cast<unsigned long long>(offset),
                          static_cast<unsigned long long>(want));
@@ -435,10 +454,10 @@ protected:
         } else if (dir == std::ios_base::end) {
             base = static_cast<int64_t>(node_.size);
         }
-        const int64_t target = base + offset;
-        if (target < 0) {
+        if (offset < -base || offset > std::numeric_limits<int64_t>::max() - base) {
             return pos_type(off_type(-1));
         }
+        const int64_t target = base + offset;
         const auto window_start = buffer_start_;
         const auto window_end = buffer_start_ + static_cast<uint64_t>(egptr() - eback());
         if (static_cast<uint64_t>(target) >= window_start &&
@@ -478,8 +497,158 @@ std::unique_ptr<std::streambuf> Archive::open_file(std::string_view relative) {
     return std::make_unique<FileBuf>(shared_from_this(), *node);
 }
 
-std::optional<std::filesystem::path> extract_main_rpx(
-    const std::filesystem::path& wua_file, std::string* error) {
+namespace {
+namespace fs = std::filesystem;
+using Digest = std::array<uint8_t, 32>;
+
+class Sha256 {
+public:
+    Sha256() { sha_256_init(&context_, digest_.data()); }
+
+    void add(const void* data, size_t size) { sha_256_write(&context_, data, size); }
+
+    Digest finish() {
+        sha_256_close(&context_);
+        return digest_;
+    }
+
+private:
+    Sha_256 context_;
+    Digest digest_;
+};
+
+std::string hex_digest(const Digest& digest) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(2 * digest.size());
+    for (const auto byte : digest) {
+        hex += digits[byte >> 4];
+        hex += digits[byte & 15];
+    }
+    return hex;
+}
+
+fs::path user_cache_directory() {
+    if (const char* path = std::getenv("NWIIU_WUA_CACHE"); path && *path) {
+        return path;
+    }
+#ifdef _WIN32
+    if (const char* path = std::getenv("LOCALAPPDATA"); path && *path) {
+        return fs::path(path) / "nwiiu-wua";
+    }
+#else
+    if (const char* path = std::getenv("XDG_CACHE_HOME"); path && *path) {
+        return fs::path(path) / "nwiiu-wua";
+    }
+    if (const char* home = std::getenv("HOME"); home && *home) {
+#ifdef __APPLE__
+        return fs::path(home) / "Library" / "Caches" / "nwiiu-wua";
+#else
+        return fs::path(home) / ".cache" / "nwiiu-wua";
+#endif
+    }
+#endif
+    return {};
+}
+
+bool cache_directory(const fs::path& dir) {
+    std::error_code ec;
+    fs::create_directory(dir, ec);
+    return !ec && fs::is_directory(fs::symlink_status(dir, ec));
+}
+
+struct CacheMember {
+    fs::path relative;
+    Node node;
+    Digest digest;
+};
+
+std::optional<Digest> read_member(Archive& archive, const Node& node,
+                                  std::ostream* output = nullptr) {
+    std::array<char, 64 * 1024> buffer;
+    Sha256 hash;
+    for (uint64_t done = 0; done < node.size;) {
+        const auto count = std::min<uint64_t>(buffer.size(), node.size - done);
+        if (archive.read(node, done, count, buffer.data()) != count) {
+            return std::nullopt;
+        }
+        hash.add(buffer.data(), static_cast<size_t>(count));
+        if (output && !output->write(buffer.data(), static_cast<std::streamsize>(count))) {
+            return std::nullopt;
+        }
+        done += count;
+    }
+    return hash.finish();
+}
+
+bool cached_member_matches(const fs::path& path, const CacheMember& member) {
+    std::error_code ec;
+    if (!fs::is_regular_file(fs::symlink_status(path, ec)) ||
+        fs::file_size(path, ec) != member.node.size || ec) {
+        return false;
+    }
+    std::ifstream input(path, std::ios::binary);
+    std::array<char, 64 * 1024> buffer;
+    Sha256 hash;
+    for (uint64_t done = 0; done < member.node.size;) {
+        const auto count = std::min<uint64_t>(buffer.size(), member.node.size - done);
+        if (!input.read(buffer.data(), static_cast<std::streamsize>(count))) {
+            return false;
+        }
+        hash.add(buffer.data(), static_cast<size_t>(count));
+        done += count;
+    }
+    return input.is_open() && hash.finish() == member.digest;
+}
+
+bool publish_cache_member(Archive& archive, const CacheMember& member,
+                          const fs::path& destination) {
+    if (cached_member_matches(destination, member)) {
+        return true;
+    }
+
+    // An exclusive staging directory in the destination's filesystem gives
+    // parallel launches independent writers and makes publication atomic.
+    std::random_device random;
+    std::error_code ec;
+    fs::path staging;
+    for (int i = 0; i < 16; ++i) {
+        const auto candidate = destination.parent_path() /
+            (".wua-part-" + std::to_string(random()));
+        if (fs::create_directory(candidate, ec)) {
+            staging = candidate;
+            break;
+        }
+        if (ec && ec != std::errc::file_exists) {
+            return false;
+        }
+    }
+    if (staging.empty()) {
+        return false;
+    }
+    struct RemoveStaging {
+        const fs::path& path;
+        ~RemoveStaging() {
+            std::error_code ignored;
+            fs::remove_all(path, ignored);
+        }
+    } cleanup{staging};
+
+    const auto temporary = staging / "member";
+    std::ofstream output(temporary, std::ios::binary);
+    if (!output || read_member(archive, member.node, &output) != member.digest) {
+        return false;
+    }
+    output.close();
+    if (!output) {
+        return false;
+    }
+    fs::rename(temporary, destination, ec);
+    return !ec || cached_member_matches(destination, member);
+}
+
+std::optional<fs::path> extract_code(const fs::path& wua_file, bool auxiliary,
+                                     std::string* error) {
     const auto fail = [&](std::string message) -> std::optional<std::filesystem::path> {
         if (error) {
             *error = std::move(message);
@@ -496,9 +665,18 @@ std::optional<std::filesystem::path> extract_main_rpx(
         return fail("no code/ folder in the selected title of " + wua_file.string());
     }
     std::vector<std::string> rpx;
+    std::vector<fs::path> paths;
     for (const auto& entry : *code) {
-        if (!entry.is_dir && lower(std::filesystem::path(entry.name).extension().string()) == ".rpx") {
+        const fs::path leaf(entry.name);
+        if (entry.is_dir || leaf.has_parent_path() || leaf.has_root_path() ||
+            entry.name.find_first_of("/\\:") != std::string::npos) {
+            continue;
+        }
+        const auto extension = lower(leaf.extension().string());
+        if (extension == ".rpx") {
             rpx.push_back(entry.name);
+        } else if (auxiliary && extension == ".rpl") {
+            paths.push_back(fs::path("code") / leaf);
         }
     }
     if (rpx.empty()) {
@@ -513,41 +691,59 @@ std::optional<std::filesystem::path> extract_main_rpx(
         }
         chosen = *hit;
     }
-    const auto bytes = archive->read_all("code/" + chosen);
-    if (!bytes) {
-        return fail("cannot read code/" + chosen);
-    }
-    std::error_code ec;
-    const char* cache_env = std::getenv("NWIIU_WUA_CACHE");
-    auto dir = cache_env && *cache_env ? std::filesystem::path(cache_env)
-                                       : std::filesystem::temp_directory_path(ec) / "nwiiu-wua-cache";
-    // content-addressed by archive identity (size + mtime) and selected layer
-    const auto stamp = std::to_string(static_cast<unsigned long long>(std::filesystem::file_size(wua_file, ec))) + "-" +
-                       std::to_string(static_cast<long long>(
-                           std::filesystem::last_write_time(wua_file, ec).time_since_epoch().count())) +
-                       "-" + archive->layers().front();
-    dir /= stamp;
-    std::filesystem::create_directories(dir, ec);
-    if (ec) {
-        return fail("cannot create " + dir.string() + ": " + ec.message());
-    }
-    const auto out = dir / chosen;
-    if (std::filesystem::exists(out, ec) && std::filesystem::file_size(out, ec) == bytes->size()) {
-        return out;
-    }
-    const auto tmp = dir / (chosen + ".part");
-    {
-        std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
-        file.write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
-        if (!file) {
-            return fail("cannot write " + tmp.string());
+    const auto main_rpx = fs::path("code") / chosen;
+    paths.insert(paths.begin(), main_rpx);
+    if (auxiliary) {
+        if (const auto meta = archive->find("meta/meta.xml"); meta && !meta->is_dir) {
+            paths.emplace_back("meta/meta.xml");
         }
     }
-    std::filesystem::rename(tmp, out, ec);
-    if (ec) {
-        return fail("cannot place " + out.string() + ": " + ec.message());
+
+    std::vector<CacheMember> members;
+    Sha256 bundle;
+    for (const auto& relative : paths) {
+        const auto name = relative.generic_string();
+        const auto node = archive->find(name);
+        const auto digest = node && !node->is_dir ? read_member(*archive, *node) : std::nullopt;
+        if (!digest) {
+            return fail("cannot read " + name);
+        }
+        bundle.add(name.c_str(), name.size() + 1);
+        bundle.add(digest->data(), digest->size());
+        members.push_back({relative, *node, *digest});
     }
-    return out;
+
+    const auto user_cache = user_cache_directory();
+    if (user_cache.empty()) {
+        return fail("cannot locate the user's cache directory; set NWIIU_WUA_CACHE");
+    }
+    std::error_code ec;
+    fs::create_directories(user_cache, ec);
+    if (ec) {
+        return fail("cannot create " + user_cache.string() + ": " + ec.message());
+    }
+    const auto dir = user_cache / hex_digest(bundle.finish());
+    if (!cache_directory(dir)) {
+        return fail("cannot create cache directory " + dir.string());
+    }
+    for (const auto& member : members) {
+        const auto out = dir / member.relative;
+        if (!cache_directory(out.parent_path()) || !publish_cache_member(*archive, member, out)) {
+            return fail("cannot cache " + out.string());
+        }
+    }
+    return dir / main_rpx;
+}
+} // namespace
+
+std::optional<std::filesystem::path> extract_main_rpx(
+    const std::filesystem::path& wua_file, std::string* error) {
+    return extract_code(wua_file, false, error);
+}
+
+std::optional<std::filesystem::path> extract_title_code(
+    const std::filesystem::path& wua_file, std::string* error) {
+    return extract_code(wua_file, true, error);
 }
 
 bool Archive::verify_integrity(const std::filesystem::path& path, std::string* error) {
@@ -562,10 +758,21 @@ bool Archive::verify_integrity(const std::filesystem::path& path, std::string* e
         return fail("cannot open " + path.string());
     }
     in.seekg(0, std::ios::end);
-    const auto size = static_cast<uint64_t>(in.tellg());
-    constexpr uint64_t kFooter = sizeof(_ZARCHIVE::Footer);
-    if (size <= kFooter) {
+    const std::streamoff end = in.tellg();
+    constexpr auto footer_size = static_cast<std::streamoff>(sizeof(_ZARCHIVE::Footer));
+    if (end <= footer_size) {
         return fail("file too small");
+    }
+    _ZARCHIVE::Footer footer;
+    in.seekg(end - footer_size);
+    if (!in.read(reinterpret_cast<char*>(&footer), footer_size)) {
+        return fail("cannot read archive footer");
+    }
+    _ZARCHIVE::Footer::Deserialize(&footer, &footer);
+    const auto size = static_cast<uint64_t>(end);
+    if (footer.magic != _ZARCHIVE::Footer::kMagic || footer.version != _ZARCHIVE::Footer::kVersion1 ||
+        footer.totalSize != size) {
+        return fail("invalid archive footer");
     }
     in.seekg(0);
     uint8_t digest[32];
@@ -573,25 +780,24 @@ bool Archive::verify_integrity(const std::filesystem::path& path, std::string* e
     sha_256_init(&ctx, digest);
     std::vector<char> chunk(1 << 20);
     uint64_t done = 0;
-    const uint64_t hash_at = size - kFooter + 16 * 6;   // Footer::integrityHash
-    uint8_t stored[32]{};
+    const uint64_t hash_at = size - sizeof(footer) + offsetof(_ZARCHIVE::Footer, integrityHash);
     while (done < size) {
         const auto want = static_cast<std::streamsize>(std::min<uint64_t>(chunk.size(), size - done));
         in.read(chunk.data(), want);
         if (in.gcount() != want) {
             return fail("short read");
         }
-        // capture + zero the stored hash if this chunk covers it
+        // The digest covers the whole archive with the hash field zeroed.
         const uint64_t chunk_end = done + static_cast<uint64_t>(want);
-        for (uint64_t at = std::max(done, hash_at); at < std::min(chunk_end, hash_at + 32); ++at) {
-            stored[at - hash_at] = static_cast<uint8_t>(chunk[at - done]);
+        for (uint64_t at = std::max(done, hash_at);
+             at < std::min(chunk_end, hash_at + sizeof(footer.integrityHash)); ++at) {
             chunk[at - done] = 0;
         }
         sha_256_write(&ctx, chunk.data(), static_cast<size_t>(want));
         done = chunk_end;
     }
     sha_256_close(&ctx);
-    if (std::memcmp(digest, stored, 32) != 0) {
+    if (std::memcmp(digest, footer.integrityHash, sizeof(digest)) != 0) {
         return fail("integrity hash mismatch (archive corrupt)");
     }
     return true;

@@ -29,25 +29,28 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ $# -ge 2 ] || die "usage: wiiu_pack_wua.sh [options] OUT.wua FOLDER [FOLDER ...]"
+case "$MINFREE" in ''|*[!0-9]*) die "--min-free-gb must be a nonnegative integer";; esac
+MINFREE=$((10#$MINFREE))
 OUT="$1"; shift
 [ -n "$ZA" ] || ZA="$(command -v zarchive || true)"; [ -n "$ZA" ] && [ -x "$ZA" ] || die "zarchive CLI not found (--zarchive or \$WUA_ZARCHIVE)"
 [ -n "$TOOL" ] || TOOL="$(command -v nwiiu_wua || true)"; [ -n "$TOOL" ] && [ -x "$TOOL" ] || die "nwiiu_wua not found (--wua-tool or \$WUA_TOOL)"
 case "$OUT" in *.wua) ;; *) die "output must end in .wua";; esac
-[ ! -e "$OUT" ] || [ "$FORCE" = 1 ] || die "$OUT exists (use --force)"
-ODIR="$(cd "$(dirname "$OUT")" && pwd)" || die "output directory missing"
+ODIR="$(cd "$(dirname "$OUT")" && pwd -P)" || die "output directory missing"
 OUT="$ODIR/$(basename "$OUT")"
+[ ! -d "$OUT" ] || die "$OUT is a directory"
+if [ "$FORCE" = 0 ] && { [ -e "$OUT" ] || [ -L "$OUT" ]; }; then
+  die "$OUT exists (use --force)"
+fi
 
 fsize() { stat -f %z "$1" 2>/dev/null || stat -c %s "$1"; }
 free_gb() { df -k "$1" | awk 'NR==2{printf "%d", $4/1048576}'; }
 meta() { sed -n "s|.*<$2[^>]*>\([^<]*\)</$2>.*|\1|p" "$1/meta/meta.xml" 2>/dev/null | head -1; }
 
-STAGE="$(mktemp -d "$ODIR/.wua-stage.XXXXXX")" || die "cannot create staging dir"
-cleanup() { case "$STAGE" in "$ODIR"/.wua-stage.*) rm -rf "$STAGE";; esac; }
-trap cleanup EXIT
-
 declare -a NAMES=() SRCS=()
 total_kb=0
 for f in "$@"; do
+  f="$(cd "$f" && pwd -P)" || die "title directory missing"
+  case "$ODIR/" in "$f/"*) die "output directory is inside source title $f";; esac
   [ -d "$f/code" ] && [ -d "$f/content" ] && [ -d "$f/meta" ] || die "$f is not a Loadiine folder (code/ content/ meta/)"
   tid="$(meta "$f" title_id | tr 'A-F' 'a-f')"; ver="$(meta "$f" title_version)"
   case "$tid" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) die "no valid title_id in $f/meta/meta.xml";; esac
@@ -63,6 +66,12 @@ need_gb=$(( total_kb / 1048576 + 1 ))
 have="$(free_gb "$ODIR")"
 [ "$have" -ge $((need_gb + MINFREE)) ] || die "free space ${have} GB on $ODIR < estimate ${need_gb} GB + floor ${MINFREE} GB"
 
+WORK="$(mktemp -d "$ODIR/.wua-stage.XXXXXX")" || die "cannot create staging dir"
+trap 'rm -rf "$WORK"' EXIT
+STAGE="$WORK/input"
+PACKED="$WORK/archive.wua"
+mkdir "$STAGE" || die "cannot create archive input directory"
+
 # staging: APFS/reflink clone (no extra space); plain copy only when clones are unsupported AND space allows
 for i in "${!NAMES[@]}"; do
   if ! cp -cR "${SRCS[$i]}" "$STAGE/${NAMES[$i]}" 2>/dev/null && ! cp --reflink=always -R "${SRCS[$i]}" "$STAGE/${NAMES[$i]}" 2>/dev/null; then
@@ -71,28 +80,41 @@ for i in "${!NAMES[@]}"; do
   fi
 done
 
-rm -f "$OUT.part"
 t0=$(date +%s)
-"$ZA" "$STAGE" "$OUT.part" >"$STAGE/.pack.log" 2>&1 || { tail -5 "$STAGE/.pack.log" >&2; rm -f "$OUT.part"; die "zarchive failed"; }
+"$ZA" "$STAGE" "$PACKED" >"$WORK/pack.log" 2>&1 || { tail -5 "$WORK/pack.log" >&2; die "zarchive failed"; }
 t1=$(date +%s)
-mv -f "$OUT.part" "$OUT"
-rm -rf "$STAGE"; STAGE="$ODIR/.wua-stage.gone"   # staging gone before verify (frees the clones)
+rm -rf "$STAGE"   # release the clones before verification
 
 echo "pack_seconds=$((t1 - t0))"
-src_bytes=$((total_kb * 1024)); wua_bytes="$(fsize "$OUT")"
+src_bytes=$((total_kb * 1024)); wua_bytes="$(fsize "$PACKED")" || die "cannot measure packed archive"
 echo "source_KiB=$total_kb wua_bytes=$wua_bytes ratio=$(awk -v a="$wua_bytes" -v b="$src_bytes" 'BEGIN{printf "%.3f", a/b}') saved_pct=$(awk -v a="$wua_bytes" -v b="$src_bytes" 'BEGIN{printf "%.1f", 100*(1-a/b)}')"
 
 fail=0
-"$TOOL" verify "$OUT" || { echo "VERIFY FAIL: archive integrity"; fail=1; }
+"$TOOL" verify "$PACKED" || { echo "VERIFY FAIL: archive integrity"; fail=1; }
 v0=$(date +%s)
 for i in "${!NAMES[@]}"; do
-  A="$(mktemp "$ODIR/.wua-a.XXXXXX")"; B="$(mktemp "$ODIR/.wua-b.XXXXXX")"
-  (cd "${SRCS[$i]}" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$A"
-  "$TOOL" sha256 "$OUT" "${NAMES[$i]}" > "$B" || { echo "VERIFY FAIL: read error in ${NAMES[$i]}"; fail=1; }
+  A="$WORK/source.sha256"; B="$WORK/archive.sha256"
+  if ! (cd "${SRCS[$i]}" && find . -type f -print0 | LC_ALL=C sort -z | xargs -0 shasum -a 256) > "$A"; then
+    echo "VERIFY FAIL: source read error in ${NAMES[$i]}"
+    fail=1
+    continue
+  fi
+  if ! "$TOOL" sha256 "$PACKED" "${NAMES[$i]}" > "$B"; then
+    echo "VERIFY FAIL: archive read error in ${NAMES[$i]}"
+    fail=1
+    continue
+  fi
   files="$(wc -l < "$A" | tr -d ' ')"
   if cmp -s "$A" "$B"; then echo "VERIFY OK ${NAMES[$i]}: $files files byte-identical (sha256 each)"
   else echo "VERIFY FAIL ${NAMES[$i]}: file list or hashes differ"; diff "$A" "$B" | head -5; fail=1; fi
-  rm -f "$A" "$B"
 done
 echo "verify_seconds=$(( $(date +%s) - v0 ))"
-[ "$fail" = 0 ] && echo "PASS $OUT" || { echo "FAIL $OUT (source folders untouched)"; exit 1; }
+[ "$fail" = 0 ] || { echo "FAIL $OUT"; exit 1; }
+[ ! -d "$OUT" ] || die "$OUT is a directory"
+if [ "$FORCE" = 1 ]; then
+  mv -f "$PACKED" "$OUT" || die "cannot place verified archive at $OUT"
+else
+  mv -n "$PACKED" "$OUT" || die "cannot place verified archive at $OUT"
+  [ ! -e "$PACKED" ] || die "$OUT exists (use --force)"
+fi
+echo "PASS $OUT"

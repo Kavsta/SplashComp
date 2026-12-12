@@ -9,11 +9,12 @@ without a game dump.
 
 ```sh
 xcode-select --install
-brew install cmake ninja pkgconf openssl@3 shaderc spirv-cross spirv-tools sdl3 python
+brew install cmake ninja pkgconf openssl@3 shaderc spirv-cross spirv-tools sdl3 zstd python
 ```
 
 Xcode provides the zlib headers and libraries. SPIRV-Cross supplies the
 Metal shader translator. SPIRV-Tools enables the optional shader optimizer.
+Zstd enables WUA archive support.
 Install MoltenVK separately if you plan to select the Vulkan backend.
 
 ## 2. Clone and build the toolchain
@@ -116,6 +117,46 @@ The helper can optionally use a Wii U shared font from an existing Cemu
 installation, or from a path set in `NWIIU_SHARED_FONT`. The native
 runner does not require Cemu. See the [controller and GamePad setup](../../README.md#controls)
 and [runtime settings](../env.md) for additional options.
+
+### Optional: use a WUA archive
+
+If your decrypted dump is already in a `.wua` file, use the tool from step 2 to
+extract its RPX for generation. The tool prints the path of the cached file.
+
+```sh
+export GAME_WUA="/absolute/path/to/your/game.wua"
+GAME_RPX="$(./build/nWiiURuntime/nwiiu_wua extract-rpx "$GAME_WUA")"
+```
+
+Use that `GAME_RPX` for the generation and build commands in step 3. Launch
+with the archive path so the runner reads the game content directly from it.
+
+```sh
+./tools/run-color-splash-macos.sh "$GAME_WUA" \
+  --save-root "$HOME/Library/Application Support/nWiiURecomp/saves/color-splash"
+```
+
+For an archive with multiple base titles or executables, use `NWIIU_WUA_TITLE`
+to select a title directory such as `000500001f600b00_v0`, and
+`NWIIU_WUA_RPX` to select the executable filename. Set the same values for
+extraction and launch. The runner reads matching update files before base
+files. `NWIIU_WUA_CACHE` optionally sets the cache directory for the RPX.
+
+WUA launches skip the folder-based first-launch shader scan. The same
+first-visit pipeline list and signatures ship with either input. Prewarming
+depends on the available shader data, so a cold archive launch can still
+compile pipelines during play. Archive support has been tested with synthetic
+data. A retail WUA playthrough remains unverified. If you have a decrypted folder and want the
+first-launch scan, launch it with the same shader cache path.
+
+To create an archive from decrypted title folders with metadata, use
+`tools/wiiu_pack_wua.sh` with a `zarchive` executable and the built
+`nwiiu_wua` tool. The packer checks the archive and each file's SHA-256.
+
+```sh
+./tools/wiiu_pack_wua.sh --zarchive /path/to/zarchive \
+  --wua-tool ./build/nWiiURuntime/nwiiu_wua "$GAME_WUA" /path/to/title-folder
+```
 
 Wind Waker HD (EU v0, experimental)
 -----------------------------------

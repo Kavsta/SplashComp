@@ -45,29 +45,29 @@ set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # Prefer the static archive so a shipped runner has no extra dylib; without
 # zstd the runtime builds with a stub (a .wua path then fails with a clear error).
 find_library(NWIIU_ZSTD_STATIC NAMES libzstd.a)
-if(NWIIU_ZSTD_STATIC)
+find_path(NWIIU_ZSTD_INCLUDE zstd.h)
+if(NWIIU_ZSTD_STATIC AND NWIIU_ZSTD_INCLUDE)
     set(NWIIU_ZSTD_LIB ${NWIIU_ZSTD_STATIC})
-    find_path(NWIIU_ZSTD_INCLUDE zstd.h)
-endif()
-if(NOT NWIIU_ZSTD_LIB)
-    pkg_check_modules(ZSTD QUIET libzstd)
-    if(ZSTD_FOUND)
-        set(NWIIU_ZSTD_LIB ${ZSTD_LINK_LIBRARIES})
-        set(NWIIU_ZSTD_INCLUDE ${ZSTD_INCLUDE_DIRS})
+else()
+    pkg_check_modules(ZSTD QUIET IMPORTED_TARGET libzstd)
+    if(TARGET PkgConfig::ZSTD)
+        set(NWIIU_ZSTD_LIB PkgConfig::ZSTD)
     endif()
 endif()
-if(NWIIU_ZSTD_LIB AND NWIIU_ZSTD_INCLUDE)
+if(NWIIU_ZSTD_LIB)
     enable_language(C)   # sha_256.c (public domain SHA-256 shipped with ZArchive)
     set(NWIIU_ZARCHIVE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive)
-    # reader only; the writer + sha_256.c are for tests and the nwiiu_wua tool
+    # The reader and code cache use SHA-256. Tests also use the writer.
     add_library(nwiiu_zarchive STATIC ${NWIIU_ZARCHIVE_DIR}/src/zarchivereader.cpp
                                        ${NWIIU_ZARCHIVE_DIR}/src/zarchivewriter.cpp
                                        ${NWIIU_ZARCHIVE_DIR}/src/sha_256.c)
     set_target_properties(nwiiu_zarchive PROPERTIES POSITION_INDEPENDENT_CODE ON)
     target_compile_features(nwiiu_zarchive PUBLIC cxx_std_20)
     target_include_directories(nwiiu_zarchive SYSTEM PUBLIC ${NWIIU_ZARCHIVE_DIR}/include
-                                                    ${NWIIU_ZARCHIVE_DIR}/src
-                                              PRIVATE ${NWIIU_ZSTD_INCLUDE})
+                                                    ${NWIIU_ZARCHIVE_DIR}/src)
+    if(NWIIU_ZSTD_STATIC AND NWIIU_ZSTD_INCLUDE)
+        target_include_directories(nwiiu_zarchive SYSTEM PRIVATE ${NWIIU_ZSTD_INCLUDE})
+    endif()
     target_link_libraries(nwiiu_zarchive PUBLIC ${NWIIU_ZSTD_LIB})
     target_link_libraries(nwiiu_runtime PUBLIC nwiiu_zarchive)
     target_compile_definitions(nwiiu_runtime PUBLIC NWIIU_HAVE_ZSTD=1)

@@ -7,7 +7,9 @@
 #include "wua_test_util.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <fstream>
 #include <istream>
 #include <set>
@@ -272,6 +274,53 @@ void test_corrupt_block_and_integrity() {
                       out == big_a(),
                   "undamaged archive reads byte-identical");
 }
+void test_code_cache_and_overlay() {
+    using namespace nwii::runtime::wua;
+    test::TempDir dir;
+    const auto path = dir.path() / "game.wua";
+    const auto cache = (dir.path() / "cache").string();
+#ifdef _WIN32
+    _putenv_s("NWIIU_WUA_CACHE", cache.c_str());
+    _putenv_s("NWIIU_WUA_TITLE", "");
+    _putenv_s("NWIIU_WUA_RPX", "");
+#else
+    setenv("NWIIU_WUA_CACHE", cache.c_str(), 1);
+    unsetenv("NWIIU_WUA_TITLE");
+    unsetenv("NWIIU_WUA_RPX");
+#endif
+    auto files = sample_files();
+    files[std::string(kBase) + "/code/board.rpl"] = "old";
+    files[std::string(kUpdate) + "/code/board.rpl"] = "new";
+    files[std::string(kUpdate) + "/code/app.rpx"] = "RPX1";
+    files[std::string(kUpdate) + "/content/hidden"] = "file";
+    files[std::string(kBase) + "/content/hidden/child"] = "masked";
+    wua_test::build(path, files);
+    std::string error;
+    auto archive = Archive::open(path, "", &error);
+    test::require(archive && !archive->find("content/hidden/child") &&
+                  !archive->list("content/hidden"), "overlay file hides children");
+    const auto read = [](const std::filesystem::path& file) {
+        std::ifstream input(file, std::ios::binary);
+        return std::string(std::istreambuf_iterator<char>(input), {});
+    };
+    const auto rpx = extract_main_rpx(path, &error);
+    test::require(rpx && read(*rpx) == "RPX1", "extract updated RPX: " + error);
+    test::require(!std::filesystem::exists(rpx->parent_path() / "board.rpl"), "RPX only");
+    std::ofstream(*rpx, std::ios::binary) << "junk";
+    test::require(extract_main_rpx(path, &error) == rpx && read(*rpx) == "RPX1",
+                  "repair same-length cache corruption");
+    const auto full = extract_title_code(path, &error);
+    test::require(full && full != rpx && read(*full) == "RPX1", "separate code cache");
+    const auto code = full->parent_path();
+    test::require(read(code / "board.rpl") == "new" &&
+                  read(code.parent_path() / "meta/meta.xml") == "<x/>", "overlay RPL and base metadata");
+    files[std::string(kUpdate) + "/code/board.rpl"] = "v02";
+    const auto next = dir.path() / "another.wua";
+    wua_test::build(next, files);
+    const auto changed = extract_title_code(next, &error);
+    test::require(changed && changed != full && read(changed->parent_path() / "board.rpl") == "v02"
+                  && read(code / "board.rpl") == "new", "RPL-only update gets a separate cache");
+}
 } // namespace
 
 int main() {
@@ -279,5 +328,6 @@ int main() {
     test_lookup_list_read();
     test_override_and_errors();
     test_corrupt_block_and_integrity();
+    test_code_cache_and_overlay();
     return 0;
 }
