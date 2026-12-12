@@ -15,6 +15,7 @@
 #include "runtime/swap_pacer.h"
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -99,6 +100,11 @@ public:
     // Suspend the HLE return while callbacks run on its calling guest thread.
     bool call_guest_callbacks(CPUContext& cpu,
                              std::vector<std::pair<uint32_t, uint32_t>> calls);
+    // Run a two-argument guest lifecycle callback and report its result to
+    // the suspended HLE before returning to the caller.
+    void call_module_entry(CPUContext& cpu, uint32_t function,
+                           uint32_t handle, uint32_t reason,
+                           std::function<void(CPUContext&, uint32_t)> complete);
     void watch_movie_thread();
     bool return_from_callback();
     void clear_active_callback() {
@@ -168,6 +174,8 @@ private:
     struct SynchronousCallbacks {
         CPUContext saved;
         std::deque<std::pair<uint32_t, uint32_t>> calls;
+        std::optional<uint32_t> second_argument;
+        std::function<void(CPUContext&, uint32_t)> complete;
     };
 
 

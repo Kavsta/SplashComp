@@ -3935,7 +3935,7 @@ runtime.register_handler(
     });
     runtime.register_handler(
         "coreinit", "OSDynLoad_Acquire",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t invalid_name_pointer = 0xBAD1000F;
             constexpr uint32_t invalid_name = 0xBAD10010;
             constexpr uint32_t invalid_handle_pointer = 0xBAD10011;
@@ -3965,13 +3965,16 @@ runtime.register_handler(
                 cpu.gpr[3] = 0;
                 return HleAction::return_to_lr;
             }
+            if (const auto action = acquire_cafe_library(cpu)) {
+                return *action;
+            }
             memory.write32(cpu.gpr[4], 0, cpu.pc);
             cpu.gpr[3] = module_not_found;
             return HleAction::return_to_lr;
         });
     runtime.register_handler(
         "coreinit", "OSDynLoad_FindExport",
-        [](CPUContext& cpu, GuestMemory& memory) {
+        [this](CPUContext& cpu, GuestMemory& memory) {
             constexpr uint32_t invalid_argument = 0xBAD1000F;
             constexpr uint32_t export_not_found = 0xBAD10028;
             if (cpu.gpr[6] == 0) {
@@ -3979,6 +3982,9 @@ runtime.register_handler(
                 return HleAction::return_to_lr;
             }
             memory.validate(cpu.gpr[6], 4, cpu.pc, MemoryAccess::write);
+            if (const auto action = find_cafe_library_export(cpu)) {
+                return *action;
+            }
             if ((cpu.gpr[3] != kErreulaHandle &&
                  cpu.gpr[3] != kSwkbdHandle) ||
                 cpu.gpr[4] != 0 || cpu.gpr[5] == 0 ||
@@ -4003,6 +4009,11 @@ runtime.register_handler(
             memory.write32(cpu.gpr[6], stub, cpu.pc);
             cpu.gpr[3] = 0;
             return HleAction::return_to_lr;
+        });
+    runtime.register_handler(
+        "coreinit", "OSDynLoad_Release",
+        [this](CPUContext& cpu, GuestMemory&) {
+            return release_cafe_library(cpu);
         });
     runtime.register_handler(
         "coreinit", "OSDynLoad_SetAllocator",

@@ -753,7 +753,8 @@ ProjectSummary generate_native_project(
     uint64_t instruction_count = 0;
     std::set<uint32_t> external_unsafe_relocations;
     for (const auto& relocation : image.relocations) {
-        if (relocation.type != analyzer::kRppcRel24) {
+        if (relocation.type != analyzer::kRppcRel24 &&
+            relocation.type != analyzer::kRppcRel14) {
             external_unsafe_relocations.insert(relocation.source_address);
         }
     }

@@ -562,12 +562,12 @@ CtrSource ctr_source(const Section& section, uint32_t start,
 
 Analysis analyze(const RpxImage& image) {
     Analysis analysis;
-    std::map<uint32_t, uint32_t> rel24_targets;
+    std::map<uint32_t, uint32_t> branch_targets;
     for (const auto& relocation : image.relocations) {
-        if (relocation.type == kRppcRel24 &&
+        if ((relocation.type == kRppcRel24 || relocation.type == kRppcRel14) &&
             relocation.target_address.has_value()) {
-            rel24_targets.emplace(relocation.source_address,
-                                  *relocation.target_address);
+            branch_targets.emplace(relocation.source_address,
+                                   *relocation.target_address);
         }
     }
     std::map<uint32_t, std::set<std::string>> root_reasons;
@@ -657,9 +657,9 @@ Analysis analyze(const RpxImage& image) {
 
                     if (instruction.is_direct_branch()) {
                         const auto relocation_target =
-                            rel24_targets.find(address);
+                            branch_targets.find(address);
                         const bool resolved_relocation =
-                            relocation_target != rel24_targets.end();
+                            relocation_target != branch_targets.end();
                         const uint32_t target =
                             resolved_relocation
                                 ? relocation_target->second
@@ -897,9 +897,9 @@ Analysis analyze(const RpxImage& image) {
                 const uint32_t fallthrough = address + sizeof(uint32_t);
                 if (instruction.is_direct_branch()) {
                     const auto relocation_target =
-                        rel24_targets.find(address);
+                        branch_targets.find(address);
                     const uint32_t target =
-                        relocation_target != rel24_targets.end()
+                        relocation_target != branch_targets.end()
                             ? relocation_target->second
                             : instruction.branch_target(address);
                     if (decoded.contains(target)) {

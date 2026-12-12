@@ -31,6 +31,18 @@ whole family, so a profile named here may come from a game branch.
 
 Unknown profile names export nothing.
 
+### SplashComp CafeLibs
+
+Set `NWIIU_CAFE_LIBS` to the directory containing compatible `.rpl` modules
+when launching SplashComp. SplashComp links the modules before the game
+starts and invokes their entry points when guest code calls
+`OSDynLoad_Acquire`. It supports export lookup and release for acquired modules.
+The launcher can use a private save through `--save-root`.
+
+The game or a compatible mod bootstrap must request each module by name.
+Reshuffled 2.2.0 also requires version-specific game code patches and a content
+pack. Its published bootstrap targets the US release.
+
 ## Gates set by the profiles
 
 Value is what the profile sets (`env_profile.h` for the built-in profiles, the title configs for the others).

@@ -134,6 +134,34 @@ int main() {
     test::require(image.memory.fetch32(kCode) == 0x48000000 &&
                       image.memory.fetch32(kCode + 4) == 0x48000000,
                   "REL24 leaves encoded instructions unchanged");
+    auto conditional = make_rpx();
+    conditional.sections[0].data[8] = 0x41;
+    conditional.sections[0].data[9] = 0x82;
+    conditional.relocations.push_back(
+        {0, kCode + 8, nwiiu::analyzer::kRppcRel14, 0, "conditional", 0, kCode});
+    auto conditional_image = nwii::runtime::make_execution_image(conditional);
+    test::require(conditional_image.branch_overrides.at(kCode + 8) == kCode &&
+                      conditional_image.memory.fetch32(kCode + 8) == 0x41820000,
+                  "REL14 replaces the target and retains the branch condition");
+    conditional.relocations.back().target_address = kCode + 0x8008;
+    require_invalid(std::move(conditional), "REL14 displacement",
+                    "REL14 rejects out-of-range conditional branches");
+
+    constexpr uint32_t kExport = 0xC0000020;
+    auto exports = make_rpx();
+    exports.sections.push_back(
+        {7, ".fexports", nwiiu::analyzer::kShtRplExports,
+         nwiiu::analyzer::kShfAlloc | nwiiu::analyzer::kShfExec,
+         kExport, 8, 8, 0, 0, 4, 0, {0, 0, 0, 1, 0, 0, 0, 0}});
+    exports.relocations.push_back(
+        {7, kExport + 4, nwiiu::analyzer::kRppcAddr32, 0, "function", 0, kCode});
+    auto export_image = nwii::runtime::make_execution_image(exports);
+    test::require(export_image.memory.read32(kExport, 0) == 1 &&
+                      export_image.memory.read32(kExport + 4, 0) == kCode,
+                  "function export table preserves its data and relocations");
+    test::require_throws([&] { (void)export_image.memory.fetch32(kExport); },
+                         "permission", "function export table is data");
+
     test::require(image.imports.size() == 2 &&
                       image.imports.at(kImport).module == "coreinit" &&
                       image.imports.at(kImport).symbol == "OSGetCurrentThread",

@@ -355,10 +355,14 @@ RpxImage load_rpx(const std::filesystem::path& path, Target target) {
             const uint32_t info = relocations.be32(offset + 4);
             const uint32_t table_symbol_index = info >> 8;
             const uint32_t type = info & 0xFF;
+            if (type == kRppcNone) {
+                continue;
+            }
             uint32_t width;
             switch (type) {
             case kRppcAddr32:
             case kRppcRel24:
+            case kRppcRel14:
 case kRppcEmbSda21:
                 width = 4;
                 break;

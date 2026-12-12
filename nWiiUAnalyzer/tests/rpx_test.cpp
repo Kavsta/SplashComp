@@ -133,6 +133,11 @@ int main() {
         return parsed.relocations.at(0).type;
     };
 
+    test::require(check_relocation_type(0) == nwiiu::analyzer::kRppcRel24,
+                  "NONE placeholders are skipped");
+    test::require(check_relocation_type(11) == nwiiu::analyzer::kRppcRel14,
+                  "REL14 conditional branch relocation is parsed");
+
     test::require(check_relocation_type(251) ==
                       nwiiu::analyzer::kRppcRel16Ha,
                   "REL16_HA relocation parsed (Cemu R_PPC_REL16_HA = 251)");

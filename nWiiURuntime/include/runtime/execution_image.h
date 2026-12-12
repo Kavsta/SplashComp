@@ -12,6 +12,7 @@ namespace nwii::runtime {
 struct ImportTarget {
     std::string module;
     std::string symbol;
+    uint32_t guest_target{};
 };
 
 struct ExecutionImage {
