@@ -2,6 +2,7 @@
 
 #include "runtime/execution_image.h"
 #include "runtime/executor.h"
+#include "runtime/wua_vfs.h"
 
 #include <array>
 #include <cstdint>
@@ -9,6 +10,7 @@
 #include <fstream>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
@@ -72,6 +74,9 @@ private:
         uint32_t client{};
         std::filesystem::path path;
         std::fstream stream;
+        // .wua file: reads go through this buffer (set as the stream's rdbuf
+        // after the File is stored; a moved fstream keeps its own buffer).
+        std::unique_ptr<std::streambuf> wua_buf;
         std::vector<uint8_t> decoded_contents;
         uint64_t position{};
         bool read{};
@@ -129,6 +134,12 @@ private:
                     uint32_t pc);
     void write_directory_entry(uint32_t address,
                                const DirectoryEntry& entry, uint32_t pc);
+    // .wua helpers: the content root of an archive is a virtual path
+    // "<file>.wua/<layer>/content"; nothing exists on disk there.
+    std::optional<std::string> wua_relative(
+        const std::filesystem::path& path) const;
+    std::optional<ResolvedPath> resolve_wua(std::string_view relative,
+                                            int32_t& detail) const;
     std::optional<std::vector<DirectoryEntry>> snapshot_directory(
         const std::filesystem::path& path, bool writable,
         int32_t& detail) const;
@@ -153,6 +164,7 @@ private:
     ExecutionImage& image_;
     GuestMemory& memory_;
     std::filesystem::path content_root_;
+    std::shared_ptr<wua::Archive> wua_;
     std::optional<std::filesystem::path> save_root_;
     bool fs_initialized_{};
     bool save_initialized_{};

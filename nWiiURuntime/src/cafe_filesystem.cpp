@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cctype>
 #include <limits>
+#include <stdexcept>
 #include <iterator>
 #include <system_error>
 
@@ -81,12 +82,7 @@ size_t copy_buffered_read(GuestMemory& memory, uint32_t destination,
 }
 
 static bool g_stat_raw_lz = false;  // raw .lz stat unless alias
-std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
-    if (path.extension() != ".lz" ||
-        !path.filename().string().ends_with(".bfres.lz")) {
-        return std::nullopt;
-    }
-    std::ifstream input(path, std::ios::binary);
+std::optional<uint32_t> pmcs_bfres_lz_size(std::istream& input) {
     std::array<uint8_t, 16> header{};
     input.read(reinterpret_cast<char*>(header.data()), header.size());
     if (input.gcount() != static_cast<std::streamsize>(header.size())) {
@@ -112,13 +108,22 @@ std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
     return size;
 }
 
-std::optional<std::vector<uint8_t>> decode_pmcs_bfres_lz(
-    const std::filesystem::path& path) {
-    const auto decoded_size = pmcs_bfres_lz_size(path);
-    if (!decoded_size) {
+std::optional<uint32_t> pmcs_bfres_lz_size(const std::filesystem::path& path) {
+    if (path.extension() != ".lz" ||
+        !path.filename().string().ends_with(".bfres.lz")) {
         return std::nullopt;
     }
     std::ifstream input(path, std::ios::binary);
+    return pmcs_bfres_lz_size(input);
+}
+
+std::optional<std::vector<uint8_t>> decode_pmcs_bfres_lz(std::istream& input) {
+    const auto decoded_size = pmcs_bfres_lz_size(input);
+    if (!decoded_size) {
+        return std::nullopt;
+    }
+    input.clear();
+    input.seekg(0);
     std::vector<uint8_t> encoded{std::istreambuf_iterator<char>{input},
                                  std::istreambuf_iterator<char>{}};
     std::vector<uint8_t> decoded;
@@ -194,6 +199,12 @@ std::optional<std::vector<uint8_t>> decode_pmcs_bfres_lz(
     return decoded;
 }
 
+std::optional<std::vector<uint8_t>> decode_pmcs_bfres_lz(
+    const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    return decode_pmcs_bfres_lz(input);
+}
+
 constexpr uint32_t kFlagAlreadyOpen = 0x2;
 constexpr uint32_t kFlagExists = 0x4;
 constexpr uint32_t kFlagNotFound = 0x8;
@@ -228,6 +239,18 @@ CafeFilesystem::CafeFilesystem(
     std::optional<std::filesystem::path> save_root)
     : image_(image), memory_(image.memory),
       content_root_(canonical_root(title_root / "content")) {
+    // A .wua game path is served in place (decrypted Loadiine titles inside a
+    // ZArchive); a folder works as before. content_root_ is then a virtual
+    // path "<file>.wua/content" that nothing on disk backs.
+    if (wua::is_wua_file(title_root)) {
+        const char* override_title = std::getenv("NWIIU_WUA_TITLE");
+        std::string error;
+        wua_ = wua::Archive::open(title_root, override_title ? override_title : "", &error);
+        if (!wua_) {
+            throw std::runtime_error("cannot open .wua: " + error);
+        }
+        content_root_ = canonical_root(title_root) / "content";
+    }
     // csshaderlist S2: the renderer's first-launch scan reads the dump's shaders.
     if (!title_root.empty()) {
         titlecfg::set_title_root(content_root_.parent_path());
@@ -456,6 +479,18 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
     while (!relative.empty() && relative.front() == '/') {
         relative.remove_prefix(1);
     }
+    if (wua_) {
+        auto found = resolve_wua(relative, detail);
+        // Same Color Splash EUR_ fallback as the folder backend below.
+        if (!found && detail == kErrorNotFound && relative.ends_with("EUR_")) {
+            std::string localized{relative};
+            localized += "en.bfres.lz";
+            int32_t localized_detail{};
+            found = resolve_wua(localized, localized_detail);
+            detail = found ? kErrorOk : localized_detail;
+        }
+        return found;
+    }
     auto path = resolve_under(content_root_, relative, allow_missing, detail);
     // Color Splash's EU boot loader opens its language-prefixed BootBg path
     // before adding the language and BFRES suffix. The runtime's configured
@@ -484,6 +519,41 @@ std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_content(
         return std::nullopt;
     }
     return ResolvedPath{*path, false};
+}
+
+std::optional<std::string> CafeFilesystem::wua_relative(
+    const std::filesystem::path& path) const {
+    if (!wua_) {
+        return std::nullopt;
+    }
+    const auto relative = path.lexically_relative(content_root_);
+    if (relative.empty() || *relative.begin() == "..") {
+        return std::nullopt;
+    }
+    const auto text = relative == "." ? std::string{} : relative.generic_string();
+    return text.empty() ? std::string("content") : "content/" + text;
+}
+
+std::optional<CafeFilesystem::ResolvedPath> CafeFilesystem::resolve_wua(
+    std::string_view relative, int32_t& detail) const {
+    detail = kErrorInvalidPath;
+    if (invalid_relative(relative)) {
+        return std::nullopt;
+    }
+    std::string canonical;
+    const auto node = wua_->find(relative.empty() ? std::string("content")
+                                                  : "content/" + std::string(relative),
+                                 &canonical);
+    if (!node) {
+        detail = kErrorNotFound;
+        return std::nullopt;
+    }
+    detail = kErrorOk;
+    auto path = content_root_;
+    if (canonical.size() > 8) {
+        path /= canonical.substr(8);   // drop "content/"
+    }
+    return ResolvedPath{std::move(path), false};
 }
 
 std::optional<std::filesystem::path> CafeFilesystem::resolve_content_path(
@@ -576,6 +646,32 @@ void CafeFilesystem::write_stat(uint32_t address,
     for (uint32_t offset = 0; offset < kStatSize; ++offset) {
         abi::write_u8(memory_, address, offset, 0, pc);
     }
+    if (!writable) {
+        if (const auto relative = wua_relative(path)) {
+            const auto node = wua_->find(*relative);
+            uint32_t wua_flags = 0;
+            uint32_t wua_size = 0;
+            if (node) {
+                wua_flags = node->is_dir ? kStatDirectory : kStatFile;
+                wua_size = static_cast<uint32_t>(std::min<uint64_t>(
+                    node->size, std::numeric_limits<uint32_t>::max()));
+                if (!node->is_dir && !g_stat_raw_lz && path.extension() == ".lz" &&
+                    path.filename().string().ends_with(".bfres.lz")) {
+                    if (auto buf = wua_->open_file(*relative)) {
+                        std::istream in(buf.get());
+                        if (const auto decoded = pmcs_bfres_lz_size(in)) {
+                            wua_size = *decoded;
+                        }
+                    }
+                }
+            }
+            abi::write_u32(memory_, address, 0x00, wua_flags, pc);
+            abi::write_u32(memory_, address, 0x04, node && node->is_dir ? 0555U : 0444U, pc);
+            abi::write_u32(memory_, address, 0x10, wua_size, pc);
+            abi::write_u32(memory_, address, 0x14, wua_size, pc);
+            return;
+        }
+    }
     std::error_code error;
     const auto link_status = std::filesystem::symlink_status(path, error);
     const bool link = !error && std::filesystem::is_symlink(link_status);
@@ -635,6 +731,27 @@ void CafeFilesystem::write_directory_entry(uint32_t address,
 std::optional<std::vector<CafeFilesystem::DirectoryEntry>>
 CafeFilesystem::snapshot_directory(const std::filesystem::path& path,
                                    bool writable, int32_t& detail) const {
+    if (!writable) {
+        if (const auto relative = wua_relative(path)) {
+            const auto listing = wua_->list(*relative);
+            if (!listing) {
+                detail = kErrorNotDir;
+                return std::nullopt;
+            }
+            std::vector<DirectoryEntry> entries;
+            for (const auto& item : *listing) {
+                DirectoryEntry entry;
+                entry.name = item.name.substr(0, 255);
+                entry.flags = item.is_dir ? kStatDirectory : kStatFile;
+                entry.mode = item.is_dir ? 0555U : 0444U;
+                entry.size = static_cast<uint32_t>(std::min<uint64_t>(
+                    item.size, std::numeric_limits<uint32_t>::max()));
+                entries.push_back(std::move(entry));
+            }
+            detail = kErrorOk;
+            return entries;
+        }
+    }
     std::error_code error;
     if (!std::filesystem::is_directory(path, error)) {
         detail = error ? error_from_code(error) : kErrorNotDir;
@@ -828,6 +945,44 @@ int32_t CafeFilesystem::open_file(
                               : resolve_content(guest_path, false, detail, client);
     if (!resolved) {
         return finish(client, detail, error_mask);
+    }
+    if (!save) {
+        if (const auto relative = wua_relative(resolved->path)) {
+            const auto node = wua_->find(*relative);
+            if (!node) {
+                return finish(client, kErrorNotFound, error_mask);
+            }
+            if (node->is_dir) {
+                return finish(client, kErrorNotFile, error_mask);
+            }
+            File file;
+            file.client = client;
+            file.path = resolved->path;
+            file.read = true;
+            file.wua_buf = wua_->open_file(*relative);
+            if (!file.wua_buf) {
+                return finish(client, kErrorNotFound, error_mask);
+            }
+            if (!guest_path.ends_with(".lz") &&
+                file.path.filename().string().ends_with(".bfres.lz")) {
+                std::istream in(file.wua_buf.get());
+                if (auto decoded = decode_pmcs_bfres_lz(in)) {
+                    file.decoded_contents = std::move(*decoded);
+                }
+                in.clear();
+                in.seekg(0);
+            }
+            const auto wua_handle = allocate_handle();
+            if (wua_handle == 0) {
+                return finish(client, kErrorOutOfResources, error_mask);
+            }
+            abi::write_u32(memory_, output_handle, 0, wua_handle, pc);
+            const auto stored = files_.emplace(wua_handle, std::move(file)).first;
+            // rdbuf(sb) also clears the stream state; a moved fstream keeps
+            // its own buffer, so it is attached after the move.
+            static_cast<std::ios&>(stored->second.stream).rdbuf(stored->second.wua_buf.get());
+            return success(client);
+        }
     }
     std::error_code error;
     const auto status = std::filesystem::status(resolved->path, error);
@@ -1087,7 +1242,12 @@ void CafeFilesystem::register_handlers(CafeRuntime& runtime) {
             return finish(client, detail, mask);
         }
         std::error_code error;
-        if (!std::filesystem::is_directory(resolved->path, error)) {
+        if (const auto wua_rel = wua_relative(resolved->path)) {
+            const auto node = wua_->find(*wua_rel);
+            if (!node || !node->is_dir) {
+                return finish(client, kErrorNotDir, mask);
+            }
+        } else if (!std::filesystem::is_directory(resolved->path, error)) {
             return finish(client, error ? error_from_code(error)
                                         : kErrorNotDir,
                           mask);

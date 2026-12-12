@@ -32,13 +32,49 @@ add_library(nwiiu_runtime STATIC ${lzma920_sources} src/cafe_lzma.cpp src/memory
                                   src/pm4_shader.cpp src/nw4f_bfsha.cpp src/gfd.cpp
                                   src/shader_scan.cpp src/msl_convert.cpp src/title_config.cpp src/first_launch.cpp src/pretranslate.cpp
                                   src/metalfx_upscale.cpp src/card_text.cpp
-                                  src/gpu_time_metal.cpp)
+                                  src/gpu_time_metal.cpp
+                                  src/wua_vfs.cpp)
 
 add_executable(dynamic_rpl_test tests/dynamic_rpl_test.cpp)
 target_link_libraries(dynamic_rpl_test PRIVATE nwiiu_runtime)
 target_include_directories(dynamic_rpl_test PRIVATE ${CMAKE_SOURCE_DIR}/nWiiUAnalyzer/tests)
 add_test(NAME dynamic_rpl_test COMMAND dynamic_rpl_test)
 set_target_properties(nwiiu_runtime PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# .wua (ZArchive, MIT-0) reader for decrypted Wii U titles; needs libzstd.
+# Prefer the static archive so a shipped runner has no extra dylib; without
+# zstd the runtime builds with a stub (a .wua path then fails with a clear error).
+find_library(NWIIU_ZSTD_STATIC NAMES libzstd.a)
+if(NWIIU_ZSTD_STATIC)
+    set(NWIIU_ZSTD_LIB ${NWIIU_ZSTD_STATIC})
+    find_path(NWIIU_ZSTD_INCLUDE zstd.h)
+endif()
+if(NOT NWIIU_ZSTD_LIB)
+    pkg_check_modules(ZSTD QUIET libzstd)
+    if(ZSTD_FOUND)
+        set(NWIIU_ZSTD_LIB ${ZSTD_LINK_LIBRARIES})
+        set(NWIIU_ZSTD_INCLUDE ${ZSTD_INCLUDE_DIRS})
+    endif()
+endif()
+if(NWIIU_ZSTD_LIB AND NWIIU_ZSTD_INCLUDE)
+    set(NWIIU_ZARCHIVE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive)
+    # reader only; the writer + sha_256.c are for tests and the nwiiu_wua tool
+    add_library(nwiiu_zarchive STATIC ${NWIIU_ZARCHIVE_DIR}/src/zarchivereader.cpp
+                                       ${NWIIU_ZARCHIVE_DIR}/src/zarchivewriter.cpp
+                                       ${NWIIU_ZARCHIVE_DIR}/src/sha_256.c)
+    set_target_properties(nwiiu_zarchive PROPERTIES POSITION_INDEPENDENT_CODE ON)
+    target_compile_features(nwiiu_zarchive PUBLIC cxx_std_20)
+    target_include_directories(nwiiu_zarchive SYSTEM PUBLIC ${NWIIU_ZARCHIVE_DIR}/include
+                                                    ${NWIIU_ZARCHIVE_DIR}/src
+                                              PRIVATE ${NWIIU_ZSTD_INCLUDE})
+    target_link_libraries(nwiiu_zarchive PUBLIC ${NWIIU_ZSTD_LIB})
+    target_link_libraries(nwiiu_runtime PUBLIC nwiiu_zarchive)
+    target_compile_definitions(nwiiu_runtime PUBLIC NWIIU_HAVE_ZSTD=1)
+    set(NWIIU_HAVE_WUA ON)
+    message(STATUS "nwiiu: .wua support ON (zstd: ${NWIIU_ZSTD_LIB})")
+else()
+    message(STATUS "nwiiu: libzstd not found, .wua support OFF (stub)")
+endif()
 # Shader cache translator stamp: a hash of the translator sources, so a changed
 # translator invalidates every cached translation (re-configure is triggered
 # by CMAKE_CONFIGURE_DEPENDS).
@@ -368,6 +404,15 @@ add_executable(cafe_filesystem_test tests/cafe_filesystem_test.cpp)
 target_link_libraries(cafe_filesystem_test PRIVATE nwiiu_runtime)
 target_include_directories(cafe_filesystem_test PRIVATE ../nWiiUAnalyzer/tests)
 add_test(NAME cafe_filesystem_test COMMAND cafe_filesystem_test)
+
+if(NWIIU_HAVE_WUA)
+    add_executable(wua_vfs_test tests/wua_vfs_test.cpp)
+    target_link_libraries(wua_vfs_test PRIVATE nwiiu_runtime)
+    target_include_directories(wua_vfs_test PRIVATE ../nWiiUAnalyzer/tests)
+    add_test(NAME wua_vfs_test COMMAND wua_vfs_test)
+    add_executable(nwiiu_wua tools/wua_tool.cpp)
+    target_link_libraries(nwiiu_wua PRIVATE nwiiu_runtime)
+endif()
 
 add_executable(gx2_texture_signature_test tests/gx2_texture_signature_test.cpp)
 target_link_libraries(gx2_texture_signature_test PRIVATE nwiiu_runtime)

@@ -68,6 +68,12 @@ Outcome run(const Request& req) {
         o.why = "no title root";
         return o;
     }
+    if (wua::is_wua_file(req.title_root)) {
+        // The scanner walks real directories; a .wua title is served in place
+        // (CafeFilesystem) and has none. Shipped lists / harvested caches still apply.
+        o.why = "title is a .wua archive: first-launch shader scan needs a folder";
+        return o;
+    }
     auto& c = progress::counters();
     o.catalog = std::make_shared<plist::PsCatalog>();
     scan::Options opt;

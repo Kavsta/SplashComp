@@ -2,8 +2,14 @@
 
 #include "runtime/executor.h"
 #include "test_support.h"
+#ifdef NWIIU_HAVE_ZSTD
+#include "wua_test_util.h"
+#endif
 
 #include <array>
+#include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <cstdint>
 #include <initializer_list>
 #include <span>
@@ -226,7 +232,45 @@ void test_format_deadlock() {
 
 } // namespace
 
+#ifdef NWIIU_HAVE_ZSTD
+static void test_wua_input() {
+    test::TempDir dir;
+    const auto wua = dir.path() / "g.wua";
+    const std::string rpx_bytes = wua_test::pattern(5000, 9);
+    wua_test::build(wua, {{"0005000010143600_v0/code/cking.rpx", rpx_bytes},
+                          {"0005000010143600_v0/code/app.xml", "<app/>"},
+                          {"0005000010143600_v0/content/a.bin", "a"}});
+    setenv("NWIIU_WUA_CACHE", (dir.path() / "cache").c_str(), 1);
+    const std::string input = wua.string();
+    const std::array<std::string_view, 3> args{input, "--max-instructions", "5"};
+    const auto options = parse_runner_options(args);
+    test::require(options.title_root == wua, ".wua stays the title root");
+    test::require(options.input.filename() == "cking.rpx" && options.input != wua,
+                  "input becomes the extracted executable");
+    std::ifstream in(options.input, std::ios::binary);
+    const std::string got(std::istreambuf_iterator<char>(in), {});
+    test::require(got == rpx_bytes, "extracted executable is byte-identical");
+    test::require(parse_runner_options(args).input == options.input, "second parse reuses the cache file");
+    // negative controls: a .wua without any executable is rejected; a folder path still derives its root
+    const auto empty = dir.path() / "e.wua";
+    wua_test::build(empty, {{"0005000010143600_v0/content/a.bin", "a"}});
+    const std::string empty_input = empty.string();
+    const std::array<std::string_view, 3> bad{empty_input, "--max-instructions", "5"};
+    bool threw = false;
+    try {
+        parse_runner_options(bad);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    test::require(threw, ".wua without an rpx is rejected");
+    unsetenv("NWIIU_WUA_CACHE");
+}
+#endif
+
 int main() {
+#ifdef NWIIU_HAVE_ZSTD
+    test_wua_input();
+#endif
     test_parse_runner_options();
     test_format_stop();
     test_format_global_budget_with_legacy_reason();

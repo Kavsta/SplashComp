@@ -79,7 +79,7 @@ add_test(NAME chain_lean_test COMMAND chain_lean_test)
 
 add_executable(runner_cli_test tests/runner_cli_test.cpp)
 target_link_libraries(runner_cli_test PRIVATE nwiiu_recomp)
-target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests)
+target_include_directories(runner_cli_test PRIVATE ../nWiiUAnalyzer/tests ../nWiiURuntime/tests)
 target_compile_options(runner_cli_test PRIVATE
     $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall;-Wextra;-Wpedantic;-Werror>)
 add_test(NAME runner_cli_test COMMAND runner_cli_test)

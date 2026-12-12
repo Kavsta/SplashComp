@@ -3,6 +3,9 @@
 #include "runtime/executor.h"
 #include "runtime/fs_read_bulk.h"
 #include "test_support.h"
+#ifdef NWIIU_HAVE_ZSTD
+#include "wua_test_util.h"
+#endif
 
 #include <array>
 #include <cstdlib>
@@ -869,6 +872,123 @@ void test_early_init_gate() {
                   "FSInit after shutdown initialises again");
 }
 
+#ifdef NWIIU_HAVE_ZSTD
+// Runs the same guest-visible operations on a folder title and on a .wua of the
+// same files and returns a transcript; the two must be identical.
+std::string fs_transcript(const std::filesystem::path& title, const TempTree& tree) {
+    std::string log;
+    Fixture fixture(title, tree.save);
+    fixture.initialize();
+    const auto note = [&](const std::string& what, int64_t value) {
+        log += what + "=" + std::to_string(value) + "\n";
+    };
+    fixture.string(kMode, "rb");
+    for (const char* path : {"/vol/content/Common/test.bin", "/vol/content/COMMON/TEST.BIN",
+                             "/vol/content/Common/big.bin", "/vol/content/Common/none.bin",
+                             "/vol/content/Common", "/vol/content/Common/test.bin/x",
+                             "/vol/code/x", "/vol/content/../outside/secret.bin"}) {
+        fixture.string(kPath, path);
+        const auto stat = fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors});
+        note(std::string("stat ") + path, stat);
+        if (stat == kOk) {
+            note("  flags", fixture.image.memory.read32(kStat, 0));
+            note("  size", fixture.image.memory.read32(kStat + 0x10, 0));
+        }
+        const auto open = fixture.call("FSOpenFile", {kClientA, kCmdA, kPath, kMode, kHandle, kAllErrors});
+        note(std::string("open ") + path, open);
+        if (open != kOk) {
+            continue;
+        }
+        const auto handle = fixture.handle();
+        // read across the 64 KiB block boundary in odd sizes, then seek back
+        uint64_t total = 0;
+        uint32_t sum = 0;
+        for (int round = 0; round < 40; ++round) {
+            const auto got = fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 3000, handle, 0, kAllErrors});
+            if (got <= 0) {
+                break;
+            }
+            for (int i = 0; i < got; ++i) {
+                sum = sum * 31 + fixture.image.memory.read8(kBuffer + i, 0);
+            }
+            total += static_cast<uint64_t>(got);
+        }
+        note("  read total", static_cast<int64_t>(total));
+        note("  read sum", sum);
+        fixture.call("FSSetPosFile", {kClientA, kCmdA, handle, 65530, kAllErrors});
+        const auto got = fixture.call("FSReadFile", {kClientA, kCmdA, kBuffer, 1, 12, handle, 0, kAllErrors});
+        note("  seek65530 read", got);
+        uint32_t seek_sum = 0;
+        for (int i = 0; i < got; ++i) {
+            seek_sum = seek_sum * 31 + fixture.image.memory.read8(kBuffer + i, 0);
+        }
+        note("  seek65530 sum", seek_sum);
+        const auto with_pos = fixture.call("FSReadFileWithPos", {kClientA, kCmdA, kBuffer, 1, 8, 65536 - 4, handle, kAllErrors});
+        note("  withpos", with_pos);
+        fixture.image.memory.write8(kBuffer, 'X', 0);
+        note("  write", fixture.call("FSWriteFile", {kClientA, kCmdA, kBuffer, 1, 1, handle, 0, kAllErrors}));
+        note("  close", fixture.call("FSCloseFile", {kClientA, kCmdA, handle, kAllErrors}));
+    }
+    fixture.string(kPath, "/vol/content/Common");
+    note("opendir", fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle, kAllErrors}));
+    const auto dir = fixture.handle();
+    for (int i = 0; i < 6; ++i) {
+        const auto r = fixture.call("FSReadDir", {kClientA, kCmdA, dir, kEntry, kAllErrors});
+        note("readdir", r);
+        if (r != kOk) {
+            break;
+        }
+        log += "  " + fixture.guest_string(kEntry + 0x64) + " flags=" +
+               std::to_string(fixture.image.memory.read32(kEntry, 0)) + " size=" +
+               std::to_string(fixture.image.memory.read32(kEntry + 0x10, 0)) + "\n";
+    }
+    fixture.call("FSCloseDir", {kClientA, kCmdA, dir, kAllErrors});
+    fixture.string(kPath, "/vol/content/Common/test.bin");
+    note("opendir on file", fixture.call("FSOpenDir", {kClientA, kCmdA, kPath, kHandle, kAllErrors}));
+    fixture.string(kPath, "common");
+    note("chdir", fixture.call("FSChangeDir", {kClientA, kCmdA, kPath, kAllErrors}));
+    fixture.string(kPath, "z.bin");
+    note("relative stat", fixture.call("FSGetStat", {kClientA, kCmdA, kPath, kStat, kAllErrors}));
+    return log;
+}
+
+void test_wua_backend_matches_folder() {
+    TempTree tree;
+    TempTree::write(tree.content / "Common" / "big.bin", wua_test::pattern(150000, 7));
+    const auto wua_path = tree.root / "game.wua";
+    wua_test::pack_folder(tree.title, "0005000010143600_v0", wua_path);
+
+    const auto folder_log = fs_transcript(tree.title, tree);
+    const auto wua_log = fs_transcript(wua_path, tree);
+    test::require(folder_log.find("read total=150000") != std::string::npos,
+                  "transcript really reads the big file");
+    test::require(folder_log == wua_log, ".wua backend is guest-visible identical to a folder\nFOLDER:\n" +
+                                             folder_log + "WUA:\n" + wua_log);
+
+    // negative control: a wua whose big file differs by one byte must change the transcript
+    TempTree::write(tree.content / "Common" / "big.bin", [] {
+        auto bytes = wua_test::pattern(150000, 7);
+        bytes[100000] = static_cast<char>(bytes[100000] ^ 1);
+        return bytes;
+    }());
+    const auto other = tree.root / "other.wua";
+    wua_test::pack_folder(tree.title, "0005000010143600_v0", other);
+    test::require(fs_transcript(other, tree) != folder_log, "transcript detects a one-byte difference");
+
+    Fixture fixture(wua_path, tree.save);
+    test::require(fixture.filesystem.wua_backed(), "wua_backed() set for a .wua path");
+    // a title root that is not a valid archive fails loudly at construction
+    TempTree::write(tree.root / "junk.wua", std::string(200, 'x'));
+    bool threw = false;
+    try {
+        Fixture bad(tree.root / "junk.wua", tree.save);
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    test::require(threw, "invalid .wua throws");
+}
+#endif
+
 int main() {
     test_system_language_resource();
     test_exact_imports_and_end_to_end_io();
@@ -885,4 +1005,7 @@ int main() {
     test_exact_imports_and_end_to_end_io();
     nwii::runtime::fsbulk::override_mode() = -1;
     test_bulk_read_multi_chunk();
+#ifdef NWIIU_HAVE_ZSTD
+    test_wua_backend_matches_folder();
+#endif
 }
