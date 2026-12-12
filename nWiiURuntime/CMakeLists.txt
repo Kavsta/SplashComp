@@ -57,6 +57,7 @@ if(NOT NWIIU_ZSTD_LIB)
     endif()
 endif()
 if(NWIIU_ZSTD_LIB AND NWIIU_ZSTD_INCLUDE)
+    enable_language(C)   # sha_256.c (public domain SHA-256 shipped with ZArchive)
     set(NWIIU_ZARCHIVE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zarchive)
     # reader only; the writer + sha_256.c are for tests and the nwiiu_wua tool
     add_library(nwiiu_zarchive STATIC ${NWIIU_ZARCHIVE_DIR}/src/zarchivereader.cpp
