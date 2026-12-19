@@ -33,6 +33,11 @@ See [release notes and verification](docs/release.md) and the
 
 ## Build and play on macOS
 
+Allow roughly **25–45 minutes** for a first build on an M4 Mac after setup.
+This is a planning estimate for the four-job build in the
+[macOS guide](docs/building/macos.md#build-time). First-launch shader
+preparation takes additional time. Open the existing runner to play again.
+
 Install Xcode Command Line Tools and Homebrew, then use the
 [macOS build guide](docs/building/macos.md) to build the tools and generate the
 runner. Build the tools and run their synthetic tests without game files.

@@ -5,6 +5,22 @@ standalone game runner uses SDL3 and Metal. MetalFX is optional and requires
 macOS 13 or later with system support for the scaler. The toolchain builds
 without a game dump.
 
+## Build time
+
+Budget **25–45 minutes** for the first build on an Apple M4 with 16 GB of
+memory using `--parallel 4`. This estimate uses WiiURecompMac as a
+reference. Its Color Splash builds took about 22 minutes for EU v0 and
+27 minutes for USA v16. The standalone commands below target EU v0.
+Allow additional time to install dependencies and prepare shaders when
+the game first starts.
+
+Most of the wait is in step 3, where Ninja compiles thousands of generated
+C++ files. Its `[completed/total]` counter tracks build steps, and some
+take longer than others. Fewer parallel jobs or other apps using memory
+can increase the time. Keep `build/` and `export/color-splash/` to reuse
+unchanged work on later builds. You only need the launch command to play
+again.
+
 ## 1. Install dependencies
 
 ```sh
